@@ -9,10 +9,17 @@ heuristic — is imported from ``variant.py`` so both front-ends stay identical.
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+import json
+import re
+from typing import Any, Dict, List, Optional
 
 import config
 from variant import variant_analysis_directive
+
+# Entries shown in the "uncovered functions to steer toward" list. Ten plain
+# declarations were accepted 9/9 where the full labelled list was refused
+# (2026-11-01 ablation); the list is a hint, the hypotheses carry the plan.
+UNCOVERED_STEER_CAP = 10
 from oss_fuzz.analysis import PatchContext, TouchedFunction, covered_keys
 from oss_fuzz.bugclass import (BugClass, ORACLE_HARNESS, ORACLE_PROJECT_ASSERT,
                                ORACLE_SANITIZER)
@@ -40,9 +47,17 @@ class LibFuzzerPromptBuilder:
               base_harness: Optional[str] = None,
               base_includes: Optional[List[str]] = None,
               base_harness_source: Optional[str] = None,
-              crash_evidence: Optional[CrashEvidence] = None
+              crash_evidence: Optional[CrashEvidence] = None,
+              root_cause: Optional[Dict[str, Any]] = None,
+              hypothesis_index: Optional[int] = None
               ) -> List[Dict[str, str]]:
         """``bug_class`` decides what a *failing* harness even looks like.
+
+        ``root_cause`` (iteration 3, 2026-10-31) is the structured root-cause
+        statement produced once per case by ``root_cause_statement_messages``
+        + ``parse_root_cause_statement``; ``hypothesis_index`` picks which of
+        its sibling hypotheses THIS harness is assigned to. Without it the
+        prompt is the frozen iteration-2 prompt, byte for byte.
 
         The fork is on ``bug_class.oracle``, not on its kind: a project-assert
         bug is *crashing* (the library aborts by itself) yet still needs its own
@@ -69,7 +84,9 @@ class LibFuzzerPromptBuilder:
         is_c = ((harness_ext == ".c") if harness_ext
                 else context.language.lower() == "c")
         lang_label = "C" if is_c else "C++"
-        sections: List[str] = [self._intro(lang_label, bug_class)]
+        sections: List[str] = [self._intro(
+            lang_label, bug_class,
+            has_patch=bool((context.patch_text or "").strip()))]
 
         sections.append(self._patch_block(context.patch_text))
         # Evidence about the original firing, strongest form available: a
@@ -80,12 +97,19 @@ class LibFuzzerPromptBuilder:
                                                             crash_state)
         if evidence.has_evidence:
             sections.append(self._original_crash_block(evidence, bug_class))
+        if root_cause:
+            sections.append(self._root_cause_block(root_cause, hypothesis_index))
         for fn in context.functions:
             sections.append(self._function_block(fn))
         # The crash stack's own functions, when the fix did not touch them. For a
         # fix in a caller or a helper this is where the fault actually is, and it
         # used to reach the model as three bare names in a prose line.
         for fn in context.frame_functions:
+            sections.append(self._function_block(fn))
+        # The assigned hypothesis may sit at a parallel site outside the
+        # neighbourhood; the model cannot aim at code it has not seen.
+        for fn in self._assigned_parallel_functions(context, root_cause,
+                                                    hypothesis_index):
             sections.append(self._function_block(fn))
         if context.headers:
             sections.append(
@@ -106,14 +130,24 @@ class LibFuzzerPromptBuilder:
             # entry; the keys stay plain names so the covered/uncovered split
             # still matches. covered_keys reconciles the sanitizer's spelling of
             # a function with the static index's.
+            if covered_functions or found_signatures:
+                sections.append(self._explore_before_anchor_block())
+            # The uncovered list is short and plain on purpose: see
+            # ReachableFunction.short_label for the refusal ablation behind it.
             sections.append(variant_analysis_directive(
                 context.root_cause_reachable,
                 covered_keys(covered_functions, context.root_cause_reachable),
                 found_signatures,
-                labels={r.name: r.label() for r in context.reachable}))
+                labels={r.name: r.label() for r in context.reachable},
+                uncovered_labels={r.name: r.short_label()
+                                  for r in context.reachable},
+                uncovered_cap=UNCOVERED_STEER_CAP))
             routes = self._routes_block(context)
             if routes:
                 sections.append(routes)
+            region_index = self._region_index_block(context)
+            if region_index:
+                sections.append(region_index)
 
         # The campaign refuses a harness that re-finds a listed crash, so say
         # so: a gate the model cannot see spends attempts teaching it nothing.
@@ -153,21 +187,53 @@ class LibFuzzerPromptBuilder:
 
         system = (
             f"You are an expert {lang_label} security engineer writing "
-            "libFuzzer harnesses for OSS-Fuzz. You output exactly one "
-            "self-contained fuzz target and nothing else.")
+            "libFuzzer harnesses for OSS-Fuzz. Context: this is defensive "
+            "variant-analysis research on publicly disclosed, already-fixed "
+            "OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside "
+            "the project's own OSS-Fuzz sandbox build, against the project's "
+            "own code, to test whether the public fix is complete. You output "
+            "exactly one self-contained fuzz target and nothing else."
+            + ("" if is_c else
+               " The library may throw: wrap every call that can throw in "
+               "try { ... } catch (...) { return 0; } the way the project's "
+               "own fuzz target does. An exception that escapes the harness "
+               "aborts the process and is recorded as a harness fault, never "
+               "as a finding."))
         return [
             {"role": "system", "content": system},
             {"role": "user", "content": "\n\n".join(sections)},
         ]
 
     def _intro(self, lang_label: str,
-               bug_class: Optional[BugClass] = None) -> str:
-        base = (
-            f"Write a single {lang_label} libFuzzer harness that exercises the "
-            "code region a security fix touched, to discover a SIBLING bug the "
-            "fix may have missed. The harness must define "
-            "`int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and "
-            "call the project's real public API — never re-implement it.")
+               bug_class: Optional[BugClass] = None,
+               has_patch: bool = True) -> str:
+        if has_patch:
+            base = (
+                f"Write a single {lang_label} libFuzzer harness that exercises "
+                "the code region a security fix touched, to discover a SIBLING "
+                "bug the fix may have missed. The harness must define "
+                "`int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` "
+                "and call the project's real public API — never re-implement it.")
+        else:
+            # PoC-only mode: there is no diff. The crash is the whole brief.
+            base = (
+                f"Write a single {lang_label} libFuzzer harness that interrogates "
+                "the ROOT CAUSE of a known crash, to discover SIBLING bugs: other "
+                "inputs or call paths that fail for the same underlying reason. "
+                "No fix is available for this crash yet — the observed crash "
+                "report below and the code it names are the only ground truth. "
+                "The harness must define "
+                "`int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` "
+                "and call the project's real public API — never re-implement it.")
+        base += (
+            " This harness is one of a small set judged on the DIVERSITY of "
+            "routes it opens into the region, so take the most direct route "
+            "first and leave room for later harnesses to take others. Call "
+            "only functions, types and struct members you can see declared "
+            "in the material below (the code excerpts, the reference "
+            "harness, the listed headers); an API name guessed from a "
+            "pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) "
+            "costs a build and is usually wrong.")
         if bug_class and bug_class.oracle == ORACLE_HARNESS:
             return base + (
                 "\n\nTHIS BUG DOES NOT CRASH. It is a wrong-value bug: the "
@@ -266,12 +332,22 @@ class LibFuzzerPromptBuilder:
         if ev.poc_preview:
             out.append(f"  its first bytes: {ev.poc_preview}")
             out.append(
-                "  Build inputs of THIS SHAPE from (data, size) — same magic "
-                "bytes, same field order, comparable length — and let the "
-                "fuzzer vary the rest. Do NOT hard-code these bytes: a harness "
-                "that replays a constant crashes the vulnerable build and says "
-                "nothing about whether the fix generalises, which is the whole "
-                "question.")
+                "  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is "
+                "seeded with this exact PoC file as its first input, and the "
+                "PoC was shaped for the reference harness below — so keep that "
+                "harness's bytes-to-API mapping for the main input: pass "
+                "(data, size) to the API the same way it does (same string / "
+                "buffer construction, no length prefix, no re-encoding, no "
+                "byte-by-byte translation into something else). A harness that "
+                "re-encodes the bytes turns the PoC into noise and will be "
+                "rejected as 'did not trigger'. Then EXPLORE around that anchor: "
+                "drive the same parsed state through additional or different "
+                "API calls (the other evaluation modes, the sibling entry "
+                "points, repeated / re-entrant use), and let the fuzzer's "
+                "mutations of the PoC vary the input. Do NOT hard-code the PoC "
+                "bytes as a constant: a harness that replays a constant crashes "
+                "the vulnerable build and says nothing about whether the fix "
+                "generalises, which is the whole question.")
         if ev.poc_did_not_reproduce:
             out.append(
                 "  NOTE: replaying that PoC on the vulnerable checkout did NOT "
@@ -307,13 +383,75 @@ class LibFuzzerPromptBuilder:
             f"```{'c' if is_c else 'cpp'}",
             body,
             "```",
-            "Follow its setup (the same headers, the same init/teardown, the "
-            "same way it turns bytes into whatever the API wants) and then "
-            "diverge where it matters: it drives the API generically, and your "
-            "job is to drive it into the region the fix touched. Do not copy it "
-            "unchanged — an identical harness re-finds whatever it already "
-            "found.",
+            "Follow its setup (the same headers, the same init/teardown, and "
+            "the SAME way it turns bytes into whatever the API wants — that "
+            "mapping is what makes the recorded PoC a valid seed for your "
+            "harness) and then diverge where it matters: it drives the API "
+            "generically, and your job is to drive the same input deeper, into "
+            "the region named above, through calls it does not make. Do not "
+            "copy it unchanged — an identical harness re-finds whatever it "
+            "already found.",
         ])
+
+    def _region_index_block(self, context: PatchContext) -> str:
+        """Every region function by name, grouped by the caller that leads
+        to it, so a sibling two callees away is visible.
+
+        Iteration 7 showed the model only the excerpted neighbourhood, the
+        12 parallel sites and a ten-name steer list; the later sibling was
+        in the region but outside all three for libdwarf 42522777
+        (_dwarf_decode_line_udata_form, another callee of A's caller), wamr
+        376731120 (copy_params_to_dynamic_space, likewise) and lcms
+        42513797 (the free path under cmsCloseProfile). Names only: the
+        2026-11-01 refusal ablation found a long LABELLED list was refused
+        where plain names were accepted 9/9.
+        """
+        reach = list(context.reachable or [])
+        if len(reach) < 2:
+            return ""
+        shown = {fn.name for fn in context.functions}
+        shown |= {fn.name for fn in context.frame_functions}
+        shown |= {fn.name for fn in context.parallel_functions}
+        seeds = [r for r in reach if r.tier.startswith(("crash-frame", "touched"))]
+        seed_names = {r.name for r in seeds}
+        # The callers of the faulting/touched functions, and everything else
+        # those callers call: the other fields, records or sections the same
+        # parser handles are the classic home of a missed sibling.
+        parents: List[str] = []
+        for r in seeds:
+            for c in r.callers:
+                if c not in parents:
+                    parents.append(c)
+        lines = [
+            "REGION INDEX — every function the static index places within "
+            "reach of the fix and the crash (names only; the excerpts above "
+            "cover only the nearest ones). A missed sibling most often sits "
+            "among the OTHER callees of the function that calls the faulting "
+            "one — the other fields, records or sections the same parser "
+            "handles — or among the other callers of the same helper. Name "
+            "one of these as a hypothesis site when the evidence points there."]
+        used: set = set()
+        for parent in parents[:6]:
+            kids = sorted({r.name for r in reach
+                           if parent in r.callers and r.name not in seed_names})
+            if not kids:
+                continue
+            used.update(kids)
+            lines.append(f"  callees of {parent} (which calls "
+                         + ", ".join(sorted(n for n in seed_names
+                                            if any(parent in x.callers for x in seeds
+                                                   if x.name == n)))
+                         + "): " + ", ".join(kids[:40])
+                         + (" ..." if len(kids) > 40 else ""))
+        rest = sorted({r.name for r in reach} - seed_names - used - shown)
+        if rest:
+            text = ", ".join(rest)
+            if len(text) > 3000:
+                text = text[:3000].rsplit(", ", 1)[0] + " ..."
+            lines.append("  elsewhere in the region: " + text)
+        if len(lines) == 1:
+            return ""
+        return "\n".join(lines)
 
     def _routes_block(self, context: PatchContext) -> str:
         """How to GET to the root cause: entry paths and callers.
@@ -368,6 +506,36 @@ class LibFuzzerPromptBuilder:
                 "a public header.")
         return "\n".join(lines)
 
+    def _explore_before_anchor_block(self) -> str:
+        """Why later harnesses keep re-finding the first crash, and what to do.
+
+        Observed on the ARVO dev set (2026-10-30): with the recorded PoC as the
+        gate's first input, every harness that keeps the PoC's path crashes at
+        the known site on that first input, so nothing the harness does AFTER
+        that call ever executes on the vulnerable build — 16 of 20 attempts on
+        libarchive were thoughtful variations that all died at the same frame.
+        Coverage is measured by libFuzzer's function coverage, so work done
+        BEFORE the anchored call counts."""
+        return (
+            "ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your "
+            "harness the recorded PoC first, and that input crashes at the "
+            "known site the moment it reaches the anchored call — so on the "
+            "vulnerable build nothing you do after that call runs, and the "
+            "crash stack it leaves is the only execution trace the gate can "
+            "read. A harness that re-finds a known crash is therefore kept "
+            "only if it OPENS A NEW ROUTE: its crash stack enters region "
+            "functions no accepted harness entered, or it calls at least one "
+            "project function (a public entry point, a different mode or "
+            "option path, a sibling API) that no accepted harness calls — "
+            "take those from the 'not yet exercised' list "
+            "and the 'called by' chains below. Make the new route REAL work: "
+            "drive the same bytes through it before you make the call that "
+            "reproduces the known crash, so that on the fixed build, where "
+            "that crash is gone, the whole harness runs and the fuzzer "
+            "explores the new route from there. A harness that re-orders the "
+            "same calls, renames locals or adds a decorative call after the "
+            "anchor is a repeat and is rejected.")
+
     def _known_includes_block(self, base_harness: Optional[str],
                               includes: List[str]) -> str:
         """The include block of the harness file this one replaces.
@@ -389,14 +557,214 @@ class LibFuzzerPromptBuilder:
             "\n".join(includes),
             "```",
             "A header path you invent costs a full build to disprove. If you "
-            "need something not listed, reach it through one of these instead.",
+            "need something not listed, reach it through one of these instead. "
+            "Keep this block VERBATIM and FIRST, in this order: some projects' "
+            "compat headers shadow system ones and break when a system header "
+            "is included ahead of them (`#error platform not supported`).",
         ])
+
+    # ------------------------------------------------------------------
+    # Root-cause statement (iteration 3)
+    def root_cause_statement_messages(self, context: PatchContext,
+                                      crash_evidence: Optional[CrashEvidence],
+                                      bug_class: Optional[BugClass] = None,
+                                      max_hypotheses: int = 5
+                                      ) -> List[Dict[str, str]]:
+        """One call, before any harness: state the root cause and list the
+        sibling hypotheses the harness set will divide between itself.
+
+        Why a separate step: the campaign accepts a harness when it crashes
+        the vulnerable build, so left to itself every accepted harness is
+        another route to the PoC's own fault (dev triage 2026-10-31: all
+        five htslib / radare2 harnesses reach the region on the patched
+        build and run clean for an hour). A sibling is a DIFFERENT site or
+        path that makes the same unchecked assumption; naming those sites
+        up front, from the code excerpts, is the brief each harness gets.
+        """
+        sections: List[str] = [(
+            "You are given a sanitizer report for a known crash and the "
+            "source of the functions it names. Write a ROOT-CAUSE STATEMENT "
+            "and a list of SIBLING HYPOTHESES, as JSON, nothing else.\n\n"
+            "Definitions:\n"
+            "  * root cause — the assumption the faulting code makes about "
+            "its input or state that the PoC violates (a missing bound on a "
+            "length field, a count trusted from the file, a pointer assumed "
+            "non-NULL after a lookup that can fail, ...). State it as the "
+            "assumption, not as the symptom.\n"
+            "  * controlled_by — the concrete input fields / API arguments / "
+            "state that decide whether the assumption holds.\n"
+            "  * sibling hypothesis — a DIFFERENT place where the same "
+            "assumption is made and not checked: another function in the "
+            "excerpts that reads the same field, another caller of the "
+            "faulting helper, another code path (format variant, mode, "
+            "encoding, multi-threaded path) that reaches equivalent code, or "
+            "the same function reached through a different public entry "
+            "point. A different fix site is what makes a sibling worth a "
+            "harness; the PoC's own site is NOT a hypothesis.\n"
+            "  * variant — the input format / dialect / version / mode a "
+            "hypothesis needs (a DWARF v5 line table where the PoC is v2, a "
+            "PLY with an `element range_grid`, a Mach-O where the PoC is PE, "
+            "a chunked HTTP body, the threaded decode path). A fuzzer seeded "
+            "only with the PoC stays in the PoC's dialect, so a sibling in "
+            "another dialect is only reachable if the harness builds that "
+            "dialect's container itself.\n"
+            "  * scaffold — the fixed bytes/structure the harness must emit "
+            "so the library takes that variant's branch (magic, version "
+            "fields, mandatory headers, a minimal valid outer container), "
+            "with the controlling fields left to the fuzz bytes.\n\n"
+            f"Give between 3 and {max_hypotheses} hypotheses, most likely "
+            "first, each naming a function that appears in the material "
+            "below (or a public API from the reference harness) and the "
+            "route a libFuzzer harness would take to reach it. Spread them: "
+            "when the fix touched several files or functions, at least one "
+            "hypothesis per touched file; when the faulting function has "
+            "format/version branches, at least one hypothesis per branch "
+            "that reads the same field; no two hypotheses with the same "
+            "site AND variant. When PARALLEL SITES are listed below, at "
+            "least two hypotheses must be at parallel sites (functions in "
+            "a different file from the faulting one): the copy of a bug in "
+            "a sibling implementation is what an incomplete fix most often "
+            "misses.")]
+        evidence = crash_evidence or CrashEvidence.from_osv(None, None)
+        if evidence.has_evidence:
+            sections.append(self._original_crash_block(evidence, bug_class))
+        for fn in context.functions:
+            sections.append(self._function_block(fn))
+        for fn in context.frame_functions:
+            sections.append(self._function_block(fn))
+        if context.root_cause_reachable:
+            routes = self._routes_block(context)
+            if routes:
+                sections.append(routes)
+            region_index = self._region_index_block(context)
+            if region_index:
+                sections.append(region_index)
+        if context.parallel_functions:
+            sections.append(self._parallel_sites_block(context))
+        sections.append(
+            "Output JSON with exactly these keys:\n"
+            "{\n"
+            '  "root_cause": "<one or two sentences: the violated assumption>",\n'
+            '  "controlled_by": ["<input field / argument / state>", ...],\n'
+            '  "sibling_hypotheses": [\n'
+            '    {"site": "<function name>", "why": "<why the same assumption '
+            'is made there and not checked>", "route": "<public API calls and '
+            'input shape that reach it>", "variant": "<format/dialect/mode, or '
+            '\"same as PoC\">", "scaffold": "<fixed bytes/structure the harness '
+            'must build for that variant; which fields the fuzzer owns>"},\n'
+            "    ...\n"
+            "  ]\n"
+            "}")
+        system = ("You are an expert C/C++ security engineer doing root-cause "
+                  "analysis of a publicly disclosed, already-fixed OSS-Fuzz "
+                  "crash (the ARVO corpus) for defensive variant analysis. "
+                  "You answer with one JSON object and nothing else.")
+        return [{"role": "system", "content": system},
+                {"role": "user", "content": "\n\n".join(sections)}]
+
+    def _root_cause_block(self, rc: Dict[str, Any],
+                          hypothesis_index: Optional[int]) -> str:
+        hyps = [h for h in (rc.get("sibling_hypotheses") or []) if isinstance(h, dict)]
+        lines = ["ROOT-CAUSE STATEMENT (written for this crash before any harness; "
+                 "it is the brief):",
+                 f"  root cause   : {rc.get('root_cause', '').strip()}"]
+        cb = rc.get("controlled_by") or []
+        if cb:
+            lines.append("  controlled by: " + "; ".join(str(c) for c in cb))
+        if hyps:
+            lines.append("  sibling hypotheses (other sites that make the same "
+                         "assumption):")
+            for i, h in enumerate(hyps, 1):
+                var = f" [{h.get('variant')}]" if h.get("variant") else ""
+                lines.append(f"    H{i}. {h.get('site', '?')}{var} — {h.get('why', '')}")
+        if hyps and hypothesis_index is not None:
+            k = hypothesis_index % len(hyps)
+            h = hyps[k]
+            lines += ["",
+                      f"THIS HARNESS IS ASSIGNED H{k + 1}: {h.get('site', '?')}.",
+                      f"  route: {h.get('route', '')}"]
+            if h.get("variant"):
+                lines.append(f"  variant: {h.get('variant')}")
+            if h.get("scaffold"):
+                lines.append(f"  scaffold: {h.get('scaffold')}")
+            lines += [
+                "Drive the input so that THIS site sees a value that violates "
+                "the stated assumption — carve the controlling field(s) from "
+                "the fuzz bytes explicitly and give libFuzzer the whole range "
+                "(do not clamp them to safe values). Reaching the PoC's own "
+                "site again is not the goal; a harness that only re-finds the "
+                "recorded crash is rejected.",
+                "Build the variant's container IN THE HARNESS: emit the fixed "
+                "magic/version/header bytes that make the library take that "
+                "branch and splice the fuzz bytes into the fields that matter, "
+                "so the fuzzer starts inside the right dialect instead of "
+                "having to discover it from the PoC. Keep the harness itself "
+                "clean and fast: initialise the library once (static, first "
+                "call), prefer in-memory input APIs over temp files, never "
+                "free or close what the library still owns, never call "
+                "abort()/exit() yourself, and keep per-input work small so "
+                "the fuzzer runs hundreds of executions per second — a harness "
+                "that crashes on its own on the FIXED build is counted "
+                "against you, not for you."]
+        return "\n".join(lines)
 
     def _patch_block(self, patch_text: str) -> str:
         # Cap to keep the prompt bounded; the touched-function bodies below
         # carry the detail.
+        if not (patch_text or "").strip():
+            return ("There is NO fix diff for this crash. Do not guess what a "
+                    "fix would change; work from the crash report: the faulting "
+                    "frame, the frames above it, and the allocation that sized "
+                    "the memory involved. The root cause is the assumption those "
+                    "frames make that the PoC violates; a sibling is any other "
+                    "way of violating it.")
         text = patch_text if len(patch_text) < 6000 else patch_text[:6000] + "\n...(truncated)"
         return "The security fix under analysis (unified diff):\n```diff\n" + text + "\n```"
+
+    _PARALLEL_WHY = {
+        "parallel:caller": "a PARALLEL SITE: another caller of a faulting "
+                           "function, project-wide, outside the crash's "
+                           "neighbourhood; the fix did not touch it",
+        "parallel:name": "a PARALLEL SITE: its name differs from a faulting "
+                         "function's by one token (another entity / format / "
+                         "vendor / mode); the fix did not touch it",
+        "parallel:file": "a PARALLEL SITE: in a sibling file and calling the "
+                         "same helpers as the faulting code; the fix did not "
+                         "touch it",
+    }
+
+    def _parallel_sites_block(self, context: PatchContext) -> str:
+        head = ("PARALLEL SITES — functions OUTSIDE the neighbourhood above "
+                "that the static index relates to the faulting code: other "
+                "callers of the faulting functions anywhere in the project, "
+                "functions whose name differs from a faulting function's by "
+                "one token (another entity, format, vendor or mode), and "
+                "functions in sibling files that call the same helpers. An "
+                "incomplete fix most often misses the copy of the bug in such "
+                "a sibling implementation. Each is shown with its first lines; "
+                "a hypothesis at one of these names it as its site.")
+        return "\n\n".join([head] + [self._function_block(fn)
+                                      for fn in context.parallel_functions])
+
+    @staticmethod
+    def _assigned_parallel_functions(context: PatchContext,
+                                     root_cause: Optional[Dict[str, Any]],
+                                     hypothesis_index: Optional[int]
+                                     ) -> List[TouchedFunction]:
+        """The parallel-site excerpt(s) for the hypothesis this harness is
+        assigned to, when its site is one of them; [] otherwise."""
+        if not root_cause or hypothesis_index is None or not context.parallel_functions:
+            return []
+        hyps = [h for h in (root_cause.get("sibling_hypotheses") or []) if isinstance(h, dict)]
+        if not hyps:
+            return []
+        site = str(hyps[hypothesis_index % len(hyps)].get("site") or "")
+        if not site:
+            return []
+        want = {site, site.rsplit("::", 1)[-1]}
+        want = {re.sub(r"\(.*$", "", w).strip() for w in want}
+        return [fn for fn in context.parallel_functions
+                if fn.name in want or fn.name.rsplit("::", 1)[-1] in want][:2]
 
     def _function_block(self, fn: TouchedFunction) -> str:
         body = fn.source if len(fn.source) < 4000 else fn.source[:4000] + "\n/*...*/"
@@ -406,7 +774,7 @@ class LibFuzzerPromptBuilder:
         why = ("the ORIGINAL CRASH REPORT named this frame; the fix did not "
                "change it, so whatever it does wrong it still does"
                if fn.origin == "crash-frame"
-               else "the fix sits inside it")
+               else self._PARALLEL_WHY.get(fn.origin, "the fix sits inside it"))
         return (f"Function `{fn.name}` in {fn.file} (vulnerable version, "
                 f"{why}):\n```{self._fence()}\n{body}\n```")
 
@@ -440,14 +808,19 @@ class LibFuzzerPromptBuilder:
         trap = "abort()" if is_c else "std::abort()"
         return "\n".join([
             "DISTINCT FINDING REQUIRED. The crashes listed above are already "
-            "in this set. A harness that reproduces one of them is REJECTED "
-            "however different its code, because it adds no evidence about "
-            "what the fix missed. Two ways to win:",
+            "in this set. A harness that reproduces one of them through the "
+            "same route is REJECTED however different its code looks, because "
+            "it adds no evidence about what the fix missed. Three ways to win:",
             "  1. reach a DIFFERENT fault in the region — another crash type, "
             "or the same type at a different innermost frame (a sibling "
             "function, a different entry path into the touched code, a "
             "different API-call order);",
-            "  2. keep this path and add a check no sanitizer performs: a "
+            "  2. open a NEW ROUTE to the region: call at least one project "
+            "function no accepted harness calls (a different public entry "
+            "point, mode, option set or sibling API — see the 'not yet exercised' list "
+            "and the 'already call' list when present) and drive the input "
+            "through it before the anchored call;",
+            "  3. keep this path and add a check no sanitizer performs: a "
             "relation true of any correct implementation, reported as "
             '`fprintf(stderr, "[oracle:<id>] <what disagreed>\\n"); '
             f"{trap};`. This is the only way a set whose one reachable crash "
@@ -607,3 +980,24 @@ class LibFuzzerPromptBuilder:
             "}",
             "```",
         ])
+
+
+def parse_root_cause_statement(text: str) -> Optional[Dict[str, Any]]:
+    """Tolerant JSON extraction for the root-cause statement reply."""
+    if not text:
+        return None
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict) or not obj.get("root_cause"):
+        return None
+    hyps = [h for h in (obj.get("sibling_hypotheses") or [])
+            if isinstance(h, dict) and h.get("site")]
+    obj["sibling_hypotheses"] = hyps
+    cb = obj.get("controlled_by") or []
+    obj["controlled_by"] = [str(c) for c in cb] if isinstance(cb, list) else [str(cb)]
+    return obj

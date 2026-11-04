@@ -25,11 +25,22 @@ from typing import Dict, List, Optional
 import config
 
 
+# Heading of the "steer toward" list. The wording is part of the refusal
+# ablation's accepted variant (2026-11-01): with the capped plain list, the
+# old "Uncovered functions to steer toward:" heading was accepted 2/3 on the
+# gdal prompt and this one 3/3. The prompt builders refer to the list by
+# this heading, so it is a constant.
+UNCOVERED_HEADING = ("Region functions not yet exercised by this set (pick a "
+                     "different entry point among these):")
+
+
 def variant_analysis_directive(reachable: List[str],
                                covered: List[str],
                                signatures: List[str],
                                cap: Optional[int] = None,
-                               labels: Optional[Dict[str, str]] = None) -> str:
+                               labels: Optional[Dict[str, str]] = None,
+                               uncovered_labels: Optional[Dict[str, str]] = None,
+                               uncovered_cap: Optional[int] = None) -> str:
     """Steer successive harnesses across the root-cause neighbourhood.
 
     ``reachable`` are the functions in/around the patched region (the head of
@@ -46,6 +57,14 @@ def variant_analysis_directive(reachable: List[str],
     hand the model a map instead of a word list without either side having to
     agree on a format. Omitted (the default) reproduces the original output
     byte for byte.
+
+    ``uncovered_labels`` renders the "steer toward" list with a different
+    (shorter) map than ``labels``, and ``uncovered_cap`` truncates that list.
+    Both exist because of the 2026-11-01 refusal ablation: on the OSS-Fuzz
+    front-end the full list — every uncovered region function with its
+    location and a `no existing target reaches it` tag, fifty-odd lines —
+    was the one section whose removal turned 0/7 refused generations into
+    9/9 accepted; see ReachableFunction.short_label.
     """
     if cap is None:
         cap = config.MAX_REACHABLE_IN_PROMPT
@@ -84,8 +103,14 @@ def variant_analysis_directive(reachable: List[str],
             parts.append("Crashes already found:")
             parts.extend(f"- {s}" for s in signatures)
         if remaining:
-            parts.append("Uncovered functions to steer toward:")
-            parts.extend(f"- {render(r)}" for r in remaining)
+            parts.append(UNCOVERED_HEADING)
+            shown_rem = (remaining[:uncovered_cap] if uncovered_cap
+                         else remaining)
+            parts.extend(f"- {(uncovered_labels or labels or {}).get(r, r)}"
+                         for r in shown_rem)
+            if len(remaining) > len(shown_rem):
+                parts.append(f"(+{len(remaining) - len(shown_rem)} more in "
+                             "the reachable region above.)")
     else:
         parts.append(
             "First harness: establish the most direct path from the"

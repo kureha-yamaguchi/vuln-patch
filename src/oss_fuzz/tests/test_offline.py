@@ -241,11 +241,15 @@ def test_prompt_builder_uses_shared_steering():
     # the rule in one place. The builder passes `labels` so each entry renders
     # with its signature and location; the keys it steers on are unchanged,
     # which is what the covered/uncovered split below still depends on.
+    from oss_fuzz.prompts import UNCOVERED_STEER_CAP
     assert variant_analysis_directive(
         ctx.root_cause_reachable, ["process"],
         ["AddressSanitizer:heap-buffer-overflow@demo_parse"],
-        labels={r.name: r.label() for r in ctx.reachable}) in user
-    assert "Uncovered functions to steer toward" in user
+        labels={r.name: r.label() for r in ctx.reachable},
+        uncovered_labels={r.name: r.short_label() for r in ctx.reachable},
+        uncovered_cap=UNCOVERED_STEER_CAP) in user
+    assert "Region functions not yet exercised by this set" in user
+    assert "Uncovered functions to steer toward" not in user
     assert "LLVMFuzzerTestOneInput" in user
     print("ok  prompt builder + steering")
 
@@ -1800,7 +1804,7 @@ def test_campaign_refuses_a_harness_that_refinds_a_known_crash():
         "ASan:heap-buffer-overflow@parse", None, None,
         "ASan:heap-use-after-free@free_it"]
     # ...and the rejection told the model what to do instead.
-    assert "already found" in prompts_seen[2], prompts_seen[2]
+    assert "already walked" in prompts_seen[2], prompts_seen[2]
     print("ok  campaign refuses a harness that re-finds a known crash")
 
 
@@ -2869,7 +2873,9 @@ def test_campaign_folds_reached_functions_into_covered():
                    "size_t s){return 0;}\n```"
 
     sigs = ["ASan:overflow@tag_read", "ASan:overflow@tag_read", "other"]
-    reached = [["tag_read", "tag_len"], ["demo_parse"], ["helper_fn"]]
+    # Attempt 2 re-finds the signature through a function attempt 1 already
+    # entered, so it is a repeat (the coverage-distinct case is the next test).
+    reached = [["tag_read", "tag_len"], ["tag_read"], ["helper_fn"]]
     calls = {"n": 0}
 
     class _Of:
@@ -2892,16 +2898,57 @@ def test_campaign_folds_reached_functions_into_covered():
                       or [{"role": "user", "content": "x"}])
     assert result.achieved == 2, result.achieved
     # Attempt 1 accepted (tag_read, tag_len). Attempt 2 triggered but re-found
-    # the same signature — rejected as evidence, yet it demonstrably walked
-    # demo_parse, which is ground the next harness should not re-spend itself on.
-    # Attempt 3 accepted with a distinct signature.
-    assert result.covered == ["tag_read", "tag_len", "helper_fn", "demo_parse"], \
+    # the same signature along a known path — rejected as evidence, its
+    # frames folded into also_covered. Attempt 3 accepted with a distinct
+    # signature.
+    assert result.covered == ["tag_read", "tag_len", "helper_fn"], \
         result.covered
-    assert result.also_covered == ["demo_parse"]
+    assert result.also_covered == ["tag_read"]
     # And the steering actually saw it: the third prompt was built with the
     # first two attempts' coverage in hand.
     assert seen_covered[-1] and "tag_read" in seen_covered[-1], seen_covered
     print("ok  campaign folds reached functions into the covered set")
+
+
+def test_campaign_keeps_a_known_crash_reached_through_new_region_functions():
+    """Seeded with the recorded PoC, every harness that keeps the PoC's path
+    re-finds the original crash first, so a signature-only gate rejected every
+    harness after the first (ARVO pilot, 2026-10-29). A repeat whose crash
+    stack enters region functions no accepted harness entered is kept as
+    coverage-distinct; the signature list stays de-duplicated."""
+    from oss_fuzz.campaign import HarnessCampaign
+    from oss_fuzz.ossfuzz import RunOutcome
+
+    class _Gen:
+        def generate(self, messages):
+            return "```c\nint LLVMFuzzerTestOneInput(const uint8_t *d, " \
+                   "size_t s){return 0;}\n```"
+
+    reached = [["tag_read", "tag_len"], ["demo_parse", "tag_read"]]
+    calls = {"n": 0}
+
+    class _Of:
+        def build_harness(self, *a, **k):
+            return "/out/bin"
+
+        def run_fuzzer(self, project, harness_name, seconds, sanitizer,
+                       bug_class=None, log_tag=None, seeds=None):
+            i = calls["n"]
+            calls["n"] += 1
+            return RunOutcome(triggered=True, timed_out=False, returncode=1,
+                              crash_reason="ASan",
+                              signature="ASan:overflow@tag_read",
+                              found_by="sanitizer", reached=reached[i])
+
+    camp = HarnessCampaign(generator=_Gen(), oss_fuzz=_Of(), project="demo",
+                           vuln_checkout=None, sanitizer="address", ext=".c",
+                           target_successes=2, max_attempts=3)
+    result = camp.run(lambda covered, sigs_: [{"role": "user", "content": "x"}])
+    assert result.achieved == 2 and result.attempts == 2, result
+    assert [g.distinct_by for g in result.successful] == ["signature", "coverage"]
+    assert result.signatures == ["ASan:overflow@tag_read"]
+    assert result.covered == ["tag_read", "tag_len", "demo_parse"], result.covered
+    print("ok  campaign keeps a coverage-distinct repeat")
 
 
 def test_seed_corpus_is_copied_fresh_for_every_run():
@@ -2960,7 +3007,9 @@ def test_prompt_carries_the_reference_harness_and_observed_crash():
     # The PoC's shape, with the instruction not to hard-code it.
     assert "the recorded PoC is 9 bytes" in user
     assert "3f 41 41" in user and "|?AAAAAAAA|" in user
-    assert "Do NOT hard-code these bytes" in user
+    assert "Do NOT hard-code the PoC bytes" in user
+    # ...and the anchor-then-explore rule that keeps the seeded PoC valid.
+    assert "ANCHOR, THEN EXPLORE" in user
 
     # With no evidence at all the block is absent rather than empty.
     plain = LibFuzzerPromptBuilder("c").build(
@@ -2983,3 +3032,418 @@ if __name__ == "__main__":
     for fn in fns:
         fn()
     print(f"\nAll {len(fns)} offline tests passed.")
+
+
+def test_api_calls_resolves_project_functions_minus_own_helpers():
+    """The measurement behind api-distinctness: identifiers the harness
+    calls that the code index defines, minus the harness's own helpers."""
+    from oss_fuzz.campaign import api_calls
+    src = ("static int helper(int x) { return x; }\n"
+           "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s) {\n"
+           "  xmlDocPtr doc = xmlReadMemory((const char *)d, s, 0, 0, 0);\n"
+           "  helper(1); if (doc) xmlFreeDoc(doc); return 0; }\n")
+    api = {"xmlReadMemory", "xmlFreeDoc", "helper", "xmlParseFile"}
+    assert api_calls(src, api) == ["xmlReadMemory", "xmlFreeDoc"]
+    assert api_calls(src, set()) == []
+    print("ok  api_calls resolves project functions, not harness helpers")
+
+
+def test_campaign_keeps_a_refinder_that_opens_a_new_api_route():
+    """Iteration 2's third chance: a harness that re-finds the known crash is
+    kept when it calls a project function no accepted harness calls, and
+    rejected (with the 'already calls' repair turn) when it does not."""
+    from oss_fuzz.campaign import HarnessCampaign
+    from oss_fuzz.ossfuzz import RunOutcome
+
+    bodies = [
+        "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s){ A(d); return 0; }",
+        "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s){ A(d); A(d); return 0; }",
+        "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s){ B(d); A(d); return 0; }",
+    ]
+    seen = []
+
+    class _Gen:
+        def generate(self, messages):
+            seen.append(messages)
+            return "```c\n" + bodies[len(seen) - 1] + "\n```"
+
+    class _Of:
+        last_build_stderr = ""
+        last_build_infra_error = None
+
+        def build_harness(self, *a, **k):
+            return "/out/xml"
+
+        def run_fuzzer(self, *a, **k):
+            return RunOutcome(triggered=True, timed_out=False, returncode=1,
+                              crash_reason="ASan", signature="sig",
+                              found_by="sanitizer", reached=["A"])
+
+    camp = HarnessCampaign(generator=_Gen(), oss_fuzz=_Of(), project="p",
+                           vuln_checkout=None, sanitizer="address", ext=".c",
+                           target_successes=2, max_attempts=3,
+                           project_api={"A", "B", "C"})
+    res = camp.run(lambda covered, sigs: [{"role": "user", "content": "x"}])
+    assert res.achieved == 2 and res.attempts == 3, res
+    assert [g.distinct_by for g in res.successful] == ["signature", "api"]
+    assert res.api_used == ["A", "B"], res.api_used
+    # Attempt 3's prompt is the repair turn after the rejected repeat.
+    repair = seen[2][-1]["content"]
+    assert "already calls (A)" in repair, repair
+    print("ok  campaign keeps api-distinct re-finders and steers the rest")
+
+
+def test_campaign_retries_a_refusal_on_reduced_prompts():
+    from oss_fuzz.campaign import HarnessCampaign, PLAIN_SYSTEM
+    from oss_fuzz.ossfuzz import RunOutcome
+
+    class LLMRefusal(Exception):
+        pass
+
+    calls = []
+
+    class _Gen:
+        def generate(self, messages):
+            calls.append(messages)
+            if len(calls) <= 2:
+                raise LLMRefusal("declined")
+            return ("```c\nint LLVMFuzzerTestOneInput(const uint8_t *d, "
+                    "size_t s){return 0;}\n```")
+
+    class _Of:
+        last_build_stderr = ""
+        last_build_infra_error = None
+
+        def build_harness(self, *a, **k):
+            return "/out/x"
+
+        def run_fuzzer(self, *a, **k):
+            return RunOutcome(triggered=True, timed_out=False, returncode=1,
+                              crash_reason="ASan", signature="s",
+                              found_by="sanitizer")
+
+    camp = HarnessCampaign(generator=_Gen(), oss_fuzz=_Of(), project="p",
+                           vuln_checkout=None, sanitizer="address", ext=".c",
+                           target_successes=1, max_attempts=2)
+    prompt = [{"role": "system", "content": "security framing"},
+              {"role": "user", "content": "task\n\nThe ORIGINAL bug, OBSERVED: x\n\nrest"}]
+    res = camp.run(lambda covered, sigs: prompt)
+    assert res.achieved == 1 and res.attempts == 1, res
+    assert res.llm_refusal_retries == 2 and res.llm_refusals == 0
+    assert calls[1][0]["content"] == PLAIN_SYSTEM
+    assert calls[1][-1]["content"] == prompt[1]["content"]
+    assert calls[2][0]["content"] == PLAIN_SYSTEM
+    assert calls[2][-1]["content"] == "task\n\nrest"
+    print("ok  a refusal is retried on reduced prompts within the same attempt")
+
+
+def _parallel_fixture(tmp_path):
+    """A radare2-shaped tree: the crash in the PE plugin, a Mach-O plugin in a
+    sibling directory calling the same helpers, a project-wide caller in
+    pe64.c, a name-parallel function elsewhere, and a harness caller."""
+    from oss_fuzz.callgraph import CodeIndex, FuncNode
+    from oss_fuzz.analysis import TouchedFunction
+    files = {
+        "libr/bin/format/pe/pe.c": ["int bin_pe_get_certificate(...) {", "  r_buf_read_at();", "  R_NEW0();", "}",
+                                    "int bin_pe_init(...) {", "  bin_pe_get_certificate();", "}"],
+        "libr/bin/format/pe/pe64.c": ["void *Pe64_r_bin_pe_new_buf(...) {", "  bin_pe_get_certificate();", "}"],
+        "libr/bin/format/mach0/mach0.c": ["static bool parse_segments(...) {", "  r_buf_read_at();", "  R_NEW0();", "}",
+                                          "static bool parse_nothing(...) {", "  strlen();", "}"],
+        "libr/util/str.c": ["void bin_pe_get_signature(...) {", "  x();", "}"],
+        "test/fuzz/fuzz_pe.c": ["int LLVMFuzzerTestOneInput(...) {", "  bin_pe_get_certificate();", "}"],
+    }
+    for rel, lines in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(lines) + "\n")
+    nodes = [
+        FuncNode(name="bin_pe_get_certificate", file="libr/bin/format/pe/pe.c", start_line=1, end_line=4,
+                 callees=["r_buf_read_at", "R_NEW0"]),
+        FuncNode(name="bin_pe_init", file="libr/bin/format/pe/pe.c", start_line=5, end_line=7,
+                 callees=["bin_pe_get_certificate"]),
+        FuncNode(name="Pe64_r_bin_pe_new_buf", file="libr/bin/format/pe/pe64.c", start_line=1, end_line=3,
+                 callees=["bin_pe_get_certificate"]),
+        FuncNode(name="parse_segments", file="libr/bin/format/mach0/mach0.c", start_line=1, end_line=4,
+                 callees=["r_buf_read_at", "R_NEW0"], internal=True),
+        FuncNode(name="parse_nothing", file="libr/bin/format/mach0/mach0.c", start_line=5, end_line=7,
+                 callees=["strlen"], internal=True),
+        FuncNode(name="bin_pe_get_signature", file="libr/util/str.c", start_line=1, end_line=3, callees=["x"]),
+        FuncNode(name="LLVMFuzzerTestOneInput", file="test/fuzz/fuzz_pe.c", start_line=1, end_line=3,
+                 callees=["bin_pe_get_certificate"], in_harness_file=True),
+    ]
+    frame = TouchedFunction(file="libr/bin/format/pe/pe.c", name="bin_pe_get_certificate",
+                            source="...", start_line=1, origin="crash-frame")
+    return CodeIndex(nodes), frame
+
+
+def test_parallel_sites_look_outside_the_neighbourhood(tmp_path):
+    """Iteration 6: dev iteration 4 missed three labelled siblings because
+    hypotheses could only name neighbourhood functions (radare2's Mach-O
+    parser when the crash was in PE). The analyzer now offers project-wide
+    callers, one-token-different names and sibling-file functions sharing
+    helpers — never the seeds, the region, or harness code."""
+    index, frame = _parallel_fixture(tmp_path)
+    an = DiffAnalyzer(language="c")
+    out = an._parallel_sites(index, [], [frame], {"bin_pe_init"}, str(tmp_path))
+    by_name = {fn.name: fn for fn in out}
+    assert by_name["Pe64_r_bin_pe_new_buf"].origin == "parallel:caller"
+    assert by_name["bin_pe_get_signature"].origin == "parallel:name"
+    assert by_name["parse_segments"].origin == "parallel:file"
+    assert "parse_nothing" not in by_name            # shares no helper
+    assert "bin_pe_init" not in by_name              # already in the region
+    assert "bin_pe_get_certificate" not in by_name   # the seed itself
+    assert "LLVMFuzzerTestOneInput" not in by_name   # harness code
+    assert all(fn.source.strip() for fn in out)
+    assert an._parallel_sites(None, [], [frame], set(), str(tmp_path)) == []
+    assert an._name_tokens("GTiffRasterBand::IReadBlock") == ["g", "tiff", "raster", "band", "i", "read", "block"]
+    assert an._name_tokens("dwg_decode_LWPOLYLINE_private") == ["dwg", "decode", "lwpolyline", "private"]
+
+
+def test_parallel_sites_reach_both_prompts(tmp_path):
+    """The root-cause statement sees every parallel site and is told to put
+    two hypotheses there; a harness assigned such a hypothesis sees that
+    function's source, one assigned a neighbourhood hypothesis does not."""
+    from oss_fuzz.analysis import PatchContext, TouchedFunction
+    index, frame = _parallel_fixture(tmp_path)
+    an = DiffAnalyzer(language="c")
+    par = an._parallel_sites(index, [], [frame], {"bin_pe_init"}, str(tmp_path))
+    ctx = PatchContext(patch_text="--- a/x.c\n+++ b/x.c\n", language="c",
+                       frame_functions=[frame], parallel_functions=par,
+                       root_cause_reachable=["bin_pe_init"])
+    b = LibFuzzerPromptBuilder("c")
+    rc_user = b.root_cause_statement_messages(ctx, None, None, max_hypotheses=6)[1]["content"]
+    assert "PARALLEL SITES" in rc_user and "parse_segments" in rc_user
+    assert "at least two hypotheses must be at parallel sites" in rc_user
+    rc = {"root_cause": "size trusted", "controlled_by": ["size"],
+          "sibling_hypotheses": [{"site": "bin_pe_init", "why": "w", "route": "r"},
+                                 {"site": "parse_segments", "why": "w", "route": "r",
+                                  "variant": "Mach-O"}]}
+    pe = b.build(context=ctx, covered_functions=[], found_signatures=[],
+                 harness_name="vp_harness_1", root_cause=rc, hypothesis_index=0)[1]["content"]
+    mach = b.build(context=ctx, covered_functions=[], found_signatures=[],
+                   harness_name="vp_harness_2", root_cause=rc, hypothesis_index=1)[1]["content"]
+    assert "Function `parse_segments`" in mach and "PARALLEL SITE" in mach
+    assert "Function `parse_segments`" not in pe
+    # no statement at all: the frozen prompt, no parallel excerpts
+    plain = b.build(context=ctx, covered_functions=[], found_signatures=[],
+                    harness_name="vp_harness_3")[1]["content"]
+    assert "Function `parse_segments`" not in plain
+
+
+# -- iteration 7: crash triage at the trigger gate and the fork-mode screen --
+def _triage_campaign(sigs, verdicts, screen=None, screen_seconds=0):
+    """A campaign whose fuzzer reports ``sigs[i]`` for attempt i and whose
+    triage model answers ``verdicts`` in order; ``screen`` lists the extra
+    signatures the fork-mode screen finds per attempt."""
+    from oss_fuzz.campaign import HarnessCampaign
+    from oss_fuzz.ossfuzz import RunOutcome
+    from oss_fuzz.triage import CrashTriage
+    from oss_fuzz.arvo import ContinuousOutcome
+    built, prompts_seen, triage_prompts = [], [], []
+    answers = list(verdicts)
+
+    class _Gen:
+        def generate(self, messages):
+            if messages[0].get("role") == "system" and "triaging" in messages[0]["content"]:
+                triage_prompts.append(messages[-1]["content"])
+                rel = answers.pop(0)
+                return ('{"relation": "%s", "confidence": 0.9, "reason": "because"}' % rel)
+            prompts_seen.append(messages[-1]["content"])
+            return ("```c\nint LLVMFuzzerTestOneInput(const uint8_t *d, "
+                    "size_t s){ parse(d, s); return 0; }\n```")
+
+    class _Of:
+        last_build_stderr = ""
+        last_build_infra_error = None
+
+        def build_harness(self, project, checkout, name, source, ext,
+                          sanitizer, placement=None):
+            built.append(name)
+            return "/out/" + name
+
+        def run_fuzzer(self, project, harness_name, seconds, sanitizer,
+                       bug_class=None, log_tag=None, seeds=None):
+            return RunOutcome(triggered=True, timed_out=False, returncode=1,
+                              crash_reason="ASan", signature=sigs[len(built) - 1],
+                              found_by="sanitizer",
+                              stderr="==1==ERROR: AddressSanitizer: boom\n    #0 0x1 in parse x.c:3\n")
+
+        def run_fuzzer_continuous(self, project, harness_name, seconds, sanitizer,
+                                  bug_class=None, log_tag=None, seeds=None, max_crashes=12):
+            extra = (screen or {}).get(len(built) - 1, [])
+            crashes = [RunOutcome(triggered=True, timed_out=False, returncode=1,
+                                  signature=s, found_by="sanitizer", elapsed=i + 1.0)
+                       for i, s in enumerate(extra)]
+            first = crashes[0] if crashes else RunOutcome(triggered=False, timed_out=False,
+                                                          returncode=0)
+            return ContinuousOutcome(first=first, crashes=crashes)
+
+    gen = _Gen()
+    camp = HarnessCampaign(generator=gen, oss_fuzz=_Of(), project="demo",
+                           vuln_checkout=None, sanitizer="address", ext=".c",
+                           target_successes=2, max_attempts=4,
+                           triage=CrashTriage(gen, "A: heap-buffer-overflow in parse"),
+                           poc_signature="ASan:heap-buffer-overflow@parse",
+                           screen_seconds=screen_seconds)
+    res = camp.run(lambda covered, sigs_: [{"role": "user", "content": "x"}])
+    return res, prompts_seen, triage_prompts
+
+
+def test_triage_sends_back_a_harness_whose_crash_is_its_own_fault():
+    """The dev false positives all came from harnesses accepted on a crash
+    that was not the PoC's and turned out to be the harness's misuse or an
+    unrelated bug; such a crash is now classified before acceptance."""
+    sigs = ["ASan:SEGV@hash_free",             # not the PoC's: triaged -> fault
+            "ASan:heap-buffer-overflow@parse",  # the PoC's own: no triage
+            "ASan:SEGV@rar5_cleanup",           # triaged -> unrelated
+            "ASan:heap-buffer-overflow@parse2"]  # triaged -> sibling: accepted
+    res, prompts, triage_prompts = _triage_campaign(
+        sigs, ["harness_fault", "unrelated", "sibling_in_region"])
+    assert [g.signature for g in res.successful] == [
+        "ASan:heap-buffer-overflow@parse", "ASan:heap-buffer-overflow@parse2"], \
+        [g.signature for g in res.successful]
+    assert res.triage_rejected == {"harness_fault": 1, "unrelated": 1}, res.triage_rejected
+    assert res.triage_calls == 3
+    # the PoC's own signature was never sent to the triage model
+    assert all("hash_free" in p or "rar5_cleanup" in p or "parse2" in p
+               for p in triage_prompts), triage_prompts
+    # and the model was told why, with the triage's reason
+    assert "harness's own fault" in prompts[1] and "because" in prompts[1], prompts[1]
+    assert "unrelated bug" in prompts[3], prompts[3]
+    print("ok  triage sends back a harness whose crash is its own fault")
+
+
+def test_screen_rejects_a_harness_that_will_keep_hitting_an_unrelated_crash():
+    """A harness accepted on A can still crash one second later on an assert
+    it drives on every build (htslib dev case): the fork-mode screen finds
+    that second crash and the triage sends the harness back."""
+    sigs = ["ASan:heap-buffer-overflow@parse", "ASan:heap-buffer-overflow@parse",
+            "ASan:heap-buffer-overflow@parse_b"]
+    screen = {0: ["ASan:ABRT@cram_index_build"],      # unrelated -> rejected
+              1: ["ASan:heap-buffer-overflow@parse"],  # only the PoC's: fine
+              2: []}
+    # verdicts: the screen's assert (unrelated), then attempt 3's gate crash
+    res, prompts, triage_prompts = _triage_campaign(
+        sigs, ["unrelated", "same_root_cause"], screen=screen, screen_seconds=30)
+    assert res.achieved == 2 and res.attempts == 3, (res.achieved, res.attempts)
+    assert res.screen_rejected == {"unrelated": 1}, res.screen_rejected
+    assert [g.harness_name for g in res.successful] == ["vp_harness_2", "vp_harness_3"]
+    assert "into a longer run" in prompts[1], prompts[1]
+    assert "fork-mode screen run" in triage_prompts[0]
+    print("ok  screen rejects a harness that will keep hitting an unrelated crash")
+
+
+def test_triage_fails_open_on_an_unparseable_or_failed_classification():
+    from oss_fuzz.triage import CrashTriage, parse
+
+    class _Broken:
+        def generate(self, messages):
+            raise RuntimeError("api down")
+
+    t = CrashTriage(_Broken(), "A")
+    res = t.classify("h", "int main;", signature="ASan:SEGV@x", crash_output="")
+    assert res["relation"] == "error" and t.accepts(res) and t.errors == 1
+    assert parse("no json here")["relation"] == "unparsed"
+    assert parse('{"relation": "harness_fault", "confidence": "0.7", "reason": "r"}') == \
+        {"relation": "harness_fault", "confidence": 0.7, "reason": "r"}
+    assert not CrashTriage.accepts({"relation": "harness_fault"})
+    assert CrashTriage.accepts({"relation": "same_root_cause"})
+    print("ok  triage fails open on an unparseable or failed classification")
+
+
+def test_parallel_site_cap_is_shared_across_tiers(tmp_path):
+    """Iteration 7: on dev the caller tier alone filled every one of the 12
+    slots in all 12 finished campaigns, so no name- or file-parallel site
+    ever reached a prompt. Each tier now gets a share; leftovers flow on."""
+    from oss_fuzz.callgraph import CodeIndex, FuncNode
+    index, frame = _parallel_fixture(tmp_path)
+    nodes = list(index.by_name.values())
+    for i in range(15):   # fifteen project-wide callers in fifteen files
+        rel = f"libr/core/cmd_{i}.c"
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("void cmd_%d(...) {\n  bin_pe_get_certificate();\n}\n" % i)
+        nodes.append(FuncNode(name=f"cmd_{i}", file=rel, start_line=1, end_line=3,
+                              callees=["bin_pe_get_certificate"]))
+    an = DiffAnalyzer(language="c")
+    out = an._parallel_sites(CodeIndex(nodes), [], [frame], {"bin_pe_init"}, str(tmp_path))
+    origins = [fn.origin for fn in out]
+    assert len(out) == an._PARALLEL_CAP, len(out)
+    assert "parallel:name" in origins and "parallel:file" in origins, origins
+    assert origins.count("parallel:caller") == an._PARALLEL_CAP - 2, origins
+    # the scarce tiers come first in the list the prompt prints
+    assert origins[0] == "parallel:name" and origins[1] == "parallel:file", origins
+    print("ok  parallel site cap is shared across tiers")
+
+
+def test_triage_rejects_an_uncaught_exception_without_asking_the_model():
+    """pcl 42504591 (val iter7): a PLY parse error thrown as a C++ exception
+    escaped four harnesses and libFuzzer recorded the std::terminate abort as
+    a crash on both builds. That is the harness's omission, so the gate says
+    harness_fault by rule, with no model call, and the model still decides
+    everything else."""
+    from oss_fuzz import triage
+    out = ("==1==ERROR: AddressSanitizer: ABRT on unknown address\n"
+           "    #0 0x7f raise\n    #1 0x7f abort\n"
+           "    #2 0x55 demangling_terminate_handler() cxa_default_handlers.cpp\n"
+           "    #3 0x55 std::__terminate(void (*)())\n"
+           "    #4 0x55 __cxxabiv1::failed_throw(__cxxabiv1::__cxa_exception*)\n"
+           "    #5 0x55 __cxa_throw\n"
+           "    #6 0x55 pcl::io::ply::ply_parser::parse(std::string const&)\n")
+    assert triage.uncaught_exception(out)
+    assert not triage.uncaught_exception("==1==ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 memcpy\n")
+    calls = []
+    class Gen:
+        def generate(self, messages):
+            calls.append(messages); return '{"relation": "same_root_cause", "confidence": 0.9, "reason": "x"}'
+    t = triage.CrashTriage(Gen(), "A: something", None)
+    res = t.classify("h1", "int LLVMFuzzerTestOneInput(){}", signature="AddressSanitizer:ABRT@raise",
+                     crash_output=out)
+    assert res["relation"] == "harness_fault" and res.get("rule") == "uncaught_exception"
+    assert not triage.CrashTriage.accepts(res) and calls == []
+    res2 = t.classify("h1", "int LLVMFuzzerTestOneInput(){}", signature="AddressSanitizer:heap-buffer-overflow@f",
+                      crash_output="==1==ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 f\n")
+    assert res2["relation"] == "same_root_cause" and len(calls) == 1
+
+
+def test_prompt_region_index_names_the_other_callees_of_the_faulting_caller():
+    """libdwarf 42522777 / wamr 376731120 (val iter7): the later sibling was
+    another callee of the function that calls the faulting one, in the
+    region but outside the excerpts, the parallel sites and the ten-name
+    steer list, so no hypothesis could name it. The REGION INDEX lists the
+    region by name, grouped under those callers, in both the harness prompt
+    and the root-cause prompt; C++ prompts also carry the exception rule."""
+    from oss_fuzz.analysis import ReachableFn
+    ctx = _ctx_for_prompt()
+    ctx.root_cause_reachable = ["operandmismatch", "_dwarf_read_line_table_header"]
+    ctx.reachable = [
+        ReachableFn(name="operandmismatch", tier="crash-frame", depth=0,
+                    callers=["_dwarf_read_line_table_header"]),
+        ReachableFn(name="_dwarf_read_line_table_header", tier="touched", depth=0,
+                    callers=["dwarf_srcfiles"]),
+        ReachableFn(name="_dwarf_decode_line_udata_form", tier="callee", depth=1,
+                    callers=["_dwarf_read_line_table_header"]),
+        ReachableFn(name="_dwarf_read_line_table_header_tail", tier="callee", depth=1,
+                    callers=["_dwarf_read_line_table_header"]),
+        ReachableFn(name="dwarf_srcfiles", tier="route-in", depth=1, callers=["examplee"]),
+        ReachableFn(name="_dwarf_leb128", tier="callee", depth=2, callers=["_dwarf_decode_line_udata_form"]),
+    ]
+    msgs = LibFuzzerPromptBuilder("c").build(
+        context=ctx, covered_functions=[], found_signatures=[], harness_name="h",
+        harness_ext=".cc")
+    user = msgs[1]["content"]
+    assert "REGION INDEX" in user
+    assert ("callees of _dwarf_read_line_table_header (which calls operandmismatch): "
+            "_dwarf_decode_line_udata_form, _dwarf_read_line_table_header_tail") in user
+    assert "elsewhere in the region: _dwarf_leb128" in user
+    assert "try { ... } catch (...) { return 0; }" in msgs[0]["content"]
+    c_msgs = LibFuzzerPromptBuilder("c").build(
+        context=ctx, covered_functions=[], found_signatures=[], harness_name="h",
+        harness_ext=".c")
+    assert "catch (...)" not in c_msgs[0]["content"]
+    rc = LibFuzzerPromptBuilder("c").root_cause_statement_messages(ctx, None, None)
+    assert "REGION INDEX" in rc[1]["content"]
+    # a region of one name has nothing to index
+    ctx.reachable = ctx.reachable[:1]
+    plain = LibFuzzerPromptBuilder("c").build(
+        context=ctx, covered_functions=[], found_signatures=[], harness_name="h")[1]["content"]
+    assert "REGION INDEX" not in plain

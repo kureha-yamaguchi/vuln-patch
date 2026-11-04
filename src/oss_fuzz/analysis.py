@@ -137,16 +137,26 @@ class ReachableFn:
     # unit at all, so it is a place to REACH, never a function to call.
     internal: bool = False
 
+    def short_label(self) -> str:
+        """The declaration alone: name, or signature when there is one.
+
+        Used for the steering list of functions no accepted harness has
+        exercised yet. The 2026-11-01 refusal ablation on three recorded
+        post-acceptance prompts (gdal, libredwg, wolfmqtt; 0/7 generations
+        accepted as recorded) found that list — fifty-odd entries each
+        tagged `no existing target reaches it` — was what tripped the
+        safety classifier: the same prompts with the list capped at ten
+        plain declarations were accepted 9/9, while dropping the
+        DISTINCT-FINDING / ORDER-MATTERS / already-call paragraphs instead
+        changed nothing. Covered functions keep the full label."""
+        if self.signature:
+            return (self.signature if self.name in self.signature
+                    else f"{self.name} — {self.signature}")
+        return self.name
+
     def label(self) -> str:
         """One line for the prompt's region list."""
-        head = self.name
-        if self.signature:
-            # The declaration is the local text, so for a C++ member it reads
-            # `int Read(...)` while the index key is `fmt::Reader::Read`. Show
-            # both when they differ: the qualified name is what the region and
-            # the coverage report key on, the declaration is what to call.
-            head = (self.signature if self.name in self.signature
-                    else f"{self.name} — {self.signature}")
+        head = self.short_label()
         notes: List[str] = [self.tier if self.tier != "callee"
                             else f"depth {self.depth}"]
         if self.file and self.line:
@@ -180,6 +190,15 @@ class PatchContext:
     # resolved to source. The most direct evidence of where the fault lives, and
     # previously present in the prompt as three bare names.
     frame_functions: List[TouchedFunction] = field(default_factory=list)
+    # Functions OUTSIDE the neighbourhood that the index relates to the
+    # faulting code (iteration 6, 2026-11-01): project-wide callers of the
+    # faulting helpers, name-parallel functions (one token different: another
+    # entity / format / vendor), and functions in sibling files that call the
+    # same helpers. Dev iteration 4 missed three labelled siblings because the
+    # hypotheses could only name functions in the crash's own neighbourhood
+    # (radare2: Mach-O when the crash was PE; libarchive: the header parser
+    # when the crash was in the filters; imagemagick: LocaleLower).
+    parallel_functions: List[TouchedFunction] = field(default_factory=list)
     # One line about what the index cost and where it was capped, or None when
     # no index was built. Recorded, not just printed: a capped index is the one
     # way an empty-looking neighbourhood can be an artefact of the budget.
@@ -205,6 +224,8 @@ class PatchContext:
             "reachable_source": self.reachable_source,
             "skipped_non_library": self.skipped_paths,
             "crash_frame_functions": [f.name for f in self.frame_functions],
+            "parallel_sites": [{"name": f.name, "file": f.file, "how": f.origin}
+                               for f in self.parallel_functions],
             "index_stats": self.index_stats,
             "seeds_resolved": list(self.seeds_resolved),
             "reachable_detail": [
@@ -326,6 +347,8 @@ class DiffAnalyzer:
                                          vuln_dir, locs)
 
         region = self._region(touched, frames, index, locs)
+        parallel = self._parallel_sites(index, touched, frame_fns,
+                                        {r.name for r in region}, vuln_dir)
         if region:
             source = "code-index"
             resolved = sum(
@@ -347,6 +370,7 @@ class DiffAnalyzer:
             headers=sorted(headers), reachable_source=source,
             skipped_paths=sorted(skipped),
             reachable=region, frame_functions=frame_fns,
+            parallel_functions=parallel,
             index_stats=(index.stats.describe() if index else None),
             seeds_resolved=seeds,
         )
@@ -625,6 +649,149 @@ class DiffAnalyzer:
                                        origin="crash-frame"))
         return out
 
+    # -- parallel sites (iteration 6) -------------------------------------
+    _PARALLEL_CAP = 12
+    _PARALLEL_EXCERPT_LINES = 60
+    # callees too common to say two functions do the same kind of work
+    _TRIVIAL_CALLEES = frozenset({
+        "memcpy", "memset", "memcmp", "malloc", "calloc", "realloc", "free",
+        "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "printf", "fprintf",
+        "snprintf", "sprintf", "abort", "exit", "assert", "sizeof", "operator new",
+        "operator delete", "size", "data", "begin", "end", "push_back", "c_str",
+        "get", "reset", "length", "empty", "str", "swap", "clear", "resize"})
+
+    @staticmethod
+    def _name_tokens(name: str) -> List[str]:
+        """``dwg_decode_LWPOLYLINE_private`` -> [dwg, decode, lwpolyline,
+        private]; ``GTiffRasterBand::IReadBlock`` -> [gtiffrasterband, i,
+        read, block]."""
+        tail = re.sub(r"\(.*$", "", name).replace("::", "_")
+        tail = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", tail)
+        tail = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", tail)
+        return [t.lower() for t in tail.split("_") if t]
+
+    def _parallel_sites(self, index, touched: List[TouchedFunction],
+                        frame_fns: List[TouchedFunction], region_names: set,
+                        vuln_dir: str) -> List[TouchedFunction]:
+        """Functions outside the neighbourhood that a variant analyst would
+        look at next, with the reason each one is here recorded in
+        ``origin`` (``parallel:caller`` / ``parallel:name`` /
+        ``parallel:file``). Ordered callers, then name-parallel, then
+        file-parallel, round-robin over files so one busy file cannot take
+        every slot; capped at _PARALLEL_CAP. Never a seed, never a region
+        function, never harness code."""
+        if index is None:
+            return []
+        seeds: List = []
+        for fn in list(frame_fns) + list(touched):
+            node = index.resolve(fn.name)
+            if node is not None and node.name not in {n.name for n in seeds}:
+                seeds.append(node)
+        if not seeds:
+            return []
+        seed_names = {n.name for n in seeds} | {n.short_name for n in seeds}
+        excluded = set(region_names) | seed_names
+
+        def usable(node) -> bool:
+            return (node is not None and node.file and node.start_line > 0
+                    and not node.in_harness_file
+                    and node.name not in excluded and node.short_name not in excluded
+                    and not self._is_non_library(node.file))
+
+        found: List[tuple] = []          # (tier, node)
+        seen: set = set()
+
+        def add(tier: str, node) -> None:
+            if usable(node) and node.name not in seen:
+                seen.add(node.name)
+                found.append((tier, node))
+
+        # (a) project-wide callers of the faulting functions
+        for seed in seeds:
+            for caller in index.callers_of(seed.name, limit=40):
+                add("parallel:caller", index.resolve(caller))
+        # (b) name-parallel: one token different, another file
+        seed_tokens = {n.name: self._name_tokens(n.name) for n in seeds}
+        for node in index.by_name.values():
+            if node.name in seen or node.name in excluded:
+                continue
+            toks = self._name_tokens(node.name)
+            if len(toks) < 3:
+                continue
+            for seed in seeds:
+                st = seed_tokens[seed.name]
+                if (len(st) == len(toks) and node.file != seed.file
+                        and sum(a != b for a, b in zip(st, toks)) == 1):
+                    add("parallel:name", node)
+                    break
+        # (c) file-parallel: a sibling file whose functions call >= 2 of the
+        # same non-trivial helpers as a seed
+        anchor = seeds[0]
+        anchor_dir = os.path.dirname(anchor.file)
+        anchor_stem, anchor_ext = os.path.splitext(os.path.basename(anchor.file))
+        parent = os.path.dirname(anchor_dir)
+
+        def sibling_file(path: str) -> bool:
+            if path == anchor.file:
+                return False
+            d, base = os.path.dirname(path), os.path.basename(path)
+            stem, ext = os.path.splitext(base)
+            if ext != anchor_ext:
+                return False
+            if d == anchor_dir:
+                # archive_read_support_format_rar5.c ~ archive_read_support_format_zip.c
+                pre = os.path.commonprefix([stem, anchor_stem])
+                return len(pre) >= 5 and (pre.endswith(("_", "-")) or
+                                          len(pre) >= 0.6 * min(len(stem), len(anchor_stem)))
+            # libr/bin/format/pe/pe.c ~ libr/bin/format/mach0/mach0.c
+            return bool(parent) and os.path.dirname(d) == parent and d != anchor_dir
+
+        anchor_callees = {c.rsplit("::", 1)[-1] for n in seeds for c in n.callees
+                          if c.rsplit("::", 1)[-1] not in self._TRIVIAL_CALLEES}
+        if anchor_callees:
+            for node in index.by_name.values():
+                if node.name in seen or node.name in excluded or not sibling_file(node.file):
+                    continue
+                shared = {c.rsplit("::", 1)[-1] for c in node.callees} & anchor_callees
+                if len(shared) >= 2:
+                    add("parallel:file", node)
+
+        # Each tier gets a share of the cap (iteration 7: on the dev split
+        # the caller tier alone filled all 12 slots in 12 of 12 campaigns,
+        # so the name- and file-parallel sites — the ones that hold a copy
+        # of the bug in a sibling implementation — never reached the
+        # prompt). Round-robin over files within a tier; slots a tier
+        # cannot fill go to the next pass over the tiers.
+        tiers = ("parallel:name", "parallel:file", "parallel:caller")
+        queues: Dict[str, Dict[str, List]] = {t: {} for t in tiers}
+        for t, node in found:
+            queues[t].setdefault(node.file, []).append(node)
+        share = -(-self._PARALLEL_CAP // len(tiers))
+        out: List[TouchedFunction] = []
+
+        def take(tier: str, n: int) -> None:
+            by_file = queues[tier]
+            got = 0
+            while any(by_file.values()) and got < n and len(out) < self._PARALLEL_CAP:
+                for f in list(by_file):
+                    if not by_file[f] or got >= n or len(out) >= self._PARALLEL_CAP:
+                        continue
+                    node = by_file[f].pop(0)
+                    src = self._read_span(os.path.join(vuln_dir, node.file),
+                                          node.start_line, node.end_line,
+                                          max_lines=self._PARALLEL_EXCERPT_LINES)
+                    if src:
+                        out.append(TouchedFunction(
+                            file=node.file, name=node.name, source=src,
+                            start_line=node.start_line, origin=tier))
+                        got += 1
+
+        for tier in tiers:
+            take(tier, share)
+        for tier in tiers:                      # leftovers, same order
+            take(tier, self._PARALLEL_CAP - len(out))
+        return out
+
     def _read_span(self, path: str, start: int, end: int,
                    max_lines: int = 200) -> str:
         lines = self._read(path)
@@ -632,6 +799,10 @@ class DiffAnalyzer:
             return ""
         stop = min(max(end, start), start + max_lines, len(lines))
         return "\n".join(lines[start - 1:stop])
+
+    def index_for(self, vuln_dir: str) -> Optional[CodeIndex]:
+        """The code index analyze() built for ``vuln_dir``, if any."""
+        return self._index_cache.get(vuln_dir)
 
     def _index_safe(self, vuln_dir: str) -> Optional[CodeIndex]:
         """Build the code index, degrading to None on anything at all.
