@@ -1,0 +1,1109 @@
+diff --git a/server/apreq_parser_header.c b/server/apreq_parser_header.c
+index 19588befd8a..55e0beaf753 100644
+--- a/server/apreq_parser_header.c
++++ b/server/apreq_parser_header.c
+@@ -19,6 +19,8 @@
+ #include "apreq_error.h"
+ #include "apreq_util.h"
+ 
++#include "apr_lib.h" /* for apr_iscntrl() & co */
++
+ #define PARSER_STATUS_CHECK(PREFIX)   do {         \
+     if (ctx->status == PREFIX##_ERROR)             \
+         return APREQ_ERROR_GENERAL;                \
+@@ -39,7 +41,10 @@ struct hdr_ctx {
+         HDR_GAP,
+         HDR_VALUE,
+         HDR_NEWLINE,
+-        HDR_CONTINUE,
++        HDR_CONTLINE,
++        HDR_WANTLINE,
++        HDR_NEXTLINE,
++        HDR_LASTLINE,
+         HDR_COMPLETE,
+         HDR_ERROR
+     }                   status;
+@@ -59,16 +64,17 @@ static apr_status_t split_header_line(apreq_param_t **p,
+     apreq_value_t *v;
+     apr_bucket *e, *f;
+     apr_status_t s;
+-    struct iovec vec[APREQ_DEFAULT_NELTS], *iov, *end;
+-    apr_array_header_t arr;
++    struct iovec vec[APREQ_DEFAULT_NELTS], *iov;
++    apr_array_header_t arr, *a = &arr;
+     char *dest;
+     const char *data;
+     apr_size_t dlen;
++    int i;
+ 
+     if (nlen == 0)
+         return APR_EBADARG;
+ 
+-    param = apreq_param_make(pool, NULL, nlen, NULL, vlen - 1); /*drop (CR)LF */
++    param = apreq_param_make(pool, NULL, nlen, NULL, vlen);
+     *(const apreq_value_t **)&v = &param->v;
+ 
+     arr.pool     = pool;
+@@ -80,67 +86,78 @@ static apr_status_t split_header_line(apreq_param_t **p,
+     e = APR_BRIGADE_FIRST(bb);
+ 
+     /* store name in a temporary iovec array */
+-
+     while (nlen > 0) {
+         apr_size_t len;
+-        end = apr_array_push(&arr);
+-        s = apr_bucket_read(e, (const char **)&end->iov_base,
++
++        if (a->nelts == a->nalloc) {
++            a = apr_array_make(pool, arr.nalloc * 2, sizeof(struct iovec));
++            memcpy(a->elts, arr.elts, arr.nelts * sizeof(struct iovec));
++            a->nelts = arr.nelts;
++        }
++        iov = (struct iovec *)apr_array_push(a);
++
++        assert(e != APR_BRIGADE_SENTINEL(bb));
++        s = apr_bucket_read(e, (const char **)&iov->iov_base,
+                             &len, APR_BLOCK_READ);
+         if (s != APR_SUCCESS)
+             return s;
++        iov->iov_len = len;
+ 
+         assert(nlen >= len);
+-        end->iov_len = len;
+         nlen -= len;
+ 
+         e = APR_BUCKET_NEXT(e);
+     }
+ 
+     /* skip gap */
+-
+     while (glen > 0) {
++        assert(e != APR_BRIGADE_SENTINEL(bb));
+         s = apr_bucket_read(e, &data, &dlen, APR_BLOCK_READ);
+         if (s != APR_SUCCESS)
+             return s;
+ 
+         assert(glen >= dlen);
+         glen -= dlen;
++
+         e = APR_BUCKET_NEXT(e);
+     }
+ 
+     /* copy value */
+-    assert(vlen > 0);
+     dest = v->data;
+     while (vlen > 0) {
++        apr_size_t off;
+ 
++        assert(e != APR_BRIGADE_SENTINEL(bb));
+         s = apr_bucket_read(e, &data, &dlen, APR_BLOCK_READ);
+         if (s != APR_SUCCESS)
+             return s;
+ 
+-        memcpy(dest, data, dlen);
+-        dest += dlen;
+-        assert(vlen >= dlen);
+-        vlen -= dlen;
++        for (off = 0; off < dlen; ++off) {
++            const char ch = data[off];
++            if (ch == '\r' || ch == '\n') {
++                /* skip continuation CRLF(s) */
++                continue;
++            }
++            assert(vlen > 0);
++            *dest = ch;
++            ++dest;
++            --vlen;
++        }
++
+         e = APR_BUCKET_NEXT(e);
+     }
+-
+-    assert(dest[-1] == '\n');
+-
+-    if (dest[-2] == '\r')
+-        --dest;
+-
+-    dest[-1] = 0;
+-    v->dlen = (dest - v->data) - 1;
++    v->dlen = dest - v->data;
++    *dest++ = 0;
+ 
+     /* write name */
+     v->name = dest;
+-    iov = (struct iovec *)arr.elts;
+-
+-    while (iov <= end) {
++    for (i = 0; i < a->nelts; ++i) {
++        iov = (struct iovec *)a->elts + i;
+         memcpy(dest, iov->iov_base, iov->iov_len);
+         dest += iov->iov_len;
+         ++iov;
+     }
++    v->nlen = dest - v->name;
+     *dest = 0;
+ 
+     while ((f = APR_BRIGADE_FIRST(bb)) != e)
+@@ -152,12 +169,14 @@ static apr_status_t split_header_line(apreq_param_t **p,
+ 
+ }
+ 
++#define IS_TOKEN_CHAR(c) (c && (apr_isalnum(c) || strchr("!#$%&'*+-.^_`|~", c)))
+ 
+ APREQ_DECLARE_PARSER(apreq_parse_headers)
+ {
+     apr_pool_t *pool = parser->pool;
+     apr_bucket *e;
+     struct hdr_ctx *ctx;
++    char ch;
+ 
+     if (parser->ctx == NULL) {
+         ctx = apr_pcalloc(pool, sizeof *ctx);
+@@ -172,9 +191,6 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+     e = APR_BRIGADE_LAST(ctx->bb);
+     APR_BRIGADE_CONCAT(ctx->bb, bb);
+ 
+- parse_hdr_brigade:
+-
+-
+     /* parse the brigade for CRLF_CRLF-terminated header block,
+      * each time starting from the front of the brigade.
+      */
+@@ -193,8 +209,8 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+             APR_BRIGADE_CONCAT(bb, ctx->bb);
+             return APR_SUCCESS;
+         }
+-        s = apr_bucket_read(e, &data, &dlen, APR_BLOCK_READ);
+ 
++        s = apr_bucket_read(e, &data, &dlen, APR_BLOCK_READ);
+         if ( s != APR_SUCCESS ) {
+             ctx->status = HDR_ERROR;
+             return s;
+@@ -216,21 +232,8 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+         case HDR_NAME:
+ 
+             while (off < dlen) {
+-                switch (data[off++]) {
+-
+-                case '\n':
+-                    if (off < dlen)
+-                        apr_bucket_split(e, off);
+-                    e = APR_BUCKET_NEXT(e);
+-
+-                    do {
+-                        apr_bucket *f = APR_BRIGADE_FIRST(ctx->bb);
+-                        apr_bucket_delete(f);
+-                    } while (e != APR_BRIGADE_FIRST(ctx->bb));
+-                    APR_BRIGADE_CONCAT(bb, ctx->bb);
+-                    ctx->status = HDR_COMPLETE;
+-                    return APR_SUCCESS;
+-
++                ch = data[off++];
++                switch (ch) {
+                 case ':':
+                     if (off > 1) {
+                         apr_bucket_split(e, off - 1);
+@@ -244,18 +247,21 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+                     goto parse_hdr_bucket;
+ 
+                 default:
++                    if (!IS_TOKEN_CHAR(ch)) {
++                        ctx->status = HDR_ERROR;
++                        return APR_EINVAL;
++                    }
+                     ++ctx->nlen;
+                 }
+-
+             }
+-
+             break;
+ 
+ 
+         case HDR_GAP:
+ 
+             while (off < dlen) {
+-                switch (data[off++]) {
++                ch = data[off++];
++                switch (ch) {
+                 case ' ':
+                 case '\t':
+                     ++ctx->glen;
+@@ -265,7 +271,15 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+                     ctx->status = HDR_NEWLINE;
+                     goto parse_hdr_bucket;
+ 
++                case '\r':
++                    ctx->status = HDR_WANTLINE;
++                    goto parse_hdr_bucket;
++
+                 default:
++                    if (apr_iscntrl(ch)) {
++                        ctx->status = HDR_ERROR;
++                        return APR_EINVAL;
++                    }
+                     ctx->status = HDR_VALUE;
+                     if (off > 1) {
+                         apr_bucket_split(e, off - 1);
+@@ -284,25 +298,56 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+         case HDR_VALUE:
+ 
+             while (off < dlen) {
+-                ++ctx->vlen;
+-                if (data[off++] == '\n') {
++                ch = data[off++];
++                switch (ch) {
++                case '\n':
+                     ctx->status = HDR_NEWLINE;
+                     goto parse_hdr_bucket;
++
++                case '\r':
++                    ctx->status = HDR_WANTLINE;
++                    goto parse_hdr_bucket;
++
++                default:
++                    if (apr_iscntrl(ch)) {
++                        ctx->status = HDR_ERROR;
++                        return APR_EINVAL;
++                    }
++                    ++ctx->vlen;
+                 }
+             }
+             break;
+ 
+ 
++        case HDR_WANTLINE:
++        case HDR_LASTLINE:
++
++            if (off == dlen)
++                break;
++
++            if (data[off++] != '\n') {
++                ctx->status = HDR_ERROR;
++                return APR_EINVAL;
++            }
++
++            if (ctx->status == HDR_LASTLINE) {
++                ctx->status = HDR_COMPLETE;
++                goto parse_hdr_bucket;
++            }
++
++            /* fall thru */
++            ctx->status = HDR_NEWLINE;
++
+         case HDR_NEWLINE:
+ 
+             if (off == dlen)
+                 break;
+-            else {
+-                switch (data[off]) {
+ 
++            {
++                ch = data[off];
++                switch (ch) {
+                 case ' ':
+                 case '\t':
+-                    ctx->status = HDR_CONTINUE;
+                     ++off;
+                     ++ctx->vlen;
+                     break;
+@@ -314,30 +359,29 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+                     s = split_header_line(&param, pool, ctx->bb, ctx->nlen, ctx->glen, ctx->vlen);
+                     if (parser->hook != NULL && s == APR_SUCCESS)
+                         s = apreq_hook_run(parser->hook, param, NULL);
+-
+                     if (s != APR_SUCCESS) {
+                         ctx->status = HDR_ERROR;
+                         return s;
+                     }
+ 
+                     apreq_value_table_add(&param->v, t);
+-                    e = APR_BRIGADE_SENTINEL(ctx->bb);
+-                    ctx->status = HDR_NAME;
+                     ctx->nlen = 0;
+                     ctx->vlen = 0;
+                     ctx->glen = 0;
+ 
+-                    goto parse_hdr_brigade;
++                    ctx->status = HDR_NEXTLINE;
++                    goto parse_hdr_bucket;
+                 }
+-
+-                /* cases ' ', '\t' fall through to HDR_CONTINUE */
+             }
+ 
++            /* fall thru */
++            ctx->status = HDR_CONTLINE;
+ 
+-        case HDR_CONTINUE:
++        case HDR_CONTLINE:
+ 
+             while (off < dlen) {
+-                switch (data[off++]) {
++                ch = data[off++];
++                switch (ch) {
+                 case ' ':
+                 case '\t':
+                     ++ctx->vlen;
+@@ -347,7 +391,15 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+                     ctx->status = HDR_NEWLINE;
+                     goto parse_hdr_bucket;
+ 
++                case '\r':
++                    ctx->status = HDR_WANTLINE;
++                    goto parse_hdr_bucket;
++
+                 default:
++                    if (apr_iscntrl(ch)) {
++                        ctx->status = HDR_ERROR;
++                        return APR_EINVAL;
++                    }
+                     ctx->status = HDR_VALUE;
+                     ++ctx->vlen;
+                     goto parse_hdr_bucket;
+@@ -355,8 +407,51 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+             }
+             break;
+ 
++
++        case HDR_NEXTLINE:
++
++            if (off == dlen)
++                break;
++
++            ch = data[off++];
++            switch (ch) {
++            case '\n':
++                /* We are done */
++                break;
++
++            case '\r':
++                ctx->status = HDR_LASTLINE;
++                goto parse_hdr_bucket;
++
++            default:
++                if (apr_iscntrl(ch)) {
++                    ctx->status = HDR_ERROR;
++                    return APR_EINVAL;
++                }
++                ctx->status = HDR_NAME;
++                goto parse_hdr_bucket;
++            }
++
++            /* fall thru */
++            ctx->status = HDR_COMPLETE;
++
++        case HDR_COMPLETE:
++
++            if (off < dlen)
++                apr_bucket_split(e, off);
++
++            e = APR_BUCKET_NEXT(e);
++            do {
++                apr_bucket *f = APR_BRIGADE_FIRST(ctx->bb);
++                apr_bucket_delete(f);
++            } while (e != APR_BRIGADE_FIRST(ctx->bb));
++
++            APR_BRIGADE_CONCAT(bb, ctx->bb);
++            return APR_SUCCESS;
++
++
+         default:
+-            ; /* not reached */
++            assert(0); /* not reached */
+         }
+     }
+     apreq_brigade_setaside(ctx->bb,pool);
+diff --git a/server/apreq_util.c b/server/apreq_util.c
+index f2527cfc345..7b0f3b1022d 100644
+--- a/server/apreq_util.c
++++ b/server/apreq_util.c
+@@ -1044,7 +1044,8 @@ APREQ_DECLARE(apr_status_t) apreq_brigade_concat(apr_pool_t *pool,
+         if (s != APR_SUCCESS)
+             return s;
+ 
+-        last_out = apr_bucket_file_create(file, wlen, 0,
++        apr_brigade_cleanup(out);
++        last_out = apr_bucket_file_create(file, 0, wlen,
+                                           out->p, out->bucket_alloc);
+         last_out->type = &spool_bucket_type;
+         APR_BRIGADE_INSERT_TAIL(out, last_out);
+diff --git a/server/apreq_parser_header.c b/server/apreq_parser_header.c
+index 55e0beaf753..c420a91a005 100644
+--- a/server/apreq_parser_header.c
++++ b/server/apreq_parser_header.c
+@@ -41,7 +41,7 @@ struct hdr_ctx {
+         HDR_GAP,
+         HDR_VALUE,
+         HDR_NEWLINE,
+-        HDR_CONTLINE,
++        HDR_FOLDLINE,
+         HDR_WANTLINE,
+         HDR_NEXTLINE,
+         HDR_LASTLINE,
+@@ -343,41 +343,39 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+             if (off == dlen)
+                 break;
+ 
+-            {
+-                ch = data[off];
+-                switch (ch) {
+-                case ' ':
+-                case '\t':
+-                    ++off;
+-                    ++ctx->vlen;
+-                    break;
++            ch = data[off];
++            switch (ch) {
++            case ' ':
++            case '\t':
++                ++off;
++                ++ctx->vlen;
++                break;
+ 
+-                default:
+-                    /* can parse brigade now */
+-                    if (off > 0)
+-                        apr_bucket_split(e, off);
+-                    s = split_header_line(&param, pool, ctx->bb, ctx->nlen, ctx->glen, ctx->vlen);
+-                    if (parser->hook != NULL && s == APR_SUCCESS)
+-                        s = apreq_hook_run(parser->hook, param, NULL);
+-                    if (s != APR_SUCCESS) {
+-                        ctx->status = HDR_ERROR;
+-                        return s;
+-                    }
++            default:
++                /* can parse brigade now */
++                if (off > 0)
++                    apr_bucket_split(e, off);
++                s = split_header_line(&param, pool, ctx->bb, ctx->nlen, ctx->glen, ctx->vlen);
++                if (parser->hook != NULL && s == APR_SUCCESS)
++                    s = apreq_hook_run(parser->hook, param, NULL);
++                if (s != APR_SUCCESS) {
++                    ctx->status = HDR_ERROR;
++                    return s;
++                }
+ 
+-                    apreq_value_table_add(&param->v, t);
+-                    ctx->nlen = 0;
+-                    ctx->vlen = 0;
+-                    ctx->glen = 0;
++                apreq_value_table_add(&param->v, t);
++                ctx->nlen = 0;
++                ctx->vlen = 0;
++                ctx->glen = 0;
+ 
+-                    ctx->status = HDR_NEXTLINE;
+-                    goto parse_hdr_bucket;
+-                }
++                ctx->status = HDR_NEXTLINE;
++                goto parse_hdr_bucket;
+             }
+ 
+             /* fall thru */
+-            ctx->status = HDR_CONTLINE;
++            ctx->status = HDR_FOLDLINE;
+ 
+-        case HDR_CONTLINE:
++        case HDR_FOLDLINE:
+ 
+             while (off < dlen) {
+                 ch = data[off++];
+diff --git a/modules/http2/h2_c2.c b/modules/http2/h2_c2.c
+index fd0adb51c68..dd2e10b3214 100644
+--- a/modules/http2/h2_c2.c
++++ b/modules/http2/h2_c2.c
+@@ -269,14 +269,14 @@ static apr_status_t h2_c2_filter_in(ap_filter_t* f,
+         return APR_ECONNABORTED;
+     }
+     
+-    if (!conn_ctx->beam_in) {
+-        return APR_EOF;
+-    }
+-
+     if (!fctx) {
+         fctx = apr_pcalloc(f->c->pool, sizeof(*fctx));
+         f->ctx = fctx;
+         fctx->bb = apr_brigade_create(f->c->pool, f->c->bucket_alloc);
++        if (!conn_ctx->beam_in) {
++            b = apr_bucket_eos_create(f->c->bucket_alloc);
++            APR_BRIGADE_INSERT_TAIL(fctx->bb, b);
++        }
+     }
+     
+     /* Cleanup brigades from those nasty 0 length non-meta buckets
+diff --git a/server/apreq_parser_header.c b/server/apreq_parser_header.c
+index c420a91a005..3f58214ec19 100644
+--- a/server/apreq_parser_header.c
++++ b/server/apreq_parser_header.c
+@@ -41,9 +41,8 @@ struct hdr_ctx {
+         HDR_GAP,
+         HDR_VALUE,
+         HDR_NEWLINE,
++        HDR_ENDLINE,
+         HDR_FOLDLINE,
+-        HDR_WANTLINE,
+-        HDR_NEXTLINE,
+         HDR_LASTLINE,
+         HDR_COMPLETE,
+         HDR_ERROR
+@@ -53,27 +52,37 @@ struct hdr_ctx {
+ /********************* header parsing utils ********************/
+ 
+ 
+-static apr_status_t split_header_line(apreq_param_t **p,
+-                                      apr_pool_t *pool,
+-                                      apr_bucket_brigade *bb,
+-                                      apr_size_t nlen,
+-                                      apr_size_t glen,
+-                                      apr_size_t vlen)
++static apr_bucket *split_header_line(apr_bucket *e, apr_size_t *off,
++                                     const char **data, apr_size_t *dlen)
++{
++    if (*off > 1) {
++        apr_bucket_split(e, *off - 1);
++        e = APR_BUCKET_NEXT(e);
++        *dlen -= *off - 1;
++        *data += *off - 1;
++        *off = 1;
++    }
++    return e;
++}
++
++static apr_status_t consume_header_line(apreq_param_t **p,
++                                        apr_pool_t *pool,
++                                        apr_bucket_brigade *bb,
++                                        apr_size_t nlen,
++                                        apr_size_t glen,
++                                        apr_size_t vlen)
+ {
+     apreq_param_t *param;
+     apreq_value_t *v;
+     apr_bucket *e, *f;
+     apr_status_t s;
+     struct iovec vec[APREQ_DEFAULT_NELTS], *iov;
+-    apr_array_header_t arr, *a = &arr;
++    apr_array_header_t arr;
+     char *dest;
+     const char *data;
+     apr_size_t dlen;
+     int i;
+ 
+-    if (nlen == 0)
+-        return APR_EBADARG;
+-
+     param = apreq_param_make(pool, NULL, nlen, NULL, vlen);
+     *(const apreq_value_t **)&v = &param->v;
+ 
+@@ -86,17 +95,11 @@ static apr_status_t split_header_line(apreq_param_t **p,
+     e = APR_BRIGADE_FIRST(bb);
+ 
+     /* store name in a temporary iovec array */
+-    while (nlen > 0) {
++    do {
+         apr_size_t len;
+ 
+-        if (a->nelts == a->nalloc) {
+-            a = apr_array_make(pool, arr.nalloc * 2, sizeof(struct iovec));
+-            memcpy(a->elts, arr.elts, arr.nelts * sizeof(struct iovec));
+-            a->nelts = arr.nelts;
+-        }
+-        iov = (struct iovec *)apr_array_push(a);
+-
+         assert(e != APR_BRIGADE_SENTINEL(bb));
++        iov = (struct iovec *)apr_array_push(&arr);
+         s = apr_bucket_read(e, (const char **)&iov->iov_base,
+                             &len, APR_BLOCK_READ);
+         if (s != APR_SUCCESS)
+@@ -107,10 +110,10 @@ static apr_status_t split_header_line(apreq_param_t **p,
+         nlen -= len;
+ 
+         e = APR_BUCKET_NEXT(e);
+-    }
++    } while (nlen > 0);
+ 
+     /* skip gap */
+-    while (glen > 0) {
++    do {
+         assert(e != APR_BRIGADE_SENTINEL(bb));
+         s = apr_bucket_read(e, &data, &dlen, APR_BLOCK_READ);
+         if (s != APR_SUCCESS)
+@@ -120,11 +123,11 @@ static apr_status_t split_header_line(apreq_param_t **p,
+         glen -= dlen;
+ 
+         e = APR_BUCKET_NEXT(e);
+-    }
++    } while (glen > 0);
+ 
+     /* copy value */
+     dest = v->data;
+-    while (vlen > 0) {
++    do {
+         apr_size_t off;
+ 
+         assert(e != APR_BRIGADE_SENTINEL(bb));
+@@ -145,14 +148,14 @@ static apr_status_t split_header_line(apreq_param_t **p,
+         }
+ 
+         e = APR_BUCKET_NEXT(e);
+-    }
++    } while (vlen > 0);
+     v->dlen = dest - v->data;
+     *dest++ = 0;
+ 
+     /* write name */
+     v->name = dest;
+-    for (i = 0; i < a->nelts; ++i) {
+-        iov = (struct iovec *)a->elts + i;
++    for (i = 0; i < arr.nelts; ++i) {
++        iov = &((struct iovec *)arr.elts)[i];
+         memcpy(dest, iov->iov_base, iov->iov_len);
+         dest += iov->iov_len;
+         ++iov;
+@@ -169,7 +172,8 @@ static apr_status_t split_header_line(apreq_param_t **p,
+ 
+ }
+ 
+-#define IS_TOKEN_CHAR(c) (c && (apr_isalnum(c) || strchr("!#$%&'*+-.^_`|~", c)))
++#define IS_TOKEN_CHAR(c) (apr_isalnum(c) \
++                          || ((c) && strchr("!#$%&'*+-.^_`|~", (c))))
+ 
+ APREQ_DECLARE_PARSER(apreq_parse_headers)
+ {
+@@ -235,13 +239,11 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+                 ch = data[off++];
+                 switch (ch) {
+                 case ':':
+-                    if (off > 1) {
+-                        apr_bucket_split(e, off - 1);
+-                        dlen -= off - 1;
+-                        data += off - 1;
+-                        off = 1;
+-                        e = APR_BUCKET_NEXT(e);
++                    if (!ctx->nlen) {
++                        ctx->status = HDR_ERROR;
++                        return APREQ_ERROR_BADHEADER;
+                     }
++                    e = split_header_line(e, &off, &data, &dlen);
+                     ++ctx->glen;
+                     ctx->status = HDR_GAP;
+                     goto parse_hdr_bucket;
+@@ -249,7 +251,7 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+                 default:
+                     if (!IS_TOKEN_CHAR(ch)) {
+                         ctx->status = HDR_ERROR;
+-                        return APR_EINVAL;
++                        return APREQ_ERROR_BADCHAR;
+                     }
+                     ++ctx->nlen;
+                 }
+@@ -268,27 +270,23 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+                     break;
+ 
+                 case '\n':
++                    e = split_header_line(e, &off, &data, &dlen);
+                     ctx->status = HDR_NEWLINE;
+                     goto parse_hdr_bucket;
+ 
+                 case '\r':
+-                    ctx->status = HDR_WANTLINE;
++                    e = split_header_line(e, &off, &data, &dlen);
++                    ctx->status = HDR_ENDLINE;
+                     goto parse_hdr_bucket;
+ 
+                 default:
+                     if (apr_iscntrl(ch)) {
+                         ctx->status = HDR_ERROR;
+-                        return APR_EINVAL;
+-                    }
+-                    ctx->status = HDR_VALUE;
+-                    if (off > 1) {
+-                        apr_bucket_split(e, off - 1);
+-                        dlen -= off - 1;
+-                        data += off - 1;
+-                        off = 1;
+-                        e = APR_BUCKET_NEXT(e);
++                        return APREQ_ERROR_BADCHAR;
+                     }
++                    e = split_header_line(e, &off, &data, &dlen);
+                     ++ctx->vlen;
++                    ctx->status = HDR_VALUE;
+                     goto parse_hdr_bucket;
+                 }
+             }
+@@ -305,13 +303,13 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+                     goto parse_hdr_bucket;
+ 
+                 case '\r':
+-                    ctx->status = HDR_WANTLINE;
++                    ctx->status = HDR_ENDLINE;
+                     goto parse_hdr_bucket;
+ 
+                 default:
+                     if (apr_iscntrl(ch)) {
+                         ctx->status = HDR_ERROR;
+-                        return APR_EINVAL;
++                        return APREQ_ERROR_BADCHAR;
+                     }
+                     ++ctx->vlen;
+                 }
+@@ -319,7 +317,7 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+             break;
+ 
+ 
+-        case HDR_WANTLINE:
++        case HDR_ENDLINE:
+         case HDR_LASTLINE:
+ 
+             if (off == dlen)
+@@ -327,7 +325,7 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+ 
+             if (data[off++] != '\n') {
+                 ctx->status = HDR_ERROR;
+-                return APR_EINVAL;
++                return APREQ_ERROR_BADHEADER;
+             }
+ 
+             if (ctx->status == HDR_LASTLINE) {
+@@ -343,32 +341,48 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+             if (off == dlen)
+                 break;
+ 
+-            ch = data[off];
++            ch = data[off++];
+             switch (ch) {
+             case ' ':
+             case '\t':
+-                ++off;
+                 ++ctx->vlen;
+                 break;
+ 
+             default:
+-                /* can parse brigade now */
+-                if (off > 0)
+-                    apr_bucket_split(e, off);
+-                s = split_header_line(&param, pool, ctx->bb, ctx->nlen, ctx->glen, ctx->vlen);
++                e = split_header_line(e, &off, &data, &dlen);
++
++                /* consume from splitted brigade now */
++                s = consume_header_line(&param, pool, ctx->bb,
++                                        ctx->nlen, ctx->glen, ctx->vlen);
+                 if (parser->hook != NULL && s == APR_SUCCESS)
+                     s = apreq_hook_run(parser->hook, param, NULL);
+                 if (s != APR_SUCCESS) {
+                     ctx->status = HDR_ERROR;
+                     return s;
+                 }
+-
+                 apreq_value_table_add(&param->v, t);
+                 ctx->nlen = 0;
+                 ctx->vlen = 0;
+                 ctx->glen = 0;
+ 
+-                ctx->status = HDR_NEXTLINE;
++                switch (ch) {
++                case '\n':
++                    ctx->status = HDR_COMPLETE;
++                    break;
++
++                case '\r':
++                    ctx->status = HDR_LASTLINE;
++                    break;
++
++                default:
++                    if (!IS_TOKEN_CHAR(ch)) {
++                        ctx->status = HDR_ERROR;
++                        return APREQ_ERROR_BADCHAR;
++                    }
++                    ++ctx->nlen;
++                    ctx->status = HDR_NAME;
++                    break;
++                }
+                 goto parse_hdr_bucket;
+             }
+ 
+@@ -390,13 +404,13 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+                     goto parse_hdr_bucket;
+ 
+                 case '\r':
+-                    ctx->status = HDR_WANTLINE;
++                    ctx->status = HDR_ENDLINE;
+                     goto parse_hdr_bucket;
+ 
+                 default:
+                     if (apr_iscntrl(ch)) {
+                         ctx->status = HDR_ERROR;
+-                        return APR_EINVAL;
++                        return APREQ_ERROR_BADCHAR;
+                     }
+                     ctx->status = HDR_VALUE;
+                     ++ctx->vlen;
+@@ -406,33 +420,6 @@ APREQ_DECLARE_PARSER(apreq_parse_headers)
+             break;
+ 
+ 
+-        case HDR_NEXTLINE:
+-
+-            if (off == dlen)
+-                break;
+-
+-            ch = data[off++];
+-            switch (ch) {
+-            case '\n':
+-                /* We are done */
+-                break;
+-
+-            case '\r':
+-                ctx->status = HDR_LASTLINE;
+-                goto parse_hdr_bucket;
+-
+-            default:
+-                if (apr_iscntrl(ch)) {
+-                    ctx->status = HDR_ERROR;
+-                    return APR_EINVAL;
+-                }
+-                ctx->status = HDR_NAME;
+-                goto parse_hdr_bucket;
+-            }
+-
+-            /* fall thru */
+-            ctx->status = HDR_COMPLETE;
+-
+         case HDR_COMPLETE:
+ 
+             if (off < dlen)
+diff --git a/server/apreq_util.c b/server/apreq_util.c
+index 7b0f3b1022d..eba8b8b3f69 100644
+--- a/server/apreq_util.c
++++ b/server/apreq_util.c
+@@ -839,100 +839,157 @@ APREQ_DECLARE(apr_status_t) apreq_file_mktemp(apr_file_t **fp,
+ }
+ 
+ 
+-/*
+- * is_2616_token() is the verbatim definition from section 2.2
+- * in the rfc itself.  We try to optimize it around the
+- * expectation that the argument is not a token, which
+- * should be the typical usage.
+- */
+-
+-static APR_INLINE
+-unsigned is_2616_token(const char c) {
+-    switch (c) {
+-    case ' ': case ';': case ',': case '"': case '\t':
+-        /* The chars we are expecting are listed above;
+-           the chars below are just for completeness. */
+-    case '?': case '=': case '@': case ':': case '\\': case '/':
+-    case '(': case ')':
+-    case '<': case '>':
+-    case '{': case '}':
+-    case '[': case ']':
+-        return 0;
+-    default:
+-        if (apr_iscntrl(c))
+-            return 0;
+-    }
+-    return 1;
+-}
++#define IS_SPACE_CHAR(c) ((c) == '\t' || (c) == ' ')
++#define IS_TOKEN_CHAR(c) (apr_isalnum(c) \
++                          || ((c) && strchr("!#$%&'*+-.^_`|~", (c))))
+ 
+ APREQ_DECLARE(apr_status_t)
+     apreq_header_attribute(const char *hdr,
+                            const char *name, const apr_size_t nlen,
+                            const char **val, apr_size_t *vlen)
+ {
+-    const char *key, *v;
+-
+-    /* Must ensure first char isn't '=', so we can safely backstep. */
+-    while (*hdr == '=')
+-        ++hdr;
++    int done = 0;
+ 
+-    while ((key = strchr(hdr, '=')) != NULL) {
++    if (!nlen)
++        return APREQ_ERROR_NOATTR;
+ 
+-        v = key + 1;
+-        --key;
++    do {
++        const char *hde, *v;
++        apr_size_t tail = 0;
+ 
+-        while (apr_isspace(*key) && key > hdr + nlen)
+-            --key;
++        /* Parse the name => [hdr:hde[ */
++        hde = hdr;
++    look_for_end_name:
++        switch (*hde) {
++        case 0:
++        case '\r':
++        case '\n':
++            done = 1;
++        case '=':
++        case ';':
++        case ',':
++            v = hde + 1;
++            hde -= tail;
++            break;
++        case ' ':
++        case '\t':
++            if (hde == hdr)
++                ++hdr;
++            else
++                ++tail;
++            ++hde;
++            goto look_for_end_name;
++        default:
++            /* The name is a token */
++            if (!IS_TOKEN_CHAR(*hde))
++                return APREQ_ERROR_BADCHAR;
++            /* Nothing after the tail */
++            if (tail)
++                return APREQ_ERROR_BADATTR;
++            ++hde;
++            goto look_for_end_name;
++        }
+ 
+-        key -= nlen - 1;
++        /* Parse the value => (*val, *vlen) */
++        if (v[-1] == '=') {
++            if (hde == hdr) {
++                /* The name can't be empty */
++                return APREQ_ERROR_BADATTR;
++            }
+ 
+-        while (apr_isspace(*v))
+-            ++v;
++            while (IS_SPACE_CHAR(*v))
++                ++v;
+ 
+-        if (*v == '"') {
+-            ++v;
+-            *val = v;
++            /* Quoted string ? */
++            if (*v == '"') {
++                *val = ++v;
++
++                /* XXX: the interface does not permit unescaping,
++                 *      it should have pool to allocate from.
++                 * The caller can't know whether a returned '\\' is
++                 * a quoted-char or not..
++                 */
++            look_for_end_quote:
++                switch (*v) {
++                case 0:
++                case '\r':
++                case '\n':
++                    return APREQ_ERROR_BADSEQ;
++                case '"':
++                    *vlen = v - *val;
++                    break;
++                case '\\':
++                    if (v[1] != 0)
++                        ++v;
++                    ++v;
++                    goto look_for_end_quote;
++                default:
++                    if (apr_iscntrl(*v))
++                        return APREQ_ERROR_BADCHAR;
++                    ++v;
++                    goto look_for_end_quote;
++                }
+ 
+-        look_for_end_quote:
+-            switch (*v) {
+-            case '"':
+-                break;
+-            case 0:
+-                return APREQ_ERROR_BADSEQ;
+-            case '\\':
+-                if (v[1] != 0)
++            look_for_after_quote:
++                switch (*v) {
++                case 0:
++                case '\r':
++                case '\n':
++                    done = 1;
++                case ';':
++                case ',':
++                    break;
++                case ' ':
++                case '\t':
++                    goto look_for_after_quote;
++                default:
++                    if (apr_iscntrl(*v))
++                        return APREQ_ERROR_BADCHAR;
++                    return APREQ_ERROR_BADSEQ;
++                }
++            }
++            else {
++                *val = v;
++                tail = 0;
++
++            look_for_end_value:
++                switch (*v) {
++                case 0:
++                case '\r':
++                case '\n':
++                    done = 1;
++                case ';':
++                case ',':
++                    *vlen = v - *val - tail;
++                    break;
++                case ' ':
++                case '\t':
++                    if (*val == v)
++                        ++*val;
++                    else
++                        ++tail;
+                     ++v;
+-            default:
+-                ++v;
+-                goto look_for_end_quote;
++                    goto look_for_end_value;
++                default:
++                    if (apr_iscntrl(*v))
++                        return APREQ_ERROR_BADCHAR;
++                    ++v;
++                    tail = 0;
++                    goto look_for_end_value;
++                }
+             }
+         }
+         else {
+-            *val = v;
+-
+-        look_for_terminator:
+-            switch (*v) {
+-            case 0:
+-            case ' ':
+-            case ';':
+-            case ',':
+-            case '\t':
+-            case '\r':
+-            case '\n':
+-                break;
+-            default:
+-                ++v;
+-                goto look_for_terminator;
+-            }
++            *val = NULL;
++            *vlen = 0;
+         }
+ 
+-        if (key >= hdr && strncasecmp(key, name, nlen) == 0) {
+-            *vlen = v - *val;
+-            if (key == hdr || ! is_2616_token(key[-1]))
+-                return APR_SUCCESS;
++        if (hdr + nlen == hde && strncasecmp(hdr, name, nlen) == 0) {
++            return APR_SUCCESS;
+         }
+-        hdr = v;
+-    }
++
++        hdr = v + 1;
++    } while (!done);
+ 
+     return APREQ_ERROR_NOATTR;
+ }

@@ -1,0 +1,3665 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 00f985ce041..a0369139fd7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -147,6 +147,7 @@ option(FLB_OUT_SLACK          "Enable Slack output plugin"          Yes)
+ option(FLB_OUT_SPLUNK         "Enable Splunk output plugin"         Yes)
+ option(FLB_OUT_STACKDRIVER    "Enable Stackdriver output plugin"    Yes)
+ option(FLB_OUT_STDOUT         "Enable STDOUT output plugin"         Yes)
++option(FLB_OUT_SYSLOG         "Enable Syslog output plugin"         Yes)
+ option(FLB_OUT_LIB            "Enable library mode output plugin"   Yes)
+ option(FLB_OUT_NULL           "Enable dev null output plugin"       Yes)
+ option(FLB_OUT_FLOWCOUNTER    "Enable flowcount output plugin"      Yes)
+@@ -201,6 +202,7 @@ if(FLB_ALL)
+   set(FLB_OUT_RETRY    1)
+   set(FLB_OUT_TD       1)
+   set(FLB_OUT_STDOUT   1)
++  set(FLB_OUT_SYSLOG   1)
+   set(FLB_OUT_LIB      1)
+   set(FLB_OUT_FLOWCOUNTER 1)
+ endif()
+diff --git a/include/fluent-bit/flb_sds.h b/include/fluent-bit/flb_sds.h
+index b25522b1218..210bc94e86a 100644
+--- a/include/fluent-bit/flb_sds.h
++++ b/include/fluent-bit/flb_sds.h
+@@ -91,6 +91,8 @@ flb_sds_t flb_sds_create(const char *str);
+ flb_sds_t flb_sds_create_len(const char *str, int len);
+ flb_sds_t flb_sds_create_size(size_t size);
+ flb_sds_t flb_sds_cat(flb_sds_t s, const char *str, int len);
++flb_sds_t flb_sds_cat_esc(flb_sds_t s, const char *str, int len,
++                                       char *esc, size_t esc_size);
+ flb_sds_t flb_sds_cat_utf8(flb_sds_t *sds, const char *str, int len);
+ flb_sds_t flb_sds_increase(flb_sds_t s, size_t len);
+ flb_sds_t flb_sds_copy(flb_sds_t s, const char *str, int len);
+diff --git a/plugins/CMakeLists.txt b/plugins/CMakeLists.txt
+index e11393149bf..d3b437a612a 100644
+--- a/plugins/CMakeLists.txt
++++ b/plugins/CMakeLists.txt
+@@ -190,6 +190,7 @@ REGISTER_OUT_PLUGIN("out_slack")
+ REGISTER_OUT_PLUGIN("out_splunk")
+ REGISTER_OUT_PLUGIN("out_stackdriver")
+ REGISTER_OUT_PLUGIN("out_stdout")
++REGISTER_OUT_PLUGIN("out_syslog")
+ REGISTER_OUT_PLUGIN("out_tcp")
+ REGISTER_OUT_PLUGIN("out_td")
+ REGISTER_OUT_PLUGIN("out_lib")
+diff --git a/plugins/out_syslog/CMakeLists.txt b/plugins/out_syslog/CMakeLists.txt
+new file mode 100644
+index 00000000000..556d8e1a408
+--- /dev/null
++++ b/plugins/out_syslog/CMakeLists.txt
+@@ -0,0 +1,5 @@
++set(src
++  syslog.c
++  syslog_conf.c)
++
++FLB_PLUGIN(out_syslog "${src}" "")
+diff --git a/plugins/out_syslog/syslog.c b/plugins/out_syslog/syslog.c
+new file mode 100644
+index 00000000000..47c0d7a0194
+--- /dev/null
++++ b/plugins/out_syslog/syslog.c
+@@ -0,0 +1,931 @@
++/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++
++/*  Fluent Bit
++ *  ==========
++ *  Copyright (C) 2019      The Fluent Bit Authors
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#include <fluent-bit/flb_info.h>
++#include <fluent-bit/flb_output.h>
++#include <fluent-bit/flb_time.h>
++#include <fluent-bit/flb_network.h>
++#include <fluent-bit/flb_utils.h>
++#include <fluent-bit/flb_kv.h>
++#include <fluent-bit/flb_pack.h>
++#include <fluent-bit/flb_sds.h>
++
++#include "syslog_conf.h"
++
++#ifndef MSG_DONTWAIT
++    #define MSG_DONTWAIT 0
++#endif
++
++#ifndef MSG_NOSIGNAL
++    #define MSG_NOSIGNAL 0
++#endif
++
++#define RFC5424_MAXSIZE 2048
++#define RFC3164_MAXSIZE 1024
++
++struct syslog_msg {
++    int severity;
++    int facility;
++    flb_sds_t hostname;
++    flb_sds_t appname;
++    flb_sds_t procid;
++    flb_sds_t msgid;
++    flb_sds_t sd;
++    flb_sds_t message;
++};
++
++static const char *rfc3164_mon[] = {"Jan", "Feb", "Mar", "Apr",
++                                    "May", "Jun", "Jul", "Aug",
++                                    "Sep", "Oct", "Nov", "Dec"};
++
++static struct {
++    char *name;
++    int len;
++    int value;
++} syslog_severity[] =  {
++    { "emerg",   5, 0 },
++    { "alert",   5, 1 },
++    { "crit",    4, 2 },
++    { "err",     3, 3 },
++    { "warning", 7, 4 },
++    { "notice",  6, 5 },
++    { "info",    4, 6 },
++    { "debug",   5, 7 },
++    { NULL,      0,-1 }
++};
++
++static struct {
++    char *name;
++    int len;
++    int value;
++} syslog_facility[] = {
++    { "kern",     4, 0  },
++    { "user",     4, 1  },
++    { "mail",     4, 2  },
++    { "daemon",   6, 3  },
++    { "auth",     4, 4  },
++    { "syslog",   6, 5  },
++    { "lpr",      3, 6  },
++    { "news",     4, 7  },
++    { "uucp",     4, 8  },
++    { "cron",     4, 9  },
++    { "authpriv", 8, 10 },
++    { "ftp",      3, 11 },
++    { "ntp",      3, 12 },
++    { "security", 8, 13 },
++    { "console",  7, 14 },
++    { "local0",   6, 16 },
++    { "local1",   6, 17 },
++    { "local2",   6, 18 },
++    { "local3",   6, 19 },
++    { "local4",   6, 20 },
++    { "local5",   6, 21 },
++    { "local6",   6, 22 },
++    { "local7",   6, 23 },
++    { NULL,       0,-1  },
++};
++
++/* '"', '\' ']' */
++static char rfc5424_sp_value[256] = {
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0,'"', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0,'\\',']', 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0,
++    0, 0, 0 , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  , 0 , 0, 0
++};
++
++/* '=', ' ', ']', '"' */
++static char rfc5424_sp_name[256] = {
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1,
++    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1,
++    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
++};
++
++static flb_sds_t syslog_rfc5424(flb_sds_t *s, struct flb_time *tms,
++                                struct syslog_msg *msg)
++{
++    struct tm tm;
++    flb_sds_t tmp;
++    uint8_t prival;
++
++    prival =  (msg->facility << 3) + msg->severity;
++
++    if (gmtime_r(&(tms->tm.tv_sec), &tm) == NULL) {
++        return NULL;
++    }
++    tmp = flb_sds_printf(s, "<%i>%i %d-%02d-%02dT%02d:%02d:%02d.%06"PRIu64"Z ",
++                            prival, 1, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
++                            tm.tm_hour, tm.tm_min, tm.tm_sec,
++                            (uint64_t) tms->tm.tv_nsec/1000);
++    if (!tmp) {
++        return NULL;
++    }
++    *s = tmp;
++
++    if (msg->hostname) {
++        int len = flb_sds_len(msg->hostname);
++        tmp = flb_sds_cat(*s, msg->hostname, len > 255 ? 255 : len);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++    else {
++        tmp = flb_sds_cat(*s, "-" , 1);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++
++    tmp = flb_sds_cat(*s, " ", 1);
++    if (!tmp) {
++        return NULL;
++    }
++    *s = tmp;
++
++    if (msg->appname) {
++        int len = flb_sds_len(msg->appname);
++        tmp = flb_sds_cat(*s, msg->appname, len > 48 ? 48 : len);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++    else {
++        tmp = flb_sds_cat(*s, "-" , 1);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++
++    tmp = flb_sds_cat(*s, " ", 1);
++    if (!tmp) {
++        return NULL;
++    }
++    *s = tmp;
++
++    if (msg->procid) {
++        int len = flb_sds_len(msg->procid);
++        tmp = flb_sds_cat(*s, msg->procid, len > 128 ? 128 : len);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++    else {
++        tmp = flb_sds_cat(*s, "-" , 1);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++
++    tmp = flb_sds_cat(*s, " ", 1);
++    if (!tmp) {
++        return NULL;
++    }
++    *s = tmp;
++
++    if (msg->msgid) {
++        int len = flb_sds_len(msg->msgid);
++        tmp = flb_sds_cat(*s, msg->msgid, len > 32 ? 32 : len);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++    else {
++        tmp = flb_sds_cat(*s, "-" , 1);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++
++    tmp = flb_sds_cat(*s, " ", 1);
++    if (!tmp) {
++        return NULL;
++    }
++    *s = tmp;
++
++    if (msg->sd) {
++        tmp = flb_sds_cat(*s, msg->sd, flb_sds_len(msg->sd));
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++    else {
++        tmp = flb_sds_cat(*s, "-" , 1);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++
++    if (msg->message) {
++        int len = flb_sds_len(msg->message);
++        tmp = flb_sds_cat(*s, " \xef\xbb\xbf", 4);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++        tmp = flb_sds_cat(*s, msg->message, len);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++
++    return *s;
++}
++
++static flb_sds_t syslog_rfc3164 (flb_sds_t *s, struct flb_time *tms,
++                                 struct syslog_msg *msg)
++{
++    struct tm tm;
++    flb_sds_t tmp;
++    uint8_t prival;
++
++    prival =  (msg->facility << 3) + msg->severity;
++
++    if (gmtime_r(&(tms->tm.tv_sec), &tm) == NULL) {
++        return NULL;
++    }
++
++    tmp = flb_sds_printf(s, "<%i>%s %2d %02d:%02d:%02d ", prival,
++                            rfc3164_mon[tm.tm_mon], tm.tm_mday,
++                            tm.tm_hour, tm.tm_min, tm.tm_sec);
++    if (!tmp) {
++        return NULL;
++    }
++    *s = tmp;
++
++    if (msg->hostname) {
++        tmp = flb_sds_cat(*s, msg->hostname, flb_sds_len(msg->hostname));
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++        tmp = flb_sds_cat(*s, " ", 1);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++
++    if (msg->appname) {
++        tmp = flb_sds_cat(*s, msg->appname, flb_sds_len(msg->appname));
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++        if (msg->procid) {
++            tmp = flb_sds_cat(*s, "[" , 1);
++            if (!tmp) {
++                return NULL;
++            }
++            *s = tmp;
++            tmp = flb_sds_cat(*s, msg->procid, flb_sds_len(msg->procid));
++            if (!tmp) {
++                return NULL;
++            }
++            *s = tmp;
++            tmp = flb_sds_cat(*s, "]" , 1);
++            if (!tmp) {
++                return NULL;
++            }
++            *s = tmp;
++        }
++        tmp = flb_sds_cat(*s, ": " , 2);
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++
++    if (msg->message) {
++        tmp = flb_sds_cat(*s, msg->message, flb_sds_len(msg->message));
++        if (!tmp) {
++            return NULL;
++        }
++        *s = tmp;
++    }
++
++    return *s;
++}
++
++static flb_sds_t msgpack_to_sd (flb_sds_t *s, const char *sd, int sd_len,
++                                msgpack_object *o)
++{
++    flb_sds_t tmp;
++    int i;
++    int loop;
++    int n, start_len, end_len;
++
++    if (*s == NULL) {
++        *s = flb_sds_create_size(512);
++        if (*s == NULL) {
++            return NULL;
++        }
++    }
++
++    tmp = flb_sds_cat(*s, "[" , 1);
++    if (!tmp) {
++        return NULL;
++    }
++    *s = tmp;
++
++    start_len = flb_sds_len(*s);
++    tmp = flb_sds_cat(*s, sd, sd_len > 32 ? 32 : sd_len);
++    if (!tmp) {
++        return NULL;
++    }
++    *s = tmp;
++
++    end_len = flb_sds_len(*s);
++    for(n=start_len; n < end_len; n++) {
++        if (!rfc5424_sp_name[(unsigned char)(*s)[n]]) {
++            (*s)[n] = '_';
++        }
++    }
++
++    loop = o->via.map.size;
++    if (loop != 0) {
++        msgpack_object_kv *p = o->via.map.ptr;
++        for (i = 0; i < loop; i++) {
++            char temp[48] = {0};
++            const char *key = NULL;
++            int key_len;
++            const char *val = NULL;
++            int val_len;
++
++            msgpack_object *k = &p[i].key;
++            msgpack_object *v = &p[i].val;
++
++            if (k->type != MSGPACK_OBJECT_BIN && k->type != MSGPACK_OBJECT_STR){
++                continue;
++            }
++
++            if (k->type == MSGPACK_OBJECT_STR) {
++                key = k->via.str.ptr;
++                key_len = k->via.str.size;
++            }
++            else {
++                key = k->via.bin.ptr;
++                key_len = k->via.bin.size;
++            }
++
++            if (v->type == MSGPACK_OBJECT_BOOLEAN) {
++                val = v->via.boolean ? "true" : "false";
++                val_len = v->via.boolean ? 4 : 5;
++            }
++            else if (v->type == MSGPACK_OBJECT_POSITIVE_INTEGER) {
++                val = temp;
++                val_len = snprintf(temp, sizeof(temp) - 1,
++                                   "%" PRIu64, v->via.u64);
++            }
++            else if (v->type == MSGPACK_OBJECT_NEGATIVE_INTEGER) {
++                val = temp;
++                val_len = snprintf(temp, sizeof(temp) - 1,
++                                   "%" PRId64, v->via.i64);
++            }
++            else if (v->type == MSGPACK_OBJECT_FLOAT) {
++                val = temp;
++                val_len = snprintf(temp, sizeof(temp) - 1,
++                                   "%f", v->via.f64);
++            }
++            else if (v->type == MSGPACK_OBJECT_STR) {
++                /* String value */
++                val     = v->via.str.ptr;
++                val_len = v->via.str.size;
++            }
++            else if (v->type == MSGPACK_OBJECT_BIN) {
++                /* Bin value */
++                val     = v->via.bin.ptr;
++                val_len = v->via.bin.size;
++            }
++
++            if (!val || !key) {
++                continue;
++            }
++
++            tmp = flb_sds_cat(*s, " " , 1);
++            if (!tmp) {
++                return NULL;
++            }
++            *s = tmp;
++
++            start_len = flb_sds_len(*s);
++            tmp = flb_sds_cat(*s, key, key_len > 32 ? 32 : key_len);
++            if (!tmp) {
++                return NULL;
++            }
++            *s = tmp;
++
++            end_len = flb_sds_len(*s);
++            for(n=start_len; n < end_len; n++) {
++                if (!rfc5424_sp_name[(unsigned char)(*s)[n]]) {
++                    (*s)[n] = '_';
++                }
++            }
++
++            tmp = flb_sds_cat(*s, "=\"" , 2);
++            if (!tmp) {
++                return NULL;
++            }
++            *s = tmp;
++
++            tmp = flb_sds_cat_esc(*s, val , val_len,
++                                  rfc5424_sp_value, sizeof(rfc5424_sp_value));
++            if (!tmp) {
++                return NULL;
++            }
++            *s = tmp;
++
++            tmp = flb_sds_cat(*s, "\"" , 1);
++            if (!tmp) {
++                return NULL;
++            }
++            *s = tmp;
++        }
++    }
++
++    tmp = flb_sds_cat(*s, "]" , 1);
++    if (!tmp) return NULL;
++    *s = tmp;
++
++    return *s;
++}
++
++static int msgpack_to_syslog(struct out_syslog_config *ctx, msgpack_object *o,
++                             struct syslog_msg *msg)
++{
++    int i,n;
++    int loop;
++
++    if (o == NULL) {
++        return -1;
++    }
++
++    loop = o->via.map.size;
++    if (loop != 0) {
++        msgpack_object_kv *p = o->via.map.ptr;
++
++        for (i = 0; i < loop; i++) {
++            char temp[48] = {0};
++            const char *key = NULL;
++            int key_len;
++            const char *val = NULL;
++            int val_len;
++
++            msgpack_object *k = &p[i].key;
++            msgpack_object *v = &p[i].val;
++
++            if (k->type != MSGPACK_OBJECT_BIN && k->type != MSGPACK_OBJECT_STR){
++                continue;
++            }
++
++            if (k->type == MSGPACK_OBJECT_STR) {
++                key = k->via.str.ptr;
++                key_len = k->via.str.size;
++            }
++            else {
++                key = k->via.bin.ptr;
++                key_len = k->via.bin.size;
++            }
++
++            if (v->type == MSGPACK_OBJECT_MAP) {
++                if (ctx->nsd > 0) {
++                    for (n = 0 ; n < ctx->nsd ; n++) {
++                        if ((key_len == flb_sds_len(ctx->sd_key[n])) &&
++                            !strncmp(key, ctx->sd_key[n], flb_sds_len(ctx->sd_key[n]))) {
++                            msgpack_to_sd (&(msg->sd), key, key_len, v);
++                            break;
++                        }
++                    }
++                }
++                continue;
++            }
++
++            if (v->type == MSGPACK_OBJECT_BOOLEAN) {
++                val = v->via.boolean ? "true" : "false";
++                val_len = v->via.boolean ? 4 : 5;
++            }
++            else if (v->type == MSGPACK_OBJECT_POSITIVE_INTEGER) {
++                val = temp;
++                val_len = snprintf(temp, sizeof(temp) - 1,
++                                   "%" PRIu64, v->via.u64);
++            }
++            else if (v->type == MSGPACK_OBJECT_NEGATIVE_INTEGER) {
++                val = temp;
++                val_len = snprintf(temp, sizeof(temp) - 1,
++                                   "%" PRId64, v->via.i64);
++            }
++            else if (v->type == MSGPACK_OBJECT_FLOAT) {
++                val = temp;
++                val_len = snprintf(temp, sizeof(temp) - 1,
++                                   "%f", v->via.f64);
++            }
++            else if (v->type == MSGPACK_OBJECT_STR) {
++                /* String value */
++                val     = v->via.str.ptr;
++                val_len = v->via.str.size;
++            }
++            else if (v->type == MSGPACK_OBJECT_BIN) {
++                /* Bin value */
++                val     = v->via.bin.ptr;
++                val_len = v->via.bin.size;
++            }
++
++            if (!val || !key) {
++              continue;
++            }
++
++            if ((ctx->severity_key != NULL) &&
++                (key_len == flb_sds_len(ctx->severity_key)) &&
++                !strncmp(key, ctx->severity_key, flb_sds_len(ctx->severity_key))) {
++                if (msg->severity == -1) {
++                    if ((val_len == 1) && (val[0] >= '0' && val[0] <= '7')) {
++                        msg->severity = val[0]-'0';
++                    }
++                    else {
++                        int i;
++                        for (i=0; syslog_severity[i].name != NULL; i++) {
++                            if ((syslog_severity[i].len == val_len) &&
++                                (!strncasecmp(syslog_severity[i].name, val, val_len))) {
++                                msg->severity = syslog_severity[i].value;
++                            }
++                        }
++                        if (!syslog_severity[i].name) {
++                             flb_warn("[out_syslog] invalid severity: '%.*s'",
++                                       val_len, val);
++                        }
++                    }
++                }
++            }
++            else if ((ctx->facility_key != NULL) &&
++                     (key_len == flb_sds_len(ctx->facility_key)) &&
++                     !strncmp(key, ctx->facility_key, flb_sds_len(ctx->facility_key))) {
++                if (msg->facility == -1) {
++                    if ((val_len == 1) && (val[0] >= '0' && val[0] <= '9')) {
++                        msg->facility = val[0]-'0';
++                    }
++                    else if ((val_len == 2) &&
++                             (val[0] >= '0' && val[0] <= '2') &&
++                             (val[1] >= '0' && val[1] <= '9')) {
++                        msg->facility = (val[0]-'0')*10;
++                        msg->facility += (val[1]-'0');
++                        if (!((msg->facility >= 0) &&
++                              (msg->facility <=23))) {
++                             flb_warn("[out_syslog] invalid facility: '%.*s'",
++                                       val_len, val);
++                             msg->facility= -1;
++                        }
++                    }
++                    else {
++                        int i;
++                        for (i=0; syslog_facility[i].name != NULL; i++) {
++                            if ((syslog_facility[i].len == val_len) &&
++                                (!strncasecmp(syslog_facility[i].name, val, val_len))) {
++                                msg->facility = syslog_facility[i].value;
++                            }
++                        }
++                        if (!syslog_facility[i].name) {
++                             flb_warn("[out_syslog] invalid facility: '%.*s'",
++                                       val_len, val);
++                        }
++                    }
++                }
++            }
++            else if ((ctx->hostname_key != NULL) &&
++                     (key_len == flb_sds_len(ctx->hostname_key)) &&
++                     !strncmp(key, ctx->hostname_key, flb_sds_len(ctx->hostname_key))) {
++                if (!msg->hostname) {
++                   msg->hostname = flb_sds_create_len(val, val_len);
++                }
++            }
++            else if ((ctx->appname_key != NULL) &&
++                     (key_len == flb_sds_len(ctx->appname_key)) &&
++                     !strncmp(key, ctx->appname_key, flb_sds_len(ctx->appname_key))) {
++                if (!msg->appname) {
++                   msg->appname = flb_sds_create_len(val, val_len);
++                }
++            }
++            else if ((ctx->procid_key != NULL) &&
++                     (key_len == flb_sds_len(ctx->procid_key)) &&
++                     !strncmp(key, ctx->procid_key, flb_sds_len(ctx->procid_key))) {
++                if (!msg->procid) {
++                   msg->procid = flb_sds_create_len(val, val_len);
++                }
++            }
++            else if ((ctx->msgid_key != NULL) &&
++                     (key_len == flb_sds_len(ctx->msgid_key)) &&
++                     !strncmp(key, ctx->msgid_key, flb_sds_len(ctx->msgid_key))) {
++                if (!msg->msgid) {
++                   msg->msgid = flb_sds_create_len(val, val_len);
++                }
++            }
++            else if ((ctx->message_key != NULL) &&
++                     (key_len == flb_sds_len(ctx->message_key)) &&
++                     !strncmp(key, ctx->message_key, flb_sds_len(ctx->message_key))) {
++                if (!msg->message) {
++                   msg->message = flb_sds_create_len(val, val_len);
++                }
++            }
++        }
++    }
++
++    return 0;
++}
++
++static flb_sds_t syslog_format(struct out_syslog_config *ctx, msgpack_object *o,
++                               flb_sds_t *s, struct flb_time *tm)
++{
++    struct syslog_msg msg;
++    flb_sds_t tmp;
++    flb_sds_t ret_sds;
++    int ret;
++
++    msg.severity = -1;
++    msg.facility = -1;
++    msg.hostname = NULL;
++    msg.appname = NULL;
++    msg.procid = NULL;
++    msg.msgid = NULL;
++    msg.sd = NULL;
++    msg.message = NULL;
++
++    ret = msgpack_to_syslog(ctx, o, &msg);
++    if (!ret) {
++        if (msg.severity < 0) {
++            msg.severity = 6;
++        }
++
++        if (msg.facility  < 0) {
++            msg.facility = 1;
++        }
++
++        if (ctx->format == FLB_SYSLOG_RFC3164) {
++            tmp = syslog_rfc3164(s, tm, &msg);
++        }
++        else {
++            tmp = syslog_rfc5424(s, tm, &msg);
++        }
++
++        if (!tmp) {
++            ret_sds = NULL;
++            goto clean;
++        }
++        *s = tmp;
++
++        if (flb_sds_len(*s) > ctx->maxsize) {
++            flb_sds_len_set(*s, ctx->maxsize);
++        }
++
++        if (ctx->mode != FLB_SYSLOG_UDP) {
++            tmp = flb_sds_cat(*s, "\n", 1);
++            if (!tmp) {
++                ret_sds = NULL;
++                goto clean;
++            }
++            *s = tmp;
++        }
++    }
++    else {
++        ret_sds = NULL;
++        goto clean;
++    }
++
++    ret_sds = *s;
++clean:
++    flb_sds_destroy(msg.hostname);
++    flb_sds_destroy(msg.appname);
++    flb_sds_destroy(msg.procid);
++    flb_sds_destroy(msg.msgid);
++    flb_sds_destroy(msg.sd);
++    flb_sds_destroy(msg.message);
++
++    return ret_sds;
++}
++
++static void cb_syslog_flush(const void *data, size_t bytes,
++                   const char *tag, int tag_len,
++                   struct flb_input_instance *i_ins,
++                   void *out_context,
++                   struct flb_config *config)
++{
++    struct out_syslog_config *ctx = out_context;
++    flb_sds_t s;
++    flb_sds_t tmp;
++    msgpack_unpacked result;
++    size_t off = 0;
++    size_t bytes_sent;
++    msgpack_object root;
++    msgpack_object map;
++    msgpack_object *obj;
++    struct flb_time tm;
++    struct flb_upstream_conn *u_conn;
++    int ret;
++
++    if (ctx->mode != FLB_SYSLOG_UDP) {
++        u_conn = flb_upstream_conn_get(ctx->u);
++        if (!u_conn) {
++            flb_error("[out_syslog] no upstream connections available");
++            FLB_OUTPUT_RETURN(FLB_RETRY);
++        }
++    }
++
++    msgpack_unpacked_init(&result);
++
++    s = flb_sds_create_size(ctx->maxsize);
++    if (s == NULL) {
++        msgpack_unpacked_destroy(&result);
++        FLB_OUTPUT_RETURN(FLB_ERROR);
++    }
++
++    while (msgpack_unpack_next(&result, data, bytes, &off) == MSGPACK_UNPACK_SUCCESS) {
++        if (result.data.type != MSGPACK_OBJECT_ARRAY) {
++            continue;
++        }
++
++        root = result.data;
++        if (root.via.array.size != 2) {
++            continue;
++        }
++
++        flb_time_pop_from_msgpack(&tm, &result, &obj);
++        map = root.via.array.ptr[1];
++
++        flb_sds_len_set(s, 0);
++
++        tmp = syslog_format(ctx, &map, &s, &tm);
++        if (tmp != NULL) {
++            s = tmp;
++            if (ctx->mode == FLB_SYSLOG_UDP) {
++                ret = send(ctx->fd, s, flb_sds_len(s), MSG_DONTWAIT | MSG_NOSIGNAL);
++                if (ret == -1) {
++                    msgpack_unpacked_destroy(&result);
++                    flb_sds_destroy(s);
++                    FLB_OUTPUT_RETURN(FLB_RETRY);
++                }
++            }
++            else {
++                ret = flb_io_net_write(u_conn,
++                                       s, flb_sds_len(s), &bytes_sent);
++                if (ret == -1) {
++                    flb_errno();
++                    flb_upstream_conn_release(u_conn);
++                    msgpack_unpacked_destroy(&result);
++                    flb_sds_destroy(s);
++                    FLB_OUTPUT_RETURN(FLB_RETRY);
++                }
++            }
++        }
++        else {
++            flb_error("[out_syslog] error formating message");
++        }
++    }
++
++    flb_sds_destroy(s);
++
++    msgpack_unpacked_destroy(&result);
++
++    if (ctx->mode != FLB_SYSLOG_UDP) {
++        flb_upstream_conn_release(u_conn);
++    }
++
++    FLB_OUTPUT_RETURN(FLB_OK);
++}
++
++static int cb_syslog_init(struct flb_output_instance *ins, struct flb_config *config,
++                          void *data)
++{
++    struct out_syslog_config *ctx = NULL;
++
++    /* Set default network configuration */
++    if (!ins->host.name) {
++        ins->host.name = flb_strdup("127.0.0.1");
++    }
++    if (ins->host.port == 0) {
++        ins->host.port = 514;
++    }
++
++    ctx = out_syslog_config_create(ins, config);
++    if (ctx == NULL) {
++        flb_error("[out_syslog] Error configuring plugin");
++        return -1;
++    }
++
++    if (ctx->maxsize < 0) {
++        if (ctx->format == FLB_SYSLOG_RFC3164) {
++            ctx->maxsize = RFC3164_MAXSIZE;
++        }
++        else {
++            ctx->maxsize = RFC5424_MAXSIZE;
++        }
++    }
++
++    ctx->fd = -1;
++    if (ctx->mode == FLB_SYSLOG_UDP) {
++        ctx->fd = flb_net_udp_connect(ins->host.name, ins->host.port);
++        if (ctx->fd < 0) {
++            out_syslog_config_destroy (ctx);
++            return -1;
++        }
++    }
++    else {
++        int io_flags = FLB_IO_TCP;
++
++        if (ctx->mode == FLB_SYSLOG_TLS) {
++            io_flags = FLB_IO_TLS;
++        }
++
++        if (ins->host.ipv6 == FLB_TRUE) {
++            io_flags |= FLB_IO_IPV6;
++        }
++
++        ctx->u = flb_upstream_create(config, ins->host.name, ins->host.port,
++                                             io_flags, (void *) &ins->tls);
++        if (!(ctx->u)) {
++            out_syslog_config_destroy (ctx);
++            return -1;
++        }
++    }
++
++    /* Set the plugin context */
++    flb_output_set_context(ins, ctx);
++    return 0;
++}
++
++static int cb_syslog_exit(void *data, struct flb_config *config)
++{
++    struct out_syslog_config *ctx = data;
++
++    if (ctx == NULL)
++        return 0;
++
++    if (ctx->u) {
++        flb_upstream_destroy(ctx->u);
++    }
++    if (ctx->fd >= 0) {
++        close(ctx->fd);
++    }
++
++    out_syslog_config_destroy (ctx);
++
++    return 0;
++}
++
++/* Plugin reference */
++struct flb_output_plugin out_syslog_plugin = {
++    .name           = "syslog",
++    .description    = "Syslog Output",
++    .cb_init        = cb_syslog_init,
++    .cb_pre_run     = NULL,
++    .cb_flush       = cb_syslog_flush,
++    .cb_exit        = cb_syslog_exit,
++    .flags          = FLB_OUTPUT_NET | FLB_IO_OPT_TLS,
++};
+diff --git a/plugins/out_syslog/syslog_conf.c b/plugins/out_syslog/syslog_conf.c
+new file mode 100644
+index 00000000000..a519c81ae8d
+--- /dev/null
++++ b/plugins/out_syslog/syslog_conf.c
+@@ -0,0 +1,194 @@
++/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++
++/*  Fluent Bit
++ *  ==========
++ *  Copyright (C) 2019      The Fluent Bit Authors
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#include <fluent-bit/flb_info.h>
++#include <fluent-bit/flb_output.h>
++#include <fluent-bit/flb_kv.h>
++
++#include "syslog_conf.h"
++
++struct out_syslog_config *out_syslog_config_create(struct flb_output_instance *ins,
++                                                   struct flb_config *config)
++{
++    struct mk_list *head;
++    struct flb_kv *prop;
++    const char *tmp;
++    struct out_syslog_config *ctx = NULL;
++
++    /* Allocate plugin context */
++    ctx = flb_calloc(1, sizeof(struct out_syslog_config));
++    if (!ctx) {
++        flb_error("[out_syslog] flb_calloc fail");
++        return NULL;
++    }
++
++    ctx->mode = FLB_SYSLOG_UDP;
++    ctx->format = FLB_SYSLOG_RFC5424;
++    ctx->maxsize = -1;
++
++    /* Config Mode */
++    tmp = flb_output_get_property("mode", ins);
++    if (tmp) {
++        if (!strcasecmp(tmp, "tcp")) {
++            ctx->mode = FLB_SYSLOG_TCP;
++        }
++        else if (!strcasecmp(tmp, "tls")) {
++            ctx->mode = FLB_SYSLOG_TLS;
++        }
++        else if (!strcasecmp(tmp, "udp")) {
++            ctx->mode = FLB_SYSLOG_UDP;
++        }
++        else {
++            flb_error("[out_syslog] Unknown syslog mode %s", tmp);
++            goto clean;
++        }
++    }
++
++    mk_list_foreach(head, &ins->properties) {
++        prop = mk_list_entry(head, struct flb_kv, _head);
++
++        if (strncasecmp(prop->key, "syslog_", 7) != 0) {
++            continue;
++        }
++
++        if (!strcasecmp(prop->key, "syslog_format")) {
++            if (!strcasecmp(prop->val, "rfc3164")) {
++                ctx->format = FLB_SYSLOG_RFC3164;
++            }
++            else if (!strcasecmp(prop->val, "rfc5424")) {
++                ctx->format = FLB_SYSLOG_RFC5424;
++            }
++            else {
++                flb_error("[out_syslog] Unknown syslog format %s", prop->val);
++                goto clean;
++            }
++        }
++        else if (!strcasecmp(prop->key, "syslog_maxsize")) {
++            if (ctx->maxsize > 0) {
++                if (atoi(prop->val) > 0) {
++                    ctx->maxsize = atoi(prop->val);
++                }
++                else {
++                    flb_error("[out_syslog] syslog_maxsize must be > 0");
++                    goto clean;
++                }
++            }
++            else {
++                flb_error("[out_syslog] syslog_maxsize already defined");
++                goto clean;
++            }
++        }
++        else if (!strcasecmp(prop->key, "syslog_severity_key")) {
++            if (ctx->severity_key == NULL) {
++                ctx->severity_key = flb_sds_create(prop->val);
++            }
++            else {
++                flb_error("[out_syslog] syslog_severity_key already defined");
++                goto clean;
++            }
++        }
++        else if (!strcasecmp(prop->key, "syslog_facility_key")) {
++            if (ctx->facility_key == NULL) {
++                ctx->facility_key = flb_sds_create(prop->val);
++            }
++            else {
++                flb_error("[out_syslog] syslog_facility_key already defined");
++                goto clean;
++            }
++        }
++        else if (!strcasecmp(prop->key, "syslog_hostname_key")) {
++            if (ctx->hostname_key == NULL) {
++                ctx->hostname_key = flb_sds_create(prop->val);
++            }
++            else {
++                flb_error("[out_syslog] syslog_hostname_key already defined");
++                goto clean;
++            }
++        }
++        else if (!strcasecmp(prop->key, "syslog_appname_key")) {
++            if (ctx->appname_key == NULL) {
++                ctx->appname_key = flb_sds_create(prop->val);
++            }
++            else {
++                flb_error("[out_syslog] syslog_appname_key already defined");
++                goto clean;
++            }
++        }
++        else if (!strcasecmp(prop->key, "syslog_procid_key")) {
++            if (ctx->procid_key == NULL) {
++                ctx->procid_key = flb_sds_create(prop->val);
++            }
++            else {
++                flb_error("[out_syslog] syslog_procid_key already defined");
++                goto clean;
++            }
++        }
++        else if (!strcasecmp(prop->key, "syslog_msgid_key")) {
++            if (ctx->msgid_key == NULL) {
++                ctx->msgid_key = flb_sds_create(prop->val);
++            }
++            else {
++                flb_error("[out_syslog] syslog_msgid_key already defined");
++                goto clean;
++            }
++        }
++        else if (!strcasecmp(prop->key, "syslog_sd_key")) {
++            flb_sds_t *ftmp;
++            ftmp = realloc (ctx->sd_key, sizeof(flb_sds_t) * (ctx->nsd+1));
++            if (ftmp == NULL) {
++                flb_error("[out_syslog] realloc fail!");
++                goto clean;
++            }
++            ctx->sd_key = ftmp;
++            ctx->sd_key[ctx->nsd] = flb_sds_create(prop->val);
++            ctx->nsd++;
++        }
++        else if (!strcasecmp(prop->key, "syslog_message_key")) {
++            if (ctx->message_key == NULL) {
++                ctx->message_key = flb_sds_create(prop->val);
++            }
++            else {
++                flb_error("[out_syslog] syslog_message_key already defined");
++                goto clean;
++            }
++        }
++    }
++
++    return ctx;
++
++clean:
++    out_syslog_config_destroy(ctx);
++    return NULL;
++}
++
++void out_syslog_config_destroy (struct out_syslog_config *ctx)
++{
++    flb_sds_destroy(ctx->severity_key);
++    flb_sds_destroy(ctx->facility_key);
++    flb_sds_destroy(ctx->hostname_key);
++    flb_sds_destroy(ctx->appname_key);
++    flb_sds_destroy(ctx->procid_key);
++    flb_sds_destroy(ctx->msgid_key);
++    flb_sds_destroy(ctx->message_key);
++
++    flb_free(ctx->sd_key);
++
++    flb_free(ctx);
++}
++
+diff --git a/plugins/out_syslog/syslog_conf.h b/plugins/out_syslog/syslog_conf.h
+new file mode 100644
+index 00000000000..2de38bb6909
+--- /dev/null
++++ b/plugins/out_syslog/syslog_conf.h
+@@ -0,0 +1,52 @@
++/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++
++/*  Fluent Bit
++ *  ==========
++ *  Copyright (C) 2019      The Fluent Bit Authors
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#ifndef FLB_OUT_SYSLOG_H
++#define FLB_OUT_SYSLOG_H
++
++#define FLB_SYSLOG_UDP 0
++#define FLB_SYSLOG_TCP 1
++#define FLB_SYSLOG_TLS 2
++
++#define FLB_SYSLOG_RFC3164 0
++#define FLB_SYSLOG_RFC5424 1
++
++struct out_syslog_config {
++    flb_sockfd_t fd;
++    struct flb_upstream *u;
++    int mode;
++    int format;
++    int maxsize;
++    flb_sds_t severity_key;
++    flb_sds_t facility_key;
++    flb_sds_t timestamp_key;
++    flb_sds_t hostname_key;
++    flb_sds_t appname_key;
++    flb_sds_t procid_key;
++    flb_sds_t msgid_key;
++    int nsd;
++    flb_sds_t *sd_key;
++    flb_sds_t message_key;
++};
++
++struct out_syslog_config *out_syslog_config_create(struct flb_output_instance *ins,
++                                                   struct flb_config *config);
++void out_syslog_config_destroy (struct out_syslog_config *ctx);
++
++#endif
+diff --git a/src/flb_sds.c b/src/flb_sds.c
+index 44bb57ee0c9..d5c5b5d7b33 100644
+--- a/src/flb_sds.c
++++ b/src/flb_sds.c
+@@ -138,6 +138,50 @@ flb_sds_t flb_sds_cat(flb_sds_t s, const char *str, int len)
+     return s;
+ }
+ 
++flb_sds_t flb_sds_cat_esc(flb_sds_t s, const char *str, int len,
++                                       char *esc, size_t esc_size)
++{
++    size_t avail;
++    struct flb_sds *head;
++    flb_sds_t tmp = NULL;
++    uint32_t c;
++    int i;
++
++    avail = flb_sds_avail(s);
++    if (avail < len) {
++        tmp = flb_sds_increase(s, len);
++        if (!tmp) {
++            return NULL;
++        }
++        s = tmp;
++    }
++    head = FLB_SDS_HEADER(s);
++
++    for (i = 0; i < len; i++) {
++        if (flb_sds_avail(s) < 8) {
++            tmp = flb_sds_increase(s, 8);
++            if (tmp == NULL) {
++                return NULL;
++            }
++            s = tmp;
++            head = FLB_SDS_HEADER(s);
++        }
++        c = (unsigned char) str[i];
++        if (esc != NULL && c < esc_size && esc[c] != 0) {
++            s[head->len++] = '\\';
++            s[head->len++] = esc[c];
++        }
++        else {
++            s[head->len++] = c;
++        }
++    }
++
++    s[head->len] = '\0';
++
++    return s;
++}
++
++
+ flb_sds_t flb_sds_copy(flb_sds_t s, const char *str, int len)
+ {
+     size_t avail;
+diff --git a/plugins/out_syslog/syslog.c b/plugins/out_syslog/syslog.c
+index 47c0d7a0194..3951032da0f 100644
+--- a/plugins/out_syslog/syslog.c
++++ b/plugins/out_syslog/syslog.c
+@@ -846,13 +846,9 @@ static int cb_syslog_init(struct flb_output_instance *ins, struct flb_config *co
+     struct out_syslog_config *ctx = NULL;
+ 
+     /* Set default network configuration */
+-    if (!ins->host.name) {
+-        ins->host.name = flb_strdup("127.0.0.1");
+-    }
+-    if (ins->host.port == 0) {
+-        ins->host.port = 514;
+-    }
++    flb_output_net_default("127.0.0.1", 514, ins);
+ 
++    /* Create config context */
+     ctx = out_syslog_config_create(ins, config);
+     if (ctx == NULL) {
+         flb_error("[out_syslog] Error configuring plugin");
+@@ -904,17 +900,19 @@ static int cb_syslog_exit(void *data, struct flb_config *config)
+ {
+     struct out_syslog_config *ctx = data;
+ 
+-    if (ctx == NULL)
++    if (ctx == NULL) {
+         return 0;
++    }
+ 
+     if (ctx->u) {
+         flb_upstream_destroy(ctx->u);
+     }
+-    if (ctx->fd >= 0) {
++
++    if (ctx->fd > 0) {
+         close(ctx->fd);
+     }
+ 
+-    out_syslog_config_destroy (ctx);
++    out_syslog_config_destroy(ctx);
+ 
+     return 0;
+ }
+@@ -922,7 +920,7 @@ static int cb_syslog_exit(void *data, struct flb_config *config)
+ /* Plugin reference */
+ struct flb_output_plugin out_syslog_plugin = {
+     .name           = "syslog",
+-    .description    = "Syslog Output",
++    .description    = "Syslog",
+     .cb_init        = cb_syslog_init,
+     .cb_pre_run     = NULL,
+     .cb_flush       = cb_syslog_flush,
+diff --git a/plugins/out_syslog/syslog_conf.c b/plugins/out_syslog/syslog_conf.c
+index a519c81ae8d..7ea004b512d 100644
+--- a/plugins/out_syslog/syslog_conf.c
++++ b/plugins/out_syslog/syslog_conf.c
+@@ -188,7 +188,5 @@ void out_syslog_config_destroy (struct out_syslog_config *ctx)
+     flb_sds_destroy(ctx->message_key);
+ 
+     flb_free(ctx->sd_key);
+-
+     flb_free(ctx);
+ }
+-
+diff --git a/plugins/out_syslog/syslog.c b/plugins/out_syslog/syslog.c
+index 3951032da0f..959bae75af6 100644
+--- a/plugins/out_syslog/syslog.c
++++ b/plugins/out_syslog/syslog.c
+@@ -357,8 +357,8 @@ static flb_sds_t syslog_rfc3164 (flb_sds_t *s, struct flb_time *tms,
+     return *s;
+ }
+ 
+-static flb_sds_t msgpack_to_sd (flb_sds_t *s, const char *sd, int sd_len,
+-                                msgpack_object *o)
++static flb_sds_t msgpack_to_sd(flb_sds_t *s, const char *sd, int sd_len,
++                               msgpack_object *o)
+ {
+     flb_sds_t tmp;
+     int i;
+@@ -405,7 +405,7 @@ static flb_sds_t msgpack_to_sd (flb_sds_t *s, const char *sd, int sd_len,
+             msgpack_object *k = &p[i].key;
+             msgpack_object *v = &p[i].val;
+ 
+-            if (k->type != MSGPACK_OBJECT_BIN && k->type != MSGPACK_OBJECT_STR){
++            if (k->type != MSGPACK_OBJECT_BIN && k->type != MSGPACK_OBJECT_STR) {
+                 continue;
+             }
+ 
+@@ -500,7 +500,7 @@ static flb_sds_t msgpack_to_sd (flb_sds_t *s, const char *sd, int sd_len,
+     return *s;
+ }
+ 
+-static int msgpack_to_syslog(struct out_syslog_config *ctx, msgpack_object *o,
++static int msgpack_to_syslog(struct flb_syslog *ctx, msgpack_object *o,
+                              struct syslog_msg *msg)
+ {
+     int i,n;
+@@ -681,7 +681,7 @@ static int msgpack_to_syslog(struct out_syslog_config *ctx, msgpack_object *o,
+     return 0;
+ }
+ 
+-static flb_sds_t syslog_format(struct out_syslog_config *ctx, msgpack_object *o,
++static flb_sds_t syslog_format(struct flb_syslog *ctx, msgpack_object *o,
+                                flb_sds_t *s, struct flb_time *tm)
+ {
+     struct syslog_msg msg;
+@@ -757,7 +757,7 @@ static void cb_syslog_flush(const void *data, size_t bytes,
+                    void *out_context,
+                    struct flb_config *config)
+ {
+-    struct out_syslog_config *ctx = out_context;
++    struct flb_syslog *ctx = out_context;
+     flb_sds_t s;
+     flb_sds_t tmp;
+     msgpack_unpacked result;
+@@ -843,13 +843,13 @@ static void cb_syslog_flush(const void *data, size_t bytes,
+ static int cb_syslog_init(struct flb_output_instance *ins, struct flb_config *config,
+                           void *data)
+ {
+-    struct out_syslog_config *ctx = NULL;
++    struct flb_syslog *ctx = NULL;
+ 
+     /* Set default network configuration */
+     flb_output_net_default("127.0.0.1", 514, ins);
+ 
+     /* Create config context */
+-    ctx = out_syslog_config_create(ins, config);
++    ctx = flb_syslog_config_create(ins, config);
+     if (ctx == NULL) {
+         flb_error("[out_syslog] Error configuring plugin");
+         return -1;
+@@ -868,7 +868,7 @@ static int cb_syslog_init(struct flb_output_instance *ins, struct flb_config *co
+     if (ctx->mode == FLB_SYSLOG_UDP) {
+         ctx->fd = flb_net_udp_connect(ins->host.name, ins->host.port);
+         if (ctx->fd < 0) {
+-            out_syslog_config_destroy (ctx);
++            flb_syslog_config_destroy(ctx);
+             return -1;
+         }
+     }
+@@ -886,7 +886,7 @@ static int cb_syslog_init(struct flb_output_instance *ins, struct flb_config *co
+         ctx->u = flb_upstream_create(config, ins->host.name, ins->host.port,
+                                              io_flags, (void *) &ins->tls);
+         if (!(ctx->u)) {
+-            out_syslog_config_destroy (ctx);
++            flb_syslog_config_destroy(ctx);
+             return -1;
+         }
+     }
+@@ -898,7 +898,7 @@ static int cb_syslog_init(struct flb_output_instance *ins, struct flb_config *co
+ 
+ static int cb_syslog_exit(void *data, struct flb_config *config)
+ {
+-    struct out_syslog_config *ctx = data;
++    struct flb_syslog *ctx = data;
+ 
+     if (ctx == NULL) {
+         return 0;
+@@ -912,7 +912,7 @@ static int cb_syslog_exit(void *data, struct flb_config *config)
+         close(ctx->fd);
+     }
+ 
+-    out_syslog_config_destroy(ctx);
++    flb_syslog_config_destroy(ctx);
+ 
+     return 0;
+ }
+diff --git a/plugins/out_syslog/syslog_conf.c b/plugins/out_syslog/syslog_conf.c
+index 7ea004b512d..351433a3aba 100644
+--- a/plugins/out_syslog/syslog_conf.c
++++ b/plugins/out_syslog/syslog_conf.c
+@@ -23,16 +23,16 @@
+ 
+ #include "syslog_conf.h"
+ 
+-struct out_syslog_config *out_syslog_config_create(struct flb_output_instance *ins,
+-                                                   struct flb_config *config)
++struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
++                                            struct flb_config *config)
+ {
+     struct mk_list *head;
+     struct flb_kv *prop;
+     const char *tmp;
+-    struct out_syslog_config *ctx = NULL;
++    struct flb_syslog *ctx = NULL;
+ 
+     /* Allocate plugin context */
+-    ctx = flb_calloc(1, sizeof(struct out_syslog_config));
++    ctx = flb_calloc(1, sizeof(struct flb_syslog));
+     if (!ctx) {
+         flb_error("[out_syslog] flb_calloc fail");
+         return NULL;
+@@ -173,11 +173,11 @@ struct out_syslog_config *out_syslog_config_create(struct flb_output_instance *i
+     return ctx;
+ 
+ clean:
+-    out_syslog_config_destroy(ctx);
++    flb_syslog_config_destroy(ctx);
+     return NULL;
+ }
+ 
+-void out_syslog_config_destroy (struct out_syslog_config *ctx)
++void flb_syslog_config_destroy(struct flb_syslog *ctx)
+ {
+     flb_sds_destroy(ctx->severity_key);
+     flb_sds_destroy(ctx->facility_key);
+diff --git a/plugins/out_syslog/syslog_conf.h b/plugins/out_syslog/syslog_conf.h
+index 2de38bb6909..693d800b0a1 100644
+--- a/plugins/out_syslog/syslog_conf.h
++++ b/plugins/out_syslog/syslog_conf.h
+@@ -27,7 +27,7 @@
+ #define FLB_SYSLOG_RFC3164 0
+ #define FLB_SYSLOG_RFC5424 1
+ 
+-struct out_syslog_config {
++struct flb_syslog {
+     flb_sockfd_t fd;
+     struct flb_upstream *u;
+     int mode;
+@@ -45,8 +45,8 @@ struct out_syslog_config {
+     flb_sds_t message_key;
+ };
+ 
+-struct out_syslog_config *out_syslog_config_create(struct flb_output_instance *ins,
+-                                                   struct flb_config *config);
+-void out_syslog_config_destroy (struct out_syslog_config *ctx);
++struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
++                                            struct flb_config *config);
++void flb_syslog_config_destroy(struct flb_syslog *ctx);
+ 
+ #endif
+diff --git a/plugins/out_syslog/syslog.c b/plugins/out_syslog/syslog.c
+index 959bae75af6..fa9274f138f 100644
+--- a/plugins/out_syslog/syslog.c
++++ b/plugins/out_syslog/syslog.c
+@@ -17,8 +17,7 @@
+  *  limitations under the License.
+  */
+ 
+-#include <fluent-bit/flb_info.h>
+-#include <fluent-bit/flb_output.h>
++#include <fluent-bit/flb_output_plugin.h>
+ #include <fluent-bit/flb_time.h>
+ #include <fluent-bit/flb_network.h>
+ #include <fluent-bit/flb_utils.h>
+@@ -600,8 +599,8 @@ static int msgpack_to_syslog(struct flb_syslog *ctx, msgpack_object *o,
+                             }
+                         }
+                         if (!syslog_severity[i].name) {
+-                             flb_warn("[out_syslog] invalid severity: '%.*s'",
+-                                       val_len, val);
++                            flb_plg_warn(ctx->ins, "invalid severity: '%.*s'",
++                                         val_len, val);
+                         }
+                     }
+                 }
+@@ -620,9 +619,9 @@ static int msgpack_to_syslog(struct flb_syslog *ctx, msgpack_object *o,
+                         msg->facility += (val[1]-'0');
+                         if (!((msg->facility >= 0) &&
+                               (msg->facility <=23))) {
+-                             flb_warn("[out_syslog] invalid facility: '%.*s'",
+-                                       val_len, val);
+-                             msg->facility= -1;
++                            flb_plg_warn(ctx->ins, "invalid facility: '%.*s'",
++                                         val_len, val);
++                            msg->facility= -1;
+                         }
+                     }
+                     else {
+@@ -634,8 +633,8 @@ static int msgpack_to_syslog(struct flb_syslog *ctx, msgpack_object *o,
+                             }
+                         }
+                         if (!syslog_facility[i].name) {
+-                             flb_warn("[out_syslog] invalid facility: '%.*s'",
+-                                       val_len, val);
++                            flb_plg_warn(ctx->ins, "invalid facility: '%.*s'",
++                                         val_len, val);
+                         }
+                     }
+                 }
+@@ -773,7 +772,7 @@ static void cb_syslog_flush(const void *data, size_t bytes,
+     if (ctx->mode != FLB_SYSLOG_UDP) {
+         u_conn = flb_upstream_conn_get(ctx->u);
+         if (!u_conn) {
+-            flb_error("[out_syslog] no upstream connections available");
++            flb_plg_error(ctx->ins, "no upstream connections available");
+             FLB_OUTPUT_RETURN(FLB_RETRY);
+         }
+     }
+@@ -825,7 +824,7 @@ static void cb_syslog_flush(const void *data, size_t bytes,
+             }
+         }
+         else {
+-            flb_error("[out_syslog] error formating message");
++            flb_plg_error(ctx->ins, "error formating message");
+         }
+     }
+ 
+@@ -851,7 +850,7 @@ static int cb_syslog_init(struct flb_output_instance *ins, struct flb_config *co
+     /* Create config context */
+     ctx = flb_syslog_config_create(ins, config);
+     if (ctx == NULL) {
+-        flb_error("[out_syslog] Error configuring plugin");
++        flb_plg_error(ins, "error configuring plugin");
+         return -1;
+     }
+ 
+@@ -893,6 +892,9 @@ static int cb_syslog_init(struct flb_output_instance *ins, struct flb_config *co
+ 
+     /* Set the plugin context */
+     flb_output_set_context(ins, ctx);
++
++    flb_plg_info(ctx->ins, "setup done for %s:%i",
++                 ins->host.name, ins->host.port);
+     return 0;
+ }
+ 
+diff --git a/plugins/out_syslog/syslog_conf.c b/plugins/out_syslog/syslog_conf.c
+index 351433a3aba..527028d8892 100644
+--- a/plugins/out_syslog/syslog_conf.c
++++ b/plugins/out_syslog/syslog_conf.c
+@@ -17,8 +17,7 @@
+  *  limitations under the License.
+  */
+ 
+-#include <fluent-bit/flb_info.h>
+-#include <fluent-bit/flb_output.h>
++#include <fluent-bit/flb_output_plugin.h>
+ #include <fluent-bit/flb_kv.h>
+ 
+ #include "syslog_conf.h"
+@@ -34,10 +33,10 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+     /* Allocate plugin context */
+     ctx = flb_calloc(1, sizeof(struct flb_syslog));
+     if (!ctx) {
+-        flb_error("[out_syslog] flb_calloc fail");
++        flb_errno();
+         return NULL;
+     }
+-
++    ctx->ins = ins;
+     ctx->mode = FLB_SYSLOG_UDP;
+     ctx->format = FLB_SYSLOG_RFC5424;
+     ctx->maxsize = -1;
+@@ -55,7 +54,7 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+             ctx->mode = FLB_SYSLOG_UDP;
+         }
+         else {
+-            flb_error("[out_syslog] Unknown syslog mode %s", tmp);
++            flb_plg_error(ctx->ins, "unknown syslog mode %s", tmp);
+             goto clean;
+         }
+     }
+@@ -75,7 +74,7 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+                 ctx->format = FLB_SYSLOG_RFC5424;
+             }
+             else {
+-                flb_error("[out_syslog] Unknown syslog format %s", prop->val);
++                flb_plg_error(ctx->ins, "unknown syslog format %s", prop->val);
+                 goto clean;
+             }
+         }
+@@ -85,12 +84,12 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+                     ctx->maxsize = atoi(prop->val);
+                 }
+                 else {
+-                    flb_error("[out_syslog] syslog_maxsize must be > 0");
++                    flb_plg_error(ctx->ins, "syslog_maxsize must be > 0");
+                     goto clean;
+                 }
+             }
+             else {
+-                flb_error("[out_syslog] syslog_maxsize already defined");
++                flb_plg_error(ctx->ins, "syslog_maxsize already defined");
+                 goto clean;
+             }
+         }
+@@ -99,7 +98,7 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+                 ctx->severity_key = flb_sds_create(prop->val);
+             }
+             else {
+-                flb_error("[out_syslog] syslog_severity_key already defined");
++                flb_plg_error(ctx->ins, "syslog_severity_key already defined");
+                 goto clean;
+             }
+         }
+@@ -108,7 +107,7 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+                 ctx->facility_key = flb_sds_create(prop->val);
+             }
+             else {
+-                flb_error("[out_syslog] syslog_facility_key already defined");
++                flb_plg_error(ctx->ins, "syslog_facility_key already defined");
+                 goto clean;
+             }
+         }
+@@ -117,7 +116,7 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+                 ctx->hostname_key = flb_sds_create(prop->val);
+             }
+             else {
+-                flb_error("[out_syslog] syslog_hostname_key already defined");
++                flb_plg_error(ctx->ins, "syslog_hostname_key already defined");
+                 goto clean;
+             }
+         }
+@@ -126,7 +125,7 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+                 ctx->appname_key = flb_sds_create(prop->val);
+             }
+             else {
+-                flb_error("[out_syslog] syslog_appname_key already defined");
++                flb_plg_error(ctx->ins, "syslog_appname_key already defined");
+                 goto clean;
+             }
+         }
+@@ -135,7 +134,7 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+                 ctx->procid_key = flb_sds_create(prop->val);
+             }
+             else {
+-                flb_error("[out_syslog] syslog_procid_key already defined");
++                flb_plg_error(ctx->ins, "syslog_procid_key already defined");
+                 goto clean;
+             }
+         }
+@@ -144,15 +143,15 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+                 ctx->msgid_key = flb_sds_create(prop->val);
+             }
+             else {
+-                flb_error("[out_syslog] syslog_msgid_key already defined");
++                flb_plg_error(ctx->ins, "syslog_msgid_key already defined");
+                 goto clean;
+             }
+         }
+         else if (!strcasecmp(prop->key, "syslog_sd_key")) {
+             flb_sds_t *ftmp;
+-            ftmp = realloc (ctx->sd_key, sizeof(flb_sds_t) * (ctx->nsd+1));
++            ftmp = flb_realloc(ctx->sd_key, sizeof(flb_sds_t) * (ctx->nsd+1));
+             if (ftmp == NULL) {
+-                flb_error("[out_syslog] realloc fail!");
++                flb_errno();
+                 goto clean;
+             }
+             ctx->sd_key = ftmp;
+@@ -164,7 +163,7 @@ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+                 ctx->message_key = flb_sds_create(prop->val);
+             }
+             else {
+-                flb_error("[out_syslog] syslog_message_key already defined");
++                flb_plg_error(ctx->ins, "syslog_message_key already defined");
+                 goto clean;
+             }
+         }
+diff --git a/plugins/out_syslog/syslog_conf.h b/plugins/out_syslog/syslog_conf.h
+index 693d800b0a1..2c26645e388 100644
+--- a/plugins/out_syslog/syslog_conf.h
++++ b/plugins/out_syslog/syslog_conf.h
+@@ -43,6 +43,7 @@ struct flb_syslog {
+     int nsd;
+     flb_sds_t *sd_key;
+     flb_sds_t message_key;
++    struct flb_output_instance *ins;
+ };
+ 
+ struct flb_syslog *flb_syslog_config_create(struct flb_output_instance *ins,
+diff --git a/plugins/out_flowcounter/out_flowcounter.c b/plugins/out_flowcounter/out_flowcounter.c
+index 281ad62a2b8..c328c0ebd2d 100644
+--- a/plugins/out_flowcounter/out_flowcounter.c
++++ b/plugins/out_flowcounter/out_flowcounter.c
+@@ -145,7 +145,12 @@ static int out_fcount_init(struct flb_output_instance *ins, struct flb_config *c
+         return -1;
+     }
+ 
+-    configure(ctx, ins, config);
++    ret = configure(ctx, ins, config);
++    if (ret < 0) {
++        flb_free(ctx);
++        return -1
++    }
++
+     flb_output_set_context(ins, ctx);
+ 
+     return 0;
+diff --git a/scripts/override_time.lua b/scripts/override_time.lua
+new file mode 100644
+index 00000000000..a8f42b15fbd
+--- /dev/null
++++ b/scripts/override_time.lua
+@@ -0,0 +1,23 @@
++--[[
++   This Lua script is to override timestamp with integer/float epoch time.
++   https://github.com/fluent/fluent-bit/issues/662
++
++   sample input is
++   [XXXXX.XXXXX, {"KEY_OF_TIMESTAMP"=>1530239065.807368, "data"=>"sample"}]
++   
++   expected output is
++   [1530239065.807368040, {"KEY_OF_TIMESTAMP"=>1530239065.807368, "data"=>"sample"}]
++
++
++   sample configuration:
++   [FILTER]
++    Name lua
++    Match *.*
++    script override_time.lua
++    call   override_time
++]]
++
++function override_time(tag, timestamp, record)
++         -- modify KEY_OF_TIMESTAMP properly.
++         return 1, record["KEY_OF_TIMESTAMP"], record
++end
+\ No newline at end of file
+diff --git a/src/flb_hash.c b/src/flb_hash.c
+index 7a116b905f4..aa0c8f4015c 100644
+--- a/src/flb_hash.c
++++ b/src/flb_hash.c
+@@ -178,6 +178,33 @@ static void flb_hash_evict_random(struct flb_hash *ht)
+     }
+ }
+ 
++static void flb_hash_evict_less_used(struct flb_hash *ht)
++{
++    struct mk_list *head;
++    struct flb_hash_entry *entry;
++    struct flb_hash_entry *entry_less_used = NULL;
++
++    mk_list_foreach(head, &ht->entries) {
++        entry = mk_list_entry(head, struct flb_hash_entry, _head_parent);
++        if (!entry_less_used) {
++            entry_less_used = entry;
++        }
++        else if (entry->hits < entry_less_used->hits) {
++            entry_less_used = entry;
++        }
++    }
++
++    flb_hash_entry_free(ht, entry_less_used);
++}
++
++static void flb_hash_evict_older(struct flb_hash *ht)
++{
++    struct flb_hash_entry *entry;
++
++    entry = mk_list_entry_first(&ht->entries, struct flb_hash_entry, _head_parent);
++    flb_hash_entry_free(ht, entry);
++}
++
+ int flb_hash_add(struct flb_hash *ht,
+                  const char *key, int key_len,
+                  const char *val, size_t val_size)
+@@ -196,15 +223,14 @@ int flb_hash_add(struct flb_hash *ht,
+ 
+     /* Check capacity */
+     if (ht->max_entries > 0 && ht->total_count >= ht->max_entries) {
+-        /* FIXME: handle eviction mode */
+         if (ht->evict_mode == FLB_HASH_EVICT_NONE) {
+-
++            /* Do nothing */
+         }
+         else if (ht->evict_mode == FLB_HASH_EVICT_OLDER) {
+-
++            flb_hash_evict_older(ht);
+         }
+         else if (ht->evict_mode == FLB_HASH_EVICT_LESS_USED) {
+-
++            flb_hash_evict_less_used(ht);
+         }
+         else if (ht->evict_mode == FLB_HASH_EVICT_RANDOM) {
+             flb_hash_evict_random(ht);
+diff --git a/tests/internal/hashtable.c b/tests/internal/hashtable.c
+index 0be750581dc..005cff4a7df 100644
+--- a/tests/internal/hashtable.c
++++ b/tests/internal/hashtable.c
+@@ -241,6 +241,86 @@ void test_random_eviction()
+     flb_hash_destroy(ht);
+ }
+ 
++void test_less_used_eviction()
++{
++    int ret;
++    const char *out_buf;
++    size_t out_size;
++    struct flb_hash *ht;
++
++    ht = flb_hash_create(FLB_HASH_EVICT_LESS_USED, 8, 2);
++    TEST_CHECK(ht != NULL);
++
++    ret = ht_add(ht, "key1", "value1");
++    TEST_CHECK(ret != -1);
++
++    ret = ht_add(ht, "key2", "value2");
++    TEST_CHECK(ret != -1);
++
++    ret = flb_hash_get(ht, "key1", 4, &out_buf, &out_size);
++    TEST_CHECK(ret >= 0);
++
++    ret = flb_hash_get(ht, "key2", 4, &out_buf, &out_size);
++    TEST_CHECK(ret >= 0);
++
++    ret = flb_hash_get(ht, "key2", 4, &out_buf, &out_size);
++    TEST_CHECK(ret >= 0);
++
++    ret = ht_add(ht, "key3", "value3");
++    TEST_CHECK(ret != -1);
++
++    ret = flb_hash_get(ht, "key3", 4, &out_buf, &out_size);
++    TEST_CHECK(ret >= 0);
++
++    ret = flb_hash_get(ht, "key2", 4, &out_buf, &out_size);
++    TEST_CHECK(ret >= 0);
++
++    ret = flb_hash_get(ht, "key1", 4, &out_buf, &out_size);
++    TEST_CHECK(ret == -1);
++
++    flb_hash_destroy(ht);
++}
++
++void test_older_eviction()
++{
++    int ret;
++    const char *out_buf;
++    size_t out_size;
++    struct flb_hash *ht;
++
++    ht = flb_hash_create(FLB_HASH_EVICT_OLDER, 8, 2);
++    TEST_CHECK(ht != NULL);
++
++    ret = ht_add(ht, "key2", "value2");
++    TEST_CHECK(ret != -1);
++
++    ret = ht_add(ht, "key1", "value1");
++    TEST_CHECK(ret != -1);
++
++    ret = flb_hash_get(ht, "key1", 4, &out_buf, &out_size);
++    TEST_CHECK(ret >= 0);
++
++    ret = flb_hash_get(ht, "key2", 4, &out_buf, &out_size);
++    TEST_CHECK(ret >= 0);
++
++    ret = flb_hash_get(ht, "key2", 4, &out_buf, &out_size);
++    TEST_CHECK(ret >= 0);
++
++    ret = ht_add(ht, "key3", "value3");
++    TEST_CHECK(ret != -1);
++
++    ret = flb_hash_get(ht, "key3", 4, &out_buf, &out_size);
++    TEST_CHECK(ret >= 0);
++
++    ret = flb_hash_get(ht, "key2", 4, &out_buf, &out_size);
++    TEST_CHECK(ret == -1);
++
++    ret = flb_hash_get(ht, "key1", 4, &out_buf, &out_size);
++    TEST_CHECK(ret >= 0);
++
++    flb_hash_destroy(ht);
++}
++
+ TEST_LIST = {
+     { "zero_size", test_create_zero },
+     { "single",    test_single },
+@@ -249,5 +329,7 @@ TEST_LIST = {
+     { "chaining_count", test_chaining },
+     { "delete_all", test_delete_all },
+     { "random_eviction", test_random_eviction },
++    { "less_used_eviction", test_less_used_eviction },
++    { "older_eviction", test_older_eviction },
+     { 0 }
+ };
+diff --git a/debian/rules b/debian/rules
+index 8596745c0a3..20e7090a569 100755
+--- a/debian/rules
++++ b/debian/rules
+@@ -5,4 +5,4 @@
+ 
+ override_dh_auto_configure:
+ 
+-	dh_auto_configure -- -DCMAKE_INSTALL_PREFIX=/opt/td-agent-bit/ -DCMAKE_INSTALL_SYSCONFDIR=/etc/ -DFLB_ALL=ON -DFLB_TD=1 -DFLB_WITHOUT_EXAMPLES=On -DFLB_HTTP_SERVER=On -DFLB_OUT_KAFKA=On
++	dh_auto_configure -- -DFLB_ALL=ON -DFLB_TD=1 -DFLB_WITHOUT_EXAMPLES=On -DFLB_HTTP_SERVER=On -DFLB_OUT_KAFKA=On
+diff --git a/debian/rules b/debian/rules
+index 20e7090a569..1b3c014471d 100755
+--- a/debian/rules
++++ b/debian/rules
+@@ -1,5 +1,7 @@
+ #!/usr/bin/make -f
+ 
++export DH_VERBOSE=1
++
+ %:
+ 	dh $@ --buildsystem=cmake
+ 
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a0369139fd7..b45419cc9fc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -670,7 +670,7 @@ if(${CMAKE_SYSTEM_NAME} MATCHES "Windows")
+   set(FLB_INSTALL_INCLUDEDIR "include")
+ else()
+   set(FLB_INSTALL_BINDIR ${CMAKE_INSTALL_FULL_BINDIR})
+-  set(FLB_INSTALL_LIBDIR ${CMAKE_INSTALL_LIBDIR})
++  set(FLB_INSTALL_LIBDIR "${CMAKE_INSTALL_LIBDIR}/${FLB_OUT_NAME}")
+   set(FLB_INSTALL_CONFDIR "${CMAKE_INSTALL_SYSCONFDIR}/${FLB_OUT_NAME}/")
+   set(FLB_INSTALL_INCLUDEDIR ${CMAKE_INSTALL_INCLUDEDIR})
+ endif()
+diff --git a/plugins/in_docker/docker.c b/plugins/in_docker/docker.c
+index 653bb4adef7..96fa2f40ca7 100644
+--- a/plugins/in_docker/docker.c
++++ b/plugins/in_docker/docker.c
+@@ -388,7 +388,7 @@ static uint64_t get_docker_mem_limit(char *id)
+     FILE *f;
+ 
+     if (!limit_file) {
+-        return 0;
++        return 0;      
+     }
+ 
+     f = fopen(limit_file, "r");
+diff --git a/debian/control b/debian/control
+index 40b5852494c..d6178053f42 100644
+--- a/debian/control
++++ b/debian/control
+@@ -3,7 +3,7 @@ Section: net
+ Priority: optional
+ Maintainer: Eduardo Silva <eduardo@treasure-data.com>
+ Build-Depends: debhelper (>= 7.0.50~), cmake (>= 2.6)
+-Standards-Version: 3.9.1
++Standards-Version: 4.3.0
+ Homepage: http://fluentbit.io
+ Vcs-Git: https://github.com/fluent/fluent-bit
+ Vcs-Browser: https://github.com/fluent/fluent-bit
+diff --git a/debian/source/lintian-overrides b/debian/source/lintian-overrides
+new file mode 100644
+index 00000000000..388ec140f36
+--- /dev/null
++++ b/debian/source/lintian-overrides
+@@ -0,0 +1,11 @@
++td-agent-bit source: configure-generated-file-in-source lib/onigmo/config.log
++td-agent-bit source: configure-generated-file-in-source lib/onigmo/config.status
++td-agent-bit source: source-is-missing lib/monkey/htdocs/js/bootstrap.min.js
++td-agent-bit source: source-is-missing lib/monkey/htdocs/js/jquery.js line length is 32086 characters (>512)
++td-agent-bit source: missing-field-in-dep5-copyright license (paragraph at line 10)
++td-agent-bit source: missing-field-in-dep5-copyright license (paragraph at line 5)
++td-agent-bit source: missing-notice-file-for-apache-license lib/monkey/NOTICE
++td-agent-bit source: missing-license-text-in-dep5-copyright (paragraph at line 8)
++td-agent-bit source: empty-short-license-in-dep5-copyright (paragraph at line 8)
++td-agent-bit source: space-in-std-shortname-in-dep5-copyright apache 2.0 (paragraph at line 13)
++td-agent-bit source: package-uses-deprecated-debhelper-compat-version 7
+diff --git a/debian/td-agent-bit.lintian-overrides b/debian/td-agent-bit.lintian-overrides
+new file mode 100644
+index 00000000000..04dc0797e80
+--- /dev/null
++++ b/debian/td-agent-bit.lintian-overrides
+@@ -0,0 +1,4 @@
++td-agent-bit: package-name-doesnt-match-sonames libfluent-bit
++td-agent-bit: embedded-library opt/td-agent-bit/bin/td-agent-bit: mbedtls
++td-agent-bit: embedded-library opt/td-agent-bit/lib/x86_64-linux-gnu/libfluent-bit.so: mbedtls
++td-agent-bit: missing-depends-line
+diff --git a/plugins/out_es/es.h b/plugins/out_es/es.h
+index 4422af3f99a..b2fe9100137 100644
+--- a/plugins/out_es/es.h
++++ b/plugins/out_es/es.h
+@@ -24,7 +24,7 @@
+ #define FLB_ES_DEFAULT_HOST       "127.0.0.1"
+ #define FLB_ES_DEFAULT_PORT       92000
+ #define FLB_ES_DEFAULT_INDEX      "fluent-bit"
+-#define FLB_ES_DEFAULT_TYPE       "flb_type"
++#define FLB_ES_DEFAULT_TYPE       "_doc"
+ #define FLB_ES_DEFAULT_PREFIX     "logstash"
+ #define FLB_ES_DEFAULT_TIME_FMT   "%Y.%m.%d"
+ #define FLB_ES_DEFAULT_TIME_KEY   "@timestamp"
+diff --git a/plugins/out_influxdb/influxdb.c b/plugins/out_influxdb/influxdb.c
+index f63764612c4..653e3b94f2e 100644
+--- a/plugins/out_influxdb/influxdb.c
++++ b/plugins/out_influxdb/influxdb.c
+@@ -284,10 +284,11 @@ static char *influxdb_format(const char *tag, int tag_len,
+                 influxdb_bulk_append_bulk(bulk, bulk_body, ' ') != 0) {
+                 goto error;
+             }
+-        }
++        } 
+         else {
+-            flb_plg_error(ctx->ins, "cannot send record, "
+-                          "because all field is tagged in record");
++            flb_plg_warn(ctx->ins, "skip send record, "
++                         "since no record available "
++                         "or all fields are tagged in record");
+             /* Following records maybe ok, so continue processing */
+         }
+ 
+diff --git a/tests/internal/data/parser/json.conf b/tests/internal/data/parser/json.conf
+index 27357dbeeba..e83d11dfd83 100644
+--- a/tests/internal/data/parser/json.conf
++++ b/tests/internal/data/parser/json.conf
+@@ -23,7 +23,7 @@
+ 
+ # Parser: no_year_NC
+ # =================
+-# Just for compatibility, check a string with no year but including Nanoseconds with comma as fractional seperator.
++# Just for compatibility, check a string with no year but including Nanoseconds with comma as fractional separator.
+ #
+ [PARSER]
+     Name        no_year_NC
+@@ -57,7 +57,7 @@
+ 
+ # Parser: no_year_NC_TZ
+ # ====================
+-# Time string with no year, nanoseconds and timezone with comma as fractional seperator.
++# Time string with no year, nanoseconds and timezone with comma as fractional separator.
+ #
+ [PARSER]
+     Name        no_year_NC_TZ
+@@ -102,7 +102,7 @@
+ 
+ # Parser: default_UTC_NC_Z
+ # =======================
+-# Time string with timezone in UTC, nanoseconds with comma as fractional seperator and ending Z
++# Time string with timezone in UTC, nanoseconds with comma as fractional separator and ending Z
+ #
+ [PARSER]
+     Name        default_UTC_NC_Z
+@@ -146,7 +146,7 @@
+ 
+ # Parser: generic_NC
+ # ===============
+-# Generic date with nanoseconds with comma as fractional seperator
++# Generic date with nanoseconds with comma as fractional separator
+ #
+ [PARSER]
+     Name        generic_NC
+@@ -168,7 +168,7 @@
+ 
+ # Parser: generic_NC_TZ
+ # ====================
+-# Generic date with nanoseconds with comma as fractional seperator and timezone
++# Generic date with nanoseconds with comma as fractional separator and timezone
+ #
+ [PARSER]
+     Name        generic_NC_TZ
+diff --git a/tests/internal/data/parser/regex.conf b/tests/internal/data/parser/regex.conf
+index 585831d6ad5..a1307b5550c 100644
+--- a/tests/internal/data/parser/regex.conf
++++ b/tests/internal/data/parser/regex.conf
+@@ -25,7 +25,7 @@
+ 
+ # Parser: no_year_NC
+ # =================
+-# Just for compatibility, check a string with no year but including Nanoseconds with comma as fractional seperator.
++# Just for compatibility, check a string with no year but including Nanoseconds with comma as fractional separator.
+ #
+ [PARSER]
+     Name        no_year_NC
+@@ -62,7 +62,7 @@
+ 
+ # Parser: no_year_NC_TZ
+ # ====================
+-# Time string with no year, nanoseconds and timezone with comma as fractional seperator.
++# Time string with no year, nanoseconds and timezone with comma as fractional separator.
+ #
+ [PARSER]
+     Name        no_year_NC_TZ
+@@ -111,7 +111,7 @@
+ 
+ # Parser: default_UTC_NC_Z
+ # =======================
+-# Time string with timezone in UTC, nanoseconds with comma as fractional seperator and ending Z
++# Time string with timezone in UTC, nanoseconds with comma as fractional separator and ending Z
+ #
+ [PARSER]
+     Name        default_UTC_NC_Z
+@@ -159,7 +159,7 @@
+ 
+ # Parser: generic_NC
+ # ===============
+-# Generic date with nanoseconds with comma as fractional seperator
++# Generic date with nanoseconds with comma as fractional separator
+ #
+ [PARSER]
+     Name        generic_NC
+@@ -183,7 +183,7 @@
+ 
+ # Parser: generic_NC_TZ
+ # ====================
+-# Generic date with nanoseconds with comma as fractional seperator and timezone
++# Generic date with nanoseconds with comma as fractional separator and timezone
+ #
+ [PARSER]
+     Name        generic_NC_TZ
+diff --git a/plugins/out_flowcounter/out_flowcounter.c b/plugins/out_flowcounter/out_flowcounter.c
+index c328c0ebd2d..8a1233e6b94 100644
+--- a/plugins/out_flowcounter/out_flowcounter.c
++++ b/plugins/out_flowcounter/out_flowcounter.c
+@@ -148,7 +148,7 @@ static int out_fcount_init(struct flb_output_instance *ins, struct flb_config *c
+     ret = configure(ctx, ins, config);
+     if (ret < 0) {
+         flb_free(ctx);
+-        return -1
++        return -1;
+     }
+ 
+     flb_output_set_context(ins, ctx);
+diff --git a/plugins/out_kafka/kafka.c b/plugins/out_kafka/kafka.c
+index 15f9285b108..9d351061b16 100644
+--- a/plugins/out_kafka/kafka.c
++++ b/plugins/out_kafka/kafka.c
+@@ -21,6 +21,7 @@
+ #include <fluent-bit/flb_output_plugin.h>
+ #include <fluent-bit/flb_time.h>
+ #include <fluent-bit/flb_pack.h>
++#include <fluent-bit/flb_utils.h>
+ 
+ #include "kafka_config.h"
+ #include "kafka_topic.h"
+@@ -93,6 +94,10 @@ int produce_message(struct flb_time *tm, msgpack_object *map,
+     int queue_full_retries = 0;
+     char *out_buf;
+     size_t out_size;
++    struct mk_list *head;
++    struct mk_list *topics;
++    struct flb_split_entry *entry;
++    char *dynamic_topic;
+     char *message_key = NULL;
+     size_t message_key_len = 0;
+     struct flb_kafka_topic *topic = NULL;
+@@ -167,8 +172,55 @@ int produce_message(struct flb_time *tm, msgpack_object *map,
+             if (key.via.str.size == ctx->topic_key_len &&
+                 strncmp(key.via.str.ptr, ctx->topic_key, ctx->topic_key_len) == 0) {
+                 topic = flb_kafka_topic_lookup((char *) val.via.str.ptr,
+-                                               val.via.str.size,
+-                                               ctx);
++                                               val.via.str.size, ctx);
++                /* Add extracted topic on the fly to topiclist */
++                if (ctx->dynamic_topic) {
++                    /* Only if default topic is set and this topicname is not set for this message */
++                    if (strncmp(topic->name, flb_kafka_topic_default(ctx)->name, val.via.str.size) == 0 &&
++                        (strncmp(topic->name, val.via.str.ptr, val.via.str.size) != 0) ) {
++                        if (strstr(val.via.str.ptr, ",")) {
++                            /* Don't allow commas in kafkatopic name */
++                            flb_warn("',' not allowed in dynamic_kafka topic names");
++                            continue;
++                        }
++                        if (val.via.str.size > 64) {
++                            /* Don't allow length of dynamic kafka topics > 64 */
++                            flb_warn(" dynamic kafka topic length > 64 not allowed");
++                            continue;
++                        }
++                        dynamic_topic = flb_malloc(val.via.str.size + 1);
++                        if (!dynamic_topic) {
++                            /* Use default topic */
++                            flb_errno();
++                            continue;
++                        }
++                        strncpy(dynamic_topic, val.via.str.ptr, val.via.str.size);
++                        dynamic_topic[val.via.str.size] = '\0';
++                        topics = flb_utils_split(dynamic_topic, ',', 0);
++                        if (!topics) {
++                            /* Use the default topic */
++                            flb_errno();
++                            flb_free(dynamic_topic);
++                            continue;
++                        }
++                        mk_list_foreach(head, topics) {
++                            /* Add the (one) found topicname to the topic configuration */
++                            entry = mk_list_entry(head, struct flb_split_entry, _head);
++                            topic = flb_kafka_topic_create(entry->value, ctx);
++                            if (!topic) {
++                                /* Use default topic  */
++                                flb_error("[out_kafka] cannot register topic '%s'",
++                                          entry->value);
++                                topic = flb_kafka_topic_lookup((char *) val.via.str.ptr,
++                                                               val.via.str.size, ctx);
++                            }
++                            else {
++                                flb_info("[out_kafka] new topic added: %s", dynamic_topic);
++                            }
++                        }
++                        flb_free(dynamic_topic);
++                    }
++                }
+             }
+         }
+     }
+diff --git a/plugins/out_kafka/kafka_config.c b/plugins/out_kafka/kafka_config.c
+index eb3f06cdee7..0ec763cdee1 100644
+--- a/plugins/out_kafka/kafka_config.c
++++ b/plugins/out_kafka/kafka_config.c
+@@ -118,6 +118,15 @@ struct flb_kafka *flb_kafka_conf_create(struct flb_output_instance *ins,
+         ctx->topic_key = NULL;
+     }
+ 
++    /* Config: dynamic_topic */
++    tmp = flb_output_get_property("dynamic_topic", ins);
++    if (tmp) {
++        ctx->dynamic_topic = flb_utils_bool(tmp);
++    }
++    else {
++        ctx->dynamic_topic = FLB_FALSE;
++    }
++
+     /* Config: Format */
+     tmp = flb_output_get_property("format", ins);
+     if (tmp) {
+diff --git a/plugins/out_kafka/kafka_config.h b/plugins/out_kafka/kafka_config.h
+index 99cbe645aeb..aeef048a590 100644
+--- a/plugins/out_kafka/kafka_config.h
++++ b/plugins/out_kafka/kafka_config.h
+@@ -91,6 +91,8 @@ struct flb_kafka {
+      */
+     int blocked;
+ 
++    int dynamic_topic;
++
+     /* Internal */
+     rd_kafka_t *producer;
+     rd_kafka_conf_t *conf;
+diff --git a/plugins/in_tail/tail_scan_glob.c b/plugins/in_tail/tail_scan_glob.c
+index 54d28741063..e34bfa733a7 100644
+--- a/plugins/in_tail/tail_scan_glob.c
++++ b/plugins/in_tail/tail_scan_glob.c
+@@ -120,6 +120,7 @@ static inline int do_glob(const char *pattern, int flags,
+     int ret;
+     int new_flags;
+     char *tmp = NULL;
++    int tmp_needs_free = FLB_FALSE;
+     (void) not_used;
+ 
+     /* Save current values */
+@@ -142,6 +143,7 @@ static inline int do_glob(const char *pattern, int flags,
+         if (tmp != pattern) {
+             /* the path was expanded */
+             pattern = tmp;
++            tmp_needs_free = FLB_TRUE;
+         }
+ 
+         /* remove unused flag */
+@@ -155,7 +157,7 @@ static inline int do_glob(const char *pattern, int flags,
+     /* remove temporary buffer, if allocated by expand_tilde above.
+      * Note that this buffer is only used for libc implementations
+      * that do not support the GLOB_TILDE flag, like musl. */
+-    if (tmp != NULL && tmp != pattern) {
++    if ((tmp != NULL) && (tmp_needs_free == FLB_TRUE)) {
+         flb_free(tmp);
+     }
+ 
+diff --git a/src/http_server/api/v1/metrics.c b/src/http_server/api/v1/metrics.c
+index 2287b16c704..c9d67941e8a 100644
+--- a/src/http_server/api/v1/metrics.c
++++ b/src/http_server/api/v1/metrics.c
+@@ -24,6 +24,7 @@
+ #include <fluent-bit/flb_filter.h>
+ #include <fluent-bit/flb_output.h>
+ #include <fluent-bit/flb_sds.h>
++#include "metrics.h"
+ 
+ #include <fluent-bit/flb_http_server.h>
+ #include <msgpack.h>
+@@ -34,6 +35,8 @@
+ 
+ #define PROMETHEUS_HEADER "text/plain; version=0.0.4"
+ 
++#define null_check(x) do { if (!x) { goto error; } else {sds = x;} } while (0)
++
+ pthread_key_t hs_metrics_key;
+ 
+ /* Return the newest metrics buffer */
+@@ -167,6 +170,34 @@ int is_same_metric(char *s1, char *s2) {
+   return 1;
+ }
+ 
++/* derive HELP text from metricname */
++/* if help text length > 128, increase init memory for metric_helptxt */
++flb_sds_t metrics_help_txt(char *metric_name, flb_sds_t *metric_helptxt)
++{
++   if (strstr(metric_name, "input_bytes")) {
++        return flb_sds_cat(*metric_helptxt, " Number of input bytes.\n", 24);
++    } else if (strstr(metric_name, "input_records")) {
++        return flb_sds_cat(*metric_helptxt, " Number of input records.\n", 26);
++    } else if (strstr(metric_name, "output_bytes")) {
++        return flb_sds_cat(*metric_helptxt, " Number of output bytes.\n", 25);
++    } else if (strstr(metric_name, "output_records")) {
++        return flb_sds_cat(*metric_helptxt, " Number of output records.\n", 27);
++    } else if (strstr(metric_name, "output_errors")) {
++        return flb_sds_cat(*metric_helptxt, " Number of output errors.\n", 26);
++    } else if (strstr(metric_name, "output_retries_failed")) {
++        return flb_sds_cat(*metric_helptxt, " Number of output retries failed.\n", 34);
++    } else if (strstr(metric_name, "output_retries")) {
++        return flb_sds_cat(*metric_helptxt, " Number of output retries.\n", 27);
++    } else if (strstr(metric_name, "output_proc_records")) {
++        return flb_sds_cat(*metric_helptxt, " Number of processed output records.\n", 37);
++    } else if (strstr(metric_name, "output_proc_bytes")) {
++        return flb_sds_cat(*metric_helptxt, " Number of processed output bytes.\n", 35);
++    }
++    else {
++        return (flb_sds_cat(*metric_helptxt, " Fluentbit metrics.\n", 20));
++    }
++}
++
+ /* API: expose metrics in Prometheus format /api/v1/metrics/prometheus */
+ void cb_metrics_prometheus(mk_request_t *request, void *data)
+ {
+@@ -181,6 +212,9 @@ void cb_metrics_prometheus(mk_request_t *request, void *data)
+     long now;
+     flb_sds_t sds;
+     flb_sds_t sds_metric;
++    flb_sds_t tmp_sds;
++    struct flb_sds *metric_helptxt_head;
++    flb_sds_t metric_helptxt;
+     size_t off = 0;
+     struct flb_hs_buf *buf;
+     msgpack_unpacked result;
+@@ -212,6 +246,16 @@ void cb_metrics_prometheus(mk_request_t *request, void *data)
+         return;
+     }
+ 
++    /* length of HELP text */
++    metric_helptxt = flb_sds_create_size(128);
++    if (!metric_helptxt) {
++        mk_http_status(request, 500);
++        mk_http_done(request);
++        buf->users--;
++        return;
++    }
++    metric_helptxt_head = FLB_SDS_HEADER(metric_helptxt);
++
+     /* current time */
+     gettimeofday(&tp, NULL);
+     now = tp.tv_sec * 1000 + tp.tv_usec / 1000;
+@@ -298,24 +342,56 @@ void cb_metrics_prometheus(mk_request_t *request, void *data)
+     /*  Sort metrics in alphabetic order, so we can group them later. */
+     qsort(metrics_arr, num_metrics, sizeof(char *), string_cmp);
+ 
+-    /* When a new metric starts add TYPE annotation. */
+-    sds = flb_sds_cat(sds, "# TYPE ", 7);
+-    sds = flb_sds_cat(sds, metrics_arr[0], extract_metric_name_end_position(metrics_arr[0]));
+-    sds = flb_sds_cat(sds, " counter\n", 9);
++    /* When a new metric starts add HELP and TYPE annotation. */
++    tmp_sds = flb_sds_cat(sds, "# HELP ", 7);
++    null_check(tmp_sds);
++    tmp_sds = flb_sds_cat(sds, metrics_arr[0], extract_metric_name_end_position(metrics_arr[0]));
++    null_check(tmp_sds);
++    if (!metrics_help_txt(metrics_arr[0], &metric_helptxt)) {
++        goto error;
++    }
++    tmp_sds = flb_sds_cat(sds, metric_helptxt, metric_helptxt_head->len);
++    null_check(tmp_sds);
++    tmp_sds = flb_sds_cat(sds, "# TYPE ", 7);
++    null_check(tmp_sds);
++    tmp_sds = flb_sds_cat(sds, metrics_arr[0], extract_metric_name_end_position(metrics_arr[0]));
++    null_check(tmp_sds);
++    tmp_sds = flb_sds_cat(sds, " counter\n", 9);
++    null_check(tmp_sds);
++
+     for (i = 0; i < num_metrics; i++) {
+-        sds = flb_sds_cat(sds, metrics_arr[i], strlen(metrics_arr[i]));
++        tmp_sds = flb_sds_cat(sds, metrics_arr[i], strlen(metrics_arr[i]));
++        null_check(tmp_sds);
+         if ((i != num_metrics - 1) && (is_same_metric(metrics_arr[i], metrics_arr[i+1]) == 0)) {
+-            sds = flb_sds_cat(sds, "# TYPE ", 7);
+-            sds = flb_sds_cat(sds, metrics_arr[i+1], extract_metric_name_end_position(metrics_arr[i+1]));
+-            sds = flb_sds_cat(sds, " counter\n", 9);
++            tmp_sds = flb_sds_cat(sds, "# HELP ", 7);
++            null_check(tmp_sds);
++            tmp_sds = flb_sds_cat(sds, metrics_arr[i+1], extract_metric_name_end_position(metrics_arr[i+1]));
++            null_check(tmp_sds);
++            metric_helptxt_head->len = 0;
++            if (!metrics_help_txt(metrics_arr[i+1], &metric_helptxt)) {
++                goto error;
++            }
++            tmp_sds = flb_sds_cat(sds, metric_helptxt, metric_helptxt_head->len);
++            null_check(tmp_sds);
++            tmp_sds = flb_sds_cat(sds, "# TYPE ", 7);
++            null_check(tmp_sds);
++            tmp_sds = flb_sds_cat(sds, metrics_arr[i+1], extract_metric_name_end_position(metrics_arr[i+1]));
++            null_check(tmp_sds);
++            tmp_sds = flb_sds_cat(sds, " counter\n", 9);
++            null_check(tmp_sds);
+         }
+     }
+-
+     /* Attach process_start_time_seconds metric. */
+-    sds = flb_sds_cat(sds, "# TYPE process_start_time_seconds gauge\n", 40);
+-    sds = flb_sds_cat(sds, "process_start_time_seconds ", 27);
+-    sds = flb_sds_cat(sds, start_time_str, start_time_len);
+-    sds = flb_sds_cat(sds, "\n", 1);
++    tmp_sds = flb_sds_cat(sds, "# HELP process_start_time_seconds Start time of the process since unix epoch in seconds.\n", 89);
++    null_check(tmp_sds);
++    tmp_sds = flb_sds_cat(sds, "# TYPE process_start_time_seconds gauge\n", 40);
++    null_check(tmp_sds);
++    tmp_sds = flb_sds_cat(sds, "process_start_time_seconds ", 27);
++    null_check(tmp_sds);
++    tmp_sds = flb_sds_cat(sds, start_time_str, start_time_len);
++    null_check(tmp_sds);
++    tmp_sds = flb_sds_cat(sds, "\n", 1);
++    null_check(tmp_sds);
+ 
+     msgpack_unpacked_destroy(&result);
+     buf->users--;
+@@ -330,6 +406,7 @@ void cb_metrics_prometheus(mk_request_t *request, void *data)
+     }
+     flb_free(metrics_arr);
+     flb_sds_destroy(sds);
++    flb_sds_destroy(metric_helptxt);
+ 
+     mk_http_done(request);
+     return;
+@@ -344,6 +421,7 @@ void cb_metrics_prometheus(mk_request_t *request, void *data)
+     }
+     flb_free(metrics_arr);
+     flb_sds_destroy(sds);
++    flb_sds_destroy(metric_helptxt);
+     msgpack_unpacked_destroy(&result);
+ }
+ 
+diff --git a/src/http_server/api/v1/metrics.h b/src/http_server/api/v1/metrics.h
+index 90cdb54321d..38c6eb48034 100644
+--- a/src/http_server/api/v1/metrics.h
++++ b/src/http_server/api/v1/metrics.h
+@@ -23,7 +23,10 @@
+ 
+ #include <fluent-bit/flb_info.h>
+ #include <fluent-bit/flb_http_server.h>
++#include <fluent-bit/flb_sds.h>
+ 
+ int api_v1_metrics(struct flb_hs *hs);
+ 
++flb_sds_t metrics_help_txt(char *metric_name, flb_sds_t *metric_helptxt);
++
+ #endif
+diff --git a/include/fluent-bit/flb_time.h b/include/fluent-bit/flb_time.h
+index 4204066d996..2b4e7cc5c26 100644
+--- a/include/fluent-bit/flb_time.h
++++ b/include/fluent-bit/flb_time.h
+@@ -75,6 +75,8 @@ static inline int flb_time_equal(struct flb_time *t0, struct flb_time *t1) {
+ int flb_time_get(struct flb_time *tm);
+ int flb_time_msleep(uint32_t ms);
+ double flb_time_to_double(struct flb_time *tm);
++int flb_time_add(struct flb_time *base, struct flb_time *duration,
++                 struct flb_time *result);
+ int flb_time_diff(struct flb_time *time1,
+                   struct flb_time *time0, struct flb_time *result);
+ int flb_time_append_to_msgpack(struct flb_time *tm, msgpack_packer *pk, int fmt);
+diff --git a/src/flb_time.c b/src/flb_time.c
+index f25bf648590..616ae83f1ad 100644
+--- a/src/flb_time.c
++++ b/src/flb_time.c
+@@ -89,6 +89,25 @@ double flb_time_to_double(struct flb_time *tm)
+     return (double)(tm->tm.tv_sec) + ((double)tm->tm.tv_nsec/(double)ONESEC_IN_NSEC);
+ }
+ 
++int flb_time_add(struct flb_time *base, struct flb_time *duration, struct flb_time *result)
++{
++    if (base == NULL || duration == NULL|| result == NULL) {
++        return -1;
++    }
++    result->tm.tv_sec  = base->tm.tv_sec  + duration->tm.tv_sec;
++    result->tm.tv_nsec = base->tm.tv_nsec + duration->tm.tv_nsec;
++
++    if (result->tm.tv_nsec > ONESEC_IN_NSEC) {
++        result->tm.tv_nsec -= ONESEC_IN_NSEC;
++        result->tm.tv_sec++;
++    } else if (result->tm.tv_nsec < 0) {
++        result->tm.tv_nsec += ONESEC_IN_NSEC;
++        result->tm.tv_sec--;
++    }
++
++    return 0;
++}
++
+ int flb_time_diff(struct flb_time *time1,
+                   struct flb_time *time0,struct flb_time *result)
+ {
+diff --git a/plugins/in_dummy/in_dummy.c b/plugins/in_dummy/in_dummy.c
+index c5843126b55..a8118a180a1 100644
+--- a/plugins/in_dummy/in_dummy.c
++++ b/plugins/in_dummy/in_dummy.c
+@@ -33,6 +33,27 @@
+ #include "in_dummy.h"
+ 
+ 
++static int set_dummy_timestamp(msgpack_packer *mp_pck, struct flb_dummy *ctx)
++{
++    struct flb_time t;
++    struct flb_time diff;
++    struct flb_time dummy_time;
++    int ret;
++
++    if (ctx->base_timestamp == NULL) {
++        ctx->base_timestamp = flb_malloc(sizeof(struct flb_time));
++        flb_time_get(ctx->base_timestamp);
++        ret = flb_time_append_to_msgpack(ctx->dummy_timestamp, mp_pck, 0);
++    } else {
++        flb_time_get(&t);
++        flb_time_diff(&t, ctx->base_timestamp, &diff);
++        flb_time_add(ctx->dummy_timestamp, &diff, &dummy_time);
++        ret = flb_time_append_to_msgpack(&dummy_time, mp_pck, 0);
++    }
++
++    return ret;
++}
++
+ /* cb_collect callback */
+ static int in_dummy_collect(struct flb_input_instance *ins,
+                             struct flb_config *config, void *in_context)
+@@ -62,7 +83,11 @@ static int in_dummy_collect(struct flb_input_instance *ins,
+         if (result.data.type == MSGPACK_OBJECT_MAP) {
+             /* { map => val, map => val, map => val } */
+             msgpack_pack_array(&mp_pck, 2);
+-            flb_pack_time_now(&mp_pck);
++            if (ctx->dummy_timestamp != NULL){
++                set_dummy_timestamp(&mp_pck, ctx);
++            } else {
++                flb_pack_time_now(&mp_pck);
++            }
+             msgpack_pack_str_body(&mp_pck, pack + start, off - start);
+         }
+         start = off;
+@@ -80,6 +105,8 @@ static int in_dummy_collect(struct flb_input_instance *ins,
+ 
+ static int config_destroy(struct flb_dummy *ctx)
+ {
++    flb_free(ctx->dummy_timestamp);
++    flb_free(ctx->base_timestamp);
+     flb_free(ctx->dummy_message);
+     flb_free(ctx->ref_msgpack);
+     flb_free(ctx);
+@@ -92,6 +119,8 @@ static int configure(struct flb_dummy *ctx,
+                      struct timespec *tm)
+ {
+     const char *str = NULL;
++    struct flb_time dummy_time;
++    int dummy_time_enabled = FLB_FALSE;
+     int root_type;
+     int  ret = -1;
+     long val  = 0;
+@@ -124,6 +153,27 @@ static int configure(struct flb_dummy *ctx,
+         tm->tv_nsec = 1000000000 / val;
+     }
+ 
++    /* dummy timestamp */
++    ctx->dummy_timestamp = NULL;
++    ctx->base_timestamp = NULL;
++    flb_time_zero(&dummy_time);
++
++    str = flb_input_get_property("dummy_sec", in);
++    if (str != NULL && (val = atoi(str)) >= 0) {
++        dummy_time_enabled = FLB_TRUE;
++        dummy_time.tm.tv_sec = val;
++    }
++    str = flb_input_get_property("dummy_nsec", in);
++    if (str != NULL && (val = atoi(str)) >= 0) {
++        dummy_time_enabled = FLB_TRUE;
++        dummy_time.tm.tv_nsec = val;
++    }
++
++    if (dummy_time_enabled) {
++        ctx->dummy_timestamp = flb_malloc(sizeof(struct flb_time));
++        flb_time_copy(ctx->dummy_timestamp, &dummy_time);
++    }
++
+     ret = flb_pack_json(ctx->dummy_message,
+                   ctx->dummy_message_len,
+                         &ctx->ref_msgpack, &ctx->ref_msgpack_size, &root_type);
+diff --git a/plugins/in_dummy/in_dummy.h b/plugins/in_dummy/in_dummy.h
+index 91a1a5bf3b8..23ca7eb0917 100644
+--- a/plugins/in_dummy/in_dummy.h
++++ b/plugins/in_dummy/in_dummy.h
+@@ -34,6 +34,9 @@ struct flb_dummy {
+ 
+     char *ref_msgpack;
+     size_t ref_msgpack_size;
++
++    struct flb_time *dummy_timestamp;
++    struct flb_time *base_timestamp;
+     struct flb_input_instance *ins;
+ };
+ 
+diff --git a/plugins/in_dummy/in_dummy.c b/plugins/in_dummy/in_dummy.c
+index a8118a180a1..e7a1b4cd9a1 100644
+--- a/plugins/in_dummy/in_dummy.c
++++ b/plugins/in_dummy/in_dummy.c
+@@ -158,12 +158,12 @@ static int configure(struct flb_dummy *ctx,
+     ctx->base_timestamp = NULL;
+     flb_time_zero(&dummy_time);
+ 
+-    str = flb_input_get_property("dummy_sec", in);
++    str = flb_input_get_property("start_time_sec", in);
+     if (str != NULL && (val = atoi(str)) >= 0) {
+         dummy_time_enabled = FLB_TRUE;
+         dummy_time.tm.tv_sec = val;
+     }
+-    str = flb_input_get_property("dummy_nsec", in);
++    str = flb_input_get_property("start_time_nsec", in);
+     if (str != NULL && (val = atoi(str)) >= 0) {
+         dummy_time_enabled = FLB_TRUE;
+         dummy_time.tm.tv_nsec = val;
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a0369139fd7..cfea5c9e80c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -703,7 +703,6 @@ set(CPACK_PACKAGE_NAME "td-agent-bit")
+ set(CPACK_PACKAGE_RELEASE 1)
+ set(CPACK_PACKAGE_CONTACT "Eduardo Silva <eduardo@treasure-data.com>")
+ set(CPACK_PACKAGE_VENDOR "Treasure Data")
+-set(CPACK_PACKAGING_INSTALL_PREFIX "/opt/td-agent-bit")
+ set(CPACK_RESOURCE_FILE_LICENSE "${PROJECT_SOURCE_DIR}/LICENSE")
+ set(CPACK_PACKAGING_INSTALL_PREFIX "/")
+ 
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b45419cc9fc..d665287ff72 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -154,6 +154,7 @@ option(FLB_OUT_FLOWCOUNTER    "Enable flowcount output plugin"      Yes)
+ option(FLB_OUT_LOGDNA         "Enable LogDNA output plugin"         Yes)
+ option(FLB_OUT_KAFKA          "Enable Kafka output plugin"           No)
+ option(FLB_OUT_KAFKA_REST     "Enable Kafka Rest output plugin"     Yes)
++option(FLB_FILTER_ALTER_SIZE  "Enable alter_size filter"            Yes)
+ option(FLB_FILTER_AWS         "Enable aws filter"                   Yes)
+ option(FLB_FILTER_EXPECT      "Enable expect filter"                Yes)
+ option(FLB_FILTER_GREP        "Enable grep filter"                  Yes)
+diff --git a/plugins/CMakeLists.txt b/plugins/CMakeLists.txt
+index d3b437a612a..ed4a8741b26 100644
+--- a/plugins/CMakeLists.txt
++++ b/plugins/CMakeLists.txt
+@@ -199,6 +199,7 @@ REGISTER_OUT_PLUGIN("out_gelf")
+ 
+ # FILTERS
+ # =======
++REGISTER_FILTER_PLUGIN("filter_alter_size")
+ REGISTER_FILTER_PLUGIN("filter_aws")
+ REGISTER_FILTER_PLUGIN("filter_record_modifier")
+ REGISTER_FILTER_PLUGIN("filter_throttle")
+diff --git a/plugins/filter_alter_size/CMakeLists.txt b/plugins/filter_alter_size/CMakeLists.txt
+new file mode 100644
+index 00000000000..c34d4f4648c
+--- /dev/null
++++ b/plugins/filter_alter_size/CMakeLists.txt
+@@ -0,0 +1,4 @@
++set(src
++  alter_size.c)
++
++FLB_PLUGIN(filter_alter_size "${src}" "")
+diff --git a/plugins/filter_alter_size/alter_size.c b/plugins/filter_alter_size/alter_size.c
+new file mode 100644
+index 00000000000..12a7719a022
+--- /dev/null
++++ b/plugins/filter_alter_size/alter_size.c
+@@ -0,0 +1,171 @@
++/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++
++/*  Fluent Bit
++ *  ==========
++ *  Copyright (C) 2019-2020 The Fluent Bit Authors
++ *  Copyright (C) 2015-2018 Treasure Data Inc.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#include <fluent-bit/flb_filter_plugin.h>
++#include <fluent-bit/flb_utils.h>
++#include <fluent-bit/flb_time.h>
++
++#include <msgpack.h>
++
++struct flb_alter_size {
++    int add;
++    int remove;
++};
++
++static int cb_alter_size_init(struct flb_filter_instance *ins,
++                              struct flb_config *config,
++                              void *data)
++{
++    int ret;
++    (void) data;
++    struct flb_alter_size *ctx;
++
++    ctx = flb_malloc(sizeof(struct flb_alter_size));
++    if (!ctx) {
++        flb_errno();
++        return -1;
++    }
++
++    ret = flb_filter_config_map_set(ins, (void *) ctx);
++    if (ret == -1) {
++        flb_free(ctx);
++        return -1;
++    }
++
++    if (ctx->add > 0 && ctx->remove > 0) {
++        flb_plg_error(ins, "cannot use 'add' and 'remove' at the same time");
++        flb_free(ctx);
++        return -1;
++    }
++
++    flb_filter_set_context(ins, ctx);
++    return 0;
++}
++
++static int cb_alter_size_filter(const void *data, size_t bytes,
++                                const char *tag, int tag_len,
++                                void **out_buf, size_t *out_size,
++                                struct flb_filter_instance *ins,
++                                void *filter_context,
++                                struct flb_config *config)
++{
++    int i;
++    int ok = MSGPACK_UNPACK_SUCCESS;
++    int len;
++    int total;
++    int count = 0;
++    size_t off = 0;
++    (void) config;
++    char tmp[32];
++    msgpack_unpacked result;
++    msgpack_object root;
++    msgpack_sbuffer mp_sbuf;
++    msgpack_packer mp_pck;
++
++    struct flb_alter_size *ctx = filter_context;
++
++    msgpack_sbuffer_init(&mp_sbuf);
++    msgpack_packer_init(&mp_pck, &mp_sbuf, msgpack_sbuffer_write);
++
++    if (ctx->add > 0) {
++        flb_plg_debug(ins, "add %i records", ctx->add);
++
++        /* append old data */
++        msgpack_sbuffer_write(&mp_sbuf, data, bytes);
++
++        for (i = 0; i < ctx->add; i++) {
++            msgpack_pack_array(&mp_pck, 2);
++            flb_time_append_to_msgpack(NULL, &mp_pck, FLB_TIME_ETFMT_V1_FIXEXT);
++
++            len = snprintf(tmp, sizeof(tmp) - 1, "alter_size %i", i);
++            msgpack_pack_map(&mp_pck, 1);
++            msgpack_pack_str(&mp_pck, 3);
++            msgpack_pack_str_body(&mp_pck, "key", 3);
++            msgpack_pack_str(&mp_pck, len);
++            msgpack_pack_str_body(&mp_pck, tmp, len);
++        }
++    }
++    else if (ctx->remove > 0) {
++        flb_plg_debug(ins, "remove %i records", ctx->remove);
++        count = 0;
++
++        /* Count number of current items */
++        total = flb_mp_count(data, bytes);
++        total -= ctx->remove;
++        if (total <= 0) {
++            /* zero records */
++            goto exit;
++        }
++
++        msgpack_unpacked_init(&result);
++        while (count < total &&
++               msgpack_unpack_next(&result, data, bytes, &off) == ok) {
++            root = result.data;
++            msgpack_pack_object(&mp_pck, root);
++            count++;
++        }
++        msgpack_unpacked_destroy(&result);
++    }
++
++    exit:
++    /* link new buffers */
++    *out_buf  = mp_sbuf.data;
++    *out_size = mp_sbuf.size;
++
++    return FLB_FILTER_MODIFIED;
++}
++
++static int cb_alter_size_exit(void *data, struct flb_config *config)
++{
++    (void) config;
++    struct flb_alter_size *ctx = data;
++
++    if (!ctx) {
++        return 0;
++    }
++
++    flb_free(ctx);
++    return 0;
++}
++
++static struct flb_config_map config_map[] = {
++    {
++     FLB_CONFIG_MAP_INT, "add", "0",
++     FLB_FALSE, FLB_TRUE, offsetof(struct flb_alter_size, add),
++     "add N records to the chunk"
++    },
++    {
++     FLB_CONFIG_MAP_INT, "remove", "0",
++     FLB_FALSE, FLB_TRUE, offsetof(struct flb_alter_size, remove),
++     "remove N records from the chunk"
++    },
++    /* EOF */
++    {0}
++};
++
++struct flb_filter_plugin filter_alter_size_plugin = {
++    .name         = "alter_size",
++    .description  = "Alter incoming chunk size",
++    .cb_init      = cb_alter_size_init,
++    .cb_filter    = cb_alter_size_filter,
++    .cb_exit      = cb_alter_size_exit,
++    .config_map   = config_map,
++    .flags        = 0
++};
+diff --git a/plugins/filter_alter_size/alter_size.h b/plugins/filter_alter_size/alter_size.h
+new file mode 100644
+index 00000000000..e69de29bb2d
+diff --git a/include/fluent-bit/flb_input_chunk.h b/include/fluent-bit/flb_input_chunk.h
+index 6d36ec9b422..47df4c2e269 100644
+--- a/include/fluent-bit/flb_input_chunk.h
++++ b/include/fluent-bit/flb_input_chunk.h
+@@ -42,6 +42,10 @@ struct flb_input_chunk {
+     int busy;                       /* buffer is being flushed  */
+     int fs_backlog;                 /* chunk originated from fs backlog */
+     int sp_done;                    /* sp already processed this chunk */
++#ifdef FLB_HAVE_METRICS
++    int total_records;              /* total records in the chunk */
++    int added_records;              /* recently added records */
++#endif
+     void *chunk;                    /* context of struct cio_chunk */
+     off_t stream_off;               /* stream offset */
+     msgpack_packer mp_pck;          /* msgpack packer */
+diff --git a/src/flb_input_chunk.c b/src/flb_input_chunk.c
+index fd3ab6ad5d0..01c7695710d 100644
+--- a/src/flb_input_chunk.c
++++ b/src/flb_input_chunk.c
+@@ -45,21 +45,32 @@ ssize_t flb_input_chunk_get_size(struct flb_input_chunk *ic)
+ 
+ int flb_input_chunk_write(void *data, const char *buf, size_t len)
+ {
++    int ret;
+     struct flb_input_chunk *ic;
+ 
+     ic = (struct flb_input_chunk *) data;
+ 
+-    return cio_chunk_write(ic->chunk, buf, len);
++    ret = cio_chunk_write(ic->chunk, buf, len);
++#ifdef FLB_HAVE_METRICS
++    if (ret == CIO_OK) {
++        ic->added_records = flb_mp_count(buf, len);
++        ic->total_records += ic->added_records;
++    }
++#endif
++
++    return ret;
+ }
+ 
+ int flb_input_chunk_write_at(void *data, off_t offset,
+                              const char *buf, size_t len)
+ {
++    int ret;
+     struct flb_input_chunk *ic;
+ 
+     ic = (struct flb_input_chunk *) data;
+ 
+-    return cio_chunk_write_at(ic->chunk, offset, buf, len);
++    ret = cio_chunk_write_at(ic->chunk, offset, buf, len);
++    return ret;
+ }
+ 
+ /* Create an input chunk using a Chunk I/O */
+@@ -95,9 +106,9 @@ struct flb_input_chunk *flb_input_chunk_map(struct flb_input_instance *in,
+         return ic;
+     }
+ 
+-    records = flb_mp_count(buf_data, buf_size);
+-    if (records > 0) {
+-        flb_metrics_sum(FLB_METRIC_N_RECORDS, records, in->metrics);
++    ic->total_records = flb_mp_count(buf_data, buf_size);
++    if (ic->total_records > 0) {
++        flb_metrics_sum(FLB_METRIC_N_RECORDS, ic->total_records, in->metrics);
+         flb_metrics_sum(FLB_METRIC_N_BYTES, buf_size, in->metrics);
+     }
+ #endif
+@@ -172,6 +183,9 @@ struct flb_input_chunk *flb_input_chunk_create(struct flb_input_instance *in,
+     ic->fs_backlog = FLB_FALSE;
+     ic->in = in;
+     ic->stream_off = 0;
++#ifdef FLB_HAVE_METRICS
++    ic->total_records = 0;
++#endif
+     msgpack_packer_init(&ic->mp_pck, ic, flb_input_chunk_write);
+     mk_list_add(&ic->_head, &in->chunks);
+ 
+@@ -456,9 +470,8 @@ int flb_input_chunk_append_raw(struct flb_input_instance *in,
+ 
+     /* Update 'input' metrics */
+ #ifdef FLB_HAVE_METRICS
+-    records = flb_mp_count(buf, buf_size);
+-    if (records > 0) {
+-        flb_metrics_sum(FLB_METRIC_N_RECORDS, records, in->metrics);
++    if (ic->total_records > 0) {
++        flb_metrics_sum(FLB_METRIC_N_RECORDS, ic->added_records, in->metrics);
+         flb_metrics_sum(FLB_METRIC_N_BYTES, buf_size, in->metrics);
+     }
+ #endif
+diff --git a/src/flb_filter.c b/src/flb_filter.c
+index fe878968e70..0e3cf95de32 100644
+--- a/src/flb_filter.c
++++ b/src/flb_filter.c
+@@ -63,6 +63,7 @@ void flb_filter_do(struct flb_input_chunk *ic,
+     int in_records = 0;
+     int out_records = 0;
+     int diff = 0;
++    int pre_records = 0;
+ #endif
+     char *ntag;
+     const char *work_data;
+@@ -89,6 +90,12 @@ void flb_filter_do(struct flb_input_chunk *ic,
+     work_data = (const char *) data;
+     work_size = bytes;
+ 
++#ifdef FLB_HAVE_METRICS
++    /* Count number of incoming records */
++    in_records = ic->added_records;
++    pre_records = ic->total_records - in_records;
++#endif
++
+     /* Iterate filters */
+     mk_list_foreach(head, &config->filters) {
+         f_ins = mk_list_entry(head, struct flb_filter_instance, _head);
+@@ -108,11 +115,6 @@ void flb_filter_do(struct flb_input_chunk *ic,
+             /* where to position the new content if modified ? */
+             write_at = (content_size - work_size);
+ 
+-#ifdef FLB_HAVE_METRICS
+-            /* Count number of incoming records */
+-            in_records = flb_mp_count(work_data, work_size);
+-#endif
+-
+             /* Invoke the filter callback */
+             ret = f_ins->p->cb_filter(work_data,      /* msgpack buffer   */
+                                       work_size,      /* msgpack size     */
+@@ -131,11 +133,12 @@ void flb_filter_do(struct flb_input_chunk *ic,
+                     flb_input_chunk_write_at(ic, write_at, "", 0);
+ 
+ #ifdef FLB_HAVE_METRICS
++                    ic->total_records = pre_records;
++
+                     /* Summarize all records removed */
+                     flb_metrics_sum(FLB_METRIC_N_DROPPED,
+                                     in_records, f_ins->metrics);
+ #endif
+-
+                     break;
+                 }
+                 else {
+@@ -153,6 +156,10 @@ void flb_filter_do(struct flb_input_chunk *ic,
+                         flb_metrics_sum(FLB_METRIC_N_DROPPED,
+                                         diff, f_ins->metrics);
+                     }
++
++                    /* set number of records in new chunk */
++                    in_records = out_records;
++                    ic->total_records = pre_records + in_records;
+ #endif
+                 }
+                 ret = flb_input_chunk_write_at(ic, write_at,
+diff --git a/include/fluent-bit/flb_task.h b/include/fluent-bit/flb_task.h
+index 677c87f2038..5d25fc96b4c 100644
+--- a/include/fluent-bit/flb_task.h
++++ b/include/fluent-bit/flb_task.h
+@@ -83,6 +83,9 @@ struct flb_task {
+     const char *buf;                    /* buffer                    */
+     size_t size;                        /* buffer data size          */
+     void *ic;                           /* input chunk */
++#ifdef FLB_HAVE_METRICS
++    int records;                        /* numbers of records in 'buf'   */
++#endif
+     struct mk_list threads;             /* ref flb_input_instance->tasks */
+     struct mk_list routes;              /* routes to dispatch data       */
+     struct mk_list retries;             /* queued in-memory retries      */
+diff --git a/src/flb_task.c b/src/flb_task.c
+index 507f5c287f9..ad7a491f298 100644
+--- a/src/flb_task.c
++++ b/src/flb_task.c
+@@ -24,6 +24,7 @@
+ #include <fluent-bit/flb_info.h>
+ #include <fluent-bit/flb_config.h>
+ #include <fluent-bit/flb_input.h>
++#include <fluent-bit/flb_input_chunk.h>
+ #include <fluent-bit/flb_output.h>
+ #include <fluent-bit/flb_router.h>
+ #include <fluent-bit/flb_task.h>
+@@ -376,6 +377,10 @@ struct flb_task *flb_task_create(uint64_t ref_id,
+     task->ic     = ic;
+     mk_list_add(&task->_head, &i_ins->tasks);
+ 
++#ifdef FLB_HAVE_METRICS
++    task->records = ((struct flb_input_chunk *) ic)->total_records;
++#endif
++
+     /* Find matching routes for the incoming tag */
+     mk_list_foreach(o_head, &config->outputs) {
+         o_ins = mk_list_entry(o_head,
+diff --git a/include/fluent-bit/flb_output.h b/include/fluent-bit/flb_output.h
+index ea66147e24d..cb9a0234c9d 100644
+--- a/include/fluent-bit/flb_output.h
++++ b/include/fluent-bit/flb_output.h
+@@ -477,7 +477,7 @@ static inline void flb_output_return(int ret, struct flb_thread *th) {
+ #ifdef FLB_HAVE_METRICS
+     if (out_th->o_ins->metrics) {
+         if (ret == FLB_OK) {
+-            records = flb_mp_count(task->buf, task->size);
++            records = task->records;
+             flb_metrics_sum(FLB_METRIC_OUT_OK_RECORDS, records,
+                             out_th->o_ins->metrics);
+             flb_metrics_sum(FLB_METRIC_OUT_OK_BYTES, task->size,
+diff --git a/plugins/filter_modify/modify.c b/plugins/filter_modify/modify.c
+index 9efabb2bd6a..fb0cb340dc0 100644
+--- a/plugins/filter_modify/modify.c
++++ b/plugins/filter_modify/modify.c
+@@ -1222,9 +1222,7 @@ static inline int apply_modifying_rules(msgpack_packer *packer,
+                       "%d elements", records_in, map.via.map.size);
+ 
+         // * * Record array item 2/2
+-        msgpack_pack_map(packer, map.via.map.size);
+-        map_pack_each(packer, &map);
+-
++        msgpack_pack_object(packer, map);
+     }
+ 
+     msgpack_unpacked_destroy(&unpacked);
+diff --git a/src/flb_parser_logfmt.c b/src/flb_parser_logfmt.c
+index a07490ac175..6102dc75744 100644
+--- a/src/flb_parser_logfmt.c
++++ b/src/flb_parser_logfmt.c
+@@ -139,7 +139,7 @@ static int logfmt_parser(struct flb_parser *parser,
+                 }
+                 else {
+                    value = c;
+-                   while (ident_byte[*c] && (c < end)) {
++                   while ((c < end) && ident_byte[*c]) {
+                       c++;
+                    }
+                    value_len = c - value;
+diff --git a/src/flb_http_client.c b/src/flb_http_client.c
+index faab57547fe..da3de330b2f 100644
+--- a/src/flb_http_client.c
++++ b/src/flb_http_client.c
+@@ -968,8 +968,11 @@ int flb_http_basic_auth(struct flb_http_client *c,
+     memcpy(p, user, len_u);
+     p[len_u] = ':';
+     len_out = len_u + 1;
+-    memcpy(p + len_out, passwd, len_p);
+-    len_out += len_p;
++
++    if (passwd) {
++        memcpy(p + len_out, passwd, len_p);
++        len_out += len_p;
++    }
+     p[len_out] = '\0';
+ 
+     memcpy(tmp, "Basic ", 6);
+diff --git a/plugins/out_pgsql/pgsql.c b/plugins/out_pgsql/pgsql.c
+index cbf674d591f..ac997260329 100644
+--- a/plugins/out_pgsql/pgsql.c
++++ b/plugins/out_pgsql/pgsql.c
+@@ -172,7 +172,7 @@ static int cb_pgsql_init(struct flb_output_instance *ins,
+     flb_info("[out_pgsql] we check that the table %s "
+              "exists, if not we create it", ctx->db_table);
+ 
+-    str_len = 62 + flb_sds_len(ctx->db_table);
++    str_len = 72 + flb_sds_len(ctx->db_table);
+ 
+     query = flb_malloc(str_len);
+     if(query == NULL) {
+@@ -181,8 +181,13 @@ static int cb_pgsql_init(struct flb_output_instance *ins,
+         return -1;
+     }
+ 
+-    snprintf(query, str_len, "CREATE TABLE IF NOT EXISTS %s (data jsonb);",
++    /* Maybe use the timestamp with the TZ specefied */
++    /* in the postgresql connection? */
++    snprintf(query, str_len,
++             "CREATE TABLE IF NOT EXISTS %s "
++             "(tag varchar, time timestamp, data jsonb);",
+              ctx->db_table);
++    flb_info("[out_pgsql] %s", query);
+     res = PQexec(ctx->conn, query);
+     flb_free(query);
+ 
+@@ -216,6 +221,7 @@ static void cb_pgsql_flush(const void *data, size_t bytes,
+     char *tmp = NULL;
+     PGresult *res = NULL;
+     char *query = NULL;
++    flb_sds_t tag_escaped = NULL;
+     size_t str_len;
+ 
+     if(PQconsumeInput(ctx->conn) == 0 && PQisBusy(ctx->conn) == 1) {
+@@ -247,43 +253,83 @@ static void cb_pgsql_flush(const void *data, size_t bytes,
+ 
+     tmp = PQescapeLiteral(ctx->conn, json, flb_sds_len(json));
+     flb_sds_destroy(json);
+-
+     if(!tmp) {
+         flb_errno();
+-        flb_error("[out_pgsql] Can't escape json string: %s", json);
++        PQfreemem(tmp);
++        flb_error("[out_pgsql] Can't escape json string");
+         FLB_OUTPUT_RETURN(FLB_RETRY);
+     }
+ 
+     json = flb_sds_create(tmp);
++    PQfreemem(tmp);
+     if(!json) {
+         flb_errno();
+         FLB_OUTPUT_RETURN(FLB_RETRY);
+     }
++
++    tmp = PQescapeLiteral(ctx->conn, tag, tag_len);
++    if(!tmp) {
++        flb_errno();
++        flb_sds_destroy(json);
++        PQfreemem(tmp);
++        flb_error("[out_pgsql] Can't escape tag string: %s", tag);
++        FLB_OUTPUT_RETURN(FLB_RETRY);
++    }
++
++    tag_escaped = flb_sds_create(tmp);
+     PQfreemem(tmp);
++    if(!tag_escaped) {
++        flb_errno();
++        flb_sds_destroy(json);
++        FLB_OUTPUT_RETURN(FLB_RETRY);
++    }
+ 
+-    str_len = 60 + flb_sds_len(json) + flb_sds_len(ctx->db_table);
++    str_len = 100 + flb_sds_len(json)
++        + flb_sds_len(tag_escaped)
++        + flb_sds_len(ctx->db_table)
++        + flb_sds_len(ctx->timestamp_key);
+     query = flb_malloc(str_len);
+ 
+     if (query == NULL) {
+         flb_errno();
+         flb_sds_destroy(json);
++        flb_sds_destroy(tag_escaped);
+         FLB_OUTPUT_RETURN(FLB_RETRY);
+     }
+ 
++
++    /*
++      We should call PQgetResult() until get NULL
++      This fix some issues in this previous release
++      in a future release we will provide two modes
++      sync and async to send data to PostgreSQL
++    */
++    res = PQgetResult(ctx->conn);
++    while(res != NULL) {
++        PQclear(res);
++        res = PQgetResult(ctx->conn);
++    }
++
+     snprintf(query, str_len,
+-             "INSERT INTO %s SELECT * FROM json_array_elements(%s);",
+-             ctx->db_table, json);
++             "INSERT INTO %s "
++             "SELECT %s, "
++             "to_timestamp(CAST(value->>'%s' as FLOAT)), * "
++             "FROM json_array_elements(%s);",
++             ctx->db_table, tag_escaped, ctx->timestamp_key, json);
+ 
+     PQsendQuery(ctx->conn, query);
+     flb_free(query);
+     flb_sds_destroy(json);
++    flb_sds_destroy(tag_escaped);
+ 
+     PQflush(ctx->conn);
+ 
+     if(PQisBusy(ctx->conn) == 0) {
+         res = PQgetResult(ctx->conn);
+         if(PQresultStatus(res) != PGRES_COMMAND_OK) {
+-            flb_warn("[out_pgsql] %s", PQerrorMessage(ctx->conn));
++            flb_debug("[out_pgsql] %s", PQerrorMessage(ctx->conn));
++            PQclear(res);
++            FLB_OUTPUT_RETURN(FLB_RETRY);
+         }
+         PQclear(res);
+     }
+diff --git a/src/flb_io.c b/src/flb_io.c
+index 06303e1405f..a234fee79ff 100644
+--- a/src/flb_io.c
++++ b/src/flb_io.c
+@@ -136,6 +136,7 @@ FLB_INLINE int flb_io_net_connect(struct flb_upstream_conn *u_conn,
+         ret = bind(fd, (struct sockaddr *) &addr, sizeof(addr));
+         if (ret == -1) {
+             flb_errno();
++            flb_socket_close(fd);
+             flb_error("[io] could not bind source_address=%s",
+                       u->net.source_address);
+             return -1;
+diff --git a/plugins/out_tcp/tcp_conf.c b/plugins/out_tcp/tcp_conf.c
+index 614d6dec82b..a0027216ce4 100644
+--- a/plugins/out_tcp/tcp_conf.c
++++ b/plugins/out_tcp/tcp_conf.c
+@@ -45,6 +45,7 @@ struct flb_out_tcp *flb_tcp_conf_create(struct flb_output_instance *ins,
+ 
+     ret = flb_output_config_map_set(ins, (void *) ctx);
+     if (ret == -1) {
++        flb_free(ctx);
+         return NULL;
+     }
+ 
+diff --git a/src/flb_parser.c b/src/flb_parser.c
+index 48875150d56..62e4fdb1e63 100644
+--- a/src/flb_parser.c
++++ b/src/flb_parser.c
+@@ -582,6 +582,9 @@ int flb_parser_conf_file(const char *file, struct flb_config *config)
+     if (time_key) {
+         flb_sds_destroy(time_key);
+     }
++    if (time_offset) {
++        flb_sds_destroy(time_offset);
++    }
+     if (types_str) {
+         flb_sds_destroy(types_str);
+     }
+diff --git a/tests/internal/CMakeLists.txt b/tests/internal/CMakeLists.txt
+index 8a3f67a0bc2..625621e36b6 100644
+--- a/tests/internal/CMakeLists.txt
++++ b/tests/internal/CMakeLists.txt
+@@ -107,3 +107,5 @@ foreach(source_file ${UNIT_TESTS_FILES})
+     set_tests_properties(${source_file_we} PROPERTIES LABELS "internal")
+   endif()
+ endforeach()
++
++add_subdirectory(fuzzers)
+diff --git a/tests/internal/fuzzers/CMakeLists.txt b/tests/internal/fuzzers/CMakeLists.txt
+new file mode 100644
+index 00000000000..7e7a67f922b
+--- /dev/null
++++ b/tests/internal/fuzzers/CMakeLists.txt
+@@ -0,0 +1,29 @@
++set(UNIT_TESTS_FILES
++  flb_json_fuzzer.c
++  parse_json_fuzzer.c
++  parse_logfmt_fuzzer.c
++  parse_ltsv_fuzzer.c
++  )
++
++# Prepare list of unit tests
++foreach(source_file ${UNIT_TESTS_FILES})
++  get_filename_component(source_file_we ${source_file} NAME_WE)
++  set(source_file_we flb-it-fuzz-${source_file_we})
++
++  add_executable(
++    ${source_file_we}
++    ${source_file} local_test.c
++    )
++
++  if(FLB_JEMALLOC)
++    target_link_libraries(${source_file_we} libjemalloc ${CMAKE_THREAD_LIBS_INIT})
++  else()
++    target_link_libraries(${source_file_we} ${CMAKE_THREAD_LIBS_INIT})
++  endif()
++
++  if(FLB_STREAM_PROCESSOR)
++    target_link_libraries(${source_file_we} flb-sp)
++  endif()
++
++  target_link_libraries(${source_file_we} fluent-bit-static)
++endforeach()
+diff --git a/tests/internal/fuzzers/local_test.c b/tests/internal/fuzzers/local_test.c
+new file mode 100644
+index 00000000000..4a576fcca78
+--- /dev/null
++++ b/tests/internal/fuzzers/local_test.c
+@@ -0,0 +1,64 @@
++/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++
++/*  Fluent Bit
++ *  ==========
++ *  Copyright (C) 2019-2020 The Fluent Bit Authors
++ *  Copyright (C) 2015-2018 Treasure Data Inc.
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ */
++
++#include <fluent-bit/flb_info.h>
++#include <fluent-bit/flb_log.h>
++#include <monkey/mk_core.h>
++
++#include <sys/types.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/* declare external function test */
++int LLVMFuzzerTestOneInput(unsigned char *data, size_t size);
++
++int main(int argc, char **argv)
++{
++    int ret;
++    char *test;
++    struct stat st;
++
++    if (argc < 2) {
++        flb_error("usage: %s TESTCASE_FILE", argv[0]);
++        exit(EXIT_FAILURE);
++    }
++
++    /* Validate the file */
++    ret = stat(argv[1], &st);
++    if (ret == -1) {
++        flb_errno();
++        flb_error("cannot stat(2) testcase file '%s'", argv[1]);
++        exit(EXIT_FAILURE);
++    }
++
++    /* Load file into the 'test' buffer */
++    test = mk_file_to_buffer(argv[1]);
++    if (!test) {
++        flb_error("cannot open/read testcase '%s'", argv[1]);
++        exit(EXIT_FAILURE);
++    }
++
++    /* Invoke the fuzzer entry-point function */
++    ret = LLVMFuzzerTestOneInput((unsigned char *) test, st.st_size);
++    flb_info("unit test return value: %i", ret);
++
++    mk_mem_free(test);
++    return 0;
++}
+diff --git a/src/flb_unescape.c b/src/flb_unescape.c
+index 2e97f95fc2b..bbacb1e3f63 100644
+--- a/src/flb_unescape.c
++++ b/src/flb_unescape.c
+@@ -126,6 +126,7 @@ int flb_unescape_string_utf8(const char *in_buf, int sz, char *out_buf)
+ {
+     uint32_t ch;
+     char temp[4];
++    const char *end;
+     const char *next;
+ 
+     int count_out = 0;
+@@ -133,10 +134,10 @@ int flb_unescape_string_utf8(const char *in_buf, int sz, char *out_buf)
+     int esc_in = 0;
+     int esc_out = 0;
+ 
+-    while (*in_buf && count_in < sz) {
++    end = in_buf + sz;
++    while (in_buf < end && *in_buf && count_in < sz) {
+         next = in_buf + 1;
+-
+-        if (*in_buf == '\\') {
++        if (next < end && *in_buf == '\\') {
+             esc_in = 2;
+             switch (*next) {
+             case '"':
+diff --git a/debian/control b/debian/control
+index d6178053f42..ab5c399930b 100644
+--- a/debian/control
++++ b/debian/control
+@@ -2,7 +2,7 @@ Source: td-agent-bit
+ Section: net
+ Priority: optional
+ Maintainer: Eduardo Silva <eduardo@treasure-data.com>
+-Build-Depends: debhelper (>= 7.0.50~), cmake (>= 2.6)
++Build-Depends: debhelper (>= 7.0.50~), cmake (>= 2.6), flex, bison
+ Standards-Version: 4.3.0
+ Homepage: http://fluentbit.io
+ Vcs-Git: https://github.com/fluent/fluent-bit
+@@ -10,8 +10,7 @@ Vcs-Browser: https://github.com/fluent/fluent-bit
+ 
+ Package: td-agent-bit
+ Architecture: any
+-Depends: ${misc:Depends}
+-Suggests: flex, bison
++Depends: ${misc:Depends}, ${shlibs:Depends}
+ Description: High performance Log Forwarder for Linux.
+  Fluent Bit is a high performance data collector and log forwarder for Linux. 
+  It provides a flexible architecture and plugins to collect, parser, filter and
+diff --git a/debian/td-agent-bit.lintian-overrides b/debian/td-agent-bit.lintian-overrides
+index 04dc0797e80..1d4b1483b0b 100644
+--- a/debian/td-agent-bit.lintian-overrides
++++ b/debian/td-agent-bit.lintian-overrides
+@@ -1,3 +1,4 @@
++td-agent-bit: embedded-library *
+ td-agent-bit: package-name-doesnt-match-sonames libfluent-bit
+ td-agent-bit: embedded-library opt/td-agent-bit/bin/td-agent-bit: mbedtls
+ td-agent-bit: embedded-library opt/td-agent-bit/lib/x86_64-linux-gnu/libfluent-bit.so: mbedtls
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5f587af7110..830deab9e68 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -18,6 +18,7 @@ endif()
+ # Update CFLAGS
+ if (MSVC)
+   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /W3")
++  add_compile_options(/MT)
+   add_definitions(-D_CRT_SECURE_NO_WARNINGS)
+ else()
+   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall")
+diff --git a/src/flb_input_chunk.c b/src/flb_input_chunk.c
+index 01c7695710d..db4e0d17b34 100644
+--- a/src/flb_input_chunk.c
++++ b/src/flb_input_chunk.c
+@@ -79,7 +79,6 @@ struct flb_input_chunk *flb_input_chunk_map(struct flb_input_instance *in,
+ {
+ #ifdef FLB_HAVE_METRICS
+     int ret;
+-    int records;
+     char *buf_data;
+     size_t buf_size;
+ #endif
+@@ -412,10 +411,6 @@ int flb_input_chunk_append_raw(struct flb_input_instance *in,
+     struct flb_input_chunk *ic;
+     struct flb_storage_input *si;
+ 
+-#ifdef FLB_HAVE_METRICS
+-    int records;
+-#endif
+-
+     /* Check if the input plugin has been paused */
+     if (flb_input_buf_paused(in) == FLB_TRUE) {
+         flb_debug("[input chunk] %s is paused, cannot append records",
+diff --git a/plugins/filter_kubernetes/kube_meta.c b/plugins/filter_kubernetes/kube_meta.c
+index 586f8ef3742..c49d1f3c23e 100644
+--- a/plugins/filter_kubernetes/kube_meta.c
++++ b/plugins/filter_kubernetes/kube_meta.c
+@@ -885,9 +885,12 @@ static int get_and_merge_meta(struct flb_kube *ctx, struct flb_kube_meta *meta,
+     char *api_buf;
+     size_t api_size;
+ 
+-    get_api_server_info(ctx,
+-                        meta->namespace, meta->podname,
+-                        &api_buf, &api_size);
++    ret = get_api_server_info(ctx,
++                              meta->namespace, meta->podname,
++                              &api_buf, &api_size);
++    if (ret == -1) {
++        return -1;
++    }
+ 
+     ret = merge_meta(meta, ctx,
+                      api_buf, api_size,
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 830deab9e68..a9b0d8e791a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -45,35 +45,36 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lib")
+ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/library")
+ 
+ # Build Options
+-option(FLB_ALL                "Enable all features"           No)
+-option(FLB_DEBUG              "Build with debug symbols"      No)
+-option(FLB_SMALL              "Optimise for small size"       No)
+-option(FLB_COVERAGE           "Build with code-coverage"      No)
+-option(FLB_JEMALLOC           "Build with Jemalloc support"   No)
+-option(FLB_REGEX              "Build with Regex support"     Yes)
+-option(FLB_UTF8_ENCODER       "Build with UTF8 encoding support" Yes)
+-option(FLB_PARSER             "Build with Parser support"    Yes)
+-option(FLB_TLS                "Build with SSL/TLS support"    No)
+-option(FLB_BINARY             "Build executable binary"      Yes)
+-option(FLB_EXAMPLES           "Build examples"               Yes)
+-option(FLB_SHARED_LIB         "Build shared library"         Yes)
+-option(FLB_VALGRIND           "Enable Valgrind support"       No)
+-option(FLB_TRACE              "Enable trace mode"             No)
+-option(FLB_TESTS_RUNTIME      "Enable runtime tests"          No)
+-option(FLB_TESTS_INTERNAL     "Enable internal tests"         No)
+-option(FLB_MTRACE             "Enable mtrace support"         No)
+-option(FLB_POSIX_TLS          "Force POSIX thread storage"    No)
+-option(FLB_INOTIFY            "Enable inotify support"       Yes)
+-option(FLB_SQLDB              "Enable SQL embedded DB"       Yes)
+-option(FLB_HTTP_SERVER        "Enable HTTP Server"            No)
+-option(FLB_BACKTRACE          "Enable stacktrace support"    Yes)
+-option(FLB_LUAJIT             "Enable Lua Scripting support" Yes)
+-option(FLB_RECORD_ACCESSOR    "Enable record accessor"       Yes)
+-option(FLB_SIGNV4             "Enable AWS Signv4 support"    Yes)
+-option(FLB_SYSTEM_STRPTIME    "Use strptime in system libc"  Yes)
+-option(FLB_STATIC_CONF        "Build binary using static configuration")
+-option(FLB_STREAM_PROCESSOR   "Enable Stream Processor"      Yes)
+-option(FLB_CORO_STACK_SIZE    "Set coroutine stack size")
++option(FLB_ALL                 "Enable all features"           No)
++option(FLB_DEBUG               "Build with debug symbols"      No)
++option(FLB_SMALL               "Optimise for small size"       No)
++option(FLB_COVERAGE            "Build with code-coverage"      No)
++option(FLB_JEMALLOC            "Build with Jemalloc support"   No)
++option(FLB_REGEX               "Build with Regex support"     Yes)
++option(FLB_UTF8_ENCODER        "Build with UTF8 encoding support" Yes)
++option(FLB_PARSER              "Build with Parser support"    Yes)
++option(FLB_TLS                 "Build with SSL/TLS support"    No)
++option(FLB_BINARY              "Build executable binary"      Yes)
++option(FLB_EXAMPLES            "Build examples"               Yes)
++option(FLB_SHARED_LIB          "Build shared library"         Yes)
++option(FLB_VALGRIND            "Enable Valgrind support"       No)
++option(FLB_TRACE               "Enable trace mode"             No)
++option(FLB_TESTS_RUNTIME       "Enable runtime tests"          No)
++option(FLB_TESTS_INTERNAL      "Enable internal tests"         No)
++option(FLB_TESTS_INTERNAL_FUZZ "Enable internal fuzz tests"    No)
++option(FLB_MTRACE              "Enable mtrace support"         No)
++option(FLB_POSIX_TLS           "Force POSIX thread storage"    No)
++option(FLB_INOTIFY             "Enable inotify support"       Yes)
++option(FLB_SQLDB               "Enable SQL embedded DB"       Yes)
++option(FLB_HTTP_SERVER         "Enable HTTP Server"            No)
++option(FLB_BACKTRACE           "Enable stacktrace support"    Yes)
++option(FLB_LUAJIT              "Enable Lua Scripting support" Yes)
++option(FLB_RECORD_ACCESSOR     "Enable record accessor"       Yes)
++option(FLB_SIGNV4              "Enable AWS Signv4 support"    Yes)
++option(FLB_SYSTEM_STRPTIME     "Use strptime in system libc"  Yes)
++option(FLB_STATIC_CONF         "Build binary using static configuration")
++option(FLB_STREAM_PROCESSOR    "Enable Stream Processor"      Yes)
++option(FLB_CORO_STACK_SIZE     "Set coroutine stack size")
+ 
+ # Metrics: Experimental Feature, disabled by default on 0.12 series
+ # but enabled in the upcoming 0.13 release. Note that development
+diff --git a/tests/internal/CMakeLists.txt b/tests/internal/CMakeLists.txt
+index 625621e36b6..70e96aacd96 100644
+--- a/tests/internal/CMakeLists.txt
++++ b/tests/internal/CMakeLists.txt
+@@ -108,4 +108,6 @@ foreach(source_file ${UNIT_TESTS_FILES})
+   endif()
+ endforeach()
+ 
+-add_subdirectory(fuzzers)
++if(FLB_TESTS_INTERNAL_FUZZ)
++  add_subdirectory(fuzzers)
++endif()
+diff --git a/src/flb_filter.c b/src/flb_filter.c
+index 0e3cf95de32..750a152f456 100644
+--- a/src/flb_filter.c
++++ b/src/flb_filter.c
+@@ -86,7 +86,6 @@ void flb_filter_do(struct flb_input_chunk *ic,
+     memcpy(ntag, tag, tag_len);
+     ntag[tag_len] = '\0';
+ 
+-
+     work_data = (const char *) data;
+     work_size = bytes;
+ 
+@@ -118,7 +117,7 @@ void flb_filter_do(struct flb_input_chunk *ic,
+             /* Invoke the filter callback */
+             ret = f_ins->p->cb_filter(work_data,      /* msgpack buffer   */
+                                       work_size,      /* msgpack size     */
+-                                      tag, tag_len,   /* input tag        */
++                                      ntag, tag_len,  /* input tag        */
+                                       &out_buf,       /* new data         */
+                                       &out_size,      /* new data size    */
+                                       f_ins,          /* filter instance  */

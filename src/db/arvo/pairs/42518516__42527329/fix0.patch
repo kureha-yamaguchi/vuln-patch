@@ -1,0 +1,612 @@
+diff --git a/ossfuzz/build.sh b/ossfuzz/build.sh
+index 30a32c34..6262ca15 100755
+--- a/ossfuzz/build.sh
++++ b/ossfuzz/build.sh
+@@ -22,10 +22,18 @@ make -j$(nproc) CFLAGS="$CFLAGS -fPIC"
+ make install
+ popd
+ 
++wget http://ftp.gnu.org/gnu/autoconf/autoconf-2.71.tar.gz
++tar xvfvz autoconf-2.71.tar.gz
++pushd autoconf-2.71
++./configure
++make
++make install
++popd
++
+ #build hdf5
+ pushd "$SRC"
+-tar -xvf hdf5-1.12.1.tar.gz
+-cd hdf5-1.12.1
++cd hdf5
++./autogen.sh
+ ./configure --disable-shared --disable-deprecated-symbols --disable-hl --disable-parallel --disable-trace --disable-internal-debug --disable-asserts --disable-tests --disable-tools --with-pic --with-zlib="$WORK" --prefix="$WORK"
+ make -j$(nproc)
+ make install
+diff --git a/.cirrus.yml b/.cirrus.yml
+index 64985fc6..ef4a008e 100644
+--- a/.cirrus.yml
++++ b/.cirrus.yml
+@@ -1,5 +1,5 @@
+ freebsd_instance:
+-  image_family: freebsd-13-1
++  image_family: freebsd-13-2
+ task:
+   install_script: |
+     # Update all packages
+diff --git a/.ci/travis_before_install.sh b/.ci/travis_before_install.sh
+index c48e1b80..8e949221 100755
+--- a/.ci/travis_before_install.sh
++++ b/.ci/travis_before_install.sh
+@@ -11,15 +11,10 @@ if [[ "${USE_CONAN:-no}" == "yes" ]]; then
+     pip3 install --user conan==1.60.2
+ fi
+ 
+-if [[ "$COVERITY_SCAN_BRANCH" != 1 ]] && [[ "$TRAVIS_OS_NAME" == "linux" ]] && [[ "$TRAVIS_CPU_ARCH" == "amd64" ]] && [[ "$CC" == "gcc-4.8" ]] && [[ "$HDF5_VERSION" == "1.8" ]] && [[ "$ENABLE_MAT73" == "yes" ]] && [[ "$ENABLE_EXTENDED_SPARSE" == "yes" ]] && [[ "$WITH_ZLIB" == "yes" ]] && [[ "$MAX_RANK" == 3 ]]; then
+-    curl https://bitbucket.org/Swyter/bitbucket-curl-upload-to-repo-downloads/raw/default/upload-to-bitbucket.sh -O -J -L
+-    chmod +x ./upload-to-bitbucket.sh
+-fi
+-
+ if [[ "$TRAVIS_OS_NAME" == "osx" ]] && [[ "$HOMEBREW_DEPLOY" == "yes" ]]; then
+     brew update
+-    brew install zlib
+-    brew install libtool
++    brew upgrade zlib
++    brew upgrade libtool
+     brew install automake
+     brew upgrade hdf5
+ fi
+diff --git a/.ci/travis_install.sh b/.ci/travis_install.sh
+index 9a0d9161..15ef4dc0 100755
+--- a/.ci/travis_install.sh
++++ b/.ci/travis_install.sh
+@@ -3,7 +3,7 @@
+ set -ex
+ 
+ if [[ "$ENABLE_MAT73" == "yes" ]]; then
+-    if [[ "${USE_CMAKE:-no}" == "no" ]]; then
++    if [[ "${USE_CMAKE:-no}" == "no" ]] && [[ "$TRAVIS_OS_NAME" == "linux" ]]; then
+         git clone --branch v1.2.13 --depth 1 https://github.com/madler/zlib
+         pushd zlib
+         ./configure --prefix="$TRAVIS_BUILD_DIR"/zlib --eprefix="$TRAVIS_BUILD_DIR"/zlib
+@@ -31,7 +31,7 @@ if [[ "$ENABLE_MAT73" == "yes" ]]; then
+         make install -C src
+         popd
+     fi
+-    if [[ "${USE_CMAKE:-no}" == "yes" ]] &&  [[ "${USE_CONAN:-no}" == "no" ]] && [[ "$TRAVIS_OS_NAME" == "linux" ]]; then
++    if [[ "${USE_CMAKE:-no}" == "yes" ]] && [[ "${USE_CONAN:-no}" == "no" ]] && [[ "$TRAVIS_OS_NAME" == "linux" ]]; then
+         pushd $HOME
+         HDF5_URL="https://support.hdfgroup.org/ftp/HDF5/releases/hdf5-${HDF5_VERSION}/hdf5-${HDF5_VERSION}.${HDF5_PATCH_VERSION%-*}/src/CMake-hdf5-${HDF5_VERSION}.${HDF5_PATCH_VERSION}.tar.gz"
+         wget --no-check-certificate -nv $HDF5_URL
+diff --git a/.travis.yml b/.travis.yml
+index c6097735..89827c23 100644
+--- a/.travis.yml
++++ b/.travis.yml
+@@ -207,19 +207,19 @@ jobs:
+         - HDF5_PATCH_VERSION=23
+         - MAX_RANK=3
+     - os: osx
+-      osx_image: xcode12
++      osx_image: xcode12.5
+       compiler: clang
+       env:
+         - ENABLE_EXTENDED_SPARSE=yes
+         - ENABLE_MAT73=yes
+-        - WITH_ZLIB=yes
++        - WITH_ZLIB=/usr/local/opt/zlib
+         - MAX_RANK=3
+         - HDF5_VERSION=foo
+         - HDF5_PATCH_VERSION=bar
+         - HOMEBREW_DEPLOY=yes
+         - HOMEBREW_NO_ANALYTICS=1
+     - os: osx
+-      osx_image: xcode12
++      osx_image: xcode12.5
+       compiler: clang
+       env:
+         - USE_CMAKE=yes
+diff --git a/src/mat.c b/src/mat.c
+index e7acdf8a..377a9b53 100644
+--- a/src/mat.c
++++ b/src/mat.c
+@@ -2575,6 +2575,24 @@ Mat_VarReadDataLinear(mat_t *mat, matvar_t *matvar, void *data, int start, int s
+  */
+ matvar_t *
+ Mat_VarReadNextInfo(mat_t *mat)
++{
++    return Mat_VarReadNextInfoPredicate(mat, NULL, NULL);
++}
++
++/** @brief Reads the information of the next variable in a filtered MAT file
++ *
++ * Reads the next variable's information (class,flags-complex/global/logical,
++ * rank,dimensions, name, etc) from the Matlab MAT file. Calls a user callback
++ * to check where the variable has to be fully read of skipped.
++ * If skipped tries to read next till accepted or EOF.
++ * After reading, the MAT file is positioned past the current variable.
++ * @ingroup MAT
++ * @param mat Pointer to the MAT file
++ * @return Pointer to the @ref matvar_t structure containing the MAT
++ * variable information
++ */
++matvar_t *
++Mat_VarReadNextInfoPredicate(mat_t *mat, mat_iter_pred_t pred, const void *user_data)
+ {
+     matvar_t *matvar;
+     if ( mat == NULL )
+@@ -2586,7 +2604,7 @@ Mat_VarReadNextInfo(mat_t *mat)
+             break;
+         case MAT_FT_MAT73:
+ #if defined(MAT73) && MAT73
+-            matvar = Mat_VarReadNextInfo73(mat);
++            matvar = Mat_VarReadNextInfo73(mat, pred, user_data);
+ #else
+             matvar = NULL;
+ #endif
+@@ -2602,6 +2620,13 @@ Mat_VarReadNextInfo(mat_t *mat)
+     return matvar;
+ }
+ 
++static int
++Mat_IteratorNameAcceptor(const char *name, const void *user_data)
++{
++    const char *required_name = user_data;
++    return name && required_name && strcmp(name, required_name) == 0;
++}
++
+ /** @brief Reads the information of a variable with the given name from a MAT file
+  *
+  * Reads the named variable (or the next variable if name is NULL) information
+@@ -2625,6 +2650,9 @@ Mat_VarReadInfo(mat_t *mat, const char *name)
+         size_t fpos = mat->next_index;
+         mat->next_index = 0;
+         while ( NULL == matvar && mat->next_index < mat->num_datasets ) {
++#if defined(MAT73) && MAT73
++            matvar = Mat_VarReadNextInfoPredicate(mat, Mat_IteratorNameAcceptor, name);
++#else
+             matvar = Mat_VarReadNextInfo(mat);
+             if ( matvar != NULL ) {
+                 if ( matvar->name == NULL || 0 != strcmp(matvar->name, name) ) {
+@@ -2635,6 +2663,7 @@ Mat_VarReadInfo(mat_t *mat, const char *name)
+                 Mat_Critical("An error occurred in reading the MAT file");
+                 break;
+             }
++#endif
+         }
+         mat->next_index = fpos;
+     } else {
+@@ -2721,28 +2750,53 @@ Mat_VarRead(mat_t *mat, const char *name)
+  */
+ matvar_t *
+ Mat_VarReadNext(mat_t *mat)
++{
++    return Mat_VarReadNextPredicate(mat, NULL, NULL);
++}
++
++/** @brief Reads the next variable in a filtered MAT file
++ *
++ * Reads the next variable in the Matlab MAT file. Calls a user callback
++ * to check where the variable has to be fully read of skipped.
++ * If skipped tries to read next till accepted or EOF.
++ *
++ * @ingroup MAT
++ * @param mat Pointer to the MAT file
++ * @return Pointer to the @ref matvar_t structure containing the MAT
++ * variable information
++ */
++matvar_t *
++Mat_VarReadNextPredicate(mat_t *mat, mat_iter_pred_t pred, const void *user_data)
+ {
+     mat_off_t fpos = 0;
+-    matvar_t *matvar;
++    matvar_t *matvar = NULL;
+ 
+-    if ( mat->version != MAT_FT_MAT73 ) {
+-        if ( IsEndOfFile((FILE *)mat->fp, &fpos) )
+-            return NULL;
+-        if ( fpos == -1L ) {
+-            return NULL;
++    do {
++        Mat_VarFree(matvar);
++        if ( mat->version != MAT_FT_MAT73 ) {
++            if ( IsEndOfFile((FILE *)mat->fp, &fpos) )
++                return NULL;
++            if ( fpos == -1L ) {
++                return NULL;
++            }
+         }
+-    }
+-    matvar = Mat_VarReadNextInfo(mat);
+-    if ( matvar ) {
+-        const int err = ReadData(mat, matvar);
+-        if ( err ) {
+-            Mat_VarFree(matvar);
+-            matvar = NULL;
++        matvar = Mat_VarReadNextInfoPredicate(mat, pred, user_data);
++        if ( matvar ) {
++            const int err = ReadData(mat, matvar);
++            if ( err ) {
++                Mat_VarFree(matvar);
++                matvar = NULL;
++                break;
++            }
++        } else {
++            if ( mat->version != MAT_FT_MAT73 ) {
++                /* Reset the file position */
++                (void)fseeko((FILE *)mat->fp, fpos, SEEK_SET);
++            }
++            break;
+         }
+-    } else if ( mat->version != MAT_FT_MAT73 ) {
+-        /* Reset the file position */
+-        (void)fseeko((FILE *)mat->fp, fpos, SEEK_SET);
+-    }
++    } while ( pred && pred(matvar->name, user_data) ==
++                          0 ); /* for 7.3 the predicate will be called one extra time */
+ 
+     return matvar;
+ }
+diff --git a/src/mat73.c b/src/mat73.c
+index 17dd2377..2dc5a7f2 100644
+--- a/src/mat73.c
++++ b/src/mat73.c
+@@ -38,6 +38,7 @@
+ #include <stdio.h>
+ #include <math.h>
+ #include <time.h>
++#include <errno.h>
+ #if defined(_MSC_VER) || defined(__MINGW32__)
+ #define strdup _strdup
+ #endif
+@@ -53,6 +54,8 @@ struct ReadNextIterData
+ {
+     mat_t *mat;
+     matvar_t *matvar;
++    mat_iter_pred_t pred;
++    const void *pred_user_data;
+ };
+ 
+ struct ReadGroupInfoIterData
+@@ -3158,7 +3161,7 @@ Mat_VarReadDataLinear73(mat_t *mat, matvar_t *matvar, void *data, int start, int
+  * @endif
+  */
+ matvar_t *
+-Mat_VarReadNextInfo73(mat_t *mat)
++Mat_VarReadNextInfo73(mat_t *mat, mat_iter_pred_t pred, const void *user_data)
+ {
+     hid_t id;
+     hsize_t idx;
+@@ -3175,6 +3178,8 @@ Mat_VarReadNextInfo73(mat_t *mat)
+     idx = (hsize_t)mat->next_index;
+     mat_data.mat = mat;
+     mat_data.matvar = NULL;
++    mat_data.pred = pred;
++    mat_data.pred_user_data = user_data;
+     herr = H5Literate(id, H5_INDEX_NAME, H5_ITER_NATIVE, &idx, Mat_VarReadNextInfoIterate,
+                       (void *)&mat_data);
+     if ( herr > 0 )
+@@ -3191,16 +3196,20 @@ Mat_VarReadNextInfoIterate(hid_t id, const char *name, const H5L_info_t *info, v
+ 
+     /* FIXME: follow symlinks, datatypes? */
+ 
++    mat_data = (struct ReadNextIterData *)op_data;
++
+     /* Check that this is not the /#refs# or /"#subsystem#" group */
+     if ( 0 == strcmp(name, "#refs#") || 0 == strcmp(name, "#subsystem#") )
+         return 0;
++    if ( mat_data && mat_data->pred &&
++         mat_data->pred(name, mat_data->pred_user_data) == 0 ) /* do we need to skip it? */
++        return 0;
+ 
+     object_info.type = H5O_TYPE_UNKNOWN;
+     H5OGET_INFO_BY_NAME(id, name, &object_info, H5P_DEFAULT);
+     if ( H5O_TYPE_DATASET != object_info.type && H5O_TYPE_GROUP != object_info.type )
+         return 0;
+ 
+-    mat_data = (struct ReadNextIterData *)op_data;
+     if ( NULL == mat_data )
+         return -1;
+     mat = mat_data->mat;
+diff --git a/src/mat73.h b/src/mat73.h
+index da95d05a..d91a8f39 100644
+--- a/src/mat73.h
++++ b/src/mat73.h
+@@ -41,7 +41,7 @@ EXTERN int Mat_VarReadData73(mat_t *mat, matvar_t *matvar, void *data, int *star
+                              int *edge);
+ EXTERN int Mat_VarReadDataLinear73(mat_t *mat, matvar_t *matvar, void *data, int start, int stride,
+                                    int edge);
+-EXTERN matvar_t *Mat_VarReadNextInfo73(mat_t *mat);
++EXTERN matvar_t *Mat_VarReadNextInfo73(mat_t *mat, mat_iter_pred_t pred, const void *user_data);
+ EXTERN int Mat_VarWrite73(mat_t *mat, matvar_t *matvar, int compress);
+ EXTERN int Mat_VarWriteAppend73(mat_t *mat, matvar_t *matvar, int compress, int dim);
+ 
+diff --git a/src/matio.h b/src/matio.h
+index c6bceee1..19b240c0 100644
+--- a/src/matio.h
++++ b/src/matio.h
+@@ -261,6 +261,12 @@ typedef struct mat_sparse_t
+ #define MATIO_E_FILESYSTEM_ERROR_ON_CLOSE 24
+ /** @endcond */
+ 
++/**
++ * User callback for iteration functions.
++ * returns 1 to read, 0 to skip
++ */
++typedef int (*mat_iter_pred_t)(const char *name, const void *user_data);
++
+ /* Library function */
+ EXTERN void Mat_GetLibraryVersion(int *major, int *minor, int *release);
+ 
+@@ -327,7 +333,10 @@ EXTERN int Mat_VarReadDataLinear(mat_t *mat, matvar_t *matvar, void *data, int s
+                                  int edge);
+ EXTERN matvar_t *Mat_VarReadInfo(mat_t *mat, const char *name);
+ EXTERN matvar_t *Mat_VarReadNext(mat_t *mat);
++EXTERN matvar_t *Mat_VarReadNextPredicate(mat_t *mat, mat_iter_pred_t pred, const void *user_data);
+ EXTERN matvar_t *Mat_VarReadNextInfo(mat_t *mat);
++EXTERN matvar_t *Mat_VarReadNextInfoPredicate(mat_t *mat, mat_iter_pred_t pred,
++                                              const void *user_data);
+ EXTERN matvar_t *Mat_VarSetCell(matvar_t *matvar, int index, matvar_t *cell);
+ EXTERN matvar_t *Mat_VarSetStructFieldByIndex(matvar_t *matvar, size_t field_index, size_t index,
+                                               matvar_t *field);
+diff --git a/.appveyor.yml b/.appveyor.yml
+index e1daa89a..d5d26307 100644
+--- a/.appveyor.yml
++++ b/.appveyor.yml
+@@ -40,6 +40,8 @@ matrix:
+       build_with: cmake
+     - compiler: Cygwin
+       configuration: Release Lib
++    - compiler: Cygwin
++      platform: Win32
+     - compiler: MinGW
+       platform: x64
+     - compiler: MinGW
+@@ -121,6 +123,7 @@ for:
+     - if "%platform%"=="x64" C:\cygwin-setup-x86_x64.exe --quiet-mode --no-shortcuts --no-startmenu --no-desktop --upgrade-also --only-site --site http://cygwin.mirror.constant.com/ --root C:\cygwin64 --local-package-dir C:\cygwin64-setup-cache --packages libhdf5-devel,zlib-devel
+ 
+   before_build:
++    - git config --global --add safe.directory '*'
+     - git submodule update --init
+     - sh -lc "cd $APPVEYOR_BUILD_FOLDER; ./autogen.sh < /dev/null" autogen.sh
+     - sh -lc "cd $APPVEYOR_BUILD_FOLDER; ./configure < /dev/null" configure
+diff --git a/src/mat5.c b/src/mat5.c
+index dbff9028..91a4e091 100644
+--- a/src/mat5.c
++++ b/src/mat5.c
+@@ -1696,7 +1696,7 @@ ReadNextStructField(mat_t *mat, matvar_t *matvar)
+                     if ( 0 == err ) {
+                         SetFieldNames(matvar, ptr, nfields, fieldname_size);
+                     } else {
+-                        matvar->internal->num_fields = nfields;
++                        matvar->internal->num_fields = 0;
+                         matvar->internal->fieldnames = NULL;
+                     }
+                     free(ptr);
+diff --git a/src/matvar_struct.c b/src/matvar_struct.c
+index f397074d..9dc29791 100644
+--- a/src/matvar_struct.c
++++ b/src/matvar_struct.c
+@@ -130,12 +130,12 @@ Mat_VarAddStructField(matvar_t *matvar, const char *fieldname)
+     if ( err )
+         return -1;
+ 
+-    matvar->internal->num_fields++;
+-    nfields = matvar->internal->num_fields;
++    nfields = matvar->internal->num_fields + 1;
+     fieldnames = (char **)realloc(matvar->internal->fieldnames,
+                                   nfields * sizeof(*matvar->internal->fieldnames));
+     if ( NULL == fieldnames )
+         return -1;
++    matvar->internal->num_fields = nfields;
+     matvar->internal->fieldnames = fieldnames;
+     matvar->internal->fieldnames[nfields - 1] = strdup(fieldname);
+ 
+@@ -221,7 +221,7 @@ Mat_VarGetStructFieldByIndex(matvar_t *matvar, size_t field_index, size_t index)
+     matvar_t *field = NULL;
+     size_t nelems = 1, nfields;
+ 
+-    if ( matvar == NULL || matvar->class_type != MAT_C_STRUCT || matvar->data_size == 0 )
++    if ( matvar == NULL || matvar->data == NULL || matvar->class_type != MAT_C_STRUCT || matvar->data_size == 0 )
+         return NULL;
+ 
+     err = Mat_MulDims(matvar, &nelems);
+@@ -259,7 +259,7 @@ Mat_VarGetStructFieldByName(matvar_t *matvar, const char *field_name, size_t ind
+     matvar_t *field = NULL;
+     size_t nelems = 1;
+ 
+-    if ( matvar == NULL || matvar->class_type != MAT_C_STRUCT || matvar->data_size == 0 )
++    if ( matvar == NULL || matvar->data == NULL || matvar->class_type != MAT_C_STRUCT || matvar->data_size == 0 )
+         return NULL;
+ 
+     err = Mat_MulDims(matvar, &nelems);
+diff --git a/.travis.yml b/.travis.yml
+index 89827c23..ddcd20a9 100644
+--- a/.travis.yml
++++ b/.travis.yml
+@@ -49,7 +49,7 @@ jobs:
+         - ENABLE_MAT73=yes
+         - WITH_ZLIB=$TRAVIS_BUILD_DIR/zlib
+         - HDF5_VERSION=1.14
+-        - HDF5_PATCH_VERSION=1-2
++        - HDF5_PATCH_VERSION=2
+         - MAX_RANK=3
+     - os: linux
+       compiler: gcc-4.8
+diff --git a/test/test_mat.c b/test/test_mat.c
+index fdbab916..2612fdff 100644
+--- a/test/test_mat.c
++++ b/test/test_mat.c
+@@ -1334,7 +1334,7 @@ test_readvar(const char *inputfile, const char *var, const char *output)
+ 
+     mat = Mat_Open(inputfile, MAT_ACC_RDONLY);
+     if ( mat ) {
+-        matvar = Mat_VarRead(mat, (char *)var);
++        matvar = Mat_VarRead(mat, var);
+         if ( matvar == NULL ) {
+             err = 1;
+         } else {
+diff --git a/.appveyor.yml b/.appveyor.yml
+index d5d26307..d1e6eff6 100644
+--- a/.appveyor.yml
++++ b/.appveyor.yml
+@@ -11,15 +11,15 @@ cache:
+   - C:\cygwin64-setup-cache
+ 
+ platform:
+-  - Win32
+   - x64
++  - Win32
+ 
+ environment:
+   matrix:
+-    - compiler: Cygwin
++    - compiler: MinGW
+       configuration: Release
+       build_with: autoconf
+-    - compiler: MinGW
++    - compiler: Cygwin
+       configuration: Release
+       build_with: autoconf
+     - compiler: MSVC
+@@ -42,8 +42,6 @@ matrix:
+       configuration: Release Lib
+     - compiler: Cygwin
+       platform: Win32
+-    - compiler: MinGW
+-      platform: x64
+     - compiler: MinGW
+       build_with: msbuild
+     - compiler: MinGW
+@@ -144,21 +142,12 @@ for:
+       - compiler: MinGW
+ 
+   install:
+-    - ps: Invoke-WebRequest http://repo.msys2.org/msys/x86_64/msys2-keyring-r21.b39fb11-1-any.pkg.tar.xz -OutFile C:\msys2-keyring-r21.b39fb11-1-any.pkg.tar.xz
+-    - ps: Invoke-WebRequest http://repo.msys2.org/msys/x86_64/msys2-keyring-r21.b39fb11-1-any.pkg.tar.xz.sig -OutFile C:\msys2-keyring-r21.b39fb11-1-any.pkg.tar.xz.sig
+     # Win32
+     - if "%platform%"=="Win32" set PATH=C:\MinGW\bin;C:\MinGW\msys\1.0\bin;%PATH%
+     - if "%platform%"=="Win32" mingw-get update
+     - if "%platform%"=="Win32" mingw-get install libminizip
+     # x64
+     - if "%platform%"=="x64" set PATH=C:\msys64\usr\bin;C:\msys64\mingw64\bin;%PATH%
+-    - if "%platform%"=="x64" C:\msys64\usr\bin\bash -lc "pacman-key --verify C:/msys2-keyring-r21.b39fb11-1-any.pkg.tar.xz.sig"
+-    - if "%platform%"=="x64" C:\msys64\usr\bin\bash -lc "pacman --noconfirm -U C:/msys2-keyring-r21.b39fb11-1-any.pkg.tar.xz"
+-    - if "%platform%"=="x64" C:\msys64\usr\bin\bash -lc "pacman --noconfirm -U http://repo.msys2.org/msys/x86_64/libzstd-1.4.5-2-x86_64.pkg.tar.xz"
+-    - if "%platform%"=="x64" C:\msys64\usr\bin\bash -lc "pacman --noconfirm -U http://repo.msys2.org/msys/x86_64/zstd-1.4.5-2-x86_64.pkg.tar.xz"
+-    - if "%platform%"=="x64" C:\msys64\usr\bin\bash -lc "pacman --noconfirm -U http://repo.msys2.org/msys/x86_64/pacman-5.2.2-1-x86_64.pkg.tar.xz"
+-    - if "%platform%"=="x64" C:\msys64\usr\bin\bash -lc "pacman --needed --noconfirm -Sy pacman-mirrors"
+-    - if "%platform%"=="x64" C:\msys64\usr\bin\bash -lc "pacman --noconfirm -Sy"
+     - if "%platform%"=="x64" C:\msys64\usr\bin\bash -lc "pacman --noconfirm -S automake"
+     - if "%platform%"=="x64" C:\msys64\usr\bin\bash -lc "pacman --noconfirm -S zlib-devel"
+ 
+diff --git a/configure.ac b/configure.ac
+index d71c5ab9..274b6b1f 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -53,6 +53,7 @@ dnl
+ dnl  Build programs, C compiler, F77 compiler, make, install, etc.
+ dnl
+ AC_PROG_CC([pgcc icc gcc cc])
++AC_USE_SYSTEM_EXTENSIONS
+ 
+ AC_ARG_ENABLE(coverage,
+ [  --enable-coverage       Enable coverage testing],
+diff --git a/.github/workflows/codeql.yml b/.github/workflows/codeql.yml
+new file mode 100644
+index 00000000..6c647011
+--- /dev/null
++++ b/.github/workflows/codeql.yml
+@@ -0,0 +1,54 @@
++name: "CodeQL"
++
++on:
++  push:
++    branches: [ "master" ]
++  pull_request:
++    # The branches below must be a subset of the branches above
++    branches: [ "master" ]
++  schedule:
++    - cron: '32 1 * * 3'
++  workflow_dispatch:
++
++jobs:
++  analyze:
++    name: Analyze
++    runs-on: ubuntu-latest
++    timeout-minutes: 360
++    permissions:
++      actions: read
++      contents: read
++      security-events: write
++
++    strategy:
++      fail-fast: false
++      matrix:
++        language: [ 'cpp' ]
++
++    steps:
++    - name: Checkout repository
++      uses: actions/checkout@v3
++
++    # Initializes the CodeQL tools for scanning.
++    - name: Initialize CodeQL
++      uses: github/codeql-action/init@v2
++      with:
++        languages: ${{ matrix.language }}
++        # If you wish to specify custom queries, you can do so here or in a config file.
++        # By default, queries listed here will override any specified in a config file.
++        # Prefix the list here with "+" to use these queries and those in the config file.
++
++        # For more details on CodeQL's query packs, refer to: https://docs.github.com/en/code-security/code-scanning/automatically-scanning-your-code-for-vulnerabilities-and-errors/configuring-code-scanning#using-queries-in-ql-packs
++        # queries: security-extended,security-and-quality
++
++    - name: Build matio
++      run: |
++        ./autogen.sh
++        ./configure --disable-tests --with-zlib --enable-mat73=yes --with-hdf5
++        make
++        sudo make install
++
++    - name: Perform CodeQL Analysis
++      uses: github/codeql-action/analyze@v2
++      with:
++        category: "/language:${{matrix.language}}"
+diff --git a/README b/README
+index 76457fd3..c658d64b 100644
+--- a/README
++++ b/README
+@@ -175,7 +175,7 @@ Table of Contents
+ 
+               * 'MATIO_USE_CONAN:BOOL=OFF'
+                 This option enables the Conan package manager to resolve the
+-                library dependencies.
++                library dependencies. Only Conan 1.x is supported.
+               * 'MATIO_DEFAULT_FILE_VERSION:STRING=5'
+                 This option sets the default MAT file version (4,5,7.3) that
+                 will be used when writing.
+diff --git a/README.md b/README.md
+index 7113c16b..9dbfbeea 100644
+--- a/README.md
++++ b/README.md
+@@ -121,7 +121,7 @@ cmake --install .
+ The following matio specific options for building with CMake are available.
+ 
+ * `MATIO_USE_CONAN:BOOL=OFF`
+-This option enables the Conan package manager to resolve the library dependencies.
++This option enables the Conan package manager to resolve the library dependencies. Only Conan 1.x is supported.
+ * `MATIO_DEFAULT_FILE_VERSION:STRING=5`
+ This option sets the default MAT file version (4,5,7.3) that will be used when writing.
+ * `MATIO_EXTENDED_SPARSE:BOOL=ON`
+diff --git a/cmake/conan.cmake b/cmake/conan.cmake
+index 120edd3e..80ba387f 100644
+--- a/cmake/conan.cmake
++++ b/cmake/conan.cmake
+@@ -33,7 +33,7 @@
+ # but it is only necessary on the end-user side. It is not necessary to create conan
+ # packages, in fact it shouldn't be use for that. Check the project documentation.
+ 
+-# version: 0.18.0
++# version: 0.18.1
+ 
+ include(CMakeParseArguments)
+ 

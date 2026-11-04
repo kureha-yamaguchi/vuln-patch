@@ -1,0 +1,292 @@
+diff --git a/src/tests/fuzzing/fuzz_pkcs15_reader.c b/src/tests/fuzzing/fuzz_pkcs15_reader.c
+index 16578bf1c1..1b33aa47ae 100644
+--- a/src/tests/fuzzing/fuzz_pkcs15_reader.c
++++ b/src/tests/fuzzing/fuzz_pkcs15_reader.c
+@@ -46,6 +46,8 @@ static struct sc_reader_driver fuzz_drv = {
+ void fuzz_get_chunk(sc_reader_t *reader, const uint8_t **chunk, uint16_t *chunk_size)
+ {
+     struct driver_data *data;
++    uint16_t c_size;
++    uint8_t *c;
+ 
+     if (chunk)
+         *chunk = NULL;
+@@ -57,22 +59,31 @@ void fuzz_get_chunk(sc_reader_t *reader, const uint8_t **chunk, uint16_t *chunk_
+         return;
+     }
+     data = reader->drv_data;
+-    if (!data || !data->Data || data->Size < sizeof *chunk_size) {
++    if (!data || !data->Data || data->Size < sizeof c_size) {
+         sc_debug(reader->ctx, SC_LOG_DEBUG_VERBOSE_TOOL, "Invalid Arguments");
+         return;
+     }
+ 
+-    data->Size -= sizeof *chunk_size;
+-    *chunk_size = (uint16_t) *data->Data;
+-    data->Data += sizeof *chunk_size;
+-    *chunk = data->Data;
++    /* parse the length of the returned data on two bytes */
++    c_size = *((uint16_t *) data->Data);
++    /* consume two bytes from the fuzzing data */
++    data->Size -= sizeof c_size;
++    data->Data += sizeof c_size;
+ 
+-    if (data->Size < *chunk_size) {
+-        *chunk_size = data->Size;
++    if (data->Size < c_size) {
++        c_size = data->Size;
+     }
+ 
++    /* consume the bytes from the fuzzing data */
++    c = data->Data;
++    data->Size -= c_size;
++    data->Data += c_size;
++
+     sc_debug_hex(reader->ctx, SC_LOG_DEBUG_VERBOSE_TOOL,
+-        "Returning fuzzing chunk", *chunk, *chunk_size);
++        "Returning fuzzing chunk", c, c_size);
++
++    *chunk = c;
++    *chunk_size = c_size;
+ }
+ 
+ static int fuzz_reader_release(sc_reader_t *reader)
+diff --git a/src/pkcs11/framework-pkcs15.c b/src/pkcs11/framework-pkcs15.c
+index 527c1b14af..22081ffef1 100644
+--- a/src/pkcs11/framework-pkcs15.c
++++ b/src/pkcs11/framework-pkcs15.c
+@@ -591,7 +591,7 @@ CK_RV C_GetTokenInfo(CK_SLOT_ID slotID, CK_TOKEN_INFO_PTR pInfo)
+ 	memcpy(pInfo, &slot->token_info, sizeof(CK_TOKEN_INFO));
+ out:
+ 	sc_pkcs11_unlock();
+-	sc_log(context, "C_GetTokenInfo(%lx) returns 0x%lX", slotID, rv);
++	sc_log(context, "C_GetTokenInfo(%lx) returns %s", slotID, lookup_enum(RV_T, rv));
+ 	return rv;
+ }
+ 
+diff --git a/src/pkcs11/pkcs11-global.c b/src/pkcs11/pkcs11-global.c
+index d8c0df5fed..71e1383174 100644
+--- a/src/pkcs11/pkcs11-global.c
++++ b/src/pkcs11/pkcs11-global.c
+@@ -584,12 +584,11 @@ CK_RV C_GetSlotInfo(CK_SLOT_ID slotID, CK_SLOT_INFO_PTR pInfo)
+ 	}
+ 
+ 	rv = slot_get_slot(slotID, &slot);
+-	sc_log(context, "C_GetSlotInfo() get slot rv %lu", rv);
+-	if (rv == CKR_OK)   {
+-		if (slot->reader == NULL)   {
++	sc_log(context, "C_GetSlotInfo() get slot rv %s", lookup_enum( RV_T, rv));
++	if (rv == CKR_OK) {
++		if (slot->reader == NULL) {
+ 			rv = CKR_TOKEN_NOT_PRESENT;
+-		}
+-		else {
++		} else {
+ 			now = get_current_time();
+ 			if (now >= slot->slot_state_expires || now == 0) {
+ 				/* Update slot status */
+diff --git a/src/libopensc/reader-pcsc.c b/src/libopensc/reader-pcsc.c
+index 18835d372f..7d1546351c 100644
+--- a/src/libopensc/reader-pcsc.c
++++ b/src/libopensc/reader-pcsc.c
+@@ -247,6 +247,7 @@ static int pcsc_internal_transmit(sc_reader_t *reader,
+ 		case SCARD_W_REMOVED_CARD:
+ 			return SC_ERROR_CARD_REMOVED;
+ 		case SCARD_E_INVALID_HANDLE:
++		case SCARD_E_INVALID_VALUE:
+ 		case SCARD_E_READER_UNAVAILABLE:
+ 			pcsc_connect(reader);
+ 			/* return failure so that upper layers will be notified */
+@@ -415,7 +416,7 @@ static int refresh_attributes(sc_reader_t *reader)
+ 				unsigned char atr[SC_MAX_ATR_SIZE];
+ 				rv = priv->gpriv->SCardStatus(priv->pcsc_card, NULL,
+ 						&readers_len, &cstate, &prot, atr, &atr_len);
+-				if (rv == (LONG)SCARD_W_REMOVED_CARD)
++				if (rv == (LONG)SCARD_W_REMOVED_CARD || rv == (LONG)SCARD_E_INVALID_VALUE)
+ 					reader->flags |= SC_READER_CARD_CHANGED;
+ 			}
+ 		} else {
+@@ -660,6 +661,8 @@ static int pcsc_lock(sc_reader_t *reader)
+ 		PCSC_TRACE(reader, "SCardBeginTransaction returned", rv);
+ 
+ 	switch (rv) {
++		case SCARD_E_INVALID_VALUE:
++			/* This is retuned in case of the same reader was re-attached */
+ 		case SCARD_E_INVALID_HANDLE:
+ 		case SCARD_E_READER_UNAVAILABLE:
+ 			r = pcsc_connect(reader);
+diff --git a/src/tests/p11test/p11test.c b/src/tests/p11test/p11test.c
+index 979c0e38fa..feecf6fb42 100644
+--- a/src/tests/p11test/p11test.c
++++ b/src/tests/p11test/p11test.c
+@@ -49,7 +49,7 @@ void display_usage() {
+ }
+ 
+ int main(int argc, char** argv) {
+-	char command;
++	signed char command;
+ 	const struct CMUnitTest readonly_tests_without_initialization[] = {
+ 		/* Test card events on slot */
+ 		cmocka_unit_test_setup_teardown(wait_test,
+diff --git a/src/libopensc/card-cac1.c b/src/libopensc/card-cac1.c
+index 90495a7a78..08d62b62cc 100644
+--- a/src/libopensc/card-cac1.c
++++ b/src/libopensc/card-cac1.c
+@@ -69,7 +69,7 @@ static int cac_cac1_get_certificate(sc_card_t *card, u8 **out_buf, size_t *out_l
+ 	u8 *out_ptr;
+ 	size_t size = 0;
+ 	size_t left = 0;
+-	size_t len, next_len;
++	size_t len;
+ 	sc_apdu_t apdu;
+ 	int r = SC_SUCCESS;
+ 	SC_FUNC_CALLED(card->ctx, SC_LOG_DEBUG_VERBOSE);
+@@ -77,9 +77,8 @@ static int cac_cac1_get_certificate(sc_card_t *card, u8 **out_buf, size_t *out_l
+ 	size = left = *out_buf ? *out_len : sizeof(buf);
+ 	out_ptr = *out_buf ? *out_buf : buf;
+ 	sc_format_apdu(card, &apdu, SC_APDU_CASE_2_SHORT, CAC_INS_GET_CERTIFICATE, 0, 0 );
+-	next_len = MIN(left, 100);
+-	for (; left > 0; left -= len, out_ptr += len) {
+-		len = next_len;
++	len = MIN(left, 100);
++	for (; left > 0;) { /* Increments for readability in the end of the function */
+ 		apdu.resp = out_ptr;
+ 		apdu.le = len;
+ 		apdu.resplen = left;
+@@ -98,7 +97,10 @@ static int cac_cac1_get_certificate(sc_card_t *card, u8 **out_buf, size_t *out_l
+ 			left -= len;
+ 			break;
+ 		}
+-		next_len = MIN(left, apdu.sw2);
++		/* Adjust the lengths */
++		left -= len;
++		out_ptr += len;
++		len = MIN(left, apdu.sw2);
+ 	}
+ 	if (r < 0) {
+ 		SC_FUNC_RETURN(card->ctx, SC_LOG_DEBUG_VERBOSE, r);
+@@ -128,7 +130,7 @@ static int cac_read_binary(sc_card_t *card, unsigned int idx,
+ 	int r = 0;
+ 	u8 *val = NULL;
+ 	u8 *cert_ptr;
+-	size_t val_len;
++	size_t val_len = 0;
+ 	size_t len, cert_len;
+ 	u8 cert_type;
+ 
+diff --git a/src/libopensc/pkcs15-cert.c b/src/libopensc/pkcs15-cert.c
+index 6f7c50c3de..4bc3330485 100644
+--- a/src/libopensc/pkcs15-cert.c
++++ b/src/libopensc/pkcs15-cert.c
+@@ -479,7 +479,10 @@ sc_pkcs15_decode_cdf_entry(struct sc_pkcs15_card *p15card, struct sc_pkcs15_obje
+ 		return r;
+ 	LOG_TEST_RET(ctx, r, "ASN.1 decoding failed");
+ 
+-	if ((!p15card->app || !p15card->app->ddo.aid.len) && p15card->file_app) {
++	if (!p15card->app || !p15card->app->ddo.aid.len) {
++		if (!p15card->file_app) {
++			return SC_ERROR_INTERNAL;
++		}
+ 		r = sc_pkcs15_make_absolute_path(&p15card->file_app->path, &info.path);
+ 		LOG_TEST_RET(ctx, r, "Cannot make absolute path");
+ 	}
+diff --git a/src/libopensc/pkcs15-data.c b/src/libopensc/pkcs15-data.c
+index 61e18c6c17..53222d0076 100644
+--- a/src/libopensc/pkcs15-data.c
++++ b/src/libopensc/pkcs15-data.c
+@@ -123,7 +123,10 @@ int sc_pkcs15_decode_dodf_entry(struct sc_pkcs15_card *p15card,
+ 		return r;
+ 	LOG_TEST_RET(ctx, r, "ASN.1 decoding failed");
+ 
+-	if ((!p15card->app || !p15card->app->ddo.aid.len) && p15card->file_app)   {
++	if (!p15card->app || !p15card->app->ddo.aid.len) {
++		if (!p15card->file_app) {
++			return SC_ERROR_INTERNAL;
++		}
+ 		r = sc_pkcs15_make_absolute_path(&p15card->file_app->path, &info.path);
+ 		if (r < 0)
+ 			return r;
+diff --git a/src/libopensc/pkcs15-pin.c b/src/libopensc/pkcs15-pin.c
+index 8b7e5ac965..da1bfd29e8 100644
+--- a/src/libopensc/pkcs15-pin.c
++++ b/src/libopensc/pkcs15-pin.c
+@@ -178,6 +178,8 @@ sc_pkcs15_decode_aodf_entry(struct sc_pkcs15_card *p15card, struct sc_pkcs15_obj
+ 					info.path.aid = p15card->app->ddo.aid;
+ 				else if (p15card->file_app && p15card->file_app->path.len)
+ 					info.path = p15card->file_app->path;
++				else
++					return SC_ERROR_INTERNAL;
+ 			}
+ 		}
+ 		sc_debug(ctx, SC_LOG_DEBUG_ASN1, "decoded PIN(ref:%X,path:%s)", info.attrs.pin.reference, sc_print_path(&info.path));
+diff --git a/src/libopensc/pkcs15-prkey.c b/src/libopensc/pkcs15-prkey.c
+index a4f4a41015..ed0ce6b4d8 100644
+--- a/src/libopensc/pkcs15-prkey.c
++++ b/src/libopensc/pkcs15-prkey.c
+@@ -297,7 +297,10 @@ int sc_pkcs15_decode_prkdf_entry(struct sc_pkcs15_card *p15card,
+ 		LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_ASN1_OBJECT);
+ 	}
+ 
+-	if (!p15card->app || !p15card->app->ddo.aid.len)   {
++	if (!p15card->app || !p15card->app->ddo.aid.len) {
++		if (!p15card->file_app) {
++			return SC_ERROR_INTERNAL;
++		}
+ 		r = sc_pkcs15_make_absolute_path(&p15card->file_app->path, &info.path);
+ 		if (r < 0) {
+ 			sc_pkcs15_free_key_params(&info.params);
+diff --git a/src/libopensc/pkcs15-pubkey.c b/src/libopensc/pkcs15-pubkey.c
+index 32a6e94fb4..34dfa279cc 100644
+--- a/src/libopensc/pkcs15-pubkey.c
++++ b/src/libopensc/pkcs15-pubkey.c
+@@ -340,7 +340,11 @@ int sc_pkcs15_decode_pukdf_entry(struct sc_pkcs15_card *p15card,
+ 		obj->type = SC_PKCS15_TYPE_PUBKEY_DSA;
+ 	}
+ 
+-	if ((!p15card->app || !p15card->app->ddo.aid.len) && p15card->file_app) {
++	if (!p15card->app || !p15card->app->ddo.aid.len) {
++		if (!p15card->file_app) {
++			r = SC_ERROR_INTERNAL;
++			goto err;
++		}
+ 		r = sc_pkcs15_make_absolute_path(&p15card->file_app->path, &info->path);
+ 		if (r < 0) {
+ 			goto err;
+diff --git a/src/libopensc/pkcs15-piv.c b/src/libopensc/pkcs15-piv.c
+index 4f06993060..5a031f1287 100644
+--- a/src/libopensc/pkcs15-piv.c
++++ b/src/libopensc/pkcs15-piv.c
+@@ -761,6 +761,7 @@ static int sc_pkcs15emu_piv_init(sc_pkcs15_card_t *p15card)
+ 			sc_log(card->ctx,  "Failed to read/parse the certificate r=%d",r);
+ 			if (cert_out != NULL)
+ 				sc_pkcs15_free_certificate(cert_out);
++			free(cert_der.value);
+ 			continue;
+ 		}
+ 
+diff --git a/src/libopensc/card-setcos.c b/src/libopensc/card-setcos.c
+index 4cf328ad6a..1b4e8f3e23 100644
+--- a/src/libopensc/card-setcos.c
++++ b/src/libopensc/card-setcos.c
+@@ -868,7 +868,7 @@ static void parse_sec_attr_44(sc_file_t *file, const u8 *buf, size_t len)
+ 			}
+ 
+ 			/* Encryption key present ? */
+-			iPinCount = iACLen - 1;		
++			iPinCount = iACLen > 0 ? iACLen - 1 : 0;
+ 
+ 			if (buf[iOffset] & 0x20) {
+ 				int iSC;
+diff --git a/src/tests/fuzzing/fuzz_pkcs15_reader.c b/src/tests/fuzzing/fuzz_pkcs15_reader.c
+index 1b33aa47ae..b6ab09f830 100644
+--- a/src/tests/fuzzing/fuzz_pkcs15_reader.c
++++ b/src/tests/fuzzing/fuzz_pkcs15_reader.c
+@@ -47,7 +47,7 @@ void fuzz_get_chunk(sc_reader_t *reader, const uint8_t **chunk, uint16_t *chunk_
+ {
+     struct driver_data *data;
+     uint16_t c_size;
+-    uint8_t *c;
++    const uint8_t *c;
+ 
+     if (chunk)
+         *chunk = NULL;
