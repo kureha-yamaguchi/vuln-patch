@@ -503,6 +503,10 @@ class RunOutcome:
     # FuzzRunResult.reached_functions. Empty on a clean run, which prints no
     # stack — see the honest limits noted at crash_evidence.reached_functions.
     reached: List[str] = field(default_factory=list)
+    # Wall seconds from launch to exit. On a crashing fuzz run this is the
+    # time-to-first-crash, which is what lets one long run stand in for a
+    # sweep of shorter budgets (a crash counts at budget T iff elapsed <= T).
+    elapsed: float = 0.0
 
     @property
     def combined(self) -> str:
@@ -712,13 +716,20 @@ def missing_includes(build_output: str) -> List[str]:
     return out
 
 
+_HARNESS_SYMBOL_REF_RE = re.compile(r"undefined reference to [`']LLVMFuzzer\w*")
+
+
 def _infra_error(combined: str) -> Optional[str]:
     """The infrastructure failure in ``combined``, or None if it looks like a
     genuine compile failure the model could plausibly fix."""
     # Before the compiler-diagnostic gate, which counts every undefined
     # reference as the harness's fault: this one cannot be.
     m = _SYSTEM_ARCHIVE_REF_RE.search(combined)
-    if m and "undefined reference to" in combined:
+    if m and "undefined reference to" in combined and \
+            not _HARNESS_SYMBOL_REF_RE.search(combined):
+        # libFuzzer's archive referencing LLVMFuzzerTestOneInput that the
+        # harness failed to define (wrapped in a namespace, #ifdef'd out)
+        # is the harness's fault, and a compile error the model can fix.
         return (f"the link failed on undefined references from the prebuilt "
                 f"system archive {m.group(1)}, which no harness source can "
                 f"affect (toolchain/base-image mismatch)")
@@ -758,6 +769,9 @@ def _looks_like_crash(returncode: int, combined: str) -> Optional[str]:
 # HEAD in the 20260812 run: two libFuzzer out-of-memory kills and a 168-byte
 # leak in the harness's own Ogre::Mesh objects.
 _LEAK_RE = re.compile(r"LeakSanitizer|byte\(s\) leaked")
+_SANITIZER_CHECK_RE = re.compile(
+    r"(?:Address|Memory|Undefined|Thread|Leak)?Sanitizer(?: CHECK failed|: CHECK failed)"
+    r"|Sanitizer CHECK failed: ")
 _RESOURCE_RE = re.compile(r"libFuzzer: (?:out-of-memory|timeout)")
 
 # A fault the library is answerable for: a sanitizer naming a memory error or
@@ -784,6 +798,13 @@ def incidental_finding(output: str,
     crash type) the same report is exactly what the run came for, so the test is
     against the class rather than against the marker.
     """
+    if _SANITIZER_CHECK_RE.search(output):
+        # The sanitizer runtime itself gave up (gdal 42484371/42485959, 2017
+        # images: `asan_thread.cc:203 CHECK failed: stack_size <= 0x10000000`
+        # at startup under a 1 GiB stack rlimit). Nothing about the library
+        # ran; accepting it as a trigger poisoned a whole campaign.
+        return ("the sanitizer runtime failed its own CHECK before or instead "
+                "of reporting a library fault (environment, not the bug)")
     if _HARD_FAULT_RE.search(output):
         return None
     if _LEAK_RE.search(output) and not (bug_class and bug_class.leak):
