@@ -1,0 +1,166 @@
+{
+  "root_cause": "ReadJP2Image's pixel loop indexes each component as comps[i].data[(y/dy)*(columns/dx) + x/dx]. That formula assumes every component's decoded buffer has the image's geometry divided by its own subsampling (dx, dy), with no image or tile offset and no ceil-rounding difference. The PoC's SIZ marker breaks this: it has a non-zero XOsiz/YTOsiz origin and three components with wildly different XRsiz/YRsiz (1/1, 255/32, 32/32). OpenJPEG then allocates a much smaller per-component tile buffer (opj_alloc_tile_component_data), and the 4-byte OPJ_INT32 read runs past its end. Nothing checks that comps[i].w, comps[i].h or the subsampling actually match the index arithmetic.",
+  "controlled_by": [
+    "SIZ marker (ff 51): Xsiz/Ysiz (image columns/rows), XOsiz/YOsiz (image origin)",
+    "SIZ per-component Csiz, XRsiz/YRsiz (subsampling factors dx/dy), prec/sign",
+    "tile grid XTsiz/YTsiz, XTOsiz/YTOsiz (tile origin)",
+    "the computed opj_image_t comps[i].w / comps[i].h / comps[i].data from opj_decode vs. the columns/rows image geometry used by the coder loop",
+    "image->columns, image->rows, image->extract_info (decode area)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "ReadJP2Image",
+      "why": "The same comps[i].data index arithmetic is reached through the opj_get_decoded_tile branch when number_scenes and scene are set, instead of opj_decode. That branch produces a tile-sized component buffer with its own geometry, so the columns/rows-based index overflows exactly as in the PoC but via a different decode entry; the fix to the opj_decode path may not cover it.",
+      "route": "Magick::Image with a scene/number-scenes subimage request (define image_info->scene>0), then read(Blob) on the same jp2 bytes; harness constructs ImageInfo with scene selection and calls BlobToImage.",
+      "variant": "same JP2/J2K codestream, tile-decode mode (scene selected)",
+      "scaffold": "Reuse the PoC's SIZ+COD+QCD+SOT codestream verbatim; set ImageInfo scene=1 and number_scenes=1 so opj_get_decoded_tile is taken. Fuzzer owns SIZ subsampling and tile-size bytes."
+    },
+    {
+      "site": "ReadJP2Image",
+      "why": "The decode-area branch (opj_set_decode_area, taken when image->columns/rows non-zero from a -extract/size hint) alters the per-component buffer dimensions while the pixel copy still divides the full columns/rows by dx/dy. Different fix surface: bound must be comps[i].w*comps[i].h, not geometry-derived.",
+      "route": "BlobToImage with image_info->extract set (e.g. a size/extract geometry) so image->columns!=0 before opj_decode; same jp2 blob.",
+      "variant": "JP2 with a non-zero extract region set on ImageInfo",
+      "scaffold": "PoC codestream unchanged; set ImageInfo extract_info/columns/rows via a size geometry string so opj_set_decode_area runs. Fuzzer owns extract coordinates and SIZ fields."
+    },
+    {
+      "site": "BlobToImage",
+      "why": "This is the exact frame the PoC travels and the required entry point; it trusts magick_info/GetMagickBlobSupport and hands the raw blob to ReadImage without validating that the detected JP2 geometry is self-consistent. Any jp2 coder bug propagates through here unchecked.",
+      "route": "LLVMFuzzerTestOneInput wraps (data,size) in a Magick::Blob and calls Image::read(blob) -> BlobToImage, with magick forced to J2K/JP2 so SetImageInfo routes to ReadJP2Image.",
+      "variant": "same as PoC",
+      "scaffold": "Pass fuzz bytes directly as the blob; prepend/force 'JP2:' or 'J2K:' magick only if SetImageInfo misdetects. Fuzzer owns the whole 87+ byte codestream."
+    },
+    {
+      "site": "ReadImage",
+      "why": "ReadImage dispatches to the JP2 decoder via the DecodeImageHandler function pointer and never bounds-checks the resulting image geometry; reaching the crash through a file path (not a blob) exercises a seekable-stream / ImageToFile branch the blob path skips, a distinct code route to the same coder bug.",
+      "route": "Build an ImageInfo whose filename points at a temp file containing the fuzz bytes with a .jp2 extension, call ReadImage directly (or via CLI-style path).",
+      "variant": "same JP2 codestream delivered via filesystem path (ImageToFile branch)",
+      "scaffold": "Write fuzz bytes to a temp file named *.jp2; fuzzer owns file contents; harness only sets filename."
+    },
+    {
+      "site": "ReadBMPImage",
+      "why": "Parallel coder that computes bytes_per_line/length from untrusted header width/height/bit-depth and then fills a pixel buffer; the same class of 'allocated buffer sized from one field, indexed from another geometry field' assumption recurs here and is a separate fix site.",
+      "route": "Image::read(Blob) with a BMP magick ('BM' signature) codestream so SetImageInfo selects the BMP coder.",
+      "variant": "BMP container (BITMAPINFOHEADER)",
+      "scaffold": "Harness builds a minimal BMP: 'BM', file size, data offset, header size 40, then fuzzer-owned width/height/bpp/compression and a short pixel body."
+    },
+    {
+      "site": "ReadCINImage",
+      "why": "Kodak Cineon coder reads CINInfo dimensions and channel bit-depths from the header, computes length, and copies scanlines; it shares the subsampling/geometry-mismatch risk and is a distinct implementation the jp2 fix would not touch.",
+      "route": "Image::read(Blob) with a CIN magic header so the CIN coder is selected.",
+      "variant": "Cineon (CIN) container",
+      "scaffold": "Emit the CIN magic bytes and a fixed CINInfo header skeleton; fuzzer owns the image-dimension and channel descriptor fields."
+    },
+    {
+      "site": "ReadBGRImage",
+      "why": "Raw BGR coder derives per-row length from image->columns and the quantum layout but takes columns/rows from ImageInfo; a size/layout mismatch overruns the scanline buffer, the same allocate-from-one-dimension / index-from-another pattern.",
+      "route": "Image::read(Blob) with magick 'BGR' and a size geometry set so columns/rows are non-zero; fuzz bytes are the raw pixel stream.",
+      "variant": "raw BGR with interlace/partition modes",
+      "scaffold": "Set ImageInfo magick='BGR' and a size like '2x2'; fuzzer owns raw pixel bytes and the interlace flag."
+    },
+    {
+      "site": "ReadAVSImage",
+      "why": "AVS reads width/height as MSB longs then allocates length-based pixel storage and loops over width*height; a huge or inconsistent width/height vs. actual blob length yields an out-of-bounds read, mirroring the trusted-dimension assumption.",
+      "route": "Image::read(Blob) with an AVS-detected blob (width/height header then pixel data).",
+      "variant": "AVS X image",
+      "scaffold": "Harness forces magick='AVS'; fuzzer owns the 8-byte MSB width/height and trailing pixel bytes."
+    },
+    {
+      "site": "ReadAAIImage",
+      "why": "AAI reads LSB width/height and iterates over them while filling pixels; same trusted-count-from-file assumption without cross-checking available blob bytes, a separate coder fix site.",
+      "route": "Image::read(Blob) with magick='AAI'.",
+      "variant": "AAI Dune image",
+      "scaffold": "Force magick='AAI'; fuzzer owns LSB width/height longs and the pixel body."
+    },
+    {
+      "site": "ReadARTImage",
+      "why": "ART takes columns/rows from LSB shorts, calls SetImageExtent, then converts bi-level data; if the declared geometry disagrees with the available bitstream the row conversion reads past the buffer — the same geometry-trust pattern in another coder.",
+      "route": "Image::read(Blob) with magick='ART'.",
+      "variant": "ART bi-level image",
+      "scaffold": "Force magick='ART'; fuzzer owns the two LSB short dimensions and the 1-bit pixel payload."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "ReadJP2Image's pixel loop indexes each component as comps[i].data[(y/dy)*(columns/dx) + x/dx]. That formula assumes every component's decoded buffer has the image's geometry divided by its own subsampling (dx, dy), with no image or tile offset and no ceil-rounding difference. The PoC's SIZ marker breaks this: it has a non-zero XOsiz/YTOsiz origin and three components with wildly different XRsiz/YRsiz (1/1, 255/32, 32/32). OpenJPEG then allocates a much smaller per-component tile buffer (opj_alloc_tile_component_data), and the 4-byte OPJ_INT32 read runs past its end. Nothing checks that comps[i].w, comps[i].h or the subsampling actually match the index arithmetic.",
+ "controlled_by": [
+  "SIZ marker (ff 51): Xsiz/Ysiz (image columns/rows), XOsiz/YOsiz (image origin)",
+  "SIZ per-component Csiz, XRsiz/YRsiz (subsampling factors dx/dy), prec/sign",
+  "tile grid XTsiz/YTsiz, XTOsiz/YTOsiz (tile origin)",
+  "the computed opj_image_t comps[i].w / comps[i].h / comps[i].data from opj_decode vs. the columns/rows image geometry used by the coder loop",
+  "image->columns, image->rows, image->extract_info (decode area)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "ReadJP2Image",
+   "why": "The same comps[i].data index arithmetic is reached through the opj_get_decoded_tile branch when number_scenes and scene are set, instead of opj_decode. That branch produces a tile-sized component buffer with its own geometry, so the columns/rows-based index overflows exactly as in the PoC but via a different decode entry; the fix to the opj_decode path may not cover it.",
+   "route": "Magick::Image with a scene/number-scenes subimage request (define image_info->scene>0), then read(Blob) on the same jp2 bytes; harness constructs ImageInfo with scene selection and calls BlobToImage.",
+   "variant": "same JP2/J2K codestream, tile-decode mode (scene selected)",
+   "scaffold": "Reuse the PoC's SIZ+COD+QCD+SOT codestream verbatim; set ImageInfo scene=1 and number_scenes=1 so opj_get_decoded_tile is taken. Fuzzer owns SIZ subsampling and tile-size bytes."
+  },
+  {
+   "site": "ReadJP2Image",
+   "why": "The decode-area branch (opj_set_decode_area, taken when image->columns/rows non-zero from a -extract/size hint) alters the per-component buffer dimensions while the pixel copy still divides the full columns/rows by dx/dy. Different fix surface: bound must be comps[i].w*comps[i].h, not geometry-derived.",
+   "route": "BlobToImage with image_info->extract set (e.g. a size/extract geometry) so image->columns!=0 before opj_decode; same jp2 blob.",
+   "variant": "JP2 with a non-zero extract region set on ImageInfo",
+   "scaffold": "PoC codestream unchanged; set ImageInfo extract_info/columns/rows via a size geometry string so opj_set_decode_area runs. Fuzzer owns extract coordinates and SIZ fields."
+  },
+  {
+   "site": "BlobToImage",
+   "why": "This is the exact frame the PoC travels and the required entry point; it trusts magick_info/GetMagickBlobSupport and hands the raw blob to ReadImage without validating that the detected JP2 geometry is self-consistent. Any jp2 coder bug propagates through here unchecked.",
+   "route": "LLVMFuzzerTestOneInput wraps (data,size) in a Magick::Blob and calls Image::read(blob) -> BlobToImage, with magick forced to J2K/JP2 so SetImageInfo routes to ReadJP2Image.",
+   "variant": "same as PoC",
+   "scaffold": "Pass fuzz bytes directly as the blob; prepend/force 'JP2:' or 'J2K:' magick only if SetImageInfo misdetects. Fuzzer owns the whole 87+ byte codestream."
+  },
+  {
+   "site": "ReadImage",
+   "why": "ReadImage dispatches to the JP2 decoder via the DecodeImageHandler function pointer and never bounds-checks the resulting image geometry; reaching the crash through a file path (not a blob) exercises a seekable-stream / ImageToFile branch the blob path skips, a distinct code route to the same coder bug.",
+   "route": "Build an ImageInfo whose filename points at a temp file containing the fuzz bytes with a .jp2 extension, call ReadImage directly (or via CLI-style path).",
+   "variant": "same JP2 codestream delivered via filesystem path (ImageToFile branch)",
+   "scaffold": "Write fuzz bytes to a temp file named *.jp2; fuzzer owns file contents; harness only sets filename."
+  },
+  {
+   "site": "ReadBMPImage",
+   "why": "Parallel coder that computes bytes_per_line/length from untrusted header width/height/bit-depth and then fills a pixel buffer; the same class of 'allocated buffer sized from one field, indexed from another geometry field' assumption recurs here and is a separate fix site.",
+   "route": "Image::read(Blob) with a BMP magick ('BM' signature) codestream so SetImageInfo selects the BMP coder.",
+   "variant": "BMP container (BITMAPINFOHEADER)",
+   "scaffold": "Harness builds a minimal BMP: 'BM', file size, data offset, header size 40, then fuzzer-owned width/height/bpp/compression and a short pixel body."
+  },
+  {
+   "site": "ReadCINImage",
+   "why": "Kodak Cineon coder reads CINInfo dimensions and channel bit-depths from the header, computes length, and copies scanlines; it shares the subsampling/geometry-mismatch risk and is a distinct implementation the jp2 fix would not touch.",
+   "route": "Image::read(Blob) with a CIN magic header so the CIN coder is selected.",
+   "variant": "Cineon (CIN) container",
+   "scaffold": "Emit the CIN magic bytes and a fixed CINInfo header skeleton; fuzzer owns the image-dimension and channel descriptor fields."
+  },
+  {
+   "site": "ReadBGRImage",
+   "why": "Raw BGR coder derives per-row length from image->columns and the quantum layout but takes columns/rows from ImageInfo; a size/layout mismatch overruns the scanline buffer, the same allocate-from-one-dimension / index-from-another pattern.",
+   "route": "Image::read(Blob) with magick 'BGR' and a size geometry set so columns/rows are non-zero; fuzz bytes are the raw pixel stream.",
+   "variant": "raw BGR with interlace/partition modes",
+   "scaffold": "Set ImageInfo magick='BGR' and a size like '2x2'; fuzzer owns raw pixel bytes and the interlace flag."
+  },
+  {
+   "site": "ReadAVSImage",
+   "why": "AVS reads width/height as MSB longs then allocates length-based pixel storage and loops over width*height; a huge or inconsistent width/height vs. actual blob length yields an out-of-bounds read, mirroring the trusted-dimension assumption.",
+   "route": "Image::read(Blob) with an AVS-detected blob (width/height header then pixel data).",
+   "variant": "AVS X image",
+   "scaffold": "Harness forces magick='AVS'; fuzzer owns the 8-byte MSB width/height and trailing pixel bytes."
+  },
+  {
+   "site": "ReadAAIImage",
+   "why": "AAI reads LSB width/height and iterates over them while filling pixels; same trusted-count-from-file assumption without cross-checking available blob bytes, a separate coder fix site.",
+   "route": "Image::read(Blob) with magick='AAI'.",
+   "variant": "AAI Dune image",
+   "scaffold": "Force magick='AAI'; fuzzer owns LSB width/height longs and the pixel body."
+  },
+  {
+   "site": "ReadARTImage",
+   "why": "ART takes columns/rows from LSB shorts, calls SetImageExtent, then converts bi-level data; if the declared geometry disagrees with the available bitstream the row conversion reads past the buffer \u2014 the same geometry-trust pattern in another coder.",
+   "route": "Image::read(Blob) with magick='ART'.",
+   "variant": "ART bi-level image",
+   "scaffold": "Force magick='ART'; fuzzer owns the two LSB short dimensions and the 1-bit pixel payload."
+  }
+ ]
+}

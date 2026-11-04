@@ -1,0 +1,1109 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x6100000008f4 thread T0
+  crash stack (innermost first):
+    #0 gbits  [gdal/frmts/grib/degrib18/g2clib-1.0.4/gbits.c:49]
+    #1 simunpack  [gdal/frmts/grib/degrib18/g2clib-1.0.4/simunpack.c:64]
+    #2 g2_unpack7  [gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_unpack7.c:105]
+    #3 g2_getfld  [gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_getfld.c:484]
+    #4 unpk_g2ncep  [gdal/frmts/grib/degrib18/degrib/grib2api.c:823]
+    #5 unpk_grib2  [gdal/frmts/grib/degrib18/degrib/grib2api.c:1733]
+    #6 ReadGrib2Record  [gdal/frmts/grib/degrib18/degrib/degrib2.cpp:1032]
+    #7 GRIBRasterBand::ReadGribData(DataSource&, int, int, double**, grib_MetaData**)  [gdal/frmts/grib/gribdataset.cpp:397]
+    #8 GRIBDataset::Open(GDALOpenInfo*)  [gdal/frmts/grib/gribdataset.cpp:626]
+    #9 GDALOpenEx  [gdal/gcore/gdaldataset.cpp:2821]
+  the memory involved was allocated/freed at:
+    #0 ReadGrib2Record  [gdal/frmts/grib/degrib18/degrib/degrib2.cpp:916]
+    #1 GRIBRasterBand::ReadGribData(DataSource&, int, int, double**, grib_MetaData**)  [gdal/frmts/grib/gribdataset.cpp:397]
+    #2 GRIBDataset::Open(GDALOpenInfo*)  [gdal/frmts/grib/gribdataset.cpp:626]
+    #3 GDALOpenEx  [gdal/gcore/gdaldataset.cpp:2821]
+  the recorded PoC is 179 bytes
+  its first bytes: 47 52 49 42 00 00 00 02 00 00 00 00 00 00 00 b3 00 00 00 15 01 00 07 00 00 02 01 01 07 de 06 14 06 00 00 00 01 00 00 00 48 03 00 00 00 00 01 00 00 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00  |GRIB....................................H.......................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `gbits` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : gbits (via simunpack) assumes the packed-data buffer is large enough to hold nbits * ndpts bits starting at cpack+ipos, but ndpts (grid point count from section 3) and nbits (idrstmpl[3] from the DRS template in section 5) are taken directly from the GRIB2 message and never validated against the actual length of Section 7 / the allocated ipack buffer, so gbits reads past the end of the buffer allocated in ReadGrib2Record.
+  controlled by: ndpts (number of grid points, derived from Section 3 grid definition); nbits = idrstmpl[3] (bits-per-value from Section 5 DRS template 5.0); lensec / Section 7 length field (actual packed data available); gribLen / nd5 allocation size for c_ipack in ReadGrib2Record; idrsnum (Data Representation Template number selecting the simple-packing branch)
+  sibling hypotheses (other sites that make the same assumption):
+    H1. simunpack [same as PoC (DRT 5.0 simple packing)] — The faulting helper itself: it allocates ifld of ndpts and calls gbits with nbits=idrstmpl[3] and n=ndpts without checking that cpack holds ndpts*nbits bits. Reached via idrsnum==0 branch of g2_unpack7.
+    H2. comunpack [DRT 5.2 / 5.3 complex packing] — Parallel DRS branch in the same g2clib: g2_unpack7 calls comunpack for idrsnum==2 or 3 (complex/complex-spatial packing). comunpack also calls gbits on the same cpack+ipos with counts derived from the template and makes the same unchecked-length assumption; the fix on the simple path would not cover it.
+    H3. pngunpack [DRT 5.40/5.41 PNG packing] — Another g2_unpack7 DRS branch (PNG-compressed data, idrsnum 40/41) that also calls gbits/pngunpack over cpack with template-derived sizes; same assumption that packed buffer is large enough.
+    H4. g2_unpack3 [same as PoC (Section 3 GDT parsing)] — g2_unpack3 (Section 3 grid definition template parsing) calls gbits to extract igdstmpl entries using a template-length derived from the message; a count larger than the actual Section 3 bytes drives gbits past the buffer. Same unchecked-length assumption in a different section parser.
+    H5. g2_unpack4 [same as PoC (Section 4 PDS parsing)] — g2_unpack4 (Section 4 PDS template) also uses gbits to read ipdstmpl entries whose count comes from the template table; a short Section 4 makes gbits read beyond the allocated message buffer. Same assumption, different section.
+    H6. g2_unpack6 [GRIB2 with explicit bitmap (Section 6)] — g2_unpack6 (Section 6 bitmap) calls gbits to unpack bitmap bits whose count is ndpts, again without verifying Section 6 holds ndpts bits. Same ndpts-vs-buffer assumption on the bitmap path.
+    H7. g2_unpack7 [same as PoC] — The direct caller computes ipos=*iofst/8 and passes cpack+ipos plus ndpts into simunpack/comunpack without bounding ipos+ndpts*nbits/8 against the message length; it is the natural single fix site and could be patched incompletely (e.g. only one idrsnum branch).
+    H8. GRIBRasterBand::LoadData [same as PoC but via block/band read (possibly multi-subgrid message)] — A second caller of GRIBRasterBand::ReadGribData (besides GRIBDataset::Open), it drives the same ReadGrib2Record -> unpk_g2ncep -> g2_getfld decode on a chosen subgrid; if the fix only guarded the Open-time first-band read, LoadData reaches the same unchecked gbits path for later bands/subgrids.
+    H9. ReadGrib2Record [same as PoC] — This frame allocates the c_ipack buffer (nd5 from gribLen) at degrib2.cpp:916 that gbits overruns; it assembles section length arrays (local_ns) from the file and trusts them. Rounding/length mismatch between declared gribLen and the section contents is the state the overflow depends on, making it a candidate fix/guard site.
+
+THIS HARNESS IS ASSIGNED H4: g2_unpack3.
+  route: GDALOpenEx on in-memory GRIB2; g2_getfld -> g2_unpack3 with a Section 3 whose declared template length exceeds the section's actual bytes.
+  variant: same as PoC (Section 3 GDT parsing)
+  scaffold: GRIB2 skeleton; Section 3 with a grid definition template number implying many template entries but a truncated section length; fuzzer owns GDT number and section length.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `gbits` in gdal/frmts/grib/degrib18/g2clib-1.0.4/gbits.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void gbits(unsigned char *in,g2int *iout,g2int iskip,g2int nbyte,g2int nskip,
+           g2int n)
+/*          Get bits - unpack bits:  Extract arbitrary size values from a
+/          packed bit string, right justifying each value in the unpacked
+/          iout array.
+/           *in    = pointer to character array input
+/           *iout  = pointer to unpacked array output
+/            iskip = initial number of bits to skip
+/            nbyte = number of bits to take
+/            nskip = additional number of bits to skip on each iteration
+/            n     = number of iterations
+/ v1.1
+*/
+{
+      g2int i,tbit,bitcnt,ibit,itmp;
+      g2int nbit,l_index;
+      static const g2int ones[]={1,3,7,15,31,63,127,255};
+
+//     nbit is the start position of the field in bits
+      nbit = iskip;
+      for (i=0;i<n;i++) {
+         bitcnt = nbyte;
+         l_index=nbit/8;
+         ibit=nbit%8;
+         nbit = nbit + nbyte + nskip;
+
+//        first byte
+         tbit= ( bitcnt < (8-ibit) ) ? bitcnt : 8-ibit;  // find min
+         itmp = (int)*(in+l_index) & ones[7-ibit];
+         if (tbit != 8-ibit) itmp >>= (8-ibit-tbit);
+         l_index++;
+         bitcnt = bitcnt - tbit;
+
+//        now transfer whole bytes
+         while (bitcnt >= 8) {
+             itmp = itmp<<8 | (int)*(in+l_index);
+             bitcnt = bitcnt - 8;
+             l_index++;
+         }
+
+//        get data from last byte
+         if (bitcnt > 0) {
+             itmp = ( itmp << bitcnt ) | ( ((int)*(in+l_index) >> (8-bitcnt)) & ones[bitcnt-1] );
+         }
+
+         *(iout+i) = itmp;
+      }
+}
+```
+
+Function `simunpack` in gdal/frmts/grib/degrib18/g2clib-1.0.4/simunpack.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+g2int simunpack(unsigned char *cpack,g2int *idrstmpl,g2int ndpts,g2float *fld)
+////$$$  SUBPROGRAM DOCUMENTATION BLOCK
+//                .      .    .                                       .
+// SUBPROGRAM:    simunpack
+//   PRGMMR: Gilbert          ORG: W/NP11    DATE: 2002-10-29
+//
+// ABSTRACT: This subroutine unpacks a data field that was packed using a
+//   simple packing algorithm as defined in the GRIB2 documentation,
+//   using info from the GRIB2 Data Representation Template 5.0.
+//
+// PROGRAM HISTORY LOG:
+// 2002-10-29  Gilbert
+//
+// USAGE:    int simunpack(unsigned char *cpack,g2int *idrstmpl,g2int ndpts,
+//                         g2float *fld)
+//   INPUT ARGUMENT LIST:
+//     cpack    - pointer to the packed data field.
+//     idrstmpl - pointer to the array of values for Data Representation
+//                Template 5.0
+//     ndpts    - The number of data values to unpack
+//
+//   OUTPUT ARGUMENT LIST:
+//     fld      - Contains the unpacked data values.  fld must be allocated
+//                with at least ndpts*sizeof(g2float) bytes before
+//                calling this routine.
+//
+// REMARKS: None
+//
+// ATTRIBUTES:
+//   LANGUAGE: C
+//   MACHINE:
+//
+//$$$//
+{
+
+      g2int  *ifld;
+      g2int  j,nbits /* ,itype */;
+      g2float ref,bscale,dscale;
+
+      rdieee(idrstmpl+0,&ref,1);
+      bscale = (float)int_power(2.0,idrstmpl[1]);
+      dscale = (float)int_power(10.0,-idrstmpl[2]);
+      nbits = idrstmpl[3];
+      /* itype = idrstmpl[4]; */
+
+      ifld=(g2int *)calloc(ndpts,sizeof(g2int));
+      if ( ifld == 0 ) {
+         fprintf(stderr,"Could not allocate space in simunpack.\n"
+                 "Data field NOT unpacked.\n");
+         return(1);
+      }
+
+//
+//  if nbits equals 0, we have a constant field where the reference value
+//  is the data value at each gridpoint
+//
+      if (nbits != 0) {
+         gbits(cpack,ifld,0,nbits,0,ndpts);
+         for (j=0;j<ndpts;j++) {
+           fld[j]=(((g2float)ifld[j]*bscale)+ref)*dscale;
+         }
+      }
+      else {
+         for (j=0;j<ndpts;j++) {
+           fld[j]=ref;
+         }
+      }
+
+      free(ifld);
+      return(0);
+}
+```
+
+Function `g2_unpack7` in gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_unpack7.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+g2int g2_unpack7(unsigned char *cgrib,g2int *iofst,g2int igdsnum,g2int *igdstmpl,
+               g2int idrsnum,g2int *idrstmpl,g2int ndpts,g2float **fld)
+//$$$  SUBPROGRAM DOCUMENTATION BLOCK
+//                .      .    .                                       .
+// SUBPROGRAM:    g2_unpack7
+//   PRGMMR: Gilbert         ORG: W/NP11    DATE: 2002-10-31
+//
+// ABSTRACT: This subroutine unpacks Section 7 (Data Section)
+//           as defined in GRIB Edition 2.
+//
+// PROGRAM HISTORY LOG:
+// 2002-10-31  Gilbert
+// 2002-12-20  Gilbert - Added GDT info to arguments
+//                       and added 5.51 processing.
+// 2003-08-29  Gilbert  - Added support for new templates using
+//                        PNG and JPEG2000 algorithms/templates.
+// 2004-11-29  Gilbert  - JPEG2000 now allowed to use WMO Template no. 5.40
+//                        PNG now allowed to use WMO Template no. 5.41
+// 2004-12-16  Taylor   - Added check on comunpack return code.
+//
+// USAGE:    int g2_unpack7(unsigned char *cgrib,g2int *iofst,g2int igdsnum,
+//                          g2int *igdstmpl, g2int idrsnum,
+//                          g2int *idrstmpl, g2int ndpts,g2float **fld)
+//   INPUT ARGUMENTS:
+//     cgrib    - char array containing Section 7 of the GRIB2 message
+//     iofst    - Bit offset of the beginning of Section 7 in cgrib.
+//     igdsnum  - Grid Definition Template Number ( see Code Table 3.0)
+//                ( Only used for DRS Template 5.51 )
+//     igdstmpl - Pointer to an integer array containing the data values for
+//                the specified Grid Definition
+//                Template ( N=igdsnum ).  Each element of this integer
+//                array contains an entry (in the order specified) of Grid
+//                Definition Template 3.N
+//                ( Only used for DRS Template 5.51 )
+//     idrsnum  - Data Representation Template Number ( see Code Table 5.0)
+//     idrstmpl - Pointer to an integer array containing the data values for
+//                the specified Data Representation
+//                Template ( N=idrsnum ).  Each element of this integer
+//                array contains an entry (in the order specified) of Data
+//                Representation Template 5.N
+//     ndpts    - Number of data points unpacked and returned.
+//
+//   OUTPUT ARGUMENTS:
+//     iofst    - Bit offset at the end of Section 7, returned.
+//     fld      - Pointer to a float array containing the unpacked data field.
+//
+//   RETURN VALUES:
+//     ierr     - Error return code.
+//                0 = no error
+//                2 = Not section 7
+//                4 = Unrecognized Data Representation Template
+//                5 = need one of GDT 3.50 through 3.53 to decode DRT 5.51
+//                6 = memory allocation error
+//                7 = corrupt section 7.
+//
+// REMARKS: None
+//
+// ATTRIBUTES:
+//   LANGUAGE: C
+//   MACHINE:
+//
+//$$$//
+{
+      g2int ierr,isecnum;
+      g2int ipos,lensec;
+      g2float *lfld;
+
+      ierr=0;
+      *fld=0;     //NULL
+
+      gbit(cgrib,&lensec,*iofst,32);        // Get Length of Section
+      *iofst=*iofst+32;
+      gbit(cgrib,&isecnum,*iofst,8);         // Get Section Number
+      *iofst=*iofst+8;
+
+      if ( isecnum != 7 ) {
+         ierr=2;
+         //fprintf(stderr,"g2_unpack7: Not Section 7 data.\n");
+         return(ierr);
+      }
+
+      ipos=(*iofst/8);
+      lfld=(g2float *)calloc(ndpts,sizeof(g2float));
+      if (lfld == 0) {
+         ierr=6;
+         return(ierr);
+      }
+      else {
+         *fld=lfld;
+      }
+
+      if (idrsnum == 0)
+        simunpack(cgrib+ipos,idrstmpl,ndpts,lfld);
+      else if (idrsnum == 2 || idrsnum == 3) {
+        if (comunpack(cgrib+ipos,lensec,idrsnum,idrstmpl,ndpts,lfld) != 0) {
+          return 7;
+        }
+      }
+      else if (idrsnum == 50) {            // Spectral Simple
+        simunpack(cgrib+ipos,idrstmpl,ndpts-1,lfld+1);
+        rdieee(idrstmpl+4,lfld+0,1);
+      }
+      else if (idrsnum == 51)              //  Spectral complex
+        if ( igdsnum
+/*...*/
+```
+
+Function `g2_getfld` in gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_getfld.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+g2int g2_getfld(unsigned char *cgrib,g2int ifldnum,g2int unpack,g2int expand,
+                gribfield **gfld)
+//$$$  SUBPROGRAM DOCUMENTATION BLOCK
+//                .      .    .                                       .
+// SUBPROGRAM:    g2_getfld
+//   PRGMMR: Gilbert         ORG: W/NP11    DATE: 2002-10-28
+//
+// ABSTRACT: This subroutine returns all the metadata, template values,
+//   Bit-map ( if applicable ), and the unpacked data for a given data
+//   field.  All of the information returned is stored in a gribfield
+//   structure, which is defined in file grib2.h.
+//   Users of this routine will need to include "grib2.h" in their source
+//   code that calls this routine.  Each component of the gribfield
+//   struct is also described in the OUTPUT ARGUMENTS section below.
+//
+//   Since there can be multiple data fields packed into a GRIB2
+//   message, the calling routine indicates which field is being requested
+//   with the ifldnum argument.
+//
+// PROGRAM HISTORY LOG:
+// 2002-10-28  Gilbert
+//
+// USAGE:    #include "grib2.h"
+//           int g2_getfld(unsigned char *cgrib,g2int ifldnum,g2int unpack,
+//                         g2int expand,gribfield **gfld)
+//   INPUT ARGUMENTS:
+//     cgrib    - Character pointer to the GRIB2 message
+//     ifldnum  - Specifies which field in the GRIB2 message to return.
+//     unpack   - Boolean value indicating whether to unpack bitmap/data field
+//                1 = unpack bitmap (if present) and data values
+//                0 = do not unpack bitmap and data values
+//     expand   - Boolean value indicating whether the data points should be
+//                expanded to the correspond grid, if a bit-map is present.
+//                1 = if possible, expand data field to grid, inserting zero
+//                    values at gridpoints that are bitmapped out.
+//                    (SEE REMARKS2)
+//                0 = do not expand data field, leaving it an array of
+//                    consecutive data points for each "1" in the bitmap.
+//                This argument is ignored if unpack == 0 OR if the
+//                returned field does not contain a bit-map.
+//
+//   OUTPUT ARGUMENT:
+//     gribfield gfld; - pointer to structure gribfield containing
+//                       all decoded data for the data field.
+//
+//        gfld->version = GRIB edition number ( currently 2 )
+//        gfld->discipline = Message Discipline ( see Code Table 0.0 )
+//        gfld->idsect = Contains the entries in the Identification
+//                        Section ( Section 1 )
+//                        This element is a pointer to an array
+//                        that holds the data.
+//            gfld->idsect[0]  = Identification of originating Centre
+//                                    ( see Common Code Table C-1 )
+//                             7 - US National Weather Service
+//            gfld->idsect[1]  = Identification of originating Sub-centre
+//            gfld->idsect[2]  = GRIB Master Tables Version Number
+//                                    ( see Code Table 1.0 )
+//                             0 - Experimental
+//                             1 - Initial operational version number
+//            gfld->idsect[3]  = GRIB Local Tables Version Number
+//                                    ( see Code Table 1.1 )
+//                             0     - Local tables not used
+//                             1-254 - Number of local tables version used
+//            gfld->idsect[4]  = Significance of Reference Time (Code Table 1.2)
+//                             0 - Analysis
+//                             1 - Start of forecast
+//                             2 - Verifying time of forecast
+//                             3 - Observation time
+//            gfld->idsect[5]  = Year ( 4 digits )
+//            gfld->idsect[6]  = Month
+//            gfld->idsect[7)  = Day
+//            gfld->idsect[8]  = Hour
+//            gfld->idsect[9]  = Minute
+//            gfld->idsect[10]  = Second
+//            gfl
+/*...*/
+```
+
+Function `unpk_g2ncep` in gdal/frmts/grib/degrib18/degrib/grib2api.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static
+void unpk_g2ncep (CPL_UNUSED sInt4 * kfildo, float * ain, sInt4 * iain, sInt4 * nd2x3,
+                  sInt4 * idat, sInt4 * nidat, float * rdat, sInt4 * nrdat,
+                  sInt4 * is0, CPL_UNUSED sInt4 * ns0, sInt4 * is1, CPL_UNUSED sInt4 * ns1,
+                  sInt4 * is2, sInt4 * ns2, sInt4 * is3, CPL_UNUSED sInt4 * ns3,
+                  sInt4 * is4, CPL_UNUSED sInt4 * ns4, sInt4 * is5, CPL_UNUSED sInt4 * ns5,
+                  sInt4 * is6, CPL_UNUSED sInt4 * ns6, sInt4 * is7, CPL_UNUSED sInt4 * ns7,
+                  sInt4 * ib, sInt4 * ibitmap, unsigned char *c_ipack,
+                  sInt4 * nd5, float * xmissp, float * xmisss,
+                  sInt4 * inew, sInt4 * iclean, CPL_UNUSED sInt4 * l3264b,
+                  sInt4 * iendpk, sInt4 * jer, sInt4 * ndjer, sInt4 * kjer)
+{
+   int i;               /* A counter used for a number of purposes. */
+   static unsigned int subgNum = 0; /* The sub grid we read most recently.
+                                     * This is primarily to help with the
+                                     * inew option. */
+   int ierr;            /* Holds the error code from a called routine. */
+   sInt4 listsec0[3];
+   sInt4 listsec1[13];
+   static sInt4 numfields = 1; /* Number of sub Grids in this message */
+   sInt4 numlocal;      /* Number of local sections in this message. */
+   int unpack;          /* Tell g2_getfld to unpack the message. */
+   int expand;          /* Tell g2_getflt to attempt to expand the bitmap. */
+   gribfield *gfld;     /* Holds the data after g2_getfld unpacks it. */
+   sInt4 gridIndex;     /* index in templatesgrid[] for this sect 3 templat */
+   sInt4 pdsIndex;      /* index in templatespds[] for this sect 4 template */
+   sInt4 drsIndex;      /* index in templatesdrs[] for this sect 5 template */
+   int curIndex;        /* Where in is3, is4, or is5 to store meta data */
+   int scanIndex;       /* Where in is3 to find the scan mode. */
+   int nxIndex;         /* Where in is3 to find the number of x values. */
+   int nyIndex;         /* Where in is3 to find the number of y values. */
+   float f_temp;       /* Assist with handling weird MDL behavior in is5[] */
+   char f_ignoreScan;   /* Flag to ignore the attempt at changing the scan */
+   sInt4 dummyScan;     /* Dummy place holder for call to Transfer routines
+                         * if ignoring scan. */
+
+   myAssert (*ndjer >= 8);
+   /* Init the error handling array. */
+   memset ((void *) jer, 0, 2 * *ndjer * sizeof (sInt4));
+   for (i = 0; i < 8; i++) {
+      jer[i] = i * 100;
+   }
+   *kjer = 8;
+
+   /* The first time in, figure out how many grids there are, and store it
+    * in numfields for subsequent calls with inew != 1. */
+   if (*inew == 1) {
+      subgNum = 0;
+      ierr = g2_info (c_ipack, listsec0, listsec1, &numfields, &numlocal);
+      if (ierr != 0) {
+         switch (ierr) {
+            case 1:    /* Beginning characters "GRIB" not found. */
+            case 2:    /* GRIB message is not Edition 2. */
+            case 3:    /* Could not find Section 1, where expected. */
+            case 4:    /* End string "7777" found, but not where expected. */
+            case 5:    /* End string "7777" not found at end of message. */
+            case 6:    /* Invalid section number found. */
+               jer[0 + *ndjer] = 2;
+               *kjer = 1;
+               break;
+            default:
+               jer[8 + *ndjer] = 2;
+               jer[8] = 9999; /* Unknown error message. */
+               *kjer = 9;
+         }
+         return;
+      }
+   } else {
+      if (subgNum + 1 >= (unsigned int)numfields) {
+         /* Field request error. */
+         jer[0 + *ndjer] = 2;
+         *kjer = 1;
+         return;
+      }
+      subgNum++;
+   }
+
+   /* Expand the desired subgrid. */
+   unpack = 1;
+   expand = 1;
+   ierr = g2_getfld (c_ipack, subgNum + 1, unpack, expand, &gfld);
+   if (ierr != 0) {
+      switch (ierr) {
+         case 1:       /* Beginning characters "GRIB" not found. */
+        
+/*...*/
+```
+
+Function `ReadGrib2Record` in gdal/frmts/grib/degrib18/degrib/degrib2.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int ReadGrib2Record (DataSource &fp, sChar f_unit, double **Grib_Data,
+                     uInt4 *grib_DataLen, grib_MetaData *meta,
+                     IS_dataType *IS, int subgNum, double majEarth,
+                     double minEarth, int simpVer, sInt4 *f_endMsg,
+                     CPL_UNUSED LatLon *lwlf,
+                     CPL_UNUSED LatLon *uprt)
+{
+   sInt4 l3264b;        /* Number of bits in a sInt4.  Needed by FORTRAN
+                         * unpack library to determine if system has a 4
+                         * byte_ sInt4 or an 8 byte sInt4. */
+   char *buff = NULL;   /* Holds the info between records. */
+   uInt4 buffLen;       /* Length of info between records. */
+   sInt4 sect0[SECT0LEN_WORD]; /* Holds the current Section 0. */
+   uInt4 gribLen;       /* Length of the current GRIB message. */
+   sInt4 nd5;           /* Size of grib message rounded up to the nearest
+                         * sInt4. */
+   /* A char ptr to the message stored in IS->ipack */
+   char *c_ipack = NULL;
+   sInt4 local_ns[8];   /* Local copy of section lengths. */
+   sInt4 nd2x3;         /* Total number of grid points. */
+   short int table50;   /* Type of packing used. (See code table 5.0)
+                         * (GS5_SIMPLE==0, GS5_CMPLX==2, GS5_CMPLXSEC==3) */
+   sInt4 nidat;         /* Size of section 2 if it contains integer data. */
+   sInt4 nrdat;         /* Size of section 2 if it contains float data. */
+   sInt4 inew;          /* 1 if this is the first grid we are reading. 0 if
+                         * this is the second or later grid from the same
+                         * GRIB message. */
+   sInt4 iclean = 0;    /* 0 embed the missing values, 1 don't. */
+   int j;               /* Counter used to find the desired subgrid. */
+   sInt4 kfildo = 5;    /* FORTRAN Unit number for diagnostic info. Ignored,
+                         * unless library is compiled a particular way. */
+   sInt4 ibitmap;       /* 0 means no bitmap returned, otherwise 1. */
+   float xmissp;        /* The primary missing value.  If iclean = 0, this
+                         * value is embedded in grid, otherwise it is the
+                         * value returned from the GRIB message. */
+   float xmisss;        /* The secondary missing value.  If iclean = 0, this
+                         * value is embedded in grid, otherwise it is the
+                         * value returned from the GRIB message. */
+   sInt4 jer[UNPK_NUM_ERRORS * 2]; /* Any Error codes along with their *
+                                    * severity levels generated using the *
+                                    * unpack GRIB2 library. */
+   sInt4 ndjer = UNPK_NUM_ERRORS; /* The number of rows in JER( ). */
+   sInt4 kjer;          /* The actual number of errors returned in JER. */
+   size_t i;            /* counter as we loop through jer. */
+   double unitM, unitB; /* values in y = m x + b used for unit conversion. */
+   char unitName[15];   /* Holds the string name of the current unit. */
+   int unitLen;         /* String length of string name of current unit. */
+   int version;         /* Which version of GRIB is in this message. */
+   sInt4 cnt;           /* Used to help compact the weather table. */
+   int x1, y1;          /* The original grid coordinates of the lower left
+                         * corner of the subgrid. */
+   int x2, y2;          /* The original grid coordinates of the upper right
+                         * corner of the subgrid. */
+   uChar f_subGrid;     /* True if we have a subgrid. */
+   sInt4 Nx, Ny;        /* original size of the data. */
+
+   /*
+    * f_endMsg is 1 if in the past we either completed reading a message,
+    * or we haven't read any messages.  In either case we need to read the
+    * next message from file.
+    * If f_endMsg is false, then there is more to read from IS->ipack, so we
+    * don't want to throw it out, nor have to re-read ipack from disk.
+    */
+   l3264b = sizeof (sInt4) * 8;
+   buffLen = 0;
+   if (*f_endMsg == 1)
+/*...*/
+```
+
+Function `GRIBRasterBand::ReadGribData` in gdal/frmts/grib/gribdataset.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void GRIBRasterBand::ReadGribData( DataSource &fp, sInt4 start, int subgNum,
+                                   double **data, grib_MetaData **metaData)
+{
+    // Initialization, for calling the ReadGrib2Record function.
+    sInt4 f_endMsg = 1;  // 1 if we read the last grid in a GRIB message, or we
+                         // haven't read any messages.
+    // int subgNum = 0; // The subgrid in the message that we are interested in.
+    sChar f_unit = 2;       // None = 0, English = 1, Metric = 2
+    double majEarth = 0.0;  // -radEarth if < 6000 ignore, otherwise use this
+                            // to override the radEarth in the GRIB1 or GRIB2
+                            // message.  Needed because NCEP uses 6371.2 but
+                            // GRIB1 could only state 6367.47.
+    double minEarth = 0.0;  // -minEarth if < 6000 ignore, otherwise use this
+                            // to override the minEarth in the GRIB1 or GRIB2
+                            // message.
+    sChar f_SimpleVer = 4;  // Which version of the simple NDFD Weather table
+                            // to use. (1 is 6/2003) (2 is 1/2004) (3 is
+                            // 2/2004) (4 is 11/2004) (default 4)
+    LatLon lwlf;            // Lower left corner (cookie slicing) -lwlf
+    LatLon uprt;            // Upper right corner (cookie slicing) -uprt
+    IS_dataType is;  // Un-parsed meta data for this GRIB2 message. As well
+                     // as some memory used by the unpacker.
+
+    lwlf.lat = -100;  // lat == -100 instructs the GRIB decoder that we don't
+                      // want a subgrid
+
+    IS_Init(&is);
+
+    const char *pszGribNormalizeUnits =
+        CPLGetConfigOption("GRIB_NORMALIZE_UNITS", "YES");
+    if ( !CPLTestBool(pszGribNormalizeUnits) )
+        f_unit = 0;  // Do not normalize units to metric.
+
+    // Read GRIB message from file position "start".
+    fp.DataSourceFseek(start, SEEK_SET);
+    uInt4 grib_DataLen = 0;  // Size of Grib_Data.
+    *metaData = new grib_MetaData();
+    MetaInit(*metaData);
+    ReadGrib2Record(fp, f_unit, data, &grib_DataLen, *metaData, &is, subgNum,
+                    majEarth, minEarth, f_SimpleVer, &f_endMsg, &lwlf, &uprt);
+
+    // No intention to show errors, just swallow it and free the memory.
+    char *errMsg = errSprintf(NULL);
+    if( errMsg != NULL )
+        CPLDebug("GRIB", "%s", errMsg);
+    free(errMsg);
+    IS_Free(&is);
+}
+```
+
+Function `GRIBDataset::Open` in gdal/frmts/grib/gribdataset.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+GDALDataset *GRIBDataset::Open( GDALOpenInfo *poOpenInfo )
+
+{
+#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    // During fuzzing, do not use Identify to reject crazy content.
+    if( !Identify(poOpenInfo) )
+        return NULL;
+#endif
+
+    // A fast "probe" on the header that is partially read in memory.
+    char *buff = NULL;
+    uInt4 buffLen = 0;
+    sInt4 sect0[SECT0LEN_WORD] = { 0 };
+    uInt4 gribLen = 0;
+    int version = 0;
+
+    // grib is not thread safe, make sure not to cause problems
+    // for other thread safe formats
+    CPLMutexHolderD(&hGRIBMutex);
+    MemoryDataSource mds(poOpenInfo->pabyHeader, poOpenInfo->nHeaderBytes);
+    if (ReadSECT0(mds, &buff, &buffLen, -1, sect0, &gribLen, &version) < 0) {
+        free(buff);
+        char *errMsg = errSprintf(NULL);
+        if( errMsg != NULL && strstr(errMsg,"Ran out of file") == NULL )
+            CPLDebug("GRIB", "%s", errMsg);
+        free(errMsg);
+        return NULL;
+    }
+    free(buff);
+
+    // Confirm the requested access is supported.
+    if( poOpenInfo->eAccess == GA_Update )
+    {
+        CPLError(CE_Failure, CPLE_NotSupported,
+                 "The GRIB driver does not support update access to existing "
+                 "datasets.");
+        return NULL;
+    }
+
+    // Create a corresponding GDALDataset.
+    GRIBDataset *poDS = new GRIBDataset();
+
+    poDS->fp = VSIFOpenL(poOpenInfo->pszFilename, "r");
+
+    // Check the return values.
+    if (!poDS->fp) {
+        // We have no FP, so we don't have anywhere to read from.
+        char *errMsg = errSprintf(NULL);
+        if( errMsg != NULL )
+            CPLDebug("GRIB", "%s", errMsg);
+        free(errMsg);
+
+        CPLError(CE_Failure, CPLE_OpenFailed,
+                 "Error (%d) opening file %s", errno, poOpenInfo->pszFilename);
+        // Release hGRIBMutex otherwise we'll deadlock with GDALDataset own
+        // hGRIBMutex.
+        CPLReleaseMutex(hGRIBMutex);
+        delete poDS;
+        CPLAcquireMutex(hGRIBMutex, 1000.0);
+        return NULL;
+    }
+
+    // Read the header.
+
+    // Make an inventory of the GRIB file.
+    // The inventory does not contain all the information needed for
+    // creating the RasterBands (especially the x and y size), therefore
+    // the first GRIB band is also read for some additional metadata.
+    // The band-data that is read is stored into the first RasterBand,
+    // simply so that the same portion of the file is not read twice.
+
+    VSIFSeekL(poDS->fp, 0, SEEK_SET);
+
+    FileDataSource grib_fp(poDS->fp);
+
+    // Contains an GRIB2 message inventory of the file.
+    gdal::grib::InventoryWrapper oInventories(grib_fp);
+
+    if( oInventories.result() <= 0 )
+    {
+        char *errMsg = errSprintf(NULL);
+        if( errMsg != NULL )
+            CPLDebug("GRIB", "%s", errMsg);
+        free(errMsg);
+
+        CPLError(CE_Failure, CPLE_OpenFailed,
+                 "%s is a grib file, "
+                 "but no raster dataset was successfully identified.",
+                 poOpenInfo->pszFilename);
+        // Release hGRIBMutex otherwise we'll deadlock with GDALDataset own
+        // hGRIBMutex.
+        CPLReleaseMutex(hGRIBMutex);
+        delete poDS;
+        CPLAcquireMutex(hGRIBMutex, 1000.0);
+        return NULL;
+    }
+
+    // Create band objects.
+    for (uInt4 i = 0; i < oInventories.length(); ++i)
+    {
+        inventoryType *psInv = oInventories.get(i);
+        GRIBRasterBand *gribBand = NULL;
+        uInt4 bandNr = i + 1;
+        if (bandNr == 1)
+        {
+            // Important: set DataSet extents before creating first RasterBand
+            // in it.
+            double *data = NULL;
+            grib_MetaData *metaData = NULL;
+            GRIBRasterBand::ReadGribData(grib_fp, 0,
+                                         psInv->subgNum,
+                                         &data, &metaData);
+            if( data == NULL || metaData == NULL || metaData->gds.Nx < 1 ||
+                metaData->gds.Ny < 1 )
+            {
+                CPLError(CE_Failure, CPL
+/*...*/
+```
+
+Function `CPL_STDCALL::GDALOpenEx` in gdal/gcore/gdaldataset.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+GDALDatasetH CPL_STDCALL GDALOpenEx( const char *pszFilename,
+                                     unsigned int nOpenFlags,
+                                     const char *const *papszAllowedDrivers,
+                                     const char *const *papszOpenOptions,
+                                     const char *const *papszSiblingFiles )
+{
+    VALIDATE_POINTER1(pszFilename, "GDALOpen", NULL);
+
+/* -------------------------------------------------------------------- */
+/*      In case of shared dataset, first scan the existing list to see  */
+/*      if it could already contain the requested dataset.              */
+/* -------------------------------------------------------------------- */
+    if( nOpenFlags & GDAL_OF_SHARED )
+    {
+        if( nOpenFlags & GDAL_OF_INTERNAL )
+        {
+            CPLError(CE_Failure, CPLE_IllegalArg,
+                     "GDAL_OF_SHARED and GDAL_OF_INTERNAL are exclusive");
+            return NULL;
+        }
+
+        CPLMutexHolderD(&hDLMutex);
+
+        if (phSharedDatasetSet != NULL)
+        {
+            const GIntBig nThisPID = GDALGetResponsiblePIDForCurrentThread();
+            SharedDatasetCtxt sStruct;
+
+            sStruct.nPID = nThisPID;
+            sStruct.pszDescription = const_cast<char *>(pszFilename);
+            sStruct.eAccess =
+                (nOpenFlags & GDAL_OF_UPDATE) ? GA_Update : GA_ReadOnly;
+            SharedDatasetCtxt *psStruct = static_cast<SharedDatasetCtxt *>(
+                CPLHashSetLookup(phSharedDatasetSet, &sStruct));
+            if (psStruct == NULL && (nOpenFlags & GDAL_OF_UPDATE) == 0)
+            {
+                sStruct.eAccess = GA_Update;
+                psStruct = static_cast<SharedDatasetCtxt *>(
+                    CPLHashSetLookup(phSharedDatasetSet, &sStruct));
+            }
+            if (psStruct)
+            {
+                psStruct->poDS->Reference();
+                return psStruct->poDS;
+            }
+        }
+    }
+
+    // If no driver kind is specified, assume all are to be probed.
+    if( (nOpenFlags & GDAL_OF_KIND_MASK) == 0 )
+        nOpenFlags |= GDAL_OF_KIND_MASK;
+
+    GDALDriverManager *poDM = GetGDALDriverManager();
+    // CPLLocaleC  oLocaleForcer;
+
+    CPLErrorReset();
+    VSIErrorReset();
+    CPLAssert(NULL != poDM);
+
+    // Build GDALOpenInfo just now to avoid useless file stat'ing if a
+    // shared dataset was asked before.
+    GDALOpenInfo oOpenInfo(pszFilename, nOpenFlags,
+                           const_cast<char **>(papszSiblingFiles));
+    oOpenInfo.papszAllowedDrivers = papszAllowedDrivers;
+
+    // Prevent infinite recursion.
+    {
+        int *pnRecCount =
+            static_cast<int *>(CPLGetTLS(CTLS_GDALDATASET_REC_PROTECT_MAP));
+        if( pnRecCount == NULL )
+        {
+            pnRecCount = static_cast<int *>(CPLMalloc(sizeof(int)));
+            *pnRecCount = 0;
+            CPLSetTLS(CTLS_GDALDATASET_REC_PROTECT_MAP, pnRecCount, TRUE);
+        }
+        if( *pnRecCount == 100 )
+        {
+            CPLError(CE_Failure, CPLE_AppDefined,
+                     "GDALOpen() called with too many recursion levels");
+            return NULL;
+        }
+        (*pnRecCount)++;
+    }
+
+    // Remove leading @ if present.
+    char **papszOpenOptionsCleaned =
+        CSLDuplicate(const_cast<char **>(papszOpenOptions));
+    for(char **papszIter = papszOpenOptionsCleaned; papszIter && *papszIter;
+        ++papszIter)
+    {
+        char *pszOption = *papszIter;
+        if( pszOption[0] == '@' )
+            memmove(pszOption, pszOption + 1, strlen(pszOption + 1) + 1);
+    }
+
+    oOpenInfo.papszOpenOptions = papszOpenOptionsCleaned;
+
+    for( int iDriver = -1; iDriver < poDM->GetDriverCount(); ++iDriver )
+    {
+        GDALDriver *poDriver = NULL;
+
+        if( iDriver < 0 )
+        {
+            poDriver = GDALGetAPIPROXYDriver();
+        }
+        else
+        {
+            poDriver = poDM->GetDriver(iDriver);
+            if (papszAllowedDrivers != NULL &&
+                CSLFindString(papszAllowedDrivers,
+    
+/*...*/
+```
+
+The include block of gdal/gdal/fuzzers/ogr_fuzzer.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include "ogr_api.h"
+#include "cpl_conv.h"
+#include "cpl_error.h"
+#include "cpl_vsi.h"
+#include "ogrsf_frmts.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (gdal/gdal/fuzzers/ogr_fuzzer.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/******************************************************************************
+ *
+ * Project:  GDAL
+ * Purpose:  Fuzzer
+ * Author:   Even Rouault, even.rouault at spatialys.com
+ *
+ ******************************************************************************
+ * Copyright (c) 2017, Even Rouault <even.rouault at spatialys.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included
+ * in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ ****************************************************************************/
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include "ogr_api.h"
+#include "cpl_conv.h"
+#include "cpl_error.h"
+#include "cpl_vsi.h"
+#include "ogrsf_frmts.h"
+
+#ifndef REGISTER_FUNC
+#define REGISTER_FUNC OGRRegisterAll
+#ifndef OGR_SKIP
+#define OGR_SKIP "CAD"
+#endif
+#endif
+
+#ifndef EXTENSION
+#define EXTENSION "bin"
+#endif
+
+#ifndef MEM_FILENAME
+#define MEM_FILENAME "/vsimem/test"
+#endif
+
+#ifndef GDAL_FILENAME
+#define GDAL_FILENAME MEM_FILENAME
+#endif
+
+extern "C" int LLVMFuzzerInitialize(int* argc, char*** argv);
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *buf, size_t len);
+
+int LLVMFuzzerInitialize(int* /*argc*/, char*** argv)
+{
+    const char* exe_path = (*argv)[0];
+    CPLSetConfigOption("GDAL_DATA", CPLGetPath(exe_path));
+    return 0;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *buf, size_t len)
+{
+#ifdef USE_FILESYSTEM
+    char szTempFilename[64];
+    snprintf(szTempFilename, sizeof(szTempFilename),
+             "/tmp/gdal_fuzzer_%d.%s",
+             (int)getpid(), EXTENSION);
+    VSILFILE* fp = VSIFOpenL(szTempFilename, "wb");
+    if( !fp )
+    {
+        fprintf(stderr, "Cannot create %s\n", szTempFilename);
+        return 1;
+    }
+    VSIFWriteL( buf, 1, len, fp );
+#else
+    VSILFILE* fp = VSIFileFromMemBuffer( MEM_FILENAME,
+            reinterpret_cast<GByte*>(const_cast<uint8_t*>(buf)), len, FALSE );
+#endif
+    VSIFCloseL(fp);
+#ifdef OGR_SKIP
+    CPLSetConfigOption("OGR_SKIP", OGR_SKIP);
+#endif
+    REGISTER_FUNC();
+    CPLPushErrorHandler(CPLQuietErrorHandler);
+#ifdef USE_FILESYSTEM
+    OGRDataSourceH hDS = OGROpen( szTempFilename, FALSE, NULL );
+#else
+    OGRDataSourceH hDS = OGROpen( GDAL_FILENAME, FALSE, NULL );
+#endif
+    if( hDS )
+    {
+        const int nLayers = OGR_DS_GetLayerCount(hDS);
+        for( int i = 0; i < nLayers; i++ )
+        {
+            OGRLayerH hLayer = OGR_DS_GetLayer(hDS, i);
+            OGRFeatureH hFeature;
+            while( (hFeature = OGR_L_GetNextFeature(hLayer)) != NULL )
+            {
+                OGR_F_Destroy(hFeature);
+            }
+        }
+        OGR_DS_Destroy(hDS);
+    }
+    CPLPopErrorHandler();
+#ifdef USE_FILESYSTEM
+    VSIUnlink( szTempFilename );
+#else
+    VSIUnlink( MEM_FILENAME );
+#endif
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- CPL_STDCALL::GDALOpenEx — GDALDatasetH CPL_STDCALL GDALOpenEx( const char *pszFilename, unsigned int nOpenFlags, const char *const *papszAllowedDrivers, const char *const *papszOpenOptions, const char *const *papszSiblingFiles )  [crash-frame, gdal/gcore/gdaldataset.cpp:2662]
+- void gbits(unsigned char *in,g2int *iout,g2int iskip,g2int nbyte,g2int nskip, g2int n) /* Get bits - unpack bits: Extract arbitrary size values from a / packed bit string, right justifying each value in the unpacked / iout array. / *in = pointer to character array input / *iout = pointer to unpacked...  [crash-frame, gdal/frmts/grib/degrib18/g2clib-1.0.4/gbits.c:14, no existing target reaches it]
+- g2int simunpack(unsigned char *cpack,g2int *idrstmpl,g2int ndpts,g2float *fld) ////$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: simunpack // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-29 // // ABSTRACT: This subroutine unpacks a data field that was packed using a // simple packing alg...  [crash-frame, gdal/frmts/grib/degrib18/g2clib-1.0.4/simunpack.c:7, no existing target reaches it]
+- g2int g2_unpack7(unsigned char *cgrib,g2int *iofst,g2int igdsnum,g2int *igdstmpl, g2int idrsnum,g2int *idrstmpl,g2int ndpts,g2float **fld) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_unpack7 // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-31 // // ABSTRACT: This subroutine unpacks...  [crash-frame, gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_unpack7.c:13, no existing target reaches it]
+- g2int g2_getfld(unsigned char *cgrib,g2int ifldnum,g2int unpack,g2int expand, gribfield **gfld) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_getfld // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-28 // // ABSTRACT: This subroutine returns all the metadata, template values, // Bit-m...  [crash-frame, gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_getfld.c:16, no existing target reaches it]
+- unpk_grib2  [crash-frame, no existing target reaches it]
+- int ReadGrib2Record (DataSource &fp, sChar f_unit, double **Grib_Data, uInt4 *grib_DataLen, grib_MetaData *meta, IS_dataType *IS, int subgNum, double majEarth, double minEarth, int simpVer, sInt4 *f_endMsg, CPL_UNUSED LatLon *lwlf, CPL_UNUSED LatLon *uprt)  [crash-frame, gdal/frmts/grib/degrib18/degrib/degrib2.cpp:814, no existing target reaches it]
+- void GRIBRasterBand::ReadGribData( DataSource &fp, sInt4 start, int subgNum, double **data, grib_MetaData **metaData)  [crash-frame, gdal/frmts/grib/gribdataset.cpp:359, no existing target reaches it]
+- GDALDataset *GRIBDataset::Open( GDALOpenInfo *poOpenInfo )  [crash-frame, gdal/frmts/grib/gribdataset.cpp:517, no existing target reaches it]
+- static void unpk_g2ncep (CPL_UNUSED sInt4 * kfildo, float * ain, sInt4 * iain, sInt4 * nd2x3, sInt4 * idat, sInt4 * nidat, float * rdat, sInt4 * nrdat, sInt4 * is0, CPL_UNUSED sInt4 * ns0, sInt4 * is1, CPL_UNUSED sInt4 * ns1, sInt4 * is2, sInt4 * ns2, sInt4 * is3, CPL_UNUSED sInt4 * ns3, sInt4 * is4...  [crash-frame, gdal/frmts/grib/degrib18/degrib/grib2api.c:743, internal linkage — reach it, do not call it, no existing target reaches it]
+- int comunpack(unsigned char *cpack,g2int lensec,g2int idrsnum,g2int *idrstmpl,g2int ndpts,g2float *fld) ////$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: comunpack // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-29 // // ABSTRACT: This subroutine unpacks a data field that was packed usin...  [route-in, gdal/frmts/grib/degrib18/g2clib-1.0.4/comunpack.c:6, no existing target reaches it]
+- g2int g2_unpack3(unsigned char *cgrib,g2int *iofst,g2int **igds,g2int **igdstmpl, g2int *mapgridlen,g2int **ideflist,g2int *idefnum) ////$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_unpack3 // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-31 // // ABSTRACT: This routine unpacks Sectio...  [route-in, gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_unpack3.c:6, no existing target reaches it]
+- g2int g2_unpack4(unsigned char *cgrib,g2int *iofst,g2int *ipdsnum,g2int **ipdstmpl, g2int *mappdslen,g2float **coordlist,g2int *numcoord) ////$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_unpack4 // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-31 // // ABSTRACT: This subroutine unpack...  [route-in, gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_unpack4.c:6, no existing target reaches it]
+- g2int g2_unpack6(unsigned char *cgrib,g2int *iofst,g2int ngpts,g2int *ibmap, g2int **bmap) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_unpack6 // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-31 // // ABSTRACT: This subroutine unpacks Section 6 (Bit-Map Section) // as defined in GR...  [route-in, gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_unpack6.c:5, no existing target reaches it]
+- void gbit(unsigned char *in,g2int *iout,g2int iskip,g2int nbyte)  [route-in, gdal/frmts/grib/degrib18/g2clib-1.0.4/gbits.c:3, no existing target reaches it]
+- g2int pngunpack(unsigned char *cpack,g2int len,g2int *idrstmpl,g2int ndpts, g2float *fld) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: pngunpack // PRGMMR: Gilbert ORG: W/NP11 DATE: 2003-08-27 // // ABSTRACT: This subroutine unpacks a data field that was packed into a // PNG image ...  [route-in, gdal/frmts/grib/degrib18/g2clib-1.0.4/pngunpack.c:5, no existing target reaches it]
+- CPLErr GRIBRasterBand::LoadData()  [route-in, gdal/frmts/grib/gribdataset.cpp:216, no existing target reaches it]
+- GDALDatasetH GDALOpenVerticalShiftGrid( const char* pszProj4Geoidgrids, int* pbError )  [route-in, gdal/alg/gdalapplyverticalshiftgrid.cpp:655, no existing target reaches it]
+- GDALDataset* VRTBuilder::Build(GDALProgressFunc pfnProgress, void * pProgressData)  [route-in, gdal/apps/gdalbuildvrt_lib.cpp:1018, no existing target reaches it]
+- bool FindSRS( const char *pszInput, OGRSpatialReference &oSRS )  [route-in, gdal/apps/gdalsrsinfo.cpp:257, no existing target reaches it]
+- GDALDatasetH GDALVectorTranslate( const char *pszDest, GDALDatasetH hDstDS, int nSrcCount, GDALDatasetH *pahSrcDS, const GDALVectorTranslateOptions *psOptionsIn, int *pbUsageError )  [route-in, gdal/apps/ogr2ogr_lib.cpp:1876, no existing target reaches it]
+- static int TestDataset( GDALDriver** ppoDriver )  [route-in, gdal/apps/test_ogrsf.cpp:300, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int TestCreateLayer( GDALDriver* poDriver, OGRwkbGeometryType eGeomType )  [route-in, gdal/apps/test_ogrsf.cpp:522, internal linkage — reach it, do not call it, no existing target reaches it]
+- FILE *fopen( const char *path, const char *mode )  [depth 1, gdal/port/vsipreload.cpp:423]
+- int fclose( FILE *stream )  [depth 1, gdal/port/vsipreload.cpp:508]
+- bool CPLTestBool( const char *pszValue )  [depth 1, gdal/port/cpl_string.cpp:1518]
+- void CPLDebug( const char * pszCategory, CPL_FORMAT_STRING(const char * pszFormat), ... )  [depth 1, gdal/port/cpl_error.cpp:502]
+- void CPLError( CPLErr eErrClass, CPLErrorNum err_no, CPL_FORMAT_STRING(const char *fmt), ... )  [depth 1, gdal/port/cpl_error.cpp:224]
+- VSILFILE *VSIFOpenL( const char * pszFilename, const char * pszAccess )  [depth 1, gdal/port/cpl_vsil.cpp:608]
+- CPL_STDCALL::CPLGetConfigOption — const char * CPL_STDCALL CPLGetConfigOption( const char *pszKey, const char *pszDefault )  [depth 1, gdal/port/cpl_conv.cpp:1617]
+- void GDALDataset::SetBand( int nNewBand, GDALRasterBand * poBand )  [depth 1, gdal/gcore/gdaldataset.cpp:625]
+- GIntBig GDALGetResponsiblePIDForCurrentThread()  [depth 1, gdal/gcore/gdaldataset.cpp:207]
+- void* CPLHashSetLookup( CPLHashSet* set, const void* elt )  [depth 1, gdal/port/cpl_hash_set.cpp:405]
+- GDALDriverManager * GetGDALDriverManager()  [depth 1, gdal/gcore/gdaldrivermanager.cpp:98]
+- CPL_STDCALL::CPLErrorReset — void CPL_STDCALL CPLErrorReset()  [depth 1, gdal/port/cpl_error.cpp:663]
+- CPL_STDCALL::VSIErrorReset — void CPL_STDCALL VSIErrorReset()  [depth 1, gdal/port/cpl_vsi_error.cpp:195]
+- void *CPLMalloc( size_t nSize )  [depth 1, gdal/port/cpl_conv.cpp:158]
+- void CPLSetTLS( int nIndex, void *pData, int bFreeOnExit )  [depth 1, gdal/port/cpl_multiproc.cpp:2180]
+- GDALDriver* GDALGetAPIPROXYDriver()  [depth 1, gdal/gcore/gdalclientserver.cpp:6389]
+- int CSLFindString( const char * const * papszList, const char * pszTarget )  [depth 1, gdal/port/cpl_string.cpp:664]
+- CPL_STDCALL::GDALGetDriverShortName — const char * CPL_STDCALL GDALGetDriverShortName( GDALDriverH hDriver )  [depth 1, gdal/gcore/gdaldriver.cpp:1334]
+- const char *CSLFetchNameValue( const char * const *papszStrList, const char *pszName )  [depth 1, gdal/port/cpl_string.cpp:1666]
+- char **CSLDuplicate( char **papszStrList )  [depth 1, gdal/port/cpl_string.cpp:224]
+- char **CSLSetNameValue( char **papszList, const char *pszName, const char *pszValue )  [depth 1, gdal/port/cpl_string.cpp:1869]
+- int GDALValidateOpenOptions( GDALDriverH hDriver, const char* const* papszOpenOptions)  [depth 1, gdal/gcore/gdaldriver.cpp:1486]
+- CPL_STDCALL::CSLDestroy — void CPL_STDCALL CSLDestroy( char **papszStrList )  [depth 1, gdal/port/cpl_string.cpp:196]
+- GIntBig CPLGetPID()  [depth 1, gdal/port/cpl_multiproc.cpp:650]
+- void GDALDataset::AddToDatasetOpenList()  [depth 1, gdal/gcore/gdaldataset.cpp:393]
+- void GDALDataset::MarkAsShared()  [depth 1, gdal/gcore/gdaldataset.cpp:1247]
+- GDALDataset* GDALCreateOverviewDataset( GDALDataset* poMainDS, int nOvrLevel, int bThisLevelOnly )  [depth 1, gdal/gcore/gdaloverviewdataset.cpp:138]
+- int GDALDataset::ReleaseRef()  [depth 1, gdal/gcore/gdaldataset.cpp:1194]
+- CPL_STDCALL::CPLGetLastErrorNo — CPLErrorNum CPL_STDCALL CPLGetLastErrorNo()  [depth 1, gdal/port/cpl_error.cpp:751]
+- CPL_STDCALL::CPLGetLastErrorType — CPLErr CPL_STDCALL CPLGetLastErrorType()  [depth 1, gdal/port/cpl_error.cpp:775]
+- int CPL_DLL CPL_STDCALL VSIToCPLError( CPLErr eErrClass, CPLErrorNum eDefaultErrorNo )  [depth 1, gdal/port/cpl_vsi_error.cpp:267]
+- void rdieee(g2int *rieee,g2float *a,g2int num) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: rdieee // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-25 // // ABSTRACT: This subroutine reads a list of real values in // 32-bit IEEE floating point format. // // PROGRAM HISTORY LOG: // 2002...  [depth 1, gdal/frmts/grib/degrib18/g2clib-1.0.4/rdieee.c:3, no existing target reaches it]
+- double int_power(double x, g2int y)  [depth 1, gdal/frmts/grib/degrib18/g2clib-1.0.4/int_power.c:11, no existing target reaches it]
+- g2int specunpack(unsigned char *cpack,g2int *idrstmpl,g2int ndpts,g2int JJ, g2int KK, g2int MM, g2float *fld) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: specunpack // PRGMMR: Gilbert ORG: W/NP11 DATE: 2000-06-21 // // ABSTRACT: This subroutine unpacks a spectral data field that w...  [depth 1, gdal/frmts/grib/degrib18/g2clib-1.0.4/specunpack.c:7, no existing target reaches it]
+- g2int jpcunpack(unsigned char *cpack,g2int len,g2int *idrstmpl,g2int ndpts, g2float *fld) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: jpcunpack // PRGMMR: Gilbert ORG: W/NP11 DATE: 2003-08-27 // // ABSTRACT: This subroutine unpacks a data field that was packed into a // JPEG2000 c...  [depth 1, gdal/frmts/grib/degrib18/g2clib-1.0.4/jpcunpack.c:5, no existing target reaches it]
+- g2int g2_unpack1(unsigned char *cgrib,g2int *iofst,g2int **ids,g2int *idslen) /*//$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_unpack1 // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-29 // // ABSTRACT: This subroutine unpacks Section 1 (Identification Section) // as defined in GRIB E...  [depth 1, gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_unpack1.c:5, no existing target reaches it]
+- g2int g2_unpack2(unsigned char *cgrib,g2int *iofst,g2int *lencsec2,unsigned char **csec2) ////$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_unpack2 // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-31 // // ABSTRACT: This subroutine unpacks Section 2 (Local Use Section) // as defined in...  [depth 1, gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_unpack2.c:5, no existing target reaches it]
+</root_cause_reachable>
+(+157 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- CPL_STDCALL::GDALOpenEx — GDALDatasetH CPL_STDCALL GDALOpenEx( const char *pszFilename, unsigned int nOpenFlags, const char *const *papszAllowedDrivers, const char *const *papszOpenOptions, const char *const *papszSiblingFiles )  [crash-frame, gdal/gcore/gdaldataset.cpp:2662]
+- GDALDataset *GRIBDataset::Open( GDALOpenInfo *poOpenInfo )  [crash-frame, gdal/frmts/grib/gribdataset.cpp:517, no existing target reaches it]
+- void GRIBRasterBand::ReadGribData( DataSource &fp, sInt4 start, int subgNum, double **data, grib_MetaData **metaData)  [crash-frame, gdal/frmts/grib/gribdataset.cpp:359, no existing target reaches it]
+- int ReadGrib2Record (DataSource &fp, sChar f_unit, double **Grib_Data, uInt4 *grib_DataLen, grib_MetaData *meta, IS_dataType *IS, int subgNum, double majEarth, double minEarth, int simpVer, sInt4 *f_endMsg, CPL_UNUSED LatLon *lwlf, CPL_UNUSED LatLon *uprt)  [crash-frame, gdal/frmts/grib/degrib18/degrib/degrib2.cpp:814, no existing target reaches it]
+- g2int g2_getfld(unsigned char *cgrib,g2int ifldnum,g2int unpack,g2int expand, gribfield **gfld) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_getfld // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-28 // // ABSTRACT: This subroutine returns all the metadata, template values, // Bit-m...  [crash-frame, gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_getfld.c:16, no existing target reaches it]
+- g2int g2_unpack7(unsigned char *cgrib,g2int *iofst,g2int igdsnum,g2int *igdstmpl, g2int idrsnum,g2int *idrstmpl,g2int ndpts,g2float **fld) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_unpack7 // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-31 // // ABSTRACT: This subroutine unpacks...  [crash-frame, gdal/frmts/grib/degrib18/g2clib-1.0.4/g2_unpack7.c:13, no existing target reaches it]
+- void gbits(unsigned char *in,g2int *iout,g2int iskip,g2int nbyte,g2int nskip, g2int n) /* Get bits - unpack bits: Extract arbitrary size values from a / packed bit string, right justifying each value in the unpacked / iout array. / *in = pointer to character array input / *iout = pointer to unpacked...  [crash-frame, gdal/frmts/grib/degrib18/g2clib-1.0.4/gbits.c:14, no existing target reaches it]
+- g2int simunpack(unsigned char *cpack,g2int *idrstmpl,g2int ndpts,g2float *fld) ////$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: simunpack // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-29 // // ABSTRACT: This subroutine unpacks a data field that was packed using a // simple packing alg...  [crash-frame, gdal/frmts/grib/degrib18/g2clib-1.0.4/simunpack.c:7, no existing target reaches it]
+- static void unpk_g2ncep (CPL_UNUSED sInt4 * kfildo, float * ain, sInt4 * iain, sInt4 * nd2x3, sInt4 * idat, sInt4 * nidat, float * rdat, sInt4 * nrdat, sInt4 * is0, CPL_UNUSED sInt4 * ns0, sInt4 * is1, CPL_UNUSED sInt4 * ns1, sInt4 * is2, sInt4 * ns2, sInt4 * is3, CPL_UNUSED sInt4 * ns3, sInt4 * is4...  [crash-frame, gdal/frmts/grib/degrib18/degrib/grib2api.c:743, internal linkage — reach it, do not call it, no existing target reaches it]
+- unpk_grib2  [crash-frame, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@gbits
+Region functions not yet exercised by this set (pick a different entry point among these):
+- int comunpack(unsigned char *cpack,g2int lensec,g2int idrsnum,g2int *idrstmpl,g2int ndpts,g2float *fld) ////$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: comunpack // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-29 // // ABSTRACT: This subroutine unpacks a data field that was packed usin...
+- g2int g2_unpack3(unsigned char *cgrib,g2int *iofst,g2int **igds,g2int **igdstmpl, g2int *mapgridlen,g2int **ideflist,g2int *idefnum) ////$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_unpack3 // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-31 // // ABSTRACT: This routine unpacks Sectio...
+- g2int g2_unpack4(unsigned char *cgrib,g2int *iofst,g2int *ipdsnum,g2int **ipdstmpl, g2int *mappdslen,g2float **coordlist,g2int *numcoord) ////$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_unpack4 // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-31 // // ABSTRACT: This subroutine unpack...
+- g2int g2_unpack6(unsigned char *cgrib,g2int *iofst,g2int ngpts,g2int *ibmap, g2int **bmap) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: g2_unpack6 // PRGMMR: Gilbert ORG: W/NP11 DATE: 2002-10-31 // // ABSTRACT: This subroutine unpacks Section 6 (Bit-Map Section) // as defined in GR...
+- void gbit(unsigned char *in,g2int *iout,g2int iskip,g2int nbyte)
+- g2int pngunpack(unsigned char *cpack,g2int len,g2int *idrstmpl,g2int ndpts, g2float *fld) //$$$ SUBPROGRAM DOCUMENTATION BLOCK // . . . . // SUBPROGRAM: pngunpack // PRGMMR: Gilbert ORG: W/NP11 DATE: 2003-08-27 // // ABSTRACT: This subroutine unpacks a data field that was packed into a // PNG image ...
+- CPLErr GRIBRasterBand::LoadData()
+- GDALDatasetH GDALOpenVerticalShiftGrid( const char* pszProj4Geoidgrids, int* pbError )
+- GDALDataset* VRTBuilder::Build(GDALProgressFunc pfnProgress, void * pProgressData)
+- bool FindSRS( const char *pszInput, OGRSpatialReference &oSRS )
+(+40 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- CPL_STDCALL::GDALOpenEx:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> CPL_STDCALL::GDALOpen -> CPL_STDCALL::GDALOpenEx
+    called by: GDALOpenVerticalShiftGrid, VRTBuilder::Build, FindSRS, GDALVectorTranslate, TestDataset, TestCreateLayer
+- gbits:
+    called by: comunpack, g2_unpack3, g2_unpack4, g2_unpack6, gbit, pngunpack
+- simunpack:
+    called by: g2_unpack7
+- g2_unpack7:
+    called by: g2_getfld
+- g2_getfld:
+    called by: unpk_g2ncep
+- unpk_grib2:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ReadGrib2Record:
+    called by: GRIBRasterBand::ReadGribData
+- GRIBRasterBand::ReadGribData:
+    called by: GRIBRasterBand::LoadData, GRIBDataset::Open
+- GRIBDataset::Open:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- unpk_g2ncep:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches gbits, simunpack, g2_unpack7, g2_getfld, unpk_grib2, ReadGrib2Record. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as ogr_fuzzer.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: comunpack, GDALAllRegister, CPLSetConfigOption, length, data, VSIFileFromMemBuffer, VSIFCloseL, CPLPushErrorHandler, GDALOpenEx, GDALGetRasterCount, GDALGetRasterBand, GDALGetRasterBandXSize, GDALGetRasterBandYSize, GDALRasterIO, GDALClose, CPLPopErrorHandler, VSIUnlink, size, insert, end, begin, scale, gbits, empty, g2_unpack4, VSIMalloc, VSIFree, g2_unpack6, Open, g2_getfld, g2_info, g2_free, make, GDALGetBlockSize, GDALReadBlock, ReadGrib2Record, LoadData, GDALGetMetadata, GDALGetMetadataItem, g2_unpack7, .... A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@gbits` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (comunpack, GDALAllRegister, CPLSetConfigOption, length, data, VSIFileFromMemBuffer, VSIFCloseL, CPLPushErrorHandler, GDALOpenEx, GDALGetRasterCount, GDALGetRasterBand, GDALGetRasterBandXSize, GDALGetRasterBandYSize, GDALRasterIO, GDALClose, CPLPopErrorHandler, VSIUnlink, size, insert, end, ...), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.

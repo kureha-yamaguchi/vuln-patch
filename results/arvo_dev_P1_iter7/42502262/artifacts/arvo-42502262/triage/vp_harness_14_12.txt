@@ -1,0 +1,352 @@
+## Bug A
+
+Project: wolfmqtt  (original fuzz target wolfmqtt-fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 MqttClient_DecodePacket  /src/wolfmqtt/src/mqtt_client.c:355
+  #1 MqttClient_HandlePacket  /src/wolfmqtt/src/mqtt_client.c:558
+  #2 MqttClient_WaitType  /src/wolfmqtt/src/mqtt_client.c:938
+  #3 MqttClient_Unsubscribe  /src/wolfmqtt/src/mqtt_client.c:1842
+  #4 wolfMQTTFuzzer::unsubscribe  /src/wolfmqtt-fuzzers/fuzzer.cpp:284
+  #5 wolfMQTTFuzzer::Run  /src/wolfmqtt-fuzzers/fuzzer.cpp:480
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x607000000110 at pc 0x0000005666bd bp 0x7fad5afbf230 sp 0x7fad5afbf228
+WRITE of size 1 at 0x607000000110 thread T0
+SCARINESS: 41 (1-byte-write-heap-buffer-overflow-far-from-bounds)
+    #0 0x5666bc in MqttClient_DecodePacket /src/wolfmqtt/src/mqtt_client.c:355:39
+    #1 0x566fe2 in MqttClient_HandlePacket /src/wolfmqtt/src/mqtt_client.c:558:22
+    #2 0x5634dc in MqttClient_WaitType /src/wolfmqtt/src/mqtt_client.c:938:18
+    #3 0x5650f6 in MqttClient_Unsubscribe /src/wolfmqtt/src/mqtt_client.c:1842:10
+    #4 0x55807f in wolfMQTTFuzzer::unsubscribe() /src/wolfmqtt-fuzzers/fuzzer.cpp:284:9
+    #5 0x559a96 in wolfMQTTFuzzer::Run() /src/wolfmqtt-fuzzers/fuzzer.cpp:480:21
+    #6 0x55a175 in LLVMFuzzerTestOneInput /src/wolfmqtt-fuzzers/fuzzer.cpp:541:12
+    #7 0x458313 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #8 0x443a52 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #9 0x44972e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #10 0x473212 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7f9c138cf83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #12 0x41eb28 in _start (/out/wolfmqtt-fuzzer+0x41eb28)
+
+DEDUP_TOKEN: MqttClient_DecodePacket--MqttClient_HandlePacket--MqttClient_WaitType
+0x607000000110 is located 56 bytes to the right of 72-byte region [0x607000000090,0x6070000000d8)
+allocated by thread T0 here:
+    #0 0x55268d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:99:3
+    #1 0x557fb1 in wolfMQTTFuzzer::unsubscribe() /src/wolfmqtt-fuzzers/fuzzer.cpp:276:23
+    #2 0x559a96 in wolfMQTTFuzzer::Run() /src/wolfmqtt-fuzzers/fuzzer.cpp:480:21
+    #3 0x55a175 in LLVMFuzzerTestOneInput /src/wolfmqtt-fuzzers/fuzzer.cpp:541:12
+    #4 0x458313 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #5 0x443a52 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #6 0x44972e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-pr
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): MqttClient_DecodePacket and MqttClient_HandlePacket assume the caller's packet_obj is a structure of the type that matches the packet type decoded from rx_buf. MqttClient_WaitType breaks this: when a peer packet of a different type is accepted (packet-id or type matching that is too loose, or stale READ state), it hands over the object the caller is waiting with. In the PoC that is the small MqttUnsubscribeAck embedded at the end of a heap-allocated MqttUnsubscribe. DecodePacket then casts it to a larger ack/publish struct and writes fields such as protocol_level past the end of the allocation.
+  H1: MqttClient_Subscribe — Waits for SUBSCRIBE_ACK and passes &subscribe->ack to WaitType. A received PUBLISH, CONNACK or v5 packet with a matching id can be decoded into MqttSubscribeAck as a larger MqttPublish, writing protoc
+  H2: MqttClient_Ping_ex — MqttPing is the smallest packet object (only stat). Any non-PINGRESP packet routed to it in WaitType/HandlePacket gets decoded as a larger struct, overflowing the heap object immediately.
+  H3: MqttClient_Connect — Parallel site: another WaitType caller passing &mc_connect->ack. The CONNECT path also reaches DecodePacket; a mismatched returned type (e.g. PUBLISH) decoded into MqttConnectAck writes past it, and p
+  H4: MqttClient_HandlePacket — In the PUBLISH case it casts packet_obj to MqttPublish and calls MqttClient_Publish_ReadPayload and MqttEncode_PublishResp using it, even when the awaited object is an ack of another type; same type-c
+  H5: MqttClient_WaitMessage_ex — Another public WaitType entry; it supplies the generic message object and relies on DecodePacket to match type. A publish larger than the waiting object overflows, and this is a distinct entry point t
+  H6: MqttClient_DecodePacket — The v5 branch writes p_*->props and protocol_level unconditionally after decode; with client->protocol_level set to 5 the extra property writes extend the overflow regardless of which caller supplied 
+  H7: MqttClient_Publish_ex — Caller of WaitType that waits on publish->resp (MqttPublishResp); a returned packet of a different type decoded into that struct overflows, and QoS handling reuses the object across states.
+
+## Harness (vp_harness_14)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <wolfmqtt/mqtt_client.h>
+#include <wolfmqtt/mqtt_packet.h>
+
+/*
+ * Harness H3: MqttClient_Connect
+ *
+ * Root cause under test: MqttClient_DecodePacket / HandlePacket / WaitType
+ * assume the caller's packet_obj matches the type decoded from rx_buf.
+ * MqttClient_Connect waits for CONNECT_ACK and passes &mc_connect->ack
+ * (a MqttConnectAck) to WaitType. If the fuzzed transport returns a
+ * packet whose type nibble is PUBLISH / SUBACK / PUBLISH_RESP instead of
+ * CONNACK, DecodePacket casts the small MqttConnectAck object to a larger
+ * struct and writes past it.
+ *
+ * Route-in is MqttClient_Connect, which no accepted harness reaches via a
+ * transport that returns a *mismatched* reply type. We also exercise
+ * MqttPacket_TypeDesc and MqttClient_ReturnCodeToString (not yet exercised
+ * in this set) on the results of the real decode path.
+ *
+ * The fuzz bytes own the reply the transport callback returns: the fixed
+ * header type nibble and remaining-length, plus the ack/property bytes.
+ * libFuzzer gets the whole range of the type nibble, so it can drive this
+ * site into every decode branch.
+ */
+
+/* ---- fuzzed transport state ---- */
+namespace {
+
+struct FuzzState {
+    const uint8_t* reply;
+    size_t         reply_len;
+    size_t         reply_off;
+};
+
+} /* namespace */
+
+static int mqtt_connect_cb(void *context, const char* host, word16 port,
+                           int timeout_ms)
+{
+    (void)context; (void)host; (void)port; (void)timeout_ms;
+    return MQTT_CODE_SUCCESS;
+}
+
+/* Feed the fuzzer-owned reply bytes back as if they came from the peer.
+ * This is how DecodePacket ends up with a packet of a type that does not
+ * match the MqttConnectAck object MqttClient_Connect is waiting with. */
+static int mqtt_recv_cb(void *context, byte* buf, int buf_len, int timeout_ms)
+{
+    (void)timeout_ms;
+    FuzzState* st = static_cast<FuzzState*>(context);
+    if (st == nullptr || buf == nullptr || buf_len <= 0) {
+        return MQTT_CODE_ERROR_NETWORK;
+    }
+    size_t remain = st->reply_len - st->reply_off;
+    if (remain == 0) {
+        /* No more data: signal EOF-ish so the read loop bails out. */
+        return MQTT_CODE_ERROR_NETWORK;
+    }
+    size_t n = (size_t)buf_len;
+    if (n > remain) n = remain;
+    memcpy(buf, st->reply + st->reply_off, n);
+    st->reply_off += n;
+    return (int)n;
+}
+
+static int mqtt_write_cb(void *context, const byte* buf, int buf_len,
+                         int timeout_ms)
+{
+    (void)context; (void)buf; (void)timeout_ms;
+    /* Pretend we wrote everything so Connect proceeds to the wait. */
+    return buf_len;
+}
+
+static int mqtt_disconnect_cb(void *context)
+{
+    (void)context;
+    return MQTT_CODE_SUCCESS;
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    /* Need at least a couple of control bytes plus a reply. */
+    if (size < 4) {
+        return 0;
+    }
+
+    /* ---- carve control fields (give libFuzzer the whole range) ---- */
+    /* byte 0: protocol level selector (v3.1.1 vs v5) */
+    const uint8_t proto_sel = data[0];
+    /* byte 1: forced fixed-header type nibble for the reply (the field that
+     *         decides which DecodePacket branch casts our MqttConnectAck). */
+    const uint8_t type_byte = data[1];
+
+    const uint8_t* payload = data + 2;
+    size_t payload_len = size - 2;
+
+    /* Build the reply buffer the transport callback hands back.
+     * First byte = fixed header (type nibble + flags), taken straight from
+     * the fuzz bytes so the type can be CONNACK / PUBLISH / SUBACK / any.
+     * The rest is the fuzzer-controlled variable header + body. */
+    size_t reply_len = payload_len + 1;
+    uint8_t* reply = static_cast<uint8_t*>(malloc(reply_len));
+    if (reply == nullptr) {
+        return 0;
+    }
+    reply[0] = type_byte;                 /* fixed header: type|flags */
+    memcpy(reply + 1, payload, payload_len);
+
+    FuzzState st;
+    st.reply = reply;
+    st.reply_len = reply_len;
+    st.reply_off = 0;
+
+    /* ---- library objects ---- */
+    MqttClient client;
+    MqttNet net;
+    memset(&client, 0, sizeof(client));
+    memset(&net, 0, sizeof(net));
+
+    net.connect = mqtt_connect_cb;
+    net.read    = mqtt_recv_cb;
+    net.write   = mqtt_write_cb;
+    net.disconnect = mqtt_disconnect_cb;
+    net.context = &st;
+
+    /* Generous rx/tx buffers so DecodePacket operates on the reply we built
+     * (the overflow is on the caller's packet_obj, not these buffers). */
+    const int tx_size = 1024;
+    const int rx_size = 1024;
+    byte* tx_buf = static_cast<byte*>(malloc(tx_size));
+    byte* rx_buf = static_cast<byte*>(malloc(rx_size));
+    if (tx_buf == nullptr || rx_buf == nullptr) {
+        free(reply);
+        free(tx_buf);
+        free(rx_buf);
+        return 0;
+    }
+
+    int rc = MqttClient_Init(&client, &net, NULL,
+                             tx_buf, tx_size, rx_buf, rx_size,
+                             1000 /* cmd_timeout_ms */);
+    if (rc != MQTT_CODE_SUCCESS) {
+        free(reply);
+        free(tx_buf);
+        free(rx_buf);
+        return 0;
+    }
+
+#ifdef WOLFMQTT_V5
+    /* Variant: also drive the v5 branch, where DecodePacket writes
+     * protocol_level and props unconditionally into the ack object. */
+    client.protocol_level = (proto_sel & 1) ? MQTT_CONNECT_PROTOCOL_LEVEL_5
+                                            : MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#else
+    (void)proto_sel;
+#endif
+
+    /* ---- the route-in: MqttClient_Connect ----
+     * Heap-allocate MqttConnect so the embedded MqttConnectAck lives on the
+     * heap; a type-confused DecodePacket write past the ack is then a heap
+     * overflow visible to ASan. */
+    MqttConnect* mc_connect =
+        static_cast<MqttConnect*>(malloc(sizeof(MqttConnect)));
+    if (mc_connect == nullptr) {
+        free(reply);
+        free(tx_buf);
+        free(rx_buf);
+        return 0;
+    }
+    memset(mc_connect, 0, sizeof(*mc_connect));
+
+    mc_connect->stat        = MQTT_MSG_BEGIN;
+    mc_connect->keep_alive_sec = 60;
+    mc_connect->clean_session  = 1;
+    mc_connect->client_id   = "fuzz";
+#ifdef WOLFMQTT_V5
+    mc_connect->protocol_level = client.protocol_level;
+#endif
+
+    /* This encodes CONNECT, "writes" it via mqtt_write_cb, then waits for a
+     * CONNECT_ACK via WaitType -> DecodePacket. The reply type is whatever
+     * the fuzzer chose, so DecodePacket may cast our MqttConnectAck to a
+     * MqttPublish / MqttSubscribeAck / MqttPublishResp. */
+    rc = MqttClient_Connect(&client, mc_connect);
+
+    /* Exercise functions not yet covered by the set on the result, so the
+     * fixed build still explores past the (now-gone) crash. */
+    (void)MqttClient_ReturnCodeToString(rc);
+    (void)MqttPacket_TypeDesc((MqttPacketType)(type_byte >> 4));
+
+#ifdef WOLFMQTT_V5
+    /* Free any properties the decode path may have attached to the ack. */
+    if (mc_connect->ack.props != NULL) {
+        MqttClient_PropsFree(mc_connect->ack.props);
+        mc_connect->ack.props = NULL;
+    }
+#endif
+
+    free(mc_connect);
+    free(reply);
+    free(tx_buf);
+    free(rx_buf);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 32s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@MqttDecode_Vbi
+Stack (project frames, innermost first):
+  MqttDecode_Vbi  /src/wolfmqtt/src/mqtt_packet.c:227
+  MqttDecode_Props  /src/wolfmqtt/src/mqtt_packet.c:498
+  MqttDecode_PublishResp  /src/wolfmqtt/src/mqtt_packet.c:1130
+  MqttClient_DecodePacket  /src/wolfmqtt/src/mqtt_client.c:381
+  MqttClient_WaitType  /src/wolfmqtt/src/mqtt_client.c:871
+  MqttClient_Connect  /src/wolfmqtt/src/mqtt_client.c:1240
+
+Sanitizer report:
+```
+==10333==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x619000001b9f at pc 0x00000055af70 bp 0x7fc78fc5a180 sp 0x7fc78fc5a178
+READ of size 1 at 0x619000001b9f thread T0
+SCARINESS: 22 (1-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x55af6f in MqttDecode_Vbi /src/wolfmqtt/src/mqtt_packet.c:227:22
+    #1 0x55bbe0 in MqttDecode_Props /src/wolfmqtt/src/mqtt_packet.c:498:15
+    #2 0x55eb77 in MqttDecode_PublishResp /src/wolfmqtt/src/mqtt_packet.c:1130:31
+    #3 0x5590e1 in MqttClient_DecodePacket /src/wolfmqtt/src/mqtt_client.c:381:22
+    #4 0x55652d in MqttClient_WaitType /src/wolfmqtt/src/mqtt_client.c:871:18
+    #5 0x555e3f in MqttClient_Connect /src/wolfmqtt/src/mqtt_client.c:1240:10
+    #6 0x555195 in LLVMFuzzerTestOneInput /src/wolfmqtt-fuzzers/fuzzer.cpp:190:10
+    #7 0x458063 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #8 0x4437a2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #9 0x44947e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #10 0x472f62 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7f3a11da683f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #12 0x41e878 in _start (/out/wolfmqtt-fuzzer+0x41e878)
+
+DEDUP_TOKEN: MqttDecode_Vbi--MqttDecode_Props--MqttDecode_PublishResp
+Address 0x619000001b9f is a wild pointer.
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/wolfmqtt/src/mqtt_packet.c:227:22 in MqttDecode_Vbi
+Shadow bytes around the buggy address:
+  0x0c327fff8320: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c327fff8330: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c327fff8340: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c327fff8350: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c327fff8360: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+=>0x0c327fff8370: fa fa fa[fa]fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c327fff8380: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c327fff8390: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c327fff83a0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c327fff83b0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c327fff83c0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+  Shadow gap:              cc
+==10333==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+The crash is in A's component (mqtt_client decode path), reached through MqttClient_Connect → WaitType → DecodePacket, matching H3. The innermost frames (MqttDecode_PublishResp/Props/Vbi) are the type-confusion result of DecodePacket casting the waiting MqttConnectAck to a different struct and over-reading the variable-byte-integer — the same missing type-match check as A.
+
+{"relation": "same_root_cause", "confidence": 0.85, "reason": "Same vulnerable pattern as A: DecodePacket type-confuses the caller's packet_obj in WaitType because the returned packet type isn't validated against the awaited CONNACK, here decoding as a PublishResp and over-reading the Vbi — a legitimate H3 sibling in the same component and data flow."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.85,
+ "reason": "Same vulnerable pattern as A: DecodePacket type-confuses the caller's packet_obj in WaitType because the returned packet type isn't validated against the awaited CONNACK, here decoding as a PublishResp and over-reading the Vbi \u2014 a legitimate H3 sibling in the same component and data flow.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@MqttDecode_Vbi",
+ "harness": "vp_harness_14",
+ "how": "found by fuzzing, 32s into a 90s fork-mode screen run"
+}

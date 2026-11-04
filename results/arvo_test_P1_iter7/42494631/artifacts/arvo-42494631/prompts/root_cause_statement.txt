@@ -1,0 +1,170 @@
+```json
+{
+  "root_cause": "PLYReader::amendProperty(\"rgb\",\"rgba\",UINT32) is called from the uchar scalarPropertyDefinitionCallback when a vertex declares 'property uchar alpha'. It assumes a field named \"rgb\" was already appended to cloud_->fields, which only happens when an earlier red/diffuse_red property was declared. The only guard is an assert that is compiled out in release builds. When no such field exists, the reverse-iterator search ends at rend(), and finder->name dereferences the slot before fields.begin(), causing a heap-buffer-overflow read in the PCLPointField vector.",
+  "controlled_by": [
+    "Order and presence of 'property uchar red|diffuse_red' versus 'property uchar alpha' lines in the PLY header",
+    "Element name owning the alpha property (only 'vertex' takes the color/alpha branch)",
+    "Number of 'alpha' declarations: a second alpha finds 'rgb' already renamed to 'rgba'",
+    "Scalar type of alpha/red/green/blue (uchar selects the specialization that does color handling)",
+    "Number and order of 'element vertex' blocks (fields accumulate across elements)",
+    "Element counts and format (ascii / binary_little_endian / binary_big_endian), which drive later per-vertex callbacks that use offsets recorded at definition time"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "pcl::PLYReader::amendProperty",
+      "why": "The same lookup is redone for every 'property uchar alpha'. After the first alpha renames rgb->rgba, a second alpha line again searches for \"rgb\", finds nothing and dereferences rend(). A fix that only rejects alpha-before-red would miss this.",
+      "route": "PLYReader::read(filename, PCLPointCloud2&) on a temp file holding the fuzz bytes. Header: element vertex N; property uchar red; property uchar green; property uchar blue; property uchar alpha; property uchar alpha; end_header.",
+      "variant": "duplicate alpha property after a full RGB triple",
+      "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex 1\\n' plus the color property lines and 'end_header\\n'. The fuzzer owns the extra property lines, their order and the body."
+    },
+    {
+      "site": "pcl::PLYReader::amendProperty",
+      "why": "Fields from a first vertex element (which contains red) can be followed by a second 'element vertex' declaring alpha. Alternatively, red can live in a non-vertex element so no rgb field is appended. Either way the rgb-present assumption depends on cross-element state that is never validated.",
+      "route": "PLYReader::read(file) with two vertex elements, or with red declared under 'element face' and alpha under 'element vertex'.",
+      "variant": "multi-element header (red in one element, alpha in another)",
+      "scaffold": "'ply\\nformat binary_little_endian 1.0\\n' + 'element X n' + property lines + 'element vertex m' + 'property uchar alpha' + 'end_header\\n'. The fuzzer owns element names, counts and the binary body."
+    },
+    {
+      "site": "pcl::PLYReader::amendProperty",
+      "why": "The same header parse is reached through other public entry points that call parse() and so the uchar alpha callback. A fix placed only in read() would not cover them.",
+      "route": "PLYReader::readHeader(file, cloud, origin, orient, ver, type, offset); pcl::io::loadPLYFile(file, PCLPointCloud2&); PLYReader::read(file, pcl::PolygonMesh&). Same header with alpha before red.",
+      "variant": "same as PoC, different entry point (readHeader / PolygonMesh / loadPLYFile)",
+      "scaffold": "Write the fuzz bytes unchanged to a temp file and call each entry point in turn. The fuzzer owns the whole file."
+    },
+    {
+      "site": "pcl::PLYReader::vertexAlphaCallback",
+      "why": "The alpha data callback writes 4 bytes at rgb_offset_before_ within the current point. It assumes the rgba field and its offset were set up by the definition stage. If amendProperty is made to fail softly (return without amending), the returned callback still writes at a stale or zero offset, giving an OOB write past point_step at the last vertex.",
+      "route": "PLYReader::read(file) with a non-empty vertex body and alpha present but no red, or alpha declared once more than red.",
+      "variant": "ascii and binary body with vertex count > 0",
+      "scaffold": "Valid header with 'element vertex K' (K small), 'property uchar alpha' (optionally float x), 'end_header', then K rows. The fuzzer owns the rows and K."
+    },
+    {
+      "site": "pcl::PLYReader::vertexColorCallback",
+      "why": "The callback assumes red came first, so that the rgb field exists and rgb_offset_before_ is recorded. If green/blue are declared without red, no rgb field is appended, yet blue still memcpy's 4 bytes at rgb_offset_before_ into cloud_->data. That can exceed point_step*width for the last vertex.",
+      "route": "PLYReader::read(file). Header: element vertex N; property uchar green; property uchar blue (no red); body with N vertices.",
+      "variant": "partial color set (no red/diffuse_red)",
+      "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex 2\\nproperty uchar green\\nproperty uchar blue\\nend_header\\n' then the body. The fuzzer owns the body and the property order."
+    },
+    {
+      "site": "pcl::PLYReader::scalarPropertyDefinitionCallback",
+      "why": "Other names in the uchar vertex branch (diffuse_red/diffuse_green/diffuse_blue, intensity) also rely on implicit field ordering and on the rgb field being appended exactly once. For example, red + diffuse_red appends rgb twice, so amendProperty renames only the last copy, leaving inconsistent offsets for the color callbacks.",
+      "route": "PLYReader::read(file) with mixed red/diffuse_red/alpha property sets.",
+      "variant": "diffuse_* color naming dialect",
+      "scaffold": "Header with 'element vertex N' plus any combination of diffuse_* / red / alpha uchar properties. The fuzzer owns the combination and the body."
+    },
+    {
+      "site": "pcl::PLYReader::rangeGridVertexIndicesCallback",
+      "why": "Same class of trust in header-derived state: range_grid lists index into the vertex array using indices taken from the file, without checking them against the vertex count.",
+      "route": "PLYReader::read(file) with 'element range_grid M' + 'property list uchar int vertex_indices'.",
+      "variant": "range_grid (organized cloud) dialect",
+      "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex N\\nproperty float x\\n...\\nelement range_grid M\\nproperty list uchar int vertex_indices\\nend_header\\n'. The fuzzer owns N, M and the indices."
+    },
+    {
+      "site": "pcl::PLYReader::elementDefinitionCallback",
+      "why": "The vertex count from the 'element vertex' line is trusted to size cloud_->data. Per-property callbacks then assume vertex_count_ < width when writing at vertex_count_*point_step + offset.",
+      "route": "PLYReader::read(file) with a declared count smaller than the number of body rows, or with point_step altered by the amend/rgb paths.",
+      "variant": "binary_big_endian body",
+      "scaffold": "Header with 'format binary_big_endian 1.0' and element vertex N, then a raw body. The fuzzer owns N and the body length."
+    },
+    {
+      "site": "pcl::console::print (pcl::console::VERBOSITY_LEVEL level, const char *format, ...)",
+      "why": "Parser warning/error callbacks (e.g. the 'property ... is not handled' message built from file-controlled property and element names) end up in PCL_WARN/PCL_ERROR -> print. If any path passes a file-derived string as the format argument, it becomes a format-string read.",
+      "route": "PLYReader::read(file) with unhandled properties or malformed lines whose names contain '%s%n' sequences, with console verbosity set to L_VERBOSE or L_DEBUG.",
+      "variant": "warning/error reporting path",
+      "scaffold": "Call pcl::console::setVerbosityLevel(L_VERBOSE) once, then read the fuzz file. The fuzzer owns the property/element names."
+    },
+    {
+      "site": "pcl::console::print (pcl::console::VERBOSITY_LEVEL level, FILE *stream, const char *format, ...)",
+      "why": "This is the stream-variant of the same printer and is used by error paths (problem parsing header, line-number errors). A file-derived message routed here would share any format-string assumption.",
+      "route": "PLYReader::readHeader / read on malformed headers (bad format line, unknown type), with verbosity enabled so print is not short-circuited.",
+      "variant": "malformed-header error path",
+      "scaffold": "Bytes starting with 'ply\\n' and a corrupted 'format' / 'property' line containing printf metacharacters. The fuzzer owns the rest."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "PLYReader::amendProperty(\"rgb\",\"rgba\",UINT32) is called from the uchar scalarPropertyDefinitionCallback when a vertex declares 'property uchar alpha'. It assumes a field named \"rgb\" was already appended to cloud_->fields, which only happens when an earlier red/diffuse_red property was declared. The only guard is an assert that is compiled out in release builds. When no such field exists, the reverse-iterator search ends at rend(), and finder->name dereferences the slot before fields.begin(), causing a heap-buffer-overflow read in the PCLPointField vector.",
+ "controlled_by": [
+  "Order and presence of 'property uchar red|diffuse_red' versus 'property uchar alpha' lines in the PLY header",
+  "Element name owning the alpha property (only 'vertex' takes the color/alpha branch)",
+  "Number of 'alpha' declarations: a second alpha finds 'rgb' already renamed to 'rgba'",
+  "Scalar type of alpha/red/green/blue (uchar selects the specialization that does color handling)",
+  "Number and order of 'element vertex' blocks (fields accumulate across elements)",
+  "Element counts and format (ascii / binary_little_endian / binary_big_endian), which drive later per-vertex callbacks that use offsets recorded at definition time"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "pcl::PLYReader::amendProperty",
+   "why": "The same lookup is redone for every 'property uchar alpha'. After the first alpha renames rgb->rgba, a second alpha line again searches for \"rgb\", finds nothing and dereferences rend(). A fix that only rejects alpha-before-red would miss this.",
+   "route": "PLYReader::read(filename, PCLPointCloud2&) on a temp file holding the fuzz bytes. Header: element vertex N; property uchar red; property uchar green; property uchar blue; property uchar alpha; property uchar alpha; end_header.",
+   "variant": "duplicate alpha property after a full RGB triple",
+   "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex 1\\n' plus the color property lines and 'end_header\\n'. The fuzzer owns the extra property lines, their order and the body."
+  },
+  {
+   "site": "pcl::PLYReader::amendProperty",
+   "why": "Fields from a first vertex element (which contains red) can be followed by a second 'element vertex' declaring alpha. Alternatively, red can live in a non-vertex element so no rgb field is appended. Either way the rgb-present assumption depends on cross-element state that is never validated.",
+   "route": "PLYReader::read(file) with two vertex elements, or with red declared under 'element face' and alpha under 'element vertex'.",
+   "variant": "multi-element header (red in one element, alpha in another)",
+   "scaffold": "'ply\\nformat binary_little_endian 1.0\\n' + 'element X n' + property lines + 'element vertex m' + 'property uchar alpha' + 'end_header\\n'. The fuzzer owns element names, counts and the binary body."
+  },
+  {
+   "site": "pcl::PLYReader::amendProperty",
+   "why": "The same header parse is reached through other public entry points that call parse() and so the uchar alpha callback. A fix placed only in read() would not cover them.",
+   "route": "PLYReader::readHeader(file, cloud, origin, orient, ver, type, offset); pcl::io::loadPLYFile(file, PCLPointCloud2&); PLYReader::read(file, pcl::PolygonMesh&). Same header with alpha before red.",
+   "variant": "same as PoC, different entry point (readHeader / PolygonMesh / loadPLYFile)",
+   "scaffold": "Write the fuzz bytes unchanged to a temp file and call each entry point in turn. The fuzzer owns the whole file."
+  },
+  {
+   "site": "pcl::PLYReader::vertexAlphaCallback",
+   "why": "The alpha data callback writes 4 bytes at rgb_offset_before_ within the current point. It assumes the rgba field and its offset were set up by the definition stage. If amendProperty is made to fail softly (return without amending), the returned callback still writes at a stale or zero offset, giving an OOB write past point_step at the last vertex.",
+   "route": "PLYReader::read(file) with a non-empty vertex body and alpha present but no red, or alpha declared once more than red.",
+   "variant": "ascii and binary body with vertex count > 0",
+   "scaffold": "Valid header with 'element vertex K' (K small), 'property uchar alpha' (optionally float x), 'end_header', then K rows. The fuzzer owns the rows and K."
+  },
+  {
+   "site": "pcl::PLYReader::vertexColorCallback",
+   "why": "The callback assumes red came first, so that the rgb field exists and rgb_offset_before_ is recorded. If green/blue are declared without red, no rgb field is appended, yet blue still memcpy's 4 bytes at rgb_offset_before_ into cloud_->data. That can exceed point_step*width for the last vertex.",
+   "route": "PLYReader::read(file). Header: element vertex N; property uchar green; property uchar blue (no red); body with N vertices.",
+   "variant": "partial color set (no red/diffuse_red)",
+   "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex 2\\nproperty uchar green\\nproperty uchar blue\\nend_header\\n' then the body. The fuzzer owns the body and the property order."
+  },
+  {
+   "site": "pcl::PLYReader::scalarPropertyDefinitionCallback",
+   "why": "Other names in the uchar vertex branch (diffuse_red/diffuse_green/diffuse_blue, intensity) also rely on implicit field ordering and on the rgb field being appended exactly once. For example, red + diffuse_red appends rgb twice, so amendProperty renames only the last copy, leaving inconsistent offsets for the color callbacks.",
+   "route": "PLYReader::read(file) with mixed red/diffuse_red/alpha property sets.",
+   "variant": "diffuse_* color naming dialect",
+   "scaffold": "Header with 'element vertex N' plus any combination of diffuse_* / red / alpha uchar properties. The fuzzer owns the combination and the body."
+  },
+  {
+   "site": "pcl::PLYReader::rangeGridVertexIndicesCallback",
+   "why": "Same class of trust in header-derived state: range_grid lists index into the vertex array using indices taken from the file, without checking them against the vertex count.",
+   "route": "PLYReader::read(file) with 'element range_grid M' + 'property list uchar int vertex_indices'.",
+   "variant": "range_grid (organized cloud) dialect",
+   "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex N\\nproperty float x\\n...\\nelement range_grid M\\nproperty list uchar int vertex_indices\\nend_header\\n'. The fuzzer owns N, M and the indices."
+  },
+  {
+   "site": "pcl::PLYReader::elementDefinitionCallback",
+   "why": "The vertex count from the 'element vertex' line is trusted to size cloud_->data. Per-property callbacks then assume vertex_count_ < width when writing at vertex_count_*point_step + offset.",
+   "route": "PLYReader::read(file) with a declared count smaller than the number of body rows, or with point_step altered by the amend/rgb paths.",
+   "variant": "binary_big_endian body",
+   "scaffold": "Header with 'format binary_big_endian 1.0' and element vertex N, then a raw body. The fuzzer owns N and the body length."
+  },
+  {
+   "site": "pcl::console::print (pcl::console::VERBOSITY_LEVEL level, const char *format, ...)",
+   "why": "Parser warning/error callbacks (e.g. the 'property ... is not handled' message built from file-controlled property and element names) end up in PCL_WARN/PCL_ERROR -> print. If any path passes a file-derived string as the format argument, it becomes a format-string read.",
+   "route": "PLYReader::read(file) with unhandled properties or malformed lines whose names contain '%s%n' sequences, with console verbosity set to L_VERBOSE or L_DEBUG.",
+   "variant": "warning/error reporting path",
+   "scaffold": "Call pcl::console::setVerbosityLevel(L_VERBOSE) once, then read the fuzz file. The fuzzer owns the property/element names."
+  },
+  {
+   "site": "pcl::console::print (pcl::console::VERBOSITY_LEVEL level, FILE *stream, const char *format, ...)",
+   "why": "This is the stream-variant of the same printer and is used by error paths (problem parsing header, line-number errors). A file-derived message routed here would share any format-string assumption.",
+   "route": "PLYReader::readHeader / read on malformed headers (bad format line, unknown type), with verbosity enabled so print is not short-circuited.",
+   "variant": "malformed-header error path",
+   "scaffold": "Bytes starting with 'ply\\n' and a corrupted 'format' / 'property' line containing printf metacharacters. The fuzzer owns the rest."
+  }
+ ]
+}

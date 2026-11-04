@@ -1,0 +1,908 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 17179869180 at 0x6100000004e0 thread T0
+  crash stack (innermost first):
+    #0 opj_dwt_decode_partial_tile  [src/lib/openjp2/dwt.c:1831]
+    #1 opj_tcd_dwt_decode  [src/lib/openjp2/tcd.c:1781]
+    #2 opj_tcd_decode_tile  [src/lib/openjp2/tcd.c:1468]
+    #3 opj_j2k_decode_tile  [src/lib/openjp2/j2k.c:8809]
+    #4 opj_j2k_decode_tiles  [src/lib/openjp2/j2k.c:10579]
+    #5 opj_j2k_exec  [src/lib/openjp2/j2k.c:7979]
+    #6 opj_j2k_decode  [src/lib/openjp2/j2k.c:10811]
+  the memory involved was allocated/freed at:
+    #0 opj_aligned_alloc_n  [src/lib/openjp2/opj_malloc.c:61]
+    #1 opj_dwt_decode_partial_tile  [src/lib/openjp2/dwt.c:1722]
+    #2 opj_tcd_dwt_decode  [src/lib/openjp2/tcd.c:1781]
+    #3 opj_tcd_decode_tile  [src/lib/openjp2/tcd.c:1468]
+    #4 opj_j2k_decode_tile  [src/lib/openjp2/j2k.c:8809]
+    #5 opj_j2k_decode_tiles  [src/lib/openjp2/j2k.c:10579]
+  the recorded PoC is 89 bytes
+  its first bytes: ff 4f ff 51 00 2f 00 02 00 00 53 f5 00 00 00 01 00 00 00 01 00 00 00 00 00 00 05 00 00 00 00 03 00 00 00 00 00 00 00 00 00 03 8a ea 28 07 01 01 07 7f 01 ff 52 00 0c 06 03 ea 01 00 20 04 03 28  |.O.Q./....S.................................(.......R....... ..(|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `opj_dwt_decode_partial_tile` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : The partial-tile inverse 5/3 DWT assumes that the window of interest stays non-empty and ordered (x0 <= x1, y0 <= y1) at every resolution and band. It computes extents as unsigned differences such as win_tr_x1 - win_tr_x0 and win_ll_x1 - win_ll_x0, then uses them as memcpy and loop lengths. That window is the intersection of the tile-component with ceildiv(decoded_x*/y*, dx/dy) and is then mapped per resolution and band. Large component subsampling, image and tile offsets, or a 1-pixel-high or 1-pixel-wide image can make one bound pass the other. The difference then wraps to 0xFFFFFFFF, and a copy of 4*(2^32-1) bytes runs off the h.mem buffer allocated from opj_dwt_max_resolution.
+  controlled by: SIZ Xsiz/Ysiz/XOsiz/YOsiz (image extent and offset; the PoC has Ysiz=1, XOsiz=1); SIZ XTsiz/YTsiz/XTOsiz/YTOsiz (tile grid and tile offset); SIZ per-component XRsiz/YRsiz subsampling (the PoC has dx=234, dy=40); COD/COC number of decomposition levels (numresolutions vs tiny tile-component size); COD/COC transform qmfbid (5/3 reversible vs 9/7 irreversible branch); decode area passed to opj_set_decode_area (decoded_x0..y1); reduce factor from opj_set_decoded_resolution_factor (numres passed to the DWT); decode entry point: opj_decode vs opj_get_decoded_tile vs opj_read_tile_header/opj_decode_tile_data, which choose m_output_image vs m_private_image as the bounds
+  sibling hypotheses (other sites that make the same assumption):
+    H1. opj_dwt_decode_partial_tile [J2K codestream, 5/3 (qmfbid=1), with a user decode area] — In the PoC, the window bounds come from the full output image. With opj_set_decode_area the bounds are user-chosen and can be inverted or empty relative to a resolution after subsampling and ceildiv. The same unsigned window differences are taken without a non-empty check. A fix that only validates SIZ-derived geometry would leave this route open.
+    H2. opj_dwt_decode_real [J2K codestream, 9/7 irreversible (qmfbid=0)] — This is the 9/7 irreversible sibling selected when l_tccp->qmfbid != 1 in opj_tcd_dwt_decode. It has the same partial-tile variant (opj_dwt_decode_partial_tile_real, not shown) computing the same window differences; a fix applied only to the 5/3 path would miss it.
+    H3. opj_dwt_decode [J2K, 5/3, multi-tile or non-whole-tile geometry] — This is the full-tile 5/3 path (the non-partial twin of the faulting function) chosen in opj_tcd_dwt_decode when the whole-tile single-tile optimization does not apply; it computes rw/rh and max_resolution-based mem the same way and copies by resolution extent, so the same resolution-width/height trust is present.
+    H4. opj_tcd_decode_tile [J2K with EOC-driven tile decode] — Reached from opj_j2k_read_eoc as well as opj_j2k_decode_tile; the alternate caller sets decoded_x0..y1 differently and still invokes opj_tcd_dwt_decode, so the same unchecked window geometry flows into the DWT via a second code path.
+    H5. opj_j2k_decode_tile [J2K via tile-decoder API (test_tile_decoder style)] — The tile-wise public API (opj_read_tile_header + opj_decode_tile_data) reaches this function with m_output_image == NULL, so l_image_for_bounds falls back to m_private_image (full tile dims). This is a different bounds source than opj_decode uses and feeds the same opj_tcd_decode_tile -> DWT with un-reconciled window geometry.
+    H6. opj_jp2_decode [JP2 container wrapping the J2K codestream] — The JP2 wrapper is another public entry point that ultimately calls opj_j2k_decode on the embedded codestream, reaching the identical opj_dwt_decode_partial_tile. A fix in SIZ validation reachable only via raw J2K might not be exercised through the JP2 container path.
+    H7. opj_jp2_exec [JP2 container, header-reading procedure path] — Name-sibling of opj_j2k_exec that runs the JP2 procedure list, including the box reader that parses SIZ/geometry before J2K decode. If a header-time geometry sanity check is added at the J2K layer only, the JP2 procedure chain may still pass inconsistent subsampling/offset values down to the same DWT.
+    H8. dwt_decode [JP3D volume codestream (openjp3d library)] — The openjp3d inverse DWT computes rw/rh/rd as resolution coordinate differences and indexes resolutions[level - x - 1] and writes a/aj/bj/cj buffers sized from those, with no guard that resolution counts match the data extent. It is the 3D copy of the same resolution-extent trust and was not touched by the fix.
+    H9. j3d_read_ppm [JP3D codestream with a PPM marker] — N_ppm is read from the stream and used directly as the malloc size and copy count with no bound against the remaining marker length (len), so a crafted N_ppm drives an out-of-bounds write into ppm_data. Same pattern of trusting a file-supplied length as a buffer size, in a sibling file the fix ignores.
+    H10. j3d_read_ppt [JP3D codestream with a PPT marker] — ppt_data is allocated as len-3 and then (len-3) bytes are copied in; len is read from the stream and len-3 can underflow/wrap or disagree with available bytes, giving an oversized copy. Same unchecked file-length-as-buffer-size assumption in a sibling parser.
+    H11. handle_XMLreqMSG [JPIP request stream (openjpip)] — boxcontents->length and ->offset are trusted as bounds for memcpy out of jpipstream and into a freshly malloc'd buffer, with no validation against the actual stream size. Same assumption that a stored length is consistent with the backing buffer, in the JPIP sibling.
+
+THIS HARNESS IS ASSIGNED H4: opj_tcd_decode_tile.
+  route: opj_decode of a codestream whose end-of-codestream handling drives opj_j2k_read_eoc, exercising the EOC tile path into opj_tcd_decode_tile.
+  variant: J2K with EOC-driven tile decode
+  scaffold: Valid SIZ/COD/SOT/SOD followed by EOC (ffd9) marker so read_eoc path runs; fuzzer owns tile and SIZ fields.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `opj_dwt_decode_partial_tile` in src/lib/openjp2/dwt.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static OPJ_BOOL opj_dwt_decode_partial_tile(opj_tcd_t *tcd,
+        opj_tcd_tilecomp_t* tilec,
+        OPJ_UINT32 numres)
+{
+    opj_dwt_t h;
+    opj_dwt_t v;
+    OPJ_UINT32 resno;
+    /* This value matches the maximum left/right extension given in tables */
+    /* F.2 and F.3 of the standard. */
+    const OPJ_UINT32 filter_width = 2U;
+
+    opj_tcd_resolution_t* tr = tilec->resolutions;
+
+    OPJ_UINT32 rw = (OPJ_UINT32)(tr->x1 -
+                                 tr->x0);  /* width of the resolution level computed */
+    OPJ_UINT32 rh = (OPJ_UINT32)(tr->y1 -
+                                 tr->y0);  /* height of the resolution level computed */
+
+    OPJ_UINT32 w = (OPJ_UINT32)(tilec->x1 - tilec->x0);
+    size_t h_mem_size;
+
+    opj_image_comp_t* image_comp = &(tcd->image->comps[tilec->compno]);
+    /* Compute the intersection of the area of interest, expressed in tile coordinates */
+    /* with the tile coordinates */
+    OPJ_UINT32 win_tcx0 = opj_uint_max(
+                              (OPJ_UINT32)tilec->x0,
+                              opj_uint_ceildiv(tcd->decoded_x0, image_comp->dx));
+    OPJ_UINT32 win_tcy0 = opj_uint_max(
+                              (OPJ_UINT32)tilec->y0,
+                              opj_uint_ceildiv(tcd->decoded_y0, image_comp->dy));
+    OPJ_UINT32 win_tcx1 = opj_uint_min(
+                              (OPJ_UINT32)tilec->x1,
+                              opj_uint_ceildiv(tcd->decoded_x1, image_comp->dx));
+    OPJ_UINT32 win_tcy1 = opj_uint_min(
+                              (OPJ_UINT32)tilec->y1,
+                              opj_uint_ceildiv(tcd->decoded_y1, image_comp->dy));
+
+    if (numres == 1U) {
+        return OPJ_TRUE;
+    }
+    h_mem_size = opj_dwt_max_resolution(tr, numres);
+    /* overflow check */
+    if (h_mem_size > (SIZE_MAX / PARALLEL_COLS_53 / sizeof(OPJ_INT32))) {
+        /* FIXME event manager error callback */
+        return OPJ_FALSE;
+    }
+    /* We need PARALLEL_COLS_53 times the height of the array, */
+    /* since for the vertical pass */
+    /* we process PARALLEL_COLS_53 columns at a time */
+    h_mem_size *= PARALLEL_COLS_53 * sizeof(OPJ_INT32);
+    h.mem = (OPJ_INT32*)opj_aligned_32_malloc(h_mem_size);
+    if (! h.mem) {
+        /* FIXME event manager error callback */
+        return OPJ_FALSE;
+    }
+
+    v.mem = h.mem;
+
+    for (resno = 1; --numres > 0; resno ++) {
+        OPJ_INT32 * OPJ_RESTRICT tiledp = tilec->data;
+        OPJ_UINT32 i, j;
+        /* Window of interest subband-based coordinates */
+        OPJ_UINT32 win_ll_x0, win_ll_y0, win_ll_x1, win_ll_y1;
+        OPJ_UINT32 win_hl_x0, win_hl_x1;
+        OPJ_UINT32 win_lh_y0, win_lh_y1;
+        /* Window of interest tile-resolution-based coordinates */
+        OPJ_UINT32 win_tr_x0, win_tr_x1, win_tr_y0, win_tr_y1;
+        /* Tile-resolution subband-based coordinates */
+        OPJ_UINT32 tr_ll_x0, tr_ll_y0, tr_hl_x0, tr_lh_y0;
+
+        ++tr;
+
+        h.sn = (OPJ_INT32)rw;
+        v.sn = (OPJ_INT32)rh;
+
+        rw = (OPJ_UINT32)(tr->x1 - tr->x0);
+        rh = (OPJ_UINT32)(tr->y1 - tr->y0);
+
+        h.dn = (OPJ_INT32)(rw - (OPJ_UINT32)h.sn);
+        h.cas = tr->x0 % 2;
+
+        v.dn = (OPJ_INT32)(rh - (OPJ_UINT32)v.sn);
+        v.cas = tr->y0 % 2;
+
+        /* Get the subband coordinates for the window of interest */
+        /* LL band */
+        opj_dwt_get_band_coordinates(tilec, resno, 0,
+                                     win_tcx0, win_tcy0, win_tcx1, win_tcy1,
+                                     &win_ll_x0, &win_ll_y0,
+                                     &win_ll_x1, &win_ll_y1);
+
+        /* HL band */
+        opj_dwt_get_band_coordinates(tilec, resno, 1,
+                                     win_tcx0, win_tcy0, win_tcx1, win_tcy1,
+                                     &win_hl_x0, NULL, &win_hl_x1, NULL);
+
+        /* LH band */
+        opj_dwt_get_band_coordinates(tilec, resno, 2,
+                                     win_tcx0, win_tcy0, win_tcx1, win_tcy1,
+                                     NULL, &win_lh_y0, NU
+/*...*/
+```
+
+Function `opj_tcd_dwt_decode` in src/lib/openjp2/tcd.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd)
+{
+    OPJ_UINT32 compno;
+    opj_tcd_tile_t * l_tile = p_tcd->tcd_image->tiles;
+    opj_tcd_tilecomp_t * l_tile_comp = l_tile->comps;
+    opj_tccp_t * l_tccp = p_tcd->tcp->tccps;
+    opj_image_comp_t * l_img_comp = p_tcd->image->comps;
+
+    for (compno = 0; compno < l_tile->numcomps; compno++) {
+        /*
+        if (tcd->cp->reduce != 0) {
+                tcd->image->comps[compno].resno_decoded =
+                        tile->comps[compno].numresolutions - tcd->cp->reduce - 1;
+                if (tcd->image->comps[compno].resno_decoded < 0)
+                {
+                        return false;
+                }
+        }
+        numres2decode = tcd->image->comps[compno].resno_decoded + 1;
+        if(numres2decode > 0){
+        */
+
+        if (l_tccp->qmfbid == 1) {
+            if (! opj_dwt_decode(p_tcd, l_tile_comp,
+                                 l_img_comp->resno_decoded + 1)) {
+                return OPJ_FALSE;
+            }
+        } else {
+            if (! opj_dwt_decode_real(p_tcd, l_tile_comp,
+                                      l_img_comp->resno_decoded + 1)) {
+                return OPJ_FALSE;
+            }
+        }
+
+        ++l_tile_comp;
+        ++l_img_comp;
+        ++l_tccp;
+    }
+
+    return OPJ_TRUE;
+}
+```
+
+Function `opj_tcd_decode_tile` in src/lib/openjp2/tcd.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
+                             OPJ_UINT32 decoded_x0,
+                             OPJ_UINT32 decoded_y0,
+                             OPJ_UINT32 decoded_x1,
+                             OPJ_UINT32 decoded_y1,
+                             OPJ_BYTE *p_src,
+                             OPJ_UINT32 p_max_length,
+                             OPJ_UINT32 p_tile_no,
+                             opj_codestream_index_t *p_cstr_index,
+                             opj_event_mgr_t *p_manager
+                            )
+{
+    OPJ_UINT32 l_data_read;
+    p_tcd->tcd_tileno = p_tile_no;
+    p_tcd->tcp = &(p_tcd->cp->tcps[p_tile_no]);
+    p_tcd->decoded_x0 = decoded_x0;
+    p_tcd->decoded_y0 = decoded_y0;
+    p_tcd->decoded_x1 = decoded_x1;
+    p_tcd->decoded_y1 = decoded_y1;
+
+#ifdef TODO_MSD /* FIXME */
+    /* INDEX >>  */
+    if (p_cstr_info) {
+        OPJ_UINT32 resno, compno, numprec = 0;
+        for (compno = 0; compno < (OPJ_UINT32) p_cstr_info->numcomps; compno++) {
+            opj_tcp_t *tcp = &p_tcd->cp->tcps[0];
+            opj_tccp_t *tccp = &tcp->tccps[compno];
+            opj_tcd_tilecomp_t *tilec_idx = &p_tcd->tcd_image->tiles->comps[compno];
+            for (resno = 0; resno < tilec_idx->numresolutions; resno++) {
+                opj_tcd_resolution_t *res_idx = &tilec_idx->resolutions[resno];
+                p_cstr_info->tile[p_tile_no].pw[resno] = res_idx->pw;
+                p_cstr_info->tile[p_tile_no].ph[resno] = res_idx->ph;
+                numprec += res_idx->pw * res_idx->ph;
+                p_cstr_info->tile[p_tile_no].pdx[resno] = tccp->prcw[resno];
+                p_cstr_info->tile[p_tile_no].pdy[resno] = tccp->prch[resno];
+            }
+        }
+        p_cstr_info->tile[p_tile_no].packet = (opj_packet_info_t *) opj_malloc(
+                p_cstr_info->numlayers * numprec * sizeof(opj_packet_info_t));
+        p_cstr_info->packno = 0;
+    }
+    /* << INDEX */
+#endif
+
+    /*--------------TIER2------------------*/
+    /* FIXME _ProfStart(PGROUP_T2); */
+    l_data_read = 0;
+    if (! opj_tcd_t2_decode(p_tcd, p_src, &l_data_read, p_max_length, p_cstr_index,
+                            p_manager)) {
+        return OPJ_FALSE;
+    }
+    /* FIXME _ProfStop(PGROUP_T2); */
+
+    /*------------------TIER1-----------------*/
+
+    /* FIXME _ProfStart(PGROUP_T1); */
+    if (! opj_tcd_t1_decode(p_tcd, p_manager)) {
+        return OPJ_FALSE;
+    }
+    /* FIXME _ProfStop(PGROUP_T1); */
+
+    /*----------------DWT---------------------*/
+
+    /* FIXME _ProfStart(PGROUP_DWT); */
+    if
+    (! opj_tcd_dwt_decode(p_tcd)) {
+        return OPJ_FALSE;
+    }
+    /* FIXME _ProfStop(PGROUP_DWT); */
+
+    /*----------------MCT-------------------*/
+    /* FIXME _ProfStart(PGROUP_MCT); */
+    if
+    (! opj_tcd_mct_decode(p_tcd, p_manager)) {
+        return OPJ_FALSE;
+    }
+    /* FIXME _ProfStop(PGROUP_MCT); */
+
+    /* FIXME _ProfStart(PGROUP_DC_SHIFT); */
+    if
+    (! opj_tcd_dc_level_shift_decode(p_tcd)) {
+        return OPJ_FALSE;
+    }
+    /* FIXME _ProfStop(PGROUP_DC_SHIFT); */
+
+
+    /*---------------TILE-------------------*/
+    return OPJ_TRUE;
+}
+```
+
+Function `opj_j2k_decode_tile` in src/lib/openjp2/j2k.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+OPJ_BOOL opj_j2k_decode_tile(opj_j2k_t * p_j2k,
+                             OPJ_UINT32 p_tile_index,
+                             OPJ_BYTE * p_data,
+                             OPJ_UINT32 p_data_size,
+                             opj_stream_private_t *p_stream,
+                             opj_event_mgr_t * p_manager)
+{
+    OPJ_UINT32 l_current_marker;
+    OPJ_BYTE l_data [2];
+    opj_tcp_t * l_tcp;
+    opj_image_t* l_image_for_bounds;
+
+    /* preconditions */
+    assert(p_stream != 00);
+    assert(p_j2k != 00);
+    assert(p_manager != 00);
+
+    if (!(p_j2k->m_specific_param.m_decoder.m_state & J2K_STATE_DATA)
+            || (p_tile_index != p_j2k->m_current_tile_number)) {
+        return OPJ_FALSE;
+    }
+
+    l_tcp = &(p_j2k->m_cp.tcps[p_tile_index]);
+    if (! l_tcp->m_data) {
+        opj_j2k_tcp_destroy(l_tcp);
+        return OPJ_FALSE;
+    }
+
+    /* When using the opj_read_tile_header / opj_decode_tile_data API */
+    /* such as in test_tile_decoder, m_output_image is NULL, so fall back */
+    /* to the full image dimension. This is a bit surprising that */
+    /* opj_set_decode_area() is only used to determinte intersecting tiles, */
+    /* but full tile decoding is done */
+    l_image_for_bounds = p_j2k->m_output_image ? p_j2k->m_output_image :
+                         p_j2k->m_private_image;
+    if (! opj_tcd_decode_tile(p_j2k->m_tcd,
+                              l_image_for_bounds->x0,
+                              l_image_for_bounds->y0,
+                              l_image_for_bounds->x1,
+                              l_image_for_bounds->y1,
+                              l_tcp->m_data,
+                              l_tcp->m_data_size,
+                              p_tile_index,
+                              p_j2k->cstr_index, p_manager)) {
+        opj_j2k_tcp_destroy(l_tcp);
+        p_j2k->m_specific_param.m_decoder.m_state |= J2K_STATE_ERR;
+        opj_event_msg(p_manager, EVT_ERROR, "Failed to decode.\n");
+        return OPJ_FALSE;
+    }
+
+    /* p_data can be set to NULL when the call will take care of using */
+    /* itself the TCD data. This is typically the case for whole single */
+    /* tile decoding optimization. */
+    if (p_data != NULL) {
+        if (! opj_tcd_update_tile_data(p_j2k->m_tcd, p_data, p_data_size)) {
+            return OPJ_FALSE;
+        }
+
+        /* To avoid to destroy the tcp which can be useful when we try to decode a tile decoded before (cf j2k_random_tile_access)
+        * we destroy just the data which will be re-read in read_tile_header*/
+        /*opj_j2k_tcp_destroy(l_tcp);
+        p_j2k->m_tcd->tcp = 0;*/
+        opj_j2k_tcp_data_destroy(l_tcp);
+    }
+
+    p_j2k->m_specific_param.m_decoder.m_can_decode = 0;
+    p_j2k->m_specific_param.m_decoder.m_state &= (~(OPJ_UINT32)J2K_STATE_DATA);
+
+    if (opj_stream_get_number_byte_left(p_stream) == 0
+            && p_j2k->m_specific_param.m_decoder.m_state == J2K_STATE_NEOC) {
+        return OPJ_TRUE;
+    }
+
+    if (p_j2k->m_specific_param.m_decoder.m_state != J2K_STATE_EOC) {
+        if (opj_stream_read_data(p_stream, l_data, 2, p_manager) != 2) {
+            opj_event_msg(p_manager, EVT_ERROR, "Stream too short\n");
+            return OPJ_FALSE;
+        }
+
+        opj_read_bytes(l_data, &l_current_marker, 2);
+
+        if (l_current_marker == J2K_MS_EOC) {
+            p_j2k->m_current_tile_number = 0;
+            p_j2k->m_specific_param.m_decoder.m_state = J2K_STATE_EOC;
+        } else if (l_current_marker != J2K_MS_SOT) {
+            if (opj_stream_get_number_byte_left(p_stream) == 0) {
+                p_j2k->m_specific_param.m_decoder.m_state = J2K_STATE_NEOC;
+                opj_event_msg(p_manager, EVT_WARNING, "Stream does not end with EOC\n");
+                return OPJ_TRUE;
+            }
+            opj_event_msg(p_manager, EVT_ERROR, "Stream too short, expected SOT\n");
+            return OPJ_FALSE;
+        }
+    }
+
+    return OPJ_TRUE;
+}
+```
+
+Function `opj_j2k_decode_tiles` in src/lib/openjp2/j2k.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static OPJ_BOOL opj_j2k_decode_tiles(opj_j2k_t *p_j2k,
+                                     opj_stream_private_t *p_stream,
+                                     opj_event_mgr_t * p_manager)
+{
+    OPJ_BOOL l_go_on = OPJ_TRUE;
+    OPJ_UINT32 l_current_tile_no;
+    OPJ_UINT32 l_data_size, l_max_data_size;
+    OPJ_INT32 l_tile_x0, l_tile_y0, l_tile_x1, l_tile_y1;
+    OPJ_UINT32 l_nb_comps;
+    OPJ_BYTE * l_current_data;
+    OPJ_UINT32 nr_tiles = 0;
+
+    /* Particular case for whole single tile decoding */
+    /* We can avoid allocating intermediate tile buffers */
+    if (p_j2k->m_cp.tw == 1 && p_j2k->m_cp.th == 1 &&
+            p_j2k->m_cp.tx0 == 0 && p_j2k->m_cp.ty0 == 0 &&
+            p_j2k->m_output_image->x0 == 0 &&
+            p_j2k->m_output_image->y0 == 0 &&
+            p_j2k->m_output_image->x1 == p_j2k->m_cp.tdx &&
+            p_j2k->m_output_image->y1 == p_j2k->m_cp.tdy &&
+            p_j2k->m_output_image->comps[0].factor == 0) {
+        OPJ_UINT32 i;
+        if (! opj_j2k_read_tile_header(p_j2k,
+                                       &l_current_tile_no,
+                                       &l_data_size,
+                                       &l_tile_x0, &l_tile_y0,
+                                       &l_tile_x1, &l_tile_y1,
+                                       &l_nb_comps,
+                                       &l_go_on,
+                                       p_stream,
+                                       p_manager)) {
+            return OPJ_FALSE;
+        }
+
+        if (! opj_j2k_decode_tile(p_j2k, l_current_tile_no, NULL, 0,
+                                  p_stream, p_manager)) {
+            opj_event_msg(p_manager, EVT_ERROR, "Failed to decode tile 1/1\n");
+            return OPJ_FALSE;
+        }
+
+        /* Transfer TCD data to output image data */
+        for (i = 0; i < p_j2k->m_output_image->numcomps; i++) {
+            opj_image_data_free(p_j2k->m_output_image->comps[i].data);
+            p_j2k->m_output_image->comps[i].data =
+                p_j2k->m_tcd->tcd_image->tiles->comps[i].data;
+            p_j2k->m_output_image->comps[i].resno_decoded =
+                p_j2k->m_tcd->image->comps[i].resno_decoded;
+            p_j2k->m_tcd->tcd_image->tiles->comps[i].data = NULL;
+        }
+
+        return OPJ_TRUE;
+    }
+
+    l_current_data = (OPJ_BYTE*)opj_malloc(1000);
+    if (! l_current_data) {
+        opj_event_msg(p_manager, EVT_ERROR, "Not enough memory to decode tiles\n");
+        return OPJ_FALSE;
+    }
+    l_max_data_size = 1000;
+
+    for (;;) {
+        if (! opj_j2k_read_tile_header(p_j2k,
+                                       &l_current_tile_no,
+                                       &l_data_size,
+                                       &l_tile_x0, &l_tile_y0,
+                                       &l_tile_x1, &l_tile_y1,
+                                       &l_nb_comps,
+                                       &l_go_on,
+                                       p_stream,
+                                       p_manager)) {
+            opj_free(l_current_data);
+            return OPJ_FALSE;
+        }
+
+        if (! l_go_on) {
+            break;
+        }
+
+        if (l_data_size > l_max_data_size) {
+            OPJ_BYTE *l_new_current_data = (OPJ_BYTE *) opj_realloc(l_current_data,
+                                           l_data_size);
+            if (! l_new_current_data) {
+                opj_free(l_current_data);
+                opj_event_msg(p_manager, EVT_ERROR, "Not enough memory to decode tile %d/%d\n",
+                              l_current_tile_no + 1, p_j2k->m_cp.th * p_j2k->m_cp.tw);
+                return OPJ_FALSE;
+            }
+            l_current_data = l_new_current_data;
+            l_max_data_size = l_data_size;
+        }
+
+        if (! opj_j2k_decode_tile(p_j2k, l_current_tile_no, l_current_data, l_data_size,
+                                  p_stream, p_manager)) {
+            opj_free(l_current_data);
+            opj_event_msg(p_manager, EVT_ERROR, "Failed to decode tile %
+/*...*/
+```
+
+Function `opj_j2k_exec` in src/lib/openjp2/j2k.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static OPJ_BOOL opj_j2k_exec(opj_j2k_t * p_j2k,
+                             opj_procedure_list_t * p_procedure_list,
+                             opj_stream_private_t *p_stream,
+                             opj_event_mgr_t * p_manager)
+{
+    OPJ_BOOL(** l_procedure)(opj_j2k_t *, opj_stream_private_t *,
+                             opj_event_mgr_t *) = 00;
+    OPJ_BOOL l_result = OPJ_TRUE;
+    OPJ_UINT32 l_nb_proc, i;
+
+    /* preconditions*/
+    assert(p_procedure_list != 00);
+    assert(p_j2k != 00);
+    assert(p_stream != 00);
+    assert(p_manager != 00);
+
+    l_nb_proc = opj_procedure_list_get_nb_procedures(p_procedure_list);
+    l_procedure = (OPJ_BOOL(**)(opj_j2k_t *, opj_stream_private_t *,
+                                opj_event_mgr_t *)) opj_procedure_list_get_first_procedure(p_procedure_list);
+
+    for (i = 0; i < l_nb_proc; ++i) {
+        l_result = l_result && ((*l_procedure)(p_j2k, p_stream, p_manager));
+        ++l_procedure;
+    }
+
+    /* and clear the procedure list at the end.*/
+    opj_procedure_list_clear(p_procedure_list);
+    return l_result;
+}
+```
+
+Function `opj_j2k_decode` in src/lib/openjp2/j2k.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+OPJ_BOOL opj_j2k_decode(opj_j2k_t * p_j2k,
+                        opj_stream_private_t * p_stream,
+                        opj_image_t * p_image,
+                        opj_event_mgr_t * p_manager)
+{
+    OPJ_UINT32 compno;
+
+    if (!p_image) {
+        return OPJ_FALSE;
+    }
+
+    p_j2k->m_output_image = opj_image_create0();
+    if (!(p_j2k->m_output_image)) {
+        return OPJ_FALSE;
+    }
+    opj_copy_image_header(p_image, p_j2k->m_output_image);
+
+    /* customization of the decoding */
+    if (!opj_j2k_setup_decoding(p_j2k, p_manager)) {
+        return OPJ_FALSE;
+    }
+
+    /* Decode the codestream */
+    if (! opj_j2k_exec(p_j2k, p_j2k->m_procedure_list, p_stream, p_manager)) {
+        opj_image_destroy(p_j2k->m_private_image);
+        p_j2k->m_private_image = NULL;
+        return OPJ_FALSE;
+    }
+
+    /* Move data and copy one information from codec to output image*/
+    for (compno = 0; compno < p_image->numcomps; compno++) {
+        p_image->comps[compno].resno_decoded =
+            p_j2k->m_output_image->comps[compno].resno_decoded;
+        p_image->comps[compno].data = p_j2k->m_output_image->comps[compno].data;
+#if 0
+        char fn[256];
+        sprintf(fn, "/tmp/%d.raw", compno);
+        FILE *debug = fopen(fn, "wb");
+        fwrite(p_image->comps[compno].data, sizeof(OPJ_INT32),
+               p_image->comps[compno].w * p_image->comps[compno].h, debug);
+        fclose(debug);
+#endif
+        p_j2k->m_output_image->comps[compno].data = NULL;
+    }
+
+    return OPJ_TRUE;
+}
+```
+
+The include block of openjpeg/tests/fuzzers/opj_decompress_fuzzer.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <limits.h>
+#include "openjpeg.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (openjpeg/tests/fuzzers/opj_decompress_fuzzer.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/*
+ * The copyright in this software is being made available under the 2-clauses
+ * BSD License, included below. This software may be subject to other third
+ * party and contributor rights, including patent rights, and no such rights
+ * are granted under this license.
+ *
+ * Copyright (c) 2017, IntoPix SA <contact@intopix.com>
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS `AS IS'
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <limits.h>
+
+#include "openjpeg.h"
+
+extern "C" int LLVMFuzzerInitialize(int* argc, char*** argv);
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *buf, size_t len);
+
+typedef struct {
+    const uint8_t* pabyData;
+    size_t         nCurPos;
+    size_t         nLength;
+} MemFile;
+
+
+static void ErrorCallback(const char * msg, void *)
+{
+    (void)msg;
+    //fprintf(stderr, "%s\n", msg);
+}
+
+
+static void WarningCallback(const char *, void *)
+{
+}
+
+static void InfoCallback(const char *, void *)
+{
+}
+
+static OPJ_SIZE_T ReadCallback(void* pBuffer, OPJ_SIZE_T nBytes,
+                               void *pUserData)
+{
+    MemFile* memFile = (MemFile*)pUserData;
+    //printf("want to read %d bytes at %d\n", (int)memFile->nCurPos, (int)nBytes);
+    if (memFile->nCurPos >= memFile->nLength) {
+        return -1;
+    }
+    if (memFile->nCurPos + nBytes >= memFile->nLength) {
+        size_t nToRead = memFile->nLength - memFile->nCurPos;
+        memcpy(pBuffer, memFile->pabyData + memFile->nCurPos, nToRead);
+        memFile->nCurPos = memFile->nLength;
+        return nToRead;
+    }
+    if (nBytes == 0) {
+        return -1;
+    }
+    memcpy(pBuffer, memFile->pabyData + memFile->nCurPos, nBytes);
+    memFile->nCurPos += nBytes;
+    return nBytes;
+}
+
+static OPJ_BOOL SeekCallback(OPJ_OFF_T nBytes, void * pUserData)
+{
+    MemFile* memFile = (MemFile*)pUserData;
+    //printf("seek to %d\n", (int)nBytes);
+    memFile->nCurPos = nBytes;
+    return OPJ_TRUE;
+}
+
+static OPJ_OFF_T SkipCallback(OPJ_OFF_T nBytes, void * pUserData)
+{
+    MemFile* memFile = (MemFile*)pUserData;
+    memFile->nCurPos += nBytes;
+    return nBytes;
+}
+
+
+int LLVMFuzzerInitialize(int* /*argc*/, char*** argv)
+{
+    return 0;
+}
+
+static const unsigned char jpc_header[] = {0xff, 0x4f};
+static const unsigned char jp2_box_jp[] = {0x6a, 0x50, 0x20, 0x20}; /* 'jP  ' */
+
+int LLVMFuzzerTestOneInput(const uint8_t *buf, size_t len)
+{
+
+    OPJ_CODEC_FORMAT eCodecFormat;
+    if (len >= sizeof(jpc_header) &&
+            memcmp(buf, jpc_header, sizeof(jpc_header)) == 0) {
+        eCodecFormat = OPJ_CODEC_J2K;
+    } else if (len >= 4 + sizeof(jp2_box_jp) &&
+               memcmp(buf + 4, jp2_box_jp, sizeof(jp2_box_jp)) == 0) {
+        eCodecFormat = OPJ_CODEC_JP2;
+    } else {
+        return 0;
+    }
+
+ 
+/* ...truncated */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd, OPJ_UINT32 decoded_x0, OPJ_UINT32 decoded_y0, OPJ_UINT32 decoded_x1, OPJ_UINT32 decoded_y1, OPJ_BYTE *p_src, OPJ_UINT32 p_max_length, OPJ_UINT32 p_tile_no, opj_codestream_index_t *p_cstr_index, opj_event_mgr_t *p_manager )  [crash-frame, src/lib/openjp2/tcd.c:1403, no existing target reaches it]
+- OPJ_BOOL opj_j2k_decode_tile(opj_j2k_t * p_j2k, OPJ_UINT32 p_tile_index, OPJ_BYTE * p_data, OPJ_UINT32 p_data_size, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)  [crash-frame, src/lib/openjp2/j2k.c:8774, no existing target reaches it]
+- OPJ_BOOL opj_j2k_decode(opj_j2k_t * p_j2k, opj_stream_private_t * p_stream, opj_image_t * p_image, opj_event_mgr_t * p_manager)  [crash-frame, src/lib/openjp2/j2k.c:10788, no existing target reaches it]
+- static OPJ_BOOL opj_dwt_decode_partial_tile(opj_tcd_t *tcd, opj_tcd_tilecomp_t* tilec, OPJ_UINT32 numres)  [crash-frame, src/lib/openjp2/dwt.c:1672, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd)  [crash-frame, src/lib/openjp2/tcd.c:1758, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_j2k_decode_tiles(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)  [crash-frame, src/lib/openjp2/j2k.c:10488, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_j2k_exec(opj_j2k_t * p_j2k, opj_procedure_list_t * p_procedure_list, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)  [crash-frame, src/lib/openjp2/j2k.c:7958, internal linkage — reach it, do not call it, no existing target reaches it]
+- OPJ_BOOL opj_dwt_decode(opj_tcd_t *p_tcd, opj_tcd_tilecomp_t* tilec, OPJ_UINT32 numres)  [route-in, src/lib/openjp2/dwt.c:1224, no existing target reaches it]
+- OPJ_BOOL opj_jp2_decode_tile(opj_jp2_t * p_jp2, OPJ_UINT32 p_tile_index, OPJ_BYTE * p_data, OPJ_UINT32 p_data_size, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager )  [route-in, src/lib/openjp2/jp2.c:2994, no existing target reaches it]
+- OPJ_BOOL opj_j2k_read_header(opj_stream_private_t *p_stream, opj_j2k_t* p_j2k, opj_image_t** p_image, opj_event_mgr_t* p_manager)  [route-in, src/lib/openjp2/j2k.c:7365, no existing target reaches it]
+- OPJ_BOOL opj_j2k_get_tile(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_image_t* p_image, opj_event_mgr_t * p_manager, OPJ_UINT32 tile_index)  [route-in, src/lib/openjp2/j2k.c:10836, no existing target reaches it]
+- OPJ_BOOL opj_j2k_end_compress(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)  [route-in, src/lib/openjp2/j2k.c:11079, no existing target reaches it]
+- OPJ_BOOL opj_j2k_start_compress(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_image_t * p_image, opj_event_mgr_t * p_manager)  [route-in, src/lib/openjp2/j2k.c:11095, no existing target reaches it]
+- OPJ_BOOL opj_jp2_decode(opj_jp2_t *jp2, opj_stream_private_t *p_stream, opj_image_t* p_image, opj_event_mgr_t * p_manager)  [route-in, src/lib/openjp2/jp2.c:1596, no existing target reaches it]
+- static OPJ_BOOL opj_j2k_read_eoc(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)  [route-in, src/lib/openjp2/j2k.c:5203, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_j2k_decode_one_tile(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)  [route-in, src/lib/openjp2/j2k.c:10633, internal linkage — reach it, do not call it, no existing target reaches it]
+- void *opj_aligned_32_malloc(size_t size)  [depth 1, src/lib/openjp2/opj_malloc.c:216, no existing target reaches it]
+- void opj_aligned_free(void* ptr)  [depth 1, src/lib/openjp2/opj_malloc.c:225, no existing target reaches it]
+- OPJ_BOOL opj_dwt_decode_real(opj_tcd_t *p_tcd, opj_tcd_tilecomp_t* OPJ_RESTRICT tilec, OPJ_UINT32 numres)  [depth 1, src/lib/openjp2/dwt.c:2461, no existing target reaches it]
+- void * opj_malloc(size_t size)  [depth 1, src/lib/openjp2/opj_malloc.c:191, no existing target reaches it]
+- OPJ_BOOL opj_event_msg(opj_event_mgr_t* p_event_mgr, OPJ_INT32 event_type, const char *fmt, ...)  [depth 1, src/lib/openjp2/event.c:91, no existing target reaches it]
+- OPJ_BOOL opj_tcd_update_tile_data(opj_tcd_t *p_tcd, OPJ_BYTE * p_dest, OPJ_UINT32 p_dest_length )  [depth 1, src/lib/openjp2/tcd.c:1493, no existing target reaches it]
+- OPJ_OFF_T opj_stream_get_number_byte_left(const opj_stream_private_t * p_stream)  [depth 1, src/lib/openjp2/cio.c:584, no existing target reaches it]
+- OPJ_SIZE_T opj_stream_read_data(opj_stream_private_t * p_stream, OPJ_BYTE * p_buffer, OPJ_SIZE_T p_size, opj_event_mgr_t * p_event_mgr)  [depth 1, src/lib/openjp2/cio.c:281, no existing target reaches it]
+- OPJ_BOOL opj_j2k_read_tile_header(opj_j2k_t * p_j2k, OPJ_UINT32 * p_tile_index, OPJ_UINT32 * p_data_size, OPJ_INT32 * p_tile_x0, OPJ_INT32 * p_tile_y0, OPJ_INT32 * p_tile_x1, OPJ_INT32 * p_tile_y1, OPJ_UINT32 * p_nb_comps, OPJ_BOOL * p_go_on, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manag...  [depth 1, src/lib/openjp2/j2k.c:8486, no existing target reaches it]
+- OPJ_CALLCONV::opj_image_data_free — void OPJ_CALLCONV opj_image_data_free(void* ptr)  [depth 1, src/lib/openjp2/openjpeg.c:1019, no existing target reaches it]
+- void opj_free(void *ptr)  [depth 1, src/lib/openjp2/opj_malloc.c:246, no existing target reaches it]
+- void * opj_realloc(void *ptr, size_t new_size)  [depth 1, src/lib/openjp2/opj_malloc.c:239, no existing target reaches it]
+- OPJ_UINT32 opj_procedure_list_get_nb_procedures(opj_procedure_list_t * p_validation_list)  [depth 1, src/lib/openjp2/function_list.c:102, no existing target reaches it]
+- opj_procedure* opj_procedure_list_get_first_procedure(opj_procedure_list_t * p_validation_list)  [depth 1, src/lib/openjp2/function_list.c:108, no existing target reaches it]
+- void opj_procedure_list_clear(opj_procedure_list_t * p_validation_list)  [depth 1, src/lib/openjp2/function_list.c:114, no existing target reaches it]
+- opj_image_t* opj_image_create0(void)  [depth 1, src/lib/openjp2/image.c:34, no existing target reaches it]
+- void opj_copy_image_header(const opj_image_t* p_image_src, opj_image_t* p_image_dest)  [depth 1, src/lib/openjp2/image.c:165, no existing target reaches it]
+- OPJ_CALLCONV::opj_image_destroy — void OPJ_CALLCONV opj_image_destroy(opj_image_t *image)  [depth 1, src/lib/openjp2/image.c:92, no existing target reaches it]
+- static INLINE OPJ_UINT32 opj_uint_max(OPJ_UINT32 a, OPJ_UINT32 b)  [depth 1, src/lib/openjp2/opj_intmath.h:83, internal linkage — reach it, do not call it, no existing target reaches it]
+- static INLINE OPJ_UINT32 opj_uint_ceildiv(OPJ_UINT32 a, OPJ_UINT32 b)  [depth 1, src/lib/openjp2/opj_intmath.h:148, internal linkage — reach it, do not call it, no existing target reaches it]
+- static INLINE OPJ_UINT32 opj_uint_min(OPJ_UINT32 a, OPJ_UINT32 b)  [depth 1, src/lib/openjp2/opj_intmath.h:65, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void opj_dwt_get_band_coordinates(opj_tcd_tilecomp_t* tilec, OPJ_UINT32 resno, OPJ_UINT32 bandno, OPJ_UINT32 tcx0, OPJ_UINT32 tcy0, OPJ_UINT32 tcx1, OPJ_UINT32 tcy1, OPJ_UINT32* tbx0, OPJ_UINT32* tby0, OPJ_UINT32* tbx1, OPJ_UINT32* tby1)  [depth 1, src/lib/openjp2/dwt.c:1624, internal linkage — reach it, do not call it, no existing target reaches it]
+- static INLINE OPJ_UINT32 opj_uint_subs(OPJ_UINT32 a, OPJ_UINT32 b)  [depth 1, src/lib/openjp2/opj_intmath.h:102, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void opj_dwt_segment_grow(OPJ_UINT32 filter_width, OPJ_UINT32 max_size, OPJ_UINT32* start, OPJ_UINT32* end)  [depth 1, src/lib/openjp2/dwt.c:1662, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void opj_dwt_interleave_partial_h(OPJ_INT32 *dest, OPJ_INT32 cas, const OPJ_INT32* src, OPJ_INT32 sn, OPJ_INT32 win_l_x0, OPJ_INT32 win_l_x1, OPJ_INT32 win_h_x0, OPJ_INT32 win_h_x1)  [depth 1, src/lib/openjp2/dwt.c:1543, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void opj_dwt_decode_partial_1(OPJ_INT32 *a, OPJ_INT32 dn, OPJ_INT32 sn, OPJ_INT32 cas, OPJ_INT32 win_l_x0, OPJ_INT32 win_l_x1, OPJ_INT32 win_h_x0, OPJ_INT32 win_h_x1)  [depth 1, src/lib/openjp2/dwt.c:1592, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void opj_dwt_interleave_partial_v(OPJ_INT32 *dest, OPJ_INT32 cas, const OPJ_INT32* src, OPJ_INT32 sn, OPJ_INT32 stride, OPJ_INT32 win_l_y0, OPJ_INT32 win_l_y1, OPJ_INT32 win_h_y0, OPJ_INT32 win_h_y1)  [depth 1, src/lib/openjp2/dwt.c:1567, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_tcd_t2_decode(opj_tcd_t *p_tcd, OPJ_BYTE * p_src_data, OPJ_UINT32 * p_data_read, OPJ_UINT32 p_max_src_size, opj_codestream_index_t *p_cstr_index, opj_event_mgr_t *p_manager )  [depth 1, src/lib/openjp2/tcd.c:1687, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)  [depth 1, src/lib/openjp2/tcd.c:1722, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_tcd_mct_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)  [depth 1, src/lib/openjp2/tcd.c:1799, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_tcd_dc_level_shift_decode(opj_tcd_t *p_tcd)  [depth 1, src/lib/openjp2/tcd.c:1879, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void opj_j2k_tcp_destroy(opj_tcp_t *p_tcp)  [depth 1, src/lib/openjp2/j2k.c:8255, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void opj_j2k_tcp_data_destroy(opj_tcp_t *p_tcp)  [depth 1, src/lib/openjp2/j2k.c:8326, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_j2k_update_image_data(opj_tcd_t * p_tcd, OPJ_BYTE * p_data, opj_image_t* p_output_image)  [depth 1, src/lib/openjp2/j2k.c:8872, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_j2k_setup_decoding(opj_j2k_t *p_j2k, opj_event_mgr_t * p_manager)  [depth 1, src/lib/openjp2/j2k.c:10614, internal linkage — reach it, do not call it, no existing target reaches it]
+- opj_t2_t* opj_t2_create(opj_image_t *p_image, opj_cp_t *p_cp)  [depth 2, src/lib/openjp2/t2.c:580, no existing target reaches it]
+- OPJ_BOOL opj_t2_decode_packets(opj_tcd_t* tcd, opj_t2_t *p_t2, OPJ_UINT32 p_tile_no, opj_tcd_tile_t *p_tile, OPJ_BYTE *p_src, OPJ_UINT32 * p_data_read, OPJ_UINT32 p_max_len, opj_codestream_index_t *p_cstr_index, opj_event_mgr_t *p_manager)  [depth 2, src/lib/openjp2/t2.c:373, no existing target reaches it]
+- void opj_t2_destroy(opj_t2_t *t2)  [depth 2, src/lib/openjp2/t2.c:594, no existing target reaches it]
+- opj_mutex_t* opj_mutex_create(void)  [depth 2, src/lib/openjp2/thread.c:70, no existing target reaches it]
+- void opj_t1_decode_cblks(opj_tcd_t* tcd, volatile OPJ_BOOL* pret, opj_tcd_tilecomp_t* tilec, opj_tccp_t* tccp, opj_event_mgr_t *p_manager, opj_mutex_t* p_manager_mutex, OPJ_BOOL check_pterm )  [depth 2, src/lib/openjp2/t1.c:1754, no existing target reaches it]
+- void opj_thread_pool_wait_completion(opj_thread_pool_t* tp, int max_remaining_jobs)  [depth 2, src/lib/openjp2/thread.c:887, no existing target reaches it]
+- void opj_mutex_destroy(opj_mutex_t* mutex)  [depth 2, src/lib/openjp2/thread.c:90, no existing target reaches it]
+- OPJ_BOOL opj_mct_decode_custom( OPJ_BYTE * pDecodingData, OPJ_UINT32 n, OPJ_BYTE ** pData, OPJ_UINT32 pNbComp, OPJ_UINT32 isSigned)  [depth 2, src/lib/openjp2/mct.c:506, no existing target reaches it]
+- OPJ_UINT32 opj_tcd_get_decoded_tile_size(opj_tcd_t *p_tcd)  [depth 2, src/lib/openjp2/tcd.c:1265, no existing target reaches it]
+</root_cause_reachable>
+(+37 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- static OPJ_BOOL opj_dwt_decode_partial_tile(opj_tcd_t *tcd, opj_tcd_tilecomp_t* tilec, OPJ_UINT32 numres)  [crash-frame, src/lib/openjp2/dwt.c:1672, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void opj_dwt_interleave_partial_h(OPJ_INT32 *dest, OPJ_INT32 cas, const OPJ_INT32* src, OPJ_INT32 sn, OPJ_INT32 win_l_x0, OPJ_INT32 win_l_x1, OPJ_INT32 win_h_x0, OPJ_INT32 win_h_x1)  [depth 1, src/lib/openjp2/dwt.c:1543, internal linkage — reach it, do not call it, no existing target reaches it]
+- OPJ_BOOL opj_j2k_decode(opj_j2k_t * p_j2k, opj_stream_private_t * p_stream, opj_image_t * p_image, opj_event_mgr_t * p_manager)  [crash-frame, src/lib/openjp2/j2k.c:10788, no existing target reaches it]
+- static OPJ_BOOL opj_j2k_decode_one_tile(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)  [route-in, src/lib/openjp2/j2k.c:10633, internal linkage — reach it, do not call it, no existing target reaches it]
+- OPJ_BOOL opj_j2k_decode_tile(opj_j2k_t * p_j2k, OPJ_UINT32 p_tile_index, OPJ_BYTE * p_data, OPJ_UINT32 p_data_size, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)  [crash-frame, src/lib/openjp2/j2k.c:8774, no existing target reaches it]
+- static OPJ_BOOL opj_j2k_decode_tiles(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)  [crash-frame, src/lib/openjp2/j2k.c:10488, internal linkage — reach it, do not call it, no existing target reaches it]
+- static OPJ_BOOL opj_j2k_exec(opj_j2k_t * p_j2k, opj_procedure_list_t * p_procedure_list, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)  [crash-frame, src/lib/openjp2/j2k.c:7958, internal linkage — reach it, do not call it, no existing target reaches it]
+- OPJ_BOOL opj_j2k_get_tile(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_image_t* p_image, opj_event_mgr_t * p_manager, OPJ_UINT32 tile_index)  [route-in, src/lib/openjp2/j2k.c:10836, no existing target reaches it]
+- OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd, OPJ_UINT32 decoded_x0, OPJ_UINT32 decoded_y0, OPJ_UINT32 decoded_x1, OPJ_UINT32 decoded_y1, OPJ_BYTE *p_src, OPJ_UINT32 p_max_length, OPJ_UINT32 p_tile_no, opj_codestream_index_t *p_cstr_index, opj_event_mgr_t *p_manager )  [crash-frame, src/lib/openjp2/tcd.c:1403, no existing target reaches it]
+- static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd)  [crash-frame, src/lib/openjp2/tcd.c:1758, internal linkage — reach it, do not call it, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@opj_dwt_interleave_partial_h
+Region functions not yet exercised by this set (pick a different entry point among these):
+- OPJ_BOOL opj_dwt_decode(opj_tcd_t *p_tcd, opj_tcd_tilecomp_t* tilec, OPJ_UINT32 numres)
+- OPJ_BOOL opj_jp2_decode_tile(opj_jp2_t * p_jp2, OPJ_UINT32 p_tile_index, OPJ_BYTE * p_data, OPJ_UINT32 p_data_size, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager )
+- OPJ_BOOL opj_j2k_read_header(opj_stream_private_t *p_stream, opj_j2k_t* p_j2k, opj_image_t** p_image, opj_event_mgr_t* p_manager)
+- OPJ_BOOL opj_j2k_end_compress(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)
+- OPJ_BOOL opj_j2k_start_compress(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_image_t * p_image, opj_event_mgr_t * p_manager)
+- OPJ_BOOL opj_jp2_decode(opj_jp2_t *jp2, opj_stream_private_t *p_stream, opj_image_t* p_image, opj_event_mgr_t * p_manager)
+- static OPJ_BOOL opj_j2k_read_eoc(opj_j2k_t *p_j2k, opj_stream_private_t *p_stream, opj_event_mgr_t * p_manager)
+- void *opj_aligned_32_malloc(size_t size)
+- void opj_aligned_free(void* ptr)
+- OPJ_BOOL opj_dwt_decode_real(opj_tcd_t *p_tcd, opj_tcd_tilecomp_t* OPJ_RESTRICT tilec, OPJ_UINT32 numres)
+(+40 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- opj_tcd_decode_tile:
+    called by: opj_j2k_read_eoc, opj_j2k_decode_tile
+- opj_j2k_decode_tile:
+    called by: opj_j2k_decode_tiles, opj_j2k_decode_one_tile, opj_jp2_decode_tile
+- opj_j2k_decode:
+    called by: opj_jp2_decode
+- opj_dwt_decode_partial_tile:
+    called by: opj_dwt_decode
+- opj_tcd_dwt_decode:
+    called by: opj_tcd_decode_tile
+- opj_j2k_decode_tiles:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- opj_j2k_exec:
+    called by: opj_j2k_read_header, opj_j2k_decode, opj_j2k_get_tile, opj_j2k_end_compress, opj_j2k_start_compress
+No existing target reaches opj_tcd_decode_tile, opj_j2k_decode_tile, opj_j2k_decode, opj_dwt_decode_partial_tile, opj_tcd_dwt_decode, opj_j2k_decode_tiles. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as opj_decompress_fuzzer.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: opj_set_info_handler, opj_set_warning_handler, opj_set_error_handler, opj_set_default_decoder_parameters, opj_setup_decoder, opj_destroy_codec, opj_stream_set_user_data, opj_stream_set_user_data_length, opj_stream_set_read_function, opj_stream_set_seek_function, opj_stream_set_skip_function, opj_read_header, opj_stream_destroy, opj_image_destroy, opj_set_decode_area, opj_decode, opj_end_decompress, opj_get_decoded_tile, opj_j2k_get_tile, opj_j2k_decode_one_tile, opj_j2k_decode_tile, opj_tcd_decode_tile, opj_tcd_dwt_decode, opj_dwt_decode, opj_dwt_decode_partial_tile. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@opj_dwt_interleave_partial_h` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (opj_set_info_handler, opj_set_warning_handler, opj_set_error_handler, opj_set_default_decoder_parameters, opj_setup_decoder, opj_destroy_codec, opj_stream_set_user_data, opj_stream_set_user_data_length, opj_stream_set_read_function, opj_stream_set_seek_function, opj_stream_set_skip_function, opj_read_header, opj_stream_destroy, opj_image_destroy, opj_set_decode_area, opj_decode, opj_end_decompress, opj_get_decoded_tile, opj_j2k_get_tile, opj_j2k_decode_one_tile, ...), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
++ cd ..
++ ./tests/fuzzers/build_google_oss_fuzzers.sh
+./tests/fuzzers/opj_decompress_fuzzer.cpp:149:49: error: use of undeclared identifier 'malloc'
+                OPJ_BYTE* tile_buf = (OPJ_BYTE*)malloc(data_size);
+                                                ^
+./tests/fuzzers/opj_decompress_fuzzer.cpp:155:21: error: use of undeclared identifier 'free'
+                    free(tile_buf);
+                    ^
+./tests/fuzzers/opj_decompress_fuzzer.cpp:225:65: error: use of undeclared identifier 'malloc'
+                                OPJ_BYTE* tile_buf = (OPJ_BYTE*)malloc(data_size);
+                                                                ^
+./tests/fuzzers/opj_decompress_fuzzer.cpp:230:37: error: use of undeclared identifier 'free'
+                                    free(tile_buf);
+                                    ^
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.

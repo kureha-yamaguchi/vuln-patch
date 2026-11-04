@@ -1,0 +1,232 @@
+## Bug A
+
+Project: openh264  (original fuzz target decoder_fuzzer)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 WelsDec::DecreasePicBuff  /src/openh264/codec/decoder/core/src/decoder.cpp:217
+  #1 WelsRequestMem  /src/openh264/codec/decoder/core/src/decoder.cpp:424
+  #2 SyncPictureResolutionExt  /src/openh264/codec/decoder/core/src/decoder.cpp:857
+  #3 WelsDec::ConstructAccessUnit  /src/openh264/codec/decoder/core/src/decoder_core.cpp:2249
+  #4 WelsDecodeBs  /src/openh264/codec/decoder/core/src/decoder.cpp:820
+  #5 WelsDec::CWelsDecoder::DecodeFrame2  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:575
+  #6 WelsDec::CWelsDecoder::DecodeFrameNoDelay  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:500
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: heap-use-after-free on address 0x615000000618 at pc 0x000000562cb2 bp 0x7f78b69fb590 sp 0x7f78b69fb588
+READ of size 8 at 0x615000000618 thread T0
+SCARINESS: 51 (8-byte-read-heap-use-after-free)
+    #0 0x562cb1 in WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*, WelsDec::TagPicBuff**, int, int, int, int) /src/openh264/codec/decoder/core/src/decoder.cpp:217:87
+    #1 0x5612ca in WelsRequestMem /src/openh264/codec/decoder/core/src/decoder.cpp:424:14
+    #2 0x566259 in SyncPictureResolutionExt /src/openh264/codec/decoder/core/src/decoder.cpp:857:10
+    #3 0x578e66 in WelsDec::ConstructAccessUnit(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/core/src/decoder_core.cpp:2249:12
+    #4 0x564a99 in WelsDecodeBs /src/openh264/codec/decoder/core/src/decoder.cpp:820:7
+    #5 0x5594aa in WelsDec::CWelsDecoder::DecodeFrame2(unsigned char const*, int, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:575:3
+    #6 0x558fb5 in WelsDec::CWelsDecoder::DecodeFrameNoDelay(unsigned char const*, int, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:500:11
+    #7 0x555ff5 in LLVMFuzzerTestOneInput /src/decoder_fuzzer.cpp:75:15
+    #8 0x50ae11 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:552:15
+    #9 0x4c87cf in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:286:6
+    #10 0x4d40d3 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:717:9
+    #11 0x4c7e27 in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #12 0x7f4383b7f82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #13 0x41e958 in _start (/out/decoder_fuzzer+0x41e958)
+
+DEDUP_TOKEN: WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*, WelsDec::TagPicBuff**, int, int, int, int)--WelsRequestMem--SyncPictureResolutionExt
+0x615000000618 is located 152 bytes inside of 499-byte region [0x615000000580,0x615000000773)
+freed by thread T0 here:
+    #0 0x49678d in __interceptor_free /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:123:3
+    #1 0x55f004 in WelsCommon::WelsFree(void*, char const*) /src/openh264/codec/common/src/memory_align.cpp:113:5
+    #2 0x55f27a in WelsCommon::CMemoryAlign::WelsFree(void*, char const*) /src/openh264/codec/common/src/memory_align.cpp:154:3
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): DecreasePicBuff assumes that each surviving picture slot it carries into the new, smaller PicBuff and dereferences in the pRefPic remapping/reinit loops is still a live SPicture, i.e. that pPreviousDecodedPictureInDpb and the retained ppPic entries are consistent with the new ref-list size derived from the freshly-parsed SPS. A crafted stream that changes iNumRefFrames (shrinking the pic queue) while reusing/dangling previously decoded pictures lets the function reference pictures that get (or already were) freed, producing a heap-use-after-free read.
+  H1: WelsDec::DecreasePicBuff — This is the faulting function; fix did not change it. A second SPS that shrinks the ref list while an old decoded picture is dangling makes the ppPic carry-over and pRefPic remap loops read freed SPic
+  H2: WelsDec::WelsRequestMem — WelsRequestMem chooses Increase vs Decrease and also drives the resolution-change branch that calls DestroyPicBuff then CreatePicBuff; the same stale pPreviousDecodedPictureInDpb / old ppPic assumptio
+  H3: WelsDec::SyncPictureResolutionExt — It frees pTempDec and reallocs via AllocPicture based on pSps dimensions before WelsRequestMem; if the SPS dimensions it trusts are inconsistent with the retained DPB state it feeds a mismatched size 
+  H4: WelsDec::ConstructAccessUnit — It sets pCtx->pSps/pPps from the parsed AU and decides to call SyncPictureResolutionExt purely on bNewSeqBegin; it trusts that the AU's SPS matches the existing DPB, the state assumption that permits 
+  H5: WelsDec::CWelsDecoder::DecodeFrameNoDelay — It calls DecodeFrame2 twice (second with NULL,0 to flush); the flush path re-enters WelsDecodeBs/ConstructAccessUnit with end-of-stream state, a different re-entrant path to the same DPB free logic th
+  H6: WelsDec::CWelsDecoder::DecodeParser — DecodeParser is the other caller of WelsDecodeBs (bParseOnly path) per the call graph; it reaches ConstructAccessUnit/SyncPictureResolutionExt through a distinct public entry with pParam->bParseOnly s
+  H7: WelsActualDecodeMbCavlcISlice — Parallel site in decode_slice.cpp that dereferences pCurLayer->pDec and ppPic-derived picture pointers (pDec->pData/iLinesize) during I_PCM decode; after a DecreasePicBuff shrink leaves a stale pDec, 
+  H8: WelsActualDecodeMbCavlcPSlice — Parallel CAVLC P-slice decoder reads pCurLayer->pDec and reference pictures; a P slice following a shrunk DPB references pictures that DecreasePicBuff may have freed, duplicating the stale-picture ass
+  H9: WelsDecodeMbCabacPSliceBaseMode0 — CABAC P-slice sibling uses the same pRefIndex/reference-picture caches; after DecreasePicBuff remaps/frees pictures, the ref index into the list can point at a freed slot — same assumption, CABAC bran
+  H10: WelsDecodeMbCabacBSliceBaseMode0 — CABAC B-slice decoder builds LIST_0/LIST_1 ref caches and direct prediction from stored pictures; the Decrease path only remaps LIST_0, so a B slice can still dereference stale LIST_1 entries — same f
+
+## Harness (vp_harness_9)
+
+```c
+// Variant-analysis harness for H6: WelsDec::CWelsDecoder::DecodeParser (parse-only mode)
+//
+// Root cause: DecreasePicBuff assumes retained picture slots and
+// pPreviousDecodedPictureInDpb stay consistent with the new, smaller ref-list
+// size derived from a freshly-parsed SPS. A stream that shrinks iNumRefFrames
+// while an old decoded picture dangles produces a heap-use-after-free.
+//
+// This harness opens a NEW route into that region: the parse-only entry point
+// DecodeParser (ISVCDecoder::DecodeParser), which the reference DecodeFrame2
+// path never exercises. DecodeParser -> WelsDecodeBs -> ConstructAccessUnit ->
+// SyncPictureResolutionExt -> WelsRequestMem -> DecreasePicBuff.
+//
+// Parse-only mode is enabled via DECODER_OPTION_ERROR_CON_IDC toggling of the
+// param; the actual parse-only flag is set through the SDecodingParam field
+// bParseOnly passed to Initialize().
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <memory>
+
+#include "codec_def.h"
+#include "codec_app_def.h"
+#include "codec_api.h"
+#include "read_config.h"
+#include "typedefs.h"
+#include "measure_time.h"
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size == 0) {
+    return 0;
+  }
+
+  int iLevelSetting = (int) WELS_LOG_QUIET;
+
+  ISVCDecoder *pDecoder = NULL;
+  if (WelsCreateDecoder(&pDecoder) != 0 || pDecoder == NULL) {
+    return 0;
+  }
+
+  // Initialize in parse-only mode so DecodeParser takes the bParseOnly branch
+  // inside WelsDecodeBs / ConstructAccessUnit.
+  SDecodingParam sDecParam;
+  memset(&sDecParam, 0, sizeof(sDecParam));
+  sDecParam.eEcActiveIdc = ERROR_CON_SLICE_COPY;
+  sDecParam.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
+  sDecParam.bParseOnly = true;
+
+  if (pDecoder->Initialize(&sDecParam) != 0) {
+    WelsDestroyDecoder(pDecoder);
+    return 0;
+  }
+
+  pDecoder->SetOption(DECODER_OPTION_TRACE_LEVEL, &iLevelSetting);
+
+  // Build an in-memory NAL buffer: copy the fuzz bytes (the same bytes-to-API
+  // mapping the reference harness uses) and append a trailing start code so the
+  // last NAL is flushed, matching the reference harness tail.
+  std::unique_ptr<uint8_t[]> pBuf(new uint8_t[size + 4]);
+  memcpy(pBuf.get(), data, size);
+  uint8_t uiStartCode[4] = {0, 0, 0, 1};
+  memcpy(pBuf.get() + size, &uiStartCode[0], 4);
+
+  SParserBsInfo sParserInfo;
+  memset(&sParserInfo, 0, sizeof(sParserInfo));
+
+  // Split the buffer at NAL start codes just like the reference harness, but
+  // drive each slice through the parse-only entry point DecodeParser.
+  int32_t iBufPos = 0;
+  int32_t iTotal = (int32_t)size;
+  while (iBufPos < iTotal) {
+    int32_t i;
+    for (i = 0; i < iTotal; i++) {
+      int32_t p = iBufPos + i;
+      if (((pBuf[p] == 0 && pBuf[p + 1] == 0 && pBuf[p + 2] == 0 && pBuf[p + 3] == 1) && i > 0) ||
+          ((pBuf[p] == 0 && pBuf[p + 1] == 0 && pBuf[p + 2] == 1) && i > 0)) {
+        break;
+      }
+      if (p + 3 >= iTotal + 4) {
+        break;
+      }
+    }
+    int32_t iSliceSize = i;
+    if (iSliceSize < 4) {
+      if (iSliceSize == 0) {
+        break;
+      }
+      iBufPos += iSliceSize;
+      continue;
+    }
+
+    memset(&sParserInfo, 0, sizeof(sParserInfo));
+    pDecoder->DecodeParser(pBuf.get() + iBufPos, iSliceSize, &sParserInfo);
+    iBufPos += iSliceSize;
+  }
+
+  // Flush / end-of-stream re-entry: feed the whole buffer once more so a second
+  // SPS that shrinks num_ref_frames crosses into the Decrease path while a prior
+  // decoded picture may still dangle in the DPB.
+  memset(&sParserInfo, 0, sizeof(sParserInfo));
+  pDecoder->DecodeParser(pBuf.get(), (int)(size + 4), &sParserInfo);
+
+  int32_t iEndOfStreamFlag = 1;
+  pDecoder->SetOption(DECODER_OPTION_END_OF_STREAM, (void*)&iEndOfStreamFlag);
+
+  pDecoder->Uninitialize();
+  WelsDestroyDecoder(pDecoder);
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-use-after-free@WelsDec::InitCabacDecEngineFromBS(WelsDec::SWelsCabacDecEngine*,
+Stack (project frames, innermost first):
+  WelsDec::InitCabacDecEngineFromBS  /src/openh264/codec/decoder/core/src/cabac_decoder.cpp:80
+  WelsDec::WelsDecodeSlice  /src/openh264/codec/decoder/core/src/decode_slice.cpp:1569
+  WelsDec::DecodeCurrentAccessUnit  /src/openh264/codec/decoder/core/src/decoder_core.cpp:2557
+  WelsDec::ConstructAccessUnit  /src/openh264/codec/decoder/core/src/decoder_core.cpp:2257
+  WelsDecodeBs  /src/openh264/codec/decoder/core/src/decoder.cpp:729
+  WelsDec::CWelsDecoder::DecodeParser  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:947
+
+Sanitizer report:
+```
+==599==ERROR: AddressSanitizer: heap-use-after-free on address 0x7f4f6946e459 at pc 0x00000064cfea bp 0x7f0fe57fc180 sp 0x7f0fe57fc178
+READ of size 1 at 0x7f4f6946e459 thread T0
+SCARINESS: 40 (1-byte-read-heap-use-after-free)
+    #0 0x64cfe9 in WelsDec::InitCabacDecEngineFromBS(WelsDec::SWelsCabacDecEngine*, WelsCommon::TagBitStringAux*) /src/openh264/codec/decoder/core/src/cabac_decoder.cpp:80:28
+    #1 0x60094d in WelsDec::WelsDecodeSlice(WelsDec::TagWelsDecoderContext*, bool, WelsDec::TagNalUnit*) /src/openh264/codec/decoder/core/src/decode_slice.cpp:1569:5
+    #2 0x57ad62 in WelsDec::DecodeCurrentAccessUnit(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/core/src/decoder_core.cpp:2557:16
+    #3 0x5790f5 in WelsDec::ConstructAccessUnit(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/core/src/decoder_core.cpp:2257:10
+    #4 0x56556c in WelsDecodeBs /src/openh264/codec/decoder/core/src/decoder.cpp:729:15
+    #5 0x55dca9 in WelsDec::CWelsDecoder::DecodeParser(unsigned char const*, int, TagParserBsInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:947:3
+    #6 0x556169 in LLVMFuzzerTestOneInput /src/decoder_fuzzer.cpp:104:13
+    #7 0x50ae11 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:552:15
+    #8 0x508d50 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/libfuzzer/FuzzerLoop.cpp:470:3
+    #9 0x50e394 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, fuzzer::fuzzer_allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > > const&, std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, fuzzer::fuzzer_allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > > const&) /src/libfuzzer/FuzzerLoop.cpp:780:7
+    #10 0x50f568 in fuzzer::Fuzzer::Loop(std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, fuzzer::fuzzer_allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > > const&, std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, fuzzer::fuzzer_allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > > const&) /src/libfuzzer/FuzzerLoop.cpp:804:3
+    #11 0x4d4f5e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:778:6
+    #12 0x4c7e27 in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #13 0x7f4f6f45d82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #14 0x41e958 in _start (/out/decoder_fuzzer+0x41e958)
+
+DEDUP_TOKEN: WelsDec::InitCabacDecEngineFromBS(WelsDec::SWelsCabacDecEngine*, WelsCommon::TagBitStringAux*)--WelsDec::WelsDecodeSlice(WelsDec::TagWelsDecoderContext*, bool, WelsDec::TagNalUnit*)--WelsDec::DecodeCurrentAccessUnit(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*)
+0x7f4f6946e459 is located 1043545 bytes inside of 3145755-byte region [0x7f4f6936f800,0x7f4f6966f81b)
+freed by thread T0 here:
+    #0 0x49678d in __interceptor_free /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:123:3
+    #1 0x55f144 in WelsCommon::WelsFree(void*, char const*) /src/openh264/codec/common/src/memory_align.cpp:113:5
+    #2 0x55f3ba in WelsCommon::CMemoryAlign::WelsFree(void*, char const*) /src/openh264/codec/common/src/memory_align.cpp:154:3
+    #3 0x56c991 in WelsDec::ExpandBsBuffer(WelsDec::TagWelsDecoderContext*, int) /src/openh264/codec/decoder/core/src/decoder_core.cpp:651:8
+    #4 0x56d0dc in WelsDec::CheckBsBuffer(WelsDec::TagWelsDecoderContext*, int) /src/openh264/codec/decoder/core/src/decoder_core.cpp:716:9
+   
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "unrelated", "confidence": 0.72, "reason": "The freed memory is the bitstream buffer, released by ExpandBsBuffer/CheckBsBuffer on the parse-only path, and the stale read happens in CABAC slice decoding (InitCabacDecEngineFromBS via WelsDecodeSlice/DecodeCurrentAccessUnit); this is a separate buffer-reallocation defect, not A's DPB picture-buffer shrink in DecreasePicBuff/WelsRequestMem. The harness uses the documented parse-only API legitimately, so this is a real library bug, but the faulting frames are not A's stack functions or their direct callees."}
+```
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.72,
+ "reason": "The freed memory is the bitstream buffer, released by ExpandBsBuffer/CheckBsBuffer on the parse-only path, and the stale read happens in CABAC slice decoding (InitCabacDecEngineFromBS via WelsDecodeSlice/DecodeCurrentAccessUnit); this is a separate buffer-reallocation defect, not A's DPB picture-buffer shrink in DecreasePicBuff/WelsRequestMem. The harness uses the documented parse-only API legitimately, so this is a real library bug, but the faulting frames are not A's stack functions or their direct callees.",
+ "signature": "AddressSanitizer:heap-use-after-free@WelsDec::InitCabacDecEngineFromBS(WelsDec::SWelsCabacDecEngine*,",
+ "harness": "vp_harness_9",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

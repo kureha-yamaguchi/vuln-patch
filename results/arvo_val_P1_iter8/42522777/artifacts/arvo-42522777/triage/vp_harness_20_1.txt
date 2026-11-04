@@ -1,0 +1,308 @@
+## Bug A
+
+Project: libdwarf  (original fuzz target fuzz_srcfiles)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 operandmismatch  /src/libdwarf/src/lib/libdwarf/dwarf_line_table_reader_common.h:93
+  #1 _dwarf_read_line_table_header  /src/libdwarf/src/lib/libdwarf/dwarf_line_table_reader_common.h:352
+  #2 dwarf_srcfiles  /src/libdwarf/src/lib/libdwarf/dwarf_line.c:553
+  #3 examplee  /src/libdwarf/fuzz/fuzz_srcfiles.c:99
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000002e0 at pc 0x0000005c34e9 bp 0x7f4e723a4170 sp 0x7f4e723a4168
+READ of size 1 at 0x6020000002e0 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x5c34e8 in operandmismatch /src/libdwarf/src/lib/libdwarf/dwarf_line_table_reader_common.h:93:25
+    #1 0x5c34e8 in _dwarf_read_line_table_header /src/libdwarf/src/lib/libdwarf/dwarf_line_table_reader_common.h:352:28
+    #2 0x5c1939 in dwarf_srcfiles /src/libdwarf/src/lib/libdwarf/dwarf_line.c:553:16
+    #3 0x56a29e in examplee /src/libdwarf/fuzz/fuzz_srcfiles.c:99:9
+    #4 0x56a29e in LLVMFuzzerTestOneInput /src/libdwarf/fuzz/fuzz_srcfiles.c:77:11
+    #5 0x43ddf3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #6 0x429552 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #7 0x42edfc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #8 0x458332 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f45efc2c082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #10 0x41f71d in _start (/out/fuzz_srcfiles+0x41f71d)
+
+DEDUP_TOKEN: operandmismatch--_dwarf_read_line_table_header--dwarf_srcfiles
+0x6020000002e0 is located 0 bytes to the right of 16-byte region [0x6020000002d0,0x6020000002e0)
+allocated by thread T0 here:
+    #0 0x52ef86 in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x64384b in elf_load_nolibelf_section /src/libdwarf/src/lib/libdwarf/dwarf_elfread.c:230:26
+    #2 0x5bd0d0 in _dwarf_load_section /src/libdwarf/src/lib/libdwarf/dwarf_init_finish.c:1999:11
+    #3 0x5c10f8 in dwarf_srcfiles /src/libdwarf/src/lib/libdwarf/dwarf_line.c:459:11
+    #4 0x56a29e in examplee /src/libdwarf/fuzz/fuzz_srcfiles.c:99:9
+    #5 0x56a29e in LLVMFuzzerTestOneInput /src/libdwarf/fuzz/fuzz_srcfiles.c:77:11
+    #6 0x43ddf3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #7 0x429552 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #8 0x42edfc in fuzzer::FuzzerDriver(int
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): operandmismatch compares two byte arrays using check_count as the loop bound while only guarding against table_length with an off-by-one (i > table_length rather than i >= table_length), and it reads linetable[i]/table[i] under the assumption that both buffers are at least check_count long. When the standard-opcode count (check_count) read from the line-table header exceeds the actual bytes available in the section, the loop reads past the end of the heap-allocated .debug_line buffer.
+  H1: operandmismatch — The same off-by-one bound check (i > table_length instead of >=) and the unchecked linetable[i]/table[i] reads are exercised by every caller that passes a check_count derived from the untrusted header
+  H2: _dwarf_read_line_table_header — This is the function that reads the standard_opcode_count and builds the table/linetable pointers passed to operandmismatch; it trusts check_count against total_length without clamping to the actual r
+  H3: _dwarf_read_line_table_header — The DWARF v5 branch reads address_size, segment_selector_size and the directory/file entry-format tables through the same header without reconciling check_count/opcode counts with remaining bytes; the
+  H4: _dwarf_internal_printlines — Another caller of _dwarf_read_line_table_header feeding an untrusted check_count into operandmismatch; a fix only applied along the srcfiles path would leave this printlines path overflowing.
+  H5: _dwarf_internal_srclines — Direct caller of _dwarf_read_line_table_header besides dwarf_srcfiles; reaches operandmismatch with the same unchecked count via dwarf_srclines_b/dwarf_srclines_two_level_from_die.
+  H6: _dwarf_add_to_files_list — A sibling callee inside _dwarf_read_line_table_header that consumes file-entry data counted by header fields; the same assumption that header-declared counts fit within remaining section bytes is made
+  H7: _dwarf_decode_line_string_form — Called from the v5 header/file-entry decoding to read strings whose length/offset come from the header; it trusts those offsets against the line section bounds, an equivalent unchecked-length-field as
+  H8: _dwarf_decode_line_udata_form — Parallel v5 decoder reading ULEB/udata counts from the file-entry format; trusts the decoded value as a valid index/length without bounding it against line_ptr_end, mirroring the operandmismatch overf
+  H9: _dwarf_extract_data16 — Used while parsing v5 file-entry MD5 (DW_FORM_data16) values; reads a fixed 16 bytes at line_ptr assuming they are in-bounds, which fails when header-declared entry counts push line_ptr past the trunc
+  H10: dwarf_srcfiles — The entry function validates line_offset < dss_size but then hands section_start/line_ptr to the header reader without further bounding; alternate public callers (print_one_die_section) reach the same
+
+## Harness (vp_harness_20)
+
+```c
+/* H10: dwarf_srcfiles via full DIE/CU traversal (new route into the region).
+   Preserves the reference harness byte-to-API mapping: raw bytes -> file ->
+   dwarf_init_b(fd). Explores by recursing over child/sibling DIEs and over
+   all CUs, calling dwarf_srcfiles on each DIE, which the reference harness
+   never does. */
+#include "dwarf.h"
+#include "libdwarf.h"
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static void try_srcfiles(Dwarf_Debug dbg, Dwarf_Die die) {
+    Dwarf_Signed count = 0;
+    char **srcfiles = 0;
+    Dwarf_Error lerr = 0;
+    int res = dwarf_srcfiles(die, &srcfiles, &count, &lerr);
+    if (res == DW_DLV_OK) {
+        Dwarf_Signed i = 0;
+        for (i = 0; i < count; ++i) {
+            dwarf_dealloc(dbg, srcfiles[i], DW_DLA_STRING);
+        }
+        dwarf_dealloc(dbg, srcfiles, DW_DLA_LIST);
+    } else if (res == DW_DLV_ERROR) {
+        dwarf_dealloc_error(dbg, lerr);
+    }
+}
+
+/* Recurse over a DIE tree, calling dwarf_srcfiles on every DIE we reach.
+   This drives the same parsed bytes through dwarf_srcfiles from DIEs that
+   the reference harness (which only touches the first CU-die) never visits:
+   children carrying their own DW_AT_stmt_list and sibling DIEs. */
+static void walk_dies(Dwarf_Debug dbg, Dwarf_Die in_die, Dwarf_Bool is_info,
+    int depth) {
+    Dwarf_Die cur = in_die;
+    int guard = 0;
+
+    if (depth > 24) {
+        return;
+    }
+    for (;;) {
+        Dwarf_Die child = 0;
+        Dwarf_Die sib = 0;
+        Dwarf_Error werr = 0;
+        int cres = 0;
+
+        /* The anchored call: reach the line-table reader region through
+           dwarf_srcfiles on this DIE. */
+        try_srcfiles(dbg, cur);
+
+        cres = dwarf_child(cur, &child, &werr);
+        if (cres == DW_DLV_OK && child) {
+            walk_dies(dbg, child, is_info, depth + 1);
+            dwarf_dealloc(dbg, child, DW_DLA_DIE);
+        } else if (cres == DW_DLV_ERROR) {
+            dwarf_dealloc_error(dbg, werr);
+            werr = 0;
+        }
+
+        cres = dwarf_siblingof_b(dbg, cur, is_info, &sib, &werr);
+        if (cur != in_die) {
+            dwarf_dealloc(dbg, cur, DW_DLA_DIE);
+        }
+        if (cres != DW_DLV_OK || !sib) {
+            if (cres == DW_DLV_ERROR) {
+                dwarf_dealloc_error(dbg, werr);
+            }
+            break;
+        }
+        cur = sib;
+        if (++guard > 4096) {
+            dwarf_dealloc(dbg, cur, DW_DLA_DIE);
+            break;
+        }
+    }
+}
+
+static void iterate_cus(Dwarf_Debug dbg, Dwarf_Bool is_info) {
+    int cu_guard = 0;
+    for (;;) {
+        Dwarf_Unsigned cu_header_length = 0;
+        Dwarf_Half version_stamp = 0;
+        Dwarf_Off abbrev_offset = 0;
+        Dwarf_Half address_size = 0;
+        Dwarf_Half length_size = 0;
+        Dwarf_Half extension_size = 0;
+        Dwarf_Sig8 type_signature;
+        Dwarf_Unsigned typeoffset = 0;
+        Dwarf_Unsigned next_cu_header_offset = 0;
+        Dwarf_Half header_cu_type = 0;
+        Dwarf_Die cu_die = 0;
+        Dwarf_Error cerr = 0;
+        int res = 0;
+
+        memset(&type_signature, 0, sizeof(type_signature));
+
+        res = dwarf_next_cu_header_d(
+            dbg, is_info, &cu_header_length, &version_stamp, &abbrev_offset,
+            &address_size, &length_size, &extension_size, &type_signature,
+            &typeoffset, &next_cu_header_offset, &header_cu_type, &cerr);
+        if (res == DW_DLV_ERROR) {
+            dwarf_dealloc_error(dbg, cerr);
+            return;
+        }
+        if (res != DW_DLV_OK) {
+            /* DW_DLV_NO_ENTRY: all CUs consumed. */
+            return;
+        }
+
+        res = dwarf_siblingof_b(dbg, NULL, is_info, &cu_die, &cerr);
+        if (res == DW_DLV_OK && cu_die) {
+            /* Drive dwarf_srcfiles across every CU and every DIE in each CU,
+               not just the first CU's first DIE as the reference harness does.
+               Each CU's DW_AT_stmt_list / prologue is fuzzer-owned, so this
+               exercises the whole-section bound assumption (H10) from many
+               line_offset values the reference path never reaches. */
+            walk_dies(dbg, cu_die, is_info, 0);
+            dwarf_dealloc(dbg, cu_die, DW_DLA_DIE);
+        } else if (res == DW_DLV_ERROR) {
+            dwarf_dealloc_error(dbg, cerr);
+        }
+
+        if (++cu_guard > 4096) {
+            return;
+        }
+    }
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    char filename[256];
+    FILE *fp = 0;
+    Dwarf_Debug dbg = 0;
+    int fuzz_fd = -1;
+    int res = DW_DLV_ERROR;
+    Dwarf_Error error = 0;
+    Dwarf_Handler errhand = 0;
+    Dwarf_Ptr errarg = 0;
+
+    /* Same byte-to-API mapping as the reference harness: raw bytes written to
+       a file, opened, handed to dwarf_init_b. No prefix consumed, no
+       re-encoding, so the recorded PoC remains a valid seed. */
+    sprintf(filename, "/tmp/libfuzzer.%d", (int)getpid());
+    fp = fopen(filename, "wb");
+    if (!fp) {
+        return 0;
+    }
+    if (size) {
+        fwrite(data, size, 1, fp);
+    }
+    fclose(fp);
+
+    fuzz_fd = open(filename, O_RDONLY);
+    if (fuzz_fd == -1) {
+        unlink(filename);
+        return 0;
+    }
+
+    res = dwarf_init_b(fuzz_fd, DW_GROUPNUMBER_ANY, errhand, errarg, &dbg,
+        &error);
+    if (res == DW_DLV_OK) {
+        /* Explore both the .debug_info and .debug_types CU sets. The
+           reference harness only looks at is_info == 0 ; the .debug_types
+           pass is a distinct traversal route into dwarf_srcfiles. */
+        iterate_cus(dbg, /*is_info=*/0);
+        iterate_cus(dbg, /*is_info=*/1);
+        dwarf_finish(dbg);
+    } else if (res == DW_DLV_ERROR) {
+        /* dbg not fully constructed; free the error if one was produced. */
+        if (error) {
+            free(error);
+        }
+    }
+
+    close(fuzz_fd);
+    unlink(filename);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:attempting free@__interceptor_free
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==18360==ERROR: AddressSanitizer: attempting free on address which was not malloc()-ed: 0x60400000c1a0 in thread T0
+SCARINESS: 40 (bad-free)
+    #0 0x52ece2 in __interceptor_free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:52:3
+    #1 0x569fb9 in LLVMFuzzerTestOneInput /src/libdwarf/fuzz/fuzz_srcfiles.c:174:13
+    #2 0x43ddf3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #3 0x43f1a4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:804:3
+    #4 0x43f679 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #5 0x42ecdf in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #6 0x458332 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #7 0x7f6cb2846082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #8 0x41f71d in _start (/out/fuzz_srcfiles+0x41f71d)
+
+DEDUP_TOKEN: __interceptor_free--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+0x60400000c1a0 is located 16 bytes inside of 40-byte region [0x60400000c190,0x60400000c1b8)
+allocated by thread T0 here:
+    #0 0x52ef86 in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x56de97 in _dwarf_special_no_dbg_error_malloc /src/libdwarf/src/lib/libdwarf/dwarf_alloc.c:1167:19
+    #2 0x5855f2 in _dwarf_error_string /src/libdwarf/src/lib/libdwarf/dwarf_error.c:136:22
+    #3 0x585991 in _dwarf_error /src/libdwarf/src/lib/libdwarf/dwarf_error.c:109:5
+    #4 0x5b6616 in dwarf_init_b /src/libdwarf/src/lib/libdwarf/dwarf_generic_init.c:372:9
+    #5 0x569f5e in LLVMFuzzerTestOneInput /src/libdwarf/fuzz/fuzz_srcfiles.c:162:11
+    #6 0x43ddf3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #7 0x43f1a4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:804:3
+    #8 0x43f679 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #9 0x42ecdf in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #10 0x458332 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7f6cb2846082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+
+DEDUP_TOKEN: malloc--_dwarf_special_no_dbg_error_malloc--_dwarf_error_string
+SUMMARY: AddressSanitizer: bad-free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:52:3 in __interceptor_free
+==18360==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+
+
+artifact_prefix='/tmp/vp-art-k2l4vmek/'; Test unit written to /tmp/vp-art-k2l4vmek/crash-da39a3ee5e6b4b0d3255bfef95601890afd80709
+Base64: 
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/9 LLVMFuzzerTestOneInput /src/libdwarf/fuzz/fuzz_srcfiles.c:133
+UNCOVERED_FUNC: hits: 0 edges: 0/12 iterate_cus /src/libdwarf/fuzz/fuzz_srcfiles.c:82
+UNCOVERED_FUNC: hits: 0 edges: 0/22 walk_dies /src/libdwarf/fuzz/fuzz_srcfiles.c:38
+UNCOVERED_FUNC: hits: 0 edges: 0/1 dwarf_set_de_alloc_flag /src/libdwarf/src/lib/libdwarf/dwarf_alloc.c:129
+UNCOVERED_FUNC: hits: 0 edges: 0/3 _dwarf_error_destructor /src/libdwarf/src/lib/libdwarf/dwarf_alloc.c:137
+UNCOVERED_FUNC: hits
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.97, "reason": "When dwarf_init_b fails, the harness calls free(error) directly on the Dwarf_Error. That error was allocated by _dwarf_special_no_dbg_error_malloc, which returns a pointer 16 bytes inside its malloc block, so free() hits a non-malloc address (bad-free); the library contract is dwarf_dealloc_error(NULL, error). The crash happens on an empty input before any line-table code runs, so it is a harness API misuse with no project frames involved."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.97,
+ "reason": "When dwarf_init_b fails, the harness calls free(error) directly on the Dwarf_Error. That error was allocated by _dwarf_special_no_dbg_error_malloc, which returns a pointer 16 bytes inside its malloc block, so free() hits a non-malloc address (bad-free); the library contract is dwarf_dealloc_error(NULL, error). The crash happens on an empty input before any line-table code runs, so it is a harness API misuse with no project frames involved.",
+ "signature": "AddressSanitizer:attempting free@__interceptor_free",
+ "harness": "vp_harness_20",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

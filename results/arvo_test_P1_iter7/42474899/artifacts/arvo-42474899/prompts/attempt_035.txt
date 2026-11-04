@@ -1,0 +1,937 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-use-after-free
+  access     : READ of size 8 at 0x615000000618 thread T0
+  crash stack (innermost first):
+    #0 WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*, WelsDec::TagPicBuff**, int, int, int, int)  [codec/decoder/core/src/decoder.cpp:217]
+    #1 WelsRequestMem  [codec/decoder/core/src/decoder.cpp:424]
+    #2 SyncPictureResolutionExt  [codec/decoder/core/src/decoder.cpp:857]
+    #3 WelsDec::ConstructAccessUnit(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*)  [codec/decoder/core/src/decoder_core.cpp:2249]
+    #4 WelsDecodeBs  [codec/decoder/core/src/decoder.cpp:820]
+    #5 WelsDec::CWelsDecoder::DecodeFrame2(unsigned char const*, int, unsigned char**, TagBufferInfo*)  [codec/decoder/plus/src/welsDecoderExt.cpp:575]
+    #6 WelsDec::CWelsDecoder::DecodeFrameNoDelay(unsigned char const*, int, unsigned char**, TagBufferInfo*)  [codec/decoder/plus/src/welsDecoderExt.cpp:500]
+  the memory involved was allocated/freed at:
+    #0 WelsCommon::WelsFree(void*, char const*)  [codec/common/src/memory_align.cpp:113]
+    #1 WelsCommon::CMemoryAlign::WelsFree(void*, char const*)  [codec/common/src/memory_align.cpp:154]
+    #2 WelsDec::FreePicture(WelsDec::SPicture*, WelsCommon::CMemoryAlign*)  [codec/decoder/core/src/pic_queue.cpp:150]
+    #3 DestroyPicBuff  [codec/decoder/core/src/decoder.cpp:279]
+    #4 WelsRequestMem  [codec/decoder/core/src/decoder.cpp:439]
+    #5 SyncPictureResolutionExt  [codec/decoder/core/src/decoder.cpp:857]
+  the recorded PoC is 104 bytes
+  its first bytes: 00 00 01 67 64 20 20 ac d9 20 ff ff 20 00 00 01 68 cb ff 20 c0 00 00 01 41 9a 20 6c ff 20 20 20 20 00 00 01 41 9e ff 05 6b 20 20 ff 00 20 20 20 20 00 00 01 67 42 20 20 95 98 2c 4e 00 00 01 68  |...gd  .. .. ...h.. ....A. l.    ...A...k  ..    ...gB  ..,N...h|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `WelsDec::DecreasePicBuff` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : DecreasePicBuff assumes that each surviving picture slot it carries into the new, smaller PicBuff and dereferences in the pRefPic remapping/reinit loops is still a live SPicture, i.e. that pPreviousDecodedPictureInDpb and the retained ppPic entries are consistent with the new ref-list size derived from the freshly-parsed SPS. A crafted stream that changes iNumRefFrames (shrinking the pic queue) while reusing/dangling previously decoded pictures lets the function reference pictures that get (or already were) freed, producing a heap-use-after-free read.
+  controlled by: SPS iNumRefFrames (drives GetTargetRefListSize / iPicQueueSize, hence Decrease vs Increase path); SPS iMbWidth/iMbHeight (kiPicWidth/kiPicHeight, resolution-change vs same-size branch in WelsRequestMem); pCtx->bNewSeqBegin / IDR sequencing (whether SyncPictureResolutionExt is invoked); pCtx->pPreviousDecodedPictureInDpb (which old slot is retained); pCtx->pPicBuff->iCapacity vs iPicQueueSize (branch between IncreasePicBuff and DecreasePicBuff); NAL ordering across access units in the input bitstream (multiple SPS/IDR with differing ref counts)
+  sibling hypotheses (other sites that make the same assumption):
+    H1. WelsDec::DecreasePicBuff [same as PoC (annexB H.264 with multiple SPS changing num_ref_frames)] — This is the faulting function; fix did not change it. A second SPS that shrinks the ref list while an old decoded picture is dangling makes the ppPic carry-over and pRefPic remap loops read freed SPicture memory.
+    H2. WelsDec::WelsRequestMem [annexB H.264 with resolution change (different iMbWidth/iMbHeight) between sequences] — WelsRequestMem chooses Increase vs Decrease and also drives the resolution-change branch that calls DestroyPicBuff then CreatePicBuff; the same stale pPreviousDecodedPictureInDpb / old ppPic assumption is made before branching, so a resolution change combined with a shrinking ref list reaches equivalent freeing of still-referenced pictures.
+    H3. WelsDec::SyncPictureResolutionExt [annexB with pTempDec already allocated then a new-sequence SPS of different size] — It frees pTempDec and reallocs via AllocPicture based on pSps dimensions before WelsRequestMem; if the SPS dimensions it trusts are inconsistent with the retained DPB state it feeds a mismatched size into the Decrease path, the same unverified assumption one frame upstream.
+    H4. WelsDec::ConstructAccessUnit [same as PoC] — It sets pCtx->pSps/pPps from the parsed AU and decides to call SyncPictureResolutionExt purely on bNewSeqBegin; it trusts that the AU's SPS matches the existing DPB, the state assumption that permits the shrink-and-dangle sequence.
+    H5. WelsDec::CWelsDecoder::DecodeFrameNoDelay [same as PoC (this is the reference harness entry), flush path] — It calls DecodeFrame2 twice (second with NULL,0 to flush); the flush path re-enters WelsDecodeBs/ConstructAccessUnit with end-of-stream state, a different re-entrant path to the same DPB free logic that the fix may not harden.
+    H6. WelsDec::CWelsDecoder::DecodeParser [parse-only mode, annexB with changing num_ref_frames] — DecodeParser is the other caller of WelsDecodeBs (bParseOnly path) per the call graph; it reaches ConstructAccessUnit/SyncPictureResolutionExt through a distinct public entry with pParam->bParseOnly set, a mode the fix might not have covered.
+    H7. WelsActualDecodeMbCavlcISlice [CAVLC I slice (entropy_coding_mode=0), I_PCM macroblock] — Parallel site in decode_slice.cpp that dereferences pCurLayer->pDec and ppPic-derived picture pointers (pDec->pData/iLinesize) during I_PCM decode; after a DecreasePicBuff shrink leaves a stale pDec, these reads can hit freed picture buffers — same freed-picture assumption in a sibling file.
+    H8. WelsActualDecodeMbCavlcPSlice [CAVLC P slice referencing prior frames] — Parallel CAVLC P-slice decoder reads pCurLayer->pDec and reference pictures; a P slice following a shrunk DPB references pictures that DecreasePicBuff may have freed, duplicating the stale-picture assumption.
+    H9. WelsDecodeMbCabacPSliceBaseMode0 [CABAC P slice] — CABAC P-slice sibling uses the same pRefIndex/reference-picture caches; after DecreasePicBuff remaps/frees pictures, the ref index into the list can point at a freed slot — same assumption, CABAC branch.
+    H10. WelsDecodeMbCabacBSliceBaseMode0 [CABAC B slice (requires B_SLICE support)] — CABAC B-slice decoder builds LIST_0/LIST_1 ref caches and direct prediction from stored pictures; the Decrease path only remaps LIST_0, so a B slice can still dereference stale LIST_1 entries — same freed-picture assumption in a branch the remap logic ignores.
+
+THIS HARNESS IS ASSIGNED H4: WelsDec::ConstructAccessUnit.
+  route: WelsDecodeBs calls ConstructAccessUnit when bAuReadyFlag; reached through DecodeFrame2 by feeding a complete AU with param sets plus VCL NAL.
+  variant: same as PoC
+  scaffold: A complete access unit: SPS, PPS, then IDR slice NAL with valid start positions; fuzzer owns slice/SPS payload bytes.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `WelsDec::DecreasePicBuff` in codec/decoder/core/src/decoder.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int32_t DecreasePicBuff (PWelsDecoderContext pCtx, PPicBuff* ppPicBuf, const int32_t kiOldSize,
+                                const int32_t kiPicWidth, const int32_t kiPicHeight, const int32_t kiNewSize) {
+  PPicBuff pPicOldBuf = *ppPicBuf;
+  PPicBuff pPicNewBuf = NULL;
+  int32_t iPicIdx = 0;
+  if (kiOldSize <= 0 || kiNewSize <= 0 || kiPicWidth <= 0 || kiPicHeight <= 0) {
+    return ERR_INFO_INVALID_PARAM;
+  }
+
+  CMemoryAlign* pMa = pCtx->pMemAlign;
+
+  pPicNewBuf = (PPicBuff)pMa->WelsMallocz (sizeof (SPicBuff), "PPicBuff");
+
+  if (NULL == pPicNewBuf) {
+    return ERR_INFO_OUT_OF_MEMORY;
+  }
+
+  pPicNewBuf->ppPic = (PPicture*)pMa->WelsMallocz (kiNewSize * sizeof (PPicture), "PPicture*");
+
+  if (NULL == pPicNewBuf->ppPic) {
+    pPicNewBuf->iCapacity = 0;
+    DestroyPicBuff (&pPicNewBuf, pMa);
+    return ERR_INFO_OUT_OF_MEMORY;
+  }
+
+  int32_t iPrevPicIdx = -1;
+  for (iPrevPicIdx = 0; iPrevPicIdx < kiOldSize; ++iPrevPicIdx) {
+    if (pCtx->pPreviousDecodedPictureInDpb == pPicOldBuf->ppPic[iPrevPicIdx]) {
+      break;
+    }
+  }
+  int32_t iDelIdx;
+  if (iPrevPicIdx < kiOldSize && iPrevPicIdx >= kiNewSize) {
+    // found pPreviousDecodedPictureInDpb,
+    pPicNewBuf->ppPic[0] = pPicOldBuf->ppPic[iPrevPicIdx];
+    pPicNewBuf->iCurrentIdx = 0;
+    memcpy (pPicNewBuf->ppPic + 1, pPicOldBuf->ppPic, (kiNewSize - 1) * sizeof (PPicture));
+    iDelIdx = kiNewSize - 1;
+  } else {
+    memcpy (pPicNewBuf->ppPic, pPicOldBuf->ppPic, kiNewSize * sizeof (PPicture));
+    pPicNewBuf->iCurrentIdx = iPrevPicIdx < kiNewSize ? iPrevPicIdx : 0;
+    iDelIdx = kiNewSize;
+  }
+
+  //update references due to allocation changes
+  for (int32_t i = 0; i < kiNewSize; i++) {
+    for (int32_t listIdx = LIST_0; listIdx < LIST_A; ++listIdx) {
+      for (int32_t j = 0; j < MAX_DPB_COUNT; j++) {
+        if (pPicNewBuf->ppPic[i]->pRefPic[listIdx][j] != NULL) {
+          unsigned long long uiTimeStamp = pPicNewBuf->ppPic[i]->pRefPic[listIdx][j]->uiTimeStamp;
+          bool foundThePic = false;
+          for (int32_t k = 0; k < kiNewSize; k++) {
+            if (pPicNewBuf->ppPic[k]->uiTimeStamp == uiTimeStamp) {
+              pPicNewBuf->ppPic[i]->pRefPic[listIdx][j] = pPicNewBuf->ppPic[k];
+              foundThePic = true;
+              break;
+            }
+          }
+          if (!foundThePic) {
+            pPicNewBuf->ppPic[i]->pRefPic[listIdx][j] = NULL;
+          }
+        }
+      }
+    }
+  }
+
+  for (iPicIdx = iDelIdx; iPicIdx < kiOldSize; iPicIdx++) {
+    if (iPrevPicIdx != iPicIdx) {
+      if (pPicOldBuf->ppPic[iPicIdx] != NULL) {
+        FreePicture (pPicOldBuf->ppPic[iPicIdx], pMa);
+        pPicOldBuf->ppPic[iPicIdx] = NULL;
+      }
+    }
+  }
+
+  // initialize context in queue
+  pPicNewBuf->iCapacity = kiNewSize;
+  *ppPicBuf             = pPicNewBuf;
+
+  for (int32_t i = 0; i < pPicNewBuf->iCapacity; i++) {
+    pPicNewBuf->ppPic[i]->bUsedAsRef = false;
+    pPicNewBuf->ppPic[i]->bIsLongRef = false;
+    pPicNewBuf->ppPic[i]->uiRefCount = 0;
+    pPicNewBuf->ppPic[i]->bAvailableFlag = true;
+    pPicNewBuf->ppPic[i]->bIsComplete = false;
+  }
+  // remove old PicBuf
+  if (pPicOldBuf->ppPic != NULL) {
+    pMa->WelsFree (pPicOldBuf->ppPic, "pPicOldBuf->queue");
+    pPicOldBuf->ppPic = NULL;
+  }
+  pPicOldBuf->iCapacity = 0;
+  pPicOldBuf->iCurrentIdx = 0;
+  pMa->WelsFree (pPicOldBuf, "pPicOldBuf");
+  pPicOldBuf = NULL;
+
+  return ERR_NONE;
+}
+```
+
+Function `WelsDec::WelsRequestMem` in codec/decoder/core/src/decoder.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int32_t WelsRequestMem (PWelsDecoderContext pCtx, const int32_t kiMbWidth, const int32_t kiMbHeight,
+                        bool& bReallocFlag) {
+  const int32_t kiPicWidth      = kiMbWidth << 4;
+  const int32_t kiPicHeight     = kiMbHeight << 4;
+  int32_t iErr = ERR_NONE;
+
+  int32_t iPicQueueSize         = 0;    // adaptive size of picture queue, = (pSps->iNumRefFrames x 2)
+  bReallocFlag                  = false;
+  bool  bNeedChangePicQueue     = true;
+  CMemoryAlign* pMa = pCtx->pMemAlign;
+
+  WELS_VERIFY_RETURN_IF (ERR_INFO_INVALID_PARAM, (NULL == pCtx || kiPicWidth <= 0 || kiPicHeight <= 0))
+
+  // Fixed the issue about different gop size over last, 5/17/2010
+  // get picture queue size currently
+  iPicQueueSize = GetTargetRefListSize (pCtx);  // adaptive size of picture queue, = (pSps->iNumRefFrames x 2)
+  pCtx->iPicQueueNumber = iPicQueueSize;
+  if (pCtx->pPicBuff != NULL
+      && pCtx->pPicBuff->iCapacity ==
+      iPicQueueSize) // comparing current picture queue size requested and previous allocation picture queue
+    bNeedChangePicQueue = false;
+  // HD based pic buffer need consider memory size consumed when switch from 720p to other lower size
+  WELS_VERIFY_RETURN_IF (ERR_NONE, pCtx->bHaveGotMemory && (kiPicWidth == pCtx->iImgWidthInPixel
+                         && kiPicHeight == pCtx->iImgHeightInPixel) && (!bNeedChangePicQueue)) // have same scaled buffer
+
+  // sync update pRefList
+  WelsResetRefPic (pCtx); // added to sync update ref list due to pictures are free
+
+  if (pCtx->bHaveGotMemory && (kiPicWidth == pCtx->iImgWidthInPixel && kiPicHeight == pCtx->iImgHeightInPixel)
+      && pCtx->pPicBuff != NULL && pCtx->pPicBuff->iCapacity != iPicQueueSize) {
+    // currently only active for LIST_0 due to have no B frames
+    // Actually just need one memory allocation for the PicBuff. While it needs two pointer list (LIST_0 and LIST_1).
+    WelsLog (& (pCtx->sLogCtx), WELS_LOG_INFO,
+             "WelsRequestMem(): memory re-alloc for no resolution change (size = %d * %d), ref list size change from %d to %d",
+             kiPicWidth, kiPicHeight, pCtx->pPicBuff->iCapacity, iPicQueueSize);
+    if (pCtx->pPicBuff->iCapacity < iPicQueueSize) {
+      iErr = IncreasePicBuff (pCtx, &pCtx->pPicBuff, pCtx->pPicBuff->iCapacity, kiPicWidth, kiPicHeight,
+                              iPicQueueSize);
+    } else {
+      iErr = DecreasePicBuff (pCtx, &pCtx->pPicBuff, pCtx->pPicBuff->iCapacity, kiPicWidth, kiPicHeight,
+                              iPicQueueSize);
+    }
+  } else {
+    if (pCtx->bHaveGotMemory)
+      WelsLog (& (pCtx->sLogCtx), WELS_LOG_INFO,
+               "WelsRequestMem(): memory re-alloc for resolution change, size change from %d * %d to %d * %d, ref list size change from %d to %d",
+               pCtx->iImgWidthInPixel, pCtx->iImgHeightInPixel, kiPicWidth, kiPicHeight, pCtx->pPicBuff->iCapacity,
+               iPicQueueSize);
+    else
+      WelsLog (& (pCtx->sLogCtx), WELS_LOG_INFO, "WelsRequestMem(): memory alloc size = %d * %d, ref list size = %d",
+               kiPicWidth, kiPicHeight, iPicQueueSize);
+    // for Recycled_Pic_Queue
+    PPicBuff* ppPic = &pCtx->pPicBuff;
+    if (NULL != ppPic && NULL != *ppPic) {
+      DestroyPicBuff (ppPic, pMa);
+    }
+
+
+    pCtx->pPreviousDecodedPictureInDpb = NULL;
+
+    // currently only active for LIST_0 due to have no B frames
+    iErr = CreatePicBuff (pCtx, &pCtx->pPicBuff, iPicQueueSize, kiPicWidth, kiPicHeight);
+  }
+
+  if (iErr != ERR_NONE)
+    return iErr;
+
+
+  pCtx->iImgWidthInPixel    = kiPicWidth;   // target width of image to be reconstruted while decoding
+  pCtx->iImgHeightInPixel   = kiPicHeight;  // target height of image to be reconstruted while decoding
+
+  pCtx->bHaveGotMemory      = true;         // global memory for decoder context related is requested
+  pCtx->pDec                = NULL;         // need prefetch a new pic due to spatial size changed
+
+  if (pCtx->pCabacDecEngine == NULL)
+    pCtx->pCabacDecEngine = (SWelsCabacDecEngine*) pMa->WelsMallocz (size
+/*...*/
+```
+
+Function `WelsDec::SyncPictureResolutionExt` in codec/decoder/core/src/decoder.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int32_t SyncPictureResolutionExt (PWelsDecoderContext pCtx, const int32_t kiMbWidth, const int32_t kiMbHeight) {
+  int32_t iErr = ERR_NONE;
+  const int32_t kiPicWidth    = kiMbWidth << 4;
+  const int32_t kiPicHeight   = kiMbHeight << 4;
+  //fix Bugzilla Bug1479656 reallocate temp dec picture
+  if (pCtx->pTempDec != NULL && (pCtx->pTempDec->iWidthInPixel != kiPicWidth
+                                 || pCtx->pTempDec->iHeightInPixel != kiPicHeight)) {
+    FreePicture (pCtx->pTempDec, pCtx->pMemAlign);
+    pCtx->pTempDec = AllocPicture (pCtx, pCtx->pSps->iMbWidth << 4, pCtx->pSps->iMbHeight << 4);
+  }
+  bool bReallocFlag = false;
+  iErr = WelsRequestMem (pCtx, kiMbWidth, kiMbHeight, bReallocFlag); // common memory used
+  if (ERR_NONE != iErr) {
+    WelsLog (& (pCtx->sLogCtx), WELS_LOG_ERROR,
+             "SyncPictureResolutionExt()::WelsRequestMem--buffer allocated failure.");
+    pCtx->iErrorCode |= dsOutOfMemory;
+    return iErr;
+  }
+
+  iErr = InitialDqLayersContext (pCtx, kiPicWidth, kiPicHeight);
+  if (ERR_NONE != iErr) {
+    WelsLog (& (pCtx->sLogCtx), WELS_LOG_ERROR,
+             "SyncPictureResolutionExt()::InitialDqLayersContext--buffer allocated failure.");
+    pCtx->iErrorCode |= dsOutOfMemory;
+  }
+#if defined(MEMORY_MONITOR)
+  if (bReallocFlag) {
+    WelsLog (& (pCtx->sLogCtx), WELS_LOG_INFO, "SyncPictureResolutionExt(), overall memory usage: %llu bytes",
+             static_cast<unsigned long long> (sizeof (SWelsDecoderContext) + pCtx->pMemAlign->WelsGetMemoryUsage()));
+  }
+#endif//MEMORY_MONITOR
+  return iErr;
+}
+```
+
+Function `WelsDec::ConstructAccessUnit` in codec/decoder/core/src/decoder_core.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int32_t ConstructAccessUnit (PWelsDecoderContext pCtx, uint8_t** ppDst, SBufferInfo* pDstInfo) {
+  int32_t iErr;
+  PAccessUnit pCurAu = pCtx->pAccessUnitList;
+  pCtx->bAuReadyFlag = false;
+  pCtx->bLastHasMmco5 = false;
+  bool bTmpNewSeqBegin = CheckNewSeqBeginAndUpdateActiveLayerSps (pCtx);
+  pCtx->bNewSeqBegin = pCtx->bNewSeqBegin || bTmpNewSeqBegin;
+  iErr = WelsDecodeAccessUnitStart (pCtx);
+  GetVclNalTemporalId (pCtx);
+
+  if (ERR_NONE != iErr) {
+    ForceResetCurrentAccessUnit (pCtx->pAccessUnitList);
+    if (!pCtx->pParam->bParseOnly)
+      pDstInfo->iBufferStatus = 0;
+    pCtx->bNewSeqBegin = pCtx->bNewSeqBegin || pCtx->bNextNewSeqBegin;
+    pCtx->bNextNewSeqBegin = false; // reset it
+    if (pCtx->bNewSeqBegin)
+      ResetActiveSPSForEachLayer (pCtx);
+    return iErr;
+  }
+
+  pCtx->pSps = pCurAu->pNalUnitsList[pCurAu->uiStartPos]->sNalData.sVclNal.sSliceHeaderExt.sSliceHeader.pSps;
+  pCtx->pPps = pCurAu->pNalUnitsList[pCurAu->uiStartPos]->sNalData.sVclNal.sSliceHeaderExt.sSliceHeader.pPps;
+
+  //try to allocate or relocate DPB memory only when new sequence is coming.
+  if (pCtx->bNewSeqBegin) {
+    WelsResetRefPic (pCtx); //clear ref pPic when IDR NAL
+    iErr = SyncPictureResolutionExt (pCtx, pCtx->pSps->iMbWidth, pCtx->pSps->iMbHeight);
+
+    if (ERR_NONE != iErr) {
+      WelsLog (& (pCtx->sLogCtx), WELS_LOG_WARNING, "sync picture resolution ext failed,  the error is %d", iErr);
+      return iErr;
+    }
+  }
+
+  iErr = DecodeCurrentAccessUnit (pCtx, ppDst, pDstInfo);
+
+  WelsDecodeAccessUnitEnd (pCtx);
+
+  if (ERR_NONE != iErr) {
+    WelsLog (& (pCtx->sLogCtx), WELS_LOG_DEBUG, "returned error from decoding:[0x%x]", iErr);
+    return iErr;
+  }
+
+  return ERR_NONE;
+}
+```
+
+Function `WelsDec::WelsDecodeBs` in codec/decoder/core/src/decoder.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int32_t WelsDecodeBs (PWelsDecoderContext pCtx, const uint8_t* kpBsBuf, const int32_t kiBsLen,
+                      uint8_t** ppDst, SBufferInfo* pDstBufInfo, SParserBsInfo* pDstBsInfo) {
+  if (!pCtx->bEndOfStreamFlag) {
+    SDataBuffer* pRawData   = &pCtx->sRawData;
+    SDataBuffer* pSavedData = NULL;
+
+    int32_t iSrcIdx        = 0; //the index of source bit-stream till now after parsing one or more NALs
+    int32_t iSrcConsumed   = 0; // consumed bit count of source bs
+    int32_t iDstIdx        = 0; //the size of current NAL after 0x03 removal and 00 00 01 removal
+    int32_t iSrcLength     = 0; //the total size of current AU or NAL
+    int32_t iRet = 0;
+    int32_t iConsumedBytes = 0;
+    int32_t iOffset        = 0;
+
+    uint8_t* pSrcNal       = NULL;
+    uint8_t* pDstNal       = NULL;
+    uint8_t* pNalPayload   = NULL;
+
+
+    if (NULL == DetectStartCodePrefix (kpBsBuf, &iOffset,
+                                       kiBsLen)) {  //CAN'T find the 00 00 01 start prefix from the source buffer
+      pCtx->iErrorCode |= dsBitstreamError;
+      return dsBitstreamError;
+    }
+
+    pSrcNal    = const_cast<uint8_t*> (kpBsBuf) + iOffset;
+    iSrcLength = kiBsLen - iOffset;
+
+    if ((kiBsLen + 4) > (pRawData->pEnd - pRawData->pCurPos)) {
+      pRawData->pCurPos = pRawData->pHead;
+    }
+
+    if (pCtx->pParam->bParseOnly) {
+      pSavedData = &pCtx->sSavedData;
+      if ((kiBsLen + 4) > (pSavedData->pEnd - pSavedData->pCurPos)) {
+        pSavedData->pCurPos = pSavedData->pHead;
+      }
+    }
+    //copy raw data from source buffer (application) to raw data buffer (codec inside)
+    //0x03 removal and extract all of NAL Unit from current raw data
+    pDstNal = pRawData->pCurPos;
+
+    bool bNalStartBytes = false;
+
+    while (iSrcConsumed < iSrcLength) {
+      if ((2 + iSrcConsumed < iSrcLength) && (0 == LD16 (pSrcNal + iSrcIdx)) && (pSrcNal[2 + iSrcIdx] <= 0x03)) {
+        if (bNalStartBytes && (pSrcNal[2 + iSrcIdx] != 0x00 && pSrcNal[2 + iSrcIdx] != 0x01)) {
+          pCtx->iErrorCode |= dsBitstreamError;
+          return pCtx->iErrorCode;
+        }
+
+        if (pSrcNal[2 + iSrcIdx] == 0x02) {
+          pCtx->iErrorCode |= dsBitstreamError;
+          return pCtx->iErrorCode;
+        } else if (pSrcNal[2 + iSrcIdx] == 0x00) {
+          pDstNal[iDstIdx++] = pSrcNal[iSrcIdx++];
+          iSrcConsumed++;
+          bNalStartBytes = true;
+        } else if (pSrcNal[2 + iSrcIdx] == 0x03) {
+          if ((3 + iSrcConsumed < iSrcLength) && pSrcNal[3 + iSrcIdx] > 0x03) {
+            pCtx->iErrorCode |= dsBitstreamError;
+            return pCtx->iErrorCode;
+          } else {
+            ST16 (pDstNal + iDstIdx, 0);
+            iDstIdx      += 2;
+            iSrcIdx      += 3;
+            iSrcConsumed += 3;
+          }
+        } else { // 0x01
+          bNalStartBytes = false;
+
+          iConsumedBytes = 0;
+          pDstNal[iDstIdx] = pDstNal[iDstIdx + 1] = pDstNal[iDstIdx + 2] = pDstNal[iDstIdx + 3] =
+                               0; // set 4 reserved bytes to zero
+          pNalPayload = ParseNalHeader (pCtx, &pCtx->sCurNalHead, pDstNal, iDstIdx, pSrcNal - 3, iSrcIdx + 3, &iConsumedBytes);
+          if (pNalPayload) { //parse correct
+            if (IS_PARAM_SETS_NALS (pCtx->sCurNalHead.eNalUnitType)) {
+              iRet = ParseNonVclNal (pCtx, pNalPayload, iDstIdx - iConsumedBytes, pSrcNal - 3, iSrcIdx + 3);
+            }
+            CheckAndFinishLastPic (pCtx, ppDst, pDstBufInfo);
+            if (pCtx->bAuReadyFlag && pCtx->pAccessUnitList->uiAvailUnitsNum != 0) {
+              ConstructAccessUnit (pCtx, ppDst, pDstBufInfo);
+            }
+          }
+          DecodeFinishUpdate (pCtx);
+
+          if ((dsOutOfMemory | dsNoParamSets) & pCtx->iErrorCode) {
+#ifdef LONG_TERM_REF
+            pCtx->bParamSetsLostFlag = true;
+#else
+            pCtx->bReferenceLostAtT0Flag = true;
+#endif
+            if (dsOutOfMemory & pCtx->iErrorCode) {
+              return pCtx->iErrorCode;
+            }
+          }
+          if (iRet) {
+            iRet = 0;
+/*...*/
+```
+
+Function `WelsDec::CWelsDecoder::DecodeFrame2` in codec/decoder/plus/src/welsDecoderExt.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+DECODING_STATE CWelsDecoder::DecodeFrame2 (const unsigned char* kpSrc,
+    const int kiSrcLen,
+    unsigned char** ppDst,
+    SBufferInfo* pDstInfo) {
+  if (m_pDecContext == NULL || m_pDecContext->pParam == NULL) {
+    if (m_pWelsTrace != NULL) {
+      WelsLog (&m_pWelsTrace->m_sLogCtx, WELS_LOG_ERROR, "Call DecodeFrame2 without Initialize.\n");
+    }
+    return dsInitialOptExpected;
+  }
+
+  if (m_pDecContext->pParam->bParseOnly) {
+    WelsLog (&m_pWelsTrace->m_sLogCtx, WELS_LOG_ERROR, "bParseOnly should be false for this API calling! \n");
+    m_pDecContext->iErrorCode |= dsInvalidArgument;
+    return dsInvalidArgument;
+  }
+  if (CheckBsBuffer (m_pDecContext, kiSrcLen)) {
+    if (ResetDecoder())
+      return dsOutOfMemory;
+
+    return dsErrorFree;
+  }
+  if (kiSrcLen > 0 && kpSrc != NULL) {
+#ifdef OUTPUT_BIT_STREAM
+    if (m_pFBS) {
+      WelsFwrite (kpSrc, sizeof (unsigned char), kiSrcLen, m_pFBS);
+      WelsFflush (m_pFBS);
+    }
+    if (m_pFBSSize) {
+      WelsFwrite (&kiSrcLen, sizeof (int), 1, m_pFBSSize);
+      WelsFflush (m_pFBSSize);
+    }
+#endif//OUTPUT_BIT_STREAM
+    m_pDecContext->bEndOfStreamFlag = false;
+  } else {
+    //For application MODE, the error detection should be added for safe.
+    //But for CONSOLE MODE, when decoding LAST AU, kiSrcLen==0 && kpSrc==NULL.
+    m_pDecContext->bEndOfStreamFlag = true;
+    m_pDecContext->bInstantDecFlag = true;
+  }
+
+  int64_t iStart, iEnd;
+  iStart = WelsTime();
+
+  ppDst[0] = ppDst[1] = ppDst[2] = NULL;
+  m_pDecContext->iErrorCode = dsErrorFree; //initialize at the starting of AU decoding.
+  m_pDecContext->iFeedbackVclNalInAu = FEEDBACK_UNKNOWN_NAL; //initialize
+  unsigned long long uiInBsTimeStamp = pDstInfo->uiInBsTimeStamp;
+  memset (pDstInfo, 0, sizeof (SBufferInfo));
+  pDstInfo->uiInBsTimeStamp = uiInBsTimeStamp;
+#ifdef LONG_TERM_REF
+  m_pDecContext->bReferenceLostAtT0Flag = false; //initialize for LTR
+  m_pDecContext->bCurAuContainLtrMarkSeFlag = false;
+  m_pDecContext->iFrameNumOfAuMarkedLtr = 0;
+  m_pDecContext->iFrameNum = -1; //initialize
+#endif
+
+  m_pDecContext->iFeedbackTidInAu = -1; //initialize
+  m_pDecContext->iFeedbackNalRefIdc = -1; //initialize
+  if (pDstInfo) {
+    pDstInfo->uiOutYuvTimeStamp = 0;
+    m_pDecContext->uiTimeStamp = pDstInfo->uiInBsTimeStamp;
+  } else {
+    m_pDecContext->uiTimeStamp = 0;
+  }
+  WelsDecodeBs (m_pDecContext, kpSrc, kiSrcLen, ppDst,
+                pDstInfo, NULL); //iErrorCode has been modified in this function
+  m_pDecContext->bInstantDecFlag = false; //reset no-delay flag
+  if (m_pDecContext->iErrorCode) {
+    EWelsNalUnitType eNalType =
+      NAL_UNIT_UNSPEC_0; //for NBR, IDR frames are expected to decode as followed if error decoding an IDR currently
+
+    eNalType = m_pDecContext->sCurNalHead.eNalUnitType;
+    if (m_pDecContext->iErrorCode & dsOutOfMemory) {
+      if (ResetDecoder()) {
+        return dsOutOfMemory;
+      }
+      return dsErrorFree;
+    }
+    if (m_pDecContext->iErrorCode & dsRefListNullPtrs) {
+      if (ResetDecoder()) {
+        return dsRefListNullPtrs;
+      }
+      return dsErrorFree;
+    }
+    if ((m_pDecContext->iErrorCode & (dsBitstreamError | dsDataErrorConcealed)) && m_pDecContext->eSliceType == B_SLICE) {
+      if (ResetDecoder()) {
+        pDstInfo->iBufferStatus = 0;
+        return (DECODING_STATE)m_pDecContext->iErrorCode;
+      }
+      return dsErrorFree;
+    }
+    //for AVC bitstream (excluding AVC with temporal scalability, including TP), as long as error occur, SHOULD notify upper layer key frame loss.
+    if ((IS_PARAM_SETS_NALS (eNalType) || NAL_UNIT_CODED_SLICE_IDR == eNalType) ||
+        (VIDEO_BITSTREAM_AVC == m_pDecContext->eVideoType)) {
+      if (m_pDecContext->pParam->eEcActiveIdc == ERROR_CON_DISABLE) {
+#ifdef LONG_TERM_REF
+        m_pDecContext->bParamSetsLostFlag = true;
+#else
+        m_pDecContext->bReferenceLostAtT0Flag = true;
+#endif
+      }
+    }
+
+    if (m_pDecContext->bPrintFrameErrorTraceFlag) {
+      WelsLog (&m_pWelsTrace->m_sLogCtx, WELS_LOG_INFO, "decode failed, failure
+/*...*/
+```
+
+Function `WelsDec::CWelsDecoder::DecodeFrameNoDelay` in codec/decoder/plus/src/welsDecoderExt.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+DECODING_STATE CWelsDecoder::DecodeFrameNoDelay (const unsigned char* kpSrc,
+    const int kiSrcLen,
+    unsigned char** ppDst,
+    SBufferInfo* pDstInfo) {
+  int iRet;
+  //SBufferInfo sTmpBufferInfo;
+  //unsigned char* ppTmpDst[3] = {NULL, NULL, NULL};
+  iRet = (int)DecodeFrame2 (kpSrc, kiSrcLen, ppDst, pDstInfo);
+  //memcpy (&sTmpBufferInfo, pDstInfo, sizeof (SBufferInfo));
+  //ppTmpDst[0] = ppDst[0];
+  //ppTmpDst[1] = ppDst[1];
+  //ppTmpDst[2] = ppDst[2];
+  iRet |= DecodeFrame2 (NULL, 0, ppDst, pDstInfo);
+  //if ((pDstInfo->iBufferStatus == 0) && (sTmpBufferInfo.iBufferStatus == 1)) {
+  //memcpy (pDstInfo, &sTmpBufferInfo, sizeof (SBufferInfo));
+  //ppDst[0] = ppTmpDst[0];
+  //ppDst[1] = ppTmpDst[1];
+  //ppDst[2] = ppTmpDst[2];
+  //}
+  return (DECODING_STATE)iRet;
+}
+```
+
+The include block of decoder_fuzzer.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <memory>
+#include "codec_def.h"
+#include "codec_app_def.h"
+#include "codec_api.h"
+#include "read_config.h"
+#include "typedefs.h"
+#include "measure_time.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (decoder_fuzzer.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+// TODO: This should be moved to the openh264 repo.
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <memory>
+
+#include "codec_def.h"
+#include "codec_app_def.h"
+#include "codec_api.h"
+#include "read_config.h"
+#include "typedefs.h"
+#include "measure_time.h"
+
+/*
+ * To build locally:
+ * CC=clang CXX=clang++ CFLAGS="-fsanitize=address,fuzzer-no-link -g" CXXFLAGS="-fsanitize=address,fuzzer-no-link -g" LDFLAGS="-fsanitize=address,fuzzer-no-link" make -j$(nproc) USE_ASM=No BUILDTYPE=Debug libraries
+ * clang++ -o decoder_fuzzer -fsanitize=address -g -O1 -I./codec/api/svc -I./codec/console/common/inc -I./codec/common/inc -L. -lFuzzer -lstdc++ decoder_fuzzer.cpp libopenh264.a
+ */
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+  int32_t i;
+  int32_t iBufPos = 0;
+  int32_t iEndOfStreamFlag;
+  int iLevelSetting = (int) WELS_LOG_QUIET; // disable logging while fuzzing
+  int32_t iSliceSize;
+  ISVCDecoder *pDecoder;
+  SDecodingParam sDecParam = {0};
+  SBufferInfo sDstBufInfo;
+  std::unique_ptr<uint8_t[]> pBuf(new uint8_t[size + 4]);
+  uint8_t* pData[3] = {NULL};
+  uint8_t uiStartCode[4] = {0, 0, 0, 1};
+
+  memcpy(pBuf.get(), data, size);
+  memcpy(pBuf.get() + size, &uiStartCode[0], 4);
+  memset(&sDstBufInfo, 0, sizeof(SBufferInfo));
+
+  // TODO: is this the best/fastest ERROR_CON to use?
+  sDecParam.eEcActiveIdc = ERROR_CON_SLICE_COPY;
+  // TODO: should we also fuzz VIDEO_BITSTREAM_SVC?
+  sDecParam.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
+  
+  WelsCreateDecoder (&pDecoder);
+  pDecoder->Initialize (&sDecParam);
+  pDecoder->SetOption (DECODER_OPTION_TRACE_LEVEL, &iLevelSetting);
+
+  while (1) {
+    if (iBufPos >= size) {
+      iEndOfStreamFlag = 1;
+      if (iEndOfStreamFlag)
+        pDecoder->SetOption (DECODER_OPTION_END_OF_STREAM, (void*)&iEndOfStreamFlag);
+      break;
+    }
+
+    for (i = 0; i < size; i++) {
+      if ((pBuf[iBufPos + i] == 0 && pBuf[iBufPos + i + 1] == 0 && pBuf[iBufPos + i + 2] == 0 && pBuf[iBufPos + i + 3] == 1
+          && i > 0) || (pBuf[iBufPos + i] == 0 && pBuf[iBufPos + i + 1] == 0 && pBuf[iBufPos + i + 2] == 1 && i > 0)) {
+        break;
+      }
+    }
+    iSliceSize = i;
+    if (iSliceSize < 4) {
+      if (iSliceSize == 0) {
+        // I don't think this should happen but let's just avoid the hang
+        goto label_cleanup;
+      }
+      iBufPos += iSliceSize;
+      continue;
+    }
+
+    pDecoder->DecodeFrameNoDelay (pBuf.get() + iBufPos, iSliceSize, pData, &sDstBufInfo);
+    iBufPos += iSliceSize;
+  }
+
+label_cleanup:
+  pDecoder->Uninitialize ();
+  WelsDestroyDecoder (pDecoder);
+
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- WelsDec::WelsRequestMem — int32_t WelsRequestMem (PWelsDecoderContext pCtx, const int32_t kiMbWidth, const int32_t kiMbHeight, bool& bReallocFlag)  [crash-frame, codec/decoder/core/src/decoder.cpp:385, no existing target reaches it]
+- WelsDec::SyncPictureResolutionExt — int32_t SyncPictureResolutionExt (PWelsDecoderContext pCtx, const int32_t kiMbWidth, const int32_t kiMbHeight)  [crash-frame, codec/decoder/core/src/decoder.cpp:846, no existing target reaches it]
+- WelsDec::ConstructAccessUnit — int32_t ConstructAccessUnit (PWelsDecoderContext pCtx, uint8_t** ppDst, SBufferInfo* pDstInfo)  [crash-frame, codec/decoder/core/src/decoder_core.cpp:2222, no existing target reaches it]
+- WelsDec::WelsDecodeBs — int32_t WelsDecodeBs (PWelsDecoderContext pCtx, const uint8_t* kpBsBuf, const int32_t kiBsLen, uint8_t** ppDst, SBufferInfo* pDstBufInfo, SParserBsInfo* pDstBsInfo)  [crash-frame, codec/decoder/core/src/decoder.cpp:648, no existing target reaches it]
+- WelsDec::CWelsDecoder::DecodeFrame2 — DECODING_STATE CWelsDecoder::DecodeFrame2 (const unsigned char* kpSrc, const int kiSrcLen, unsigned char** ppDst, SBufferInfo* pDstInfo)  [crash-frame, codec/decoder/plus/src/welsDecoderExt.cpp:510, no existing target reaches it]
+- WelsDec::CWelsDecoder::DecodeFrameNoDelay — DECODING_STATE CWelsDecoder::DecodeFrameNoDelay (const unsigned char* kpSrc, const int kiSrcLen, unsigned char** ppDst, SBufferInfo* pDstInfo)  [crash-frame, codec/decoder/plus/src/welsDecoderExt.cpp:488, no existing target reaches it]
+- WelsDec::DecreasePicBuff — static int32_t DecreasePicBuff (PWelsDecoderContext pCtx, PPicBuff* ppPicBuf, const int32_t kiOldSize, const int32_t kiPicWidth, const int32_t kiPicHeight, const int32_t kiNewSize)  [crash-frame, codec/decoder/core/src/decoder.cpp:168, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::CheckAndFinishLastPic — bool CheckAndFinishLastPic (PWelsDecoderContext pCtx, uint8_t** ppDst, SBufferInfo* pDstInfo)  [route-in, codec/decoder/core/src/decoder_core.cpp:2687, no existing target reaches it]
+- WelsDec::CWelsDecoder::DecodeParser — DECODING_STATE CWelsDecoder::DecodeParser (const unsigned char* kpSrc, const int kiSrcLen, SParserBsInfo* pDstInfo)  [route-in, codec/decoder/plus/src/welsDecoderExt.cpp:895, no existing target reaches it]
+- OpenH264VideoDecoder::InitDecode — virtual void InitDecode (const GMPVideoCodec& codecSettings, const uint8_t* aCodecSpecific, uint32_t aCodecSpecificSize, GMPVideoDecoderCallback* callback, int32_t coreCount)  [route-in, module/gmp-openh264.cpp:632, no existing target reaches it]
+- void H264DecodeInstance (ISVCDecoder* pDecoder, const char* kpH264FileName, const char* kpOuputFileName, int32_t& iWidth, int32_t& iHeight, const char* pOptionFileName, const char* pLengthFileName, int32_t iErrorConMethod, bool bLegacyCalling)  [route-in, codec/console/dec/src/h264dec.cpp:72, no existing target reaches it]
+- WelsDec::CWelsDecoder::DecodeFrame — DECODING_STATE CWelsDecoder::DecodeFrame (const unsigned char* kpSrc, const int kiSrcLen, unsigned char** ppDst, int* pStride, int& iWidth, int& iHeight)  [route-in, codec/decoder/plus/src/welsDecoderExt.cpp:978, no existing target reaches it]
+- OpenH264VideoDecoder::Decode_w — void Decode_w (GMPVideoEncodedFrame* inputFrame, bool missingFrames, DECODING_STATE& dState, int64_t renderTimeMs = -1)  [route-in, module/gmp-openh264.cpp:816, no existing target reaches it]
+- WelsDec::DestroyPicBuff — void DestroyPicBuff (PPicBuff* ppPicBuf, CMemoryAlign* pMa)  [depth 1, codec/decoder/core/src/decoder.cpp:267, no existing target reaches it]
+- WelsDec::WelsResetRefPic — void WelsResetRefPic (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/manage_dec_ref.cpp:93, no existing target reaches it]
+- void WelsLog (SLogContext* logCtx, int32_t iLevel, const char* kpFmt, ...)  [depth 1, codec/common/src/utils.cpp:51, no existing target reaches it]
+- WelsDec::InitialDqLayersContext — int32_t InitialDqLayersContext (PWelsDecoderContext pCtx, const int32_t kiMaxWidth, const int32_t kiMaxHeight)  [depth 1, codec/decoder/core/src/decoder_core.cpp:1461, no existing target reaches it]
+- WelsCommon::CMemoryAlign::WelsGetMemoryUsage — const uint32_t CMemoryAlign::WelsGetMemoryUsage() const  [depth 1, codec/common/src/memory_align.cpp:170, no existing target reaches it]
+- WelsDec::WelsDecodeAccessUnitStart — int32_t WelsDecodeAccessUnitStart (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/decoder_core.cpp:2097, no existing target reaches it]
+- WelsDec::GetVclNalTemporalId — void GetVclNalTemporalId (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/decoder.cpp:623, no existing target reaches it]
+- WelsDec::ForceResetCurrentAccessUnit — void ForceResetCurrentAccessUnit (PAccessUnit pAu)  [depth 1, codec/decoder/core/src/decoder_core.cpp:1797, no existing target reaches it]
+- WelsDec::DecodeCurrentAccessUnit — int32_t DecodeCurrentAccessUnit (PWelsDecoderContext pCtx, uint8_t** ppDst, SBufferInfo* pDstInfo)  [depth 1, codec/decoder/core/src/decoder_core.cpp:2382, no existing target reaches it]
+- WelsDec::WelsDecodeAccessUnitEnd — void WelsDecodeAccessUnitEnd (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/decoder_core.cpp:2118, no existing target reaches it]
+- WelsDec::DetectStartCodePrefix — uint8_t* DetectStartCodePrefix (const uint8_t* kpBuf, int32_t* pOffset, int32_t iBufSize)  [depth 1, codec/decoder/core/src/au_parser.cpp:66, no existing target reaches it]
+- WelsDec::ParseNalHeader — uint8_t* ParseNalHeader (PWelsDecoderContext pCtx, SNalUnitHeader* pNalUnitHeader, uint8_t* pSrcRbsp, int32_t iSrcRbspLen, uint8_t* pSrcNal, int32_t iSrcNalLen, int32_t* pConsumedBytes)  [depth 1, codec/decoder/core/src/au_parser.cpp:108, no existing target reaches it]
+- WelsDec::ParseNonVclNal — int32_t ParseNonVclNal (PWelsDecoderContext pCtx, uint8_t* pRbsp, const int32_t kiSrcLen, uint8_t* pSrcNal, const int32_t kSrcNalLen)  [depth 1, codec/decoder/core/src/au_parser.cpp:573, no existing target reaches it]
+- WelsDec::DecodeFinishUpdate — void DecodeFinishUpdate (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/decoder_core.cpp:2201, no existing target reaches it]
+- WelsDec::CheckBsBuffer — int32_t CheckBsBuffer (PWelsDecoderContext pCtx, const int32_t kiSrcLen)  [depth 1, codec/decoder/core/src/decoder_core.cpp:707, no existing target reaches it]
+- WelsDec::CWelsDecoder::ResetDecoder — int32_t CWelsDecoder::ResetDecoder()  [depth 1, codec/decoder/plus/src/welsDecoderExt.cpp:286, no existing target reaches it]
+- int32_t WelsFwrite (const void* kpBuffer, int32_t iSize, int32_t iCount, WelsFileHandle* pFp)  [depth 1, codec/common/src/crt_util_safe_x.cpp:252, no existing target reaches it]
+- int32_t WelsFflush (WelsFileHandle* pFp)  [depth 1, codec/common/src/crt_util_safe_x.cpp:264, no existing target reaches it]
+- WelsDec::ResetDecStatNums — void ResetDecStatNums (SDecoderStatistics* pDecStat)  [depth 1, codec/decoder/core/src/decoder.cpp:1074, no existing target reaches it]
+- WelsDec::CWelsDecoder::OutputStatisticsLog — void CWelsDecoder::OutputStatisticsLog (SDecoderStatistics& sDecoderStatistics)  [depth 1, codec/decoder/plus/src/welsDecoderExt.cpp:717, no existing target reaches it]
+- WelsDec::CWelsDecoder::ReorderPicturesInDisplay — DECODING_STATE CWelsDecoder::ReorderPicturesInDisplay (unsigned char** ppDst, SBufferInfo* pDstInfo)  [depth 1, codec/decoder/plus/src/welsDecoderExt.cpp:762, no existing target reaches it]
+- WelsDec::GetTargetRefListSize — static inline int32_t GetTargetRefListSize (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/decoder.cpp:363, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::IncreasePicBuff — static int32_t IncreasePicBuff (PWelsDecoderContext pCtx, PPicBuff* ppPicBuf, const int32_t kiOldSize, const int32_t kiPicWidth, const int32_t kiPicHeight, const int32_t kiNewSize)  [depth 1, codec/decoder/core/src/decoder.cpp:105, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::CreatePicBuff — static int32_t CreatePicBuff (PWelsDecoderContext pCtx, PPicBuff* ppPicBuf, const int32_t kiSize, const int32_t kiPicWidth, const int32_t kiPicHeight)  [depth 1, codec/decoder/core/src/decoder.cpp:62, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::ResetActiveSPSForEachLayer — static inline void ResetActiveSPSForEachLayer (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/inc/decoder_context.h:471, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline int64_t WelsTime (void)  [depth 1, codec/common/inc/measure_time.h:63, internal linkage — reach it, do not call it, no existing target reaches it]
+- void WelsFree (void* pPointer, char* pTag)  [depth 2, codec/processing/src/common/memory.cpp:62, no existing target reaches it]
+- int32_t WelsSnprintf (char* pBuffer, int32_t iSizeOfBuffer, const char* kpFormat, ...)  [depth 2, codec/common/src/crt_util_safe_x.cpp:63, no existing target reaches it]
+- char* WelsStrcat (char* pDest, uint32_t uiSizeInBytes, const char* kpSrc)  [depth 2, codec/common/src/crt_util_safe_x.cpp:245, no existing target reaches it]
+- WelsDec::UninitialDqLayersContext — void UninitialDqLayersContext (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decoder_core.cpp:1600, no existing target reaches it]
+- WelsDec::CheckIntegrityNalUnitsList — bool CheckIntegrityNalUnitsList (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decoder_core.cpp:1946, no existing target reaches it]
+- WelsDec::CheckOnlyOneLayerInAu — void CheckOnlyOneLayerInAu (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2065, no existing target reaches it]
+- WelsDec::InitCurDqLayerData — void InitCurDqLayerData (PWelsDecoderContext pCtx, PDqLayer pCurDq)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2346, no existing target reaches it]
+- WelsDec::PrefetchPic — PPicture PrefetchPic (PPicBuff pPicBuf)  [depth 2, codec/decoder/core/src/pic_queue.cpp:154, no existing target reaches it]
+- WelsDec::GetI4LumaIChromaAddrTable — void GetI4LumaIChromaAddrTable (int32_t* pBlockOffset, const int32_t kiYStride, const int32_t kiUVStride)  [depth 2, codec/decoder/core/src/decode_mb_aux.cpp:169, no existing target reaches it]
+- WelsDec::CheckSliceNeedReconstruct — inline bool CheckSliceNeedReconstruct (uint8_t uiLayerDqId, uint8_t uiTargetDqId)  [depth 2, codec/decoder/core/src/decoder_core.cpp:264, no existing target reaches it]
+- WelsDec::FmoParamUpdate — int32_t FmoParamUpdate (PFmo pFmo, PSps pSps, PPps pPps, int32_t* pActiveFmoNum, CMemoryAlign* pMa)  [depth 2, codec/decoder/core/src/fmo.cpp:260, no existing target reaches it]
+- WelsDec::WelsDqLayerDecodeStart — void WelsDqLayerDecodeStart (PWelsDecoderContext pCtx, PNalUnit pCurNal, PSps pSps, PPps pPps)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2315, no existing target reaches it]
+- WelsDec::InitRefPicList — int32_t InitRefPicList (PWelsDecoderContext pCtx, const uint8_t kuiNRi, int32_t iPoc)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2327, no existing target reaches it]
+- WelsDec::HandleReferenceLost — inline void HandleReferenceLost (PWelsDecoderContext pCtx, PNalUnit pCurNal)  [depth 2, codec/decoder/core/src/decoder_core.cpp:282, no existing target reaches it]
+- bool ComputeColocatedTemporalScaling (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decode_slice.cpp:2862, no existing target reaches it]
+- int32_t WelsDecodeSlice (PWelsDecoderContext pCtx, bool bFirstSliceInLayer, PNalUnit pNalCur)  [depth 2, codec/decoder/core/src/decode_slice.cpp:1511, no existing target reaches it]
+- WelsDec::HandleReferenceLostL0 — inline void HandleReferenceLostL0 (PWelsDecoderContext pCtx, PNalUnit pCurNal)  [depth 2, codec/decoder/core/src/decoder_core.cpp:275, no existing target reaches it]
+- WelsDec::WelsDecodeConstructSlice — inline int32_t WelsDecodeConstructSlice (PWelsDecoderContext pCtx, PNalUnit pCurNal)  [depth 2, codec/decoder/core/src/decoder_core.cpp:289, no existing target reaches it]
+- WelsDec::CheckRefPicturesComplete — bool CheckRefPicturesComplete (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2750, no existing target reaches it]
+- WelsDec::NeedErrorCon — bool NeedErrorCon (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/error_concealment.cpp:446, no existing target reaches it]
+- WelsDec::ImplementErrorCon — void ImplementErrorCon (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/error_concealment.cpp:460, no existing target reaches it]
+</root_cause_reachable>
+(+78 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- bool ComputeColocatedTemporalScaling (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decode_slice.cpp:2862, no existing target reaches it]
+- int32_t WelsCalcDeqCoeffScalingList (PWelsDecoderContext pCtx)  [depth 3, codec/decoder/core/src/decode_slice.cpp:1482, no existing target reaches it]
+- WelsCommon::BsRbspTrailingBits — static inline int32_t BsRbspTrailingBits (PBitStringAux pBitString)  [depth 3, codec/common/inc/golomb_common.h:158, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsCommon::BsWriteBits — static inline int32_t BsWriteBits (PBitStringAux pBitString, int32_t iLen, const uint32_t kuiValue)  [depth 3, codec/common/inc/golomb_common.h:79, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsCommon::BsWriteOneBit — static inline int32_t BsWriteOneBit (PBitStringAux pBitString, const uint32_t kuiValue)  [depth 3, codec/common/inc/golomb_common.h:97, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsCommon::BsWriteUE — static inline int32_t BsWriteUE (PBitStringAux pBitString, const uint32_t kuiValue)  [depth 3, codec/common/inc/golomb_common.h:114, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsCommon::CMemoryAlign::WelsGetMemoryUsage — const uint32_t CMemoryAlign::WelsGetMemoryUsage() const  [depth 1, codec/common/src/memory_align.cpp:170, no existing target reaches it]
+- WelsCommon::InitBits — static inline int32_t InitBits (SBitStringAux* pBs, const uint8_t* kpBuf, const int32_t kiSize)  [depth 3, codec/common/inc/golomb_common.h:67, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::AddLongTermToList — static int32_t AddLongTermToList (PRefPic pRefPic, PPicture pPic, int32_t iLongTermFrameIdx, uint32_t uiLongTermPicNum)  [depth 3, codec/decoder/core/src/manage_dec_ref.cpp:821, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::AddShortTermToList — static int32_t AddShortTermToList (PRefPic pRefPic, PPicture pPic)  [depth 3, codec/decoder/core/src/manage_dec_ref.cpp:796, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::BsGetBits — static inline int32_t BsGetBits (PBitStringAux pBs, int32_t iNumBits, uint32_t* pCode)  [depth 3, codec/decoder/core/inc/dec_golomb.h:77, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::BsGetOneBit — static inline uint32_t BsGetOneBit (PBitStringAux pBs, uint32_t* pCode)  [depth 3, codec/decoder/core/inc/dec_golomb.h:127, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::BsGetSe — static inline int32_t BsGetSe (PBitStringAux pBs, int32_t* pCode)  [depth 3, codec/decoder/core/inc/dec_golomb.h:190, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::BsGetTrailingBits — static inline int32_t BsGetTrailingBits (uint8_t* pBuf)  [depth 2, codec/decoder/core/inc/dec_golomb.h:221, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::BsGetUe — static inline uint32_t BsGetUe (PBitStringAux pBs, uint32_t* pCode)  [depth 3, codec/decoder/core/inc/dec_golomb.h:157, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::CWelsDecoder::DecodeFrame2 — DECODING_STATE CWelsDecoder::DecodeFrame2 (const unsigned char* kpSrc, const int kiSrcLen, unsigned char** ppDst, SBufferInfo* pDstInfo)  [crash-frame, codec/decoder/plus/src/welsDecoderExt.cpp:510, no existing target reaches it]
+- WelsDec::CWelsDecoder::DecodeFrameNoDelay — DECODING_STATE CWelsDecoder::DecodeFrameNoDelay (const unsigned char* kpSrc, const int kiSrcLen, unsigned char** ppDst, SBufferInfo* pDstInfo)  [crash-frame, codec/decoder/plus/src/welsDecoderExt.cpp:488, no existing target reaches it]
+- WelsDec::CWelsDecoder::DecodeParser — DECODING_STATE CWelsDecoder::DecodeParser (const unsigned char* kpSrc, const int kiSrcLen, SParserBsInfo* pDstInfo)  [route-in, codec/decoder/plus/src/welsDecoderExt.cpp:895, no existing target reaches it]
+- WelsDec::CheckAccessUnitBoundary — bool CheckAccessUnitBoundary (PWelsDecoderContext pCtx, const PNalUnit kpCurNal, const PNalUnit kpLastNal, const PSps kpSps)  [depth 2, codec/decoder/core/src/au_parser.cpp:493, no existing target reaches it]
+- WelsDec::CheckAccessUnitBoundaryExt — bool CheckAccessUnitBoundaryExt (PNalUnitHeaderExt pLastNalHdrExt, PNalUnitHeaderExt pCurNalHeaderExt, PSliceHeader pLastSliceHeader, PSliceHeader pCurSliceHeader)  [depth 2, codec/decoder/core/src/au_parser.cpp:435, no existing target reaches it]
+- WelsDec::CheckAndFinishLastPic — bool CheckAndFinishLastPic (PWelsDecoderContext pCtx, uint8_t** ppDst, SBufferInfo* pDstInfo)  [route-in, codec/decoder/core/src/decoder_core.cpp:2687, no existing target reaches it]
+- WelsDec::CheckAvailNalUnitsListContinuity — void CheckAvailNalUnitsListContinuity (PWelsDecoderContext pCtx, int32_t iStartIdx, int32_t iEndIdx)  [depth 3, codec/decoder/core/src/decoder_core.cpp:1840, no existing target reaches it]
+- WelsDec::CheckBsBuffer — int32_t CheckBsBuffer (PWelsDecoderContext pCtx, const int32_t kiSrcLen)  [depth 1, codec/decoder/core/src/decoder_core.cpp:707, no existing target reaches it]
+- WelsDec::CheckIntegrityNalUnitsList — bool CheckIntegrityNalUnitsList (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decoder_core.cpp:1946, no existing target reaches it]
+- WelsDec::CheckMoreRBSPData — static inline bool CheckMoreRBSPData (PBitStringAux pBsAux)  [depth 3, codec/decoder/core/inc/dec_golomb.h:239, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::CheckNextAuNewSeq — bool CheckNextAuNewSeq (PWelsDecoderContext pCtx, const PNalUnit kpCurNal, const PSps kpSps)  [depth 2, codec/decoder/core/src/au_parser.cpp:549, no existing target reaches it]
+- WelsDec::CheckOnlyOneLayerInAu — void CheckOnlyOneLayerInAu (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2065, no existing target reaches it]
+- WelsDec::CheckPocOfCurValidNalUnits — bool CheckPocOfCurValidNalUnits (PAccessUnit pCurAu, int32_t pIdxNoInterLayerPred)  [depth 3, codec/decoder/core/src/decoder_core.cpp:1931, no existing target reaches it]
+- WelsDec::CheckRefPicturesComplete — bool CheckRefPicturesComplete (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2750, no existing target reaches it]
+- WelsDec::CheckSliceNeedReconstruct — inline bool CheckSliceNeedReconstruct (uint8_t uiLayerDqId, uint8_t uiTargetDqId)  [depth 2, codec/decoder/core/src/decoder_core.cpp:264, no existing target reaches it]
+- WelsDec::CheckSpsActive — bool CheckSpsActive (PWelsDecoderContext pCtx, PSps pSps, bool bUseSubsetFlag)  [depth 3, codec/decoder/core/src/au_parser.cpp:835, no existing target reaches it]
+- WelsDec::ConstructAccessUnit — int32_t ConstructAccessUnit (PWelsDecoderContext pCtx, uint8_t** ppDst, SBufferInfo* pDstInfo)  [crash-frame, codec/decoder/core/src/decoder_core.cpp:2222, no existing target reaches it]
+- WelsDec::CreateImplicitWeightTable — void CreateImplicitWeightTable (PWelsDecoderContext pCtx)  [depth 3, codec/decoder/core/src/decoder_core.cpp:376, no existing target reaches it]
+- WelsDec::CreatePicBuff — static int32_t CreatePicBuff (PWelsDecoderContext pCtx, PPicBuff* ppPicBuf, const int32_t kiSize, const int32_t kiPicWidth, const int32_t kiPicHeight)  [depth 1, codec/decoder/core/src/decoder.cpp:62, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::DecInitBits — int32_t DecInitBits (PBitStringAux pBitString, const uint8_t* kpBuf, const int32_t kiSize)  [depth 2, codec/decoder/core/src/bit_stream.cpp:70, no existing target reaches it]
+- WelsDec::DecodeCurrentAccessUnit — int32_t DecodeCurrentAccessUnit (PWelsDecoderContext pCtx, uint8_t** ppDst, SBufferInfo* pDstInfo)  [depth 1, codec/decoder/core/src/decoder_core.cpp:2382, no existing target reaches it]
+- WelsDec::DecodeFinishUpdate — void DecodeFinishUpdate (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/decoder_core.cpp:2201, no existing target reaches it]
+- WelsDec::DecodeFrameConstruction — static inline int32_t DecodeFrameConstruction (PWelsDecoderContext pCtx, uint8_t** ppDst, SBufferInfo* pDstInfo)  [depth 2, codec/decoder/core/src/decoder_core.cpp:47, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::DecodeNalHeaderExt — void DecodeNalHeaderExt (PNalUnit pNal, uint8_t* pSrc)  [depth 2, codec/decoder/core/src/decoder_core.cpp:805, no existing target reaches it]
+- WelsDec::DecodeSpsSvcExt — int32_t DecodeSpsSvcExt (PWelsDecoderContext pCtx, PSubsetSps pSpsExt, PBitStringAux pBs)  [depth 3, codec/decoder/core/src/au_parser.cpp:719, no existing target reaches it]
+- WelsDec::DecreasePicBuff — static int32_t DecreasePicBuff (PWelsDecoderContext pCtx, PPicBuff* ppPicBuf, const int32_t kiOldSize, const int32_t kiPicWidth, const int32_t kiPicHeight, const int32_t kiNewSize)  [crash-frame, codec/decoder/core/src/decoder.cpp:168, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::DestroyPicBuff — void DestroyPicBuff (PPicBuff* ppPicBuf, CMemoryAlign* pMa)  [depth 1, codec/decoder/core/src/decoder.cpp:267, no existing target reaches it]
+- WelsDec::DetectStartCodePrefix — uint8_t* DetectStartCodePrefix (const uint8_t* kpBuf, int32_t* pOffset, int32_t iBufSize)  [depth 1, codec/decoder/core/src/au_parser.cpp:66, no existing target reaches it]
+- WelsDec::ExpandBsLenBuffer — int32_t ExpandBsLenBuffer (PWelsDecoderContext pCtx, const int kiCurrLen)  [depth 3, codec/decoder/core/src/decoder_core.cpp:676, no existing target reaches it]
+- WelsDec::ExpandNalUnitList — int32_t ExpandNalUnitList (PAccessUnit* ppAu, const int32_t kiOrgSize, const int32_t kiExpSize, CMemoryAlign* pMa)  [depth 3, codec/decoder/core/src/memmgr_nal_unit.cpp:98, no existing target reaches it]
+- WelsDec::FillDefaultSliceHeaderExt — bool FillDefaultSliceHeaderExt (PSliceHeaderExt pShExt, PNalUnitHeaderExt pNalExt)  [depth 3, codec/decoder/core/src/decoder_core.cpp:545, no existing target reaches it]
+- WelsDec::FmoParamSetsChanged — bool FmoParamSetsChanged (PFmo pFmo, const int32_t kiCountNumMb, const int32_t kiSliceGroupType, const int32_t kiSliceGroupCount)  [depth 3, codec/decoder/core/src/fmo.cpp:240, no existing target reaches it]
+- WelsDec::FmoParamUpdate — int32_t FmoParamUpdate (PFmo pFmo, PSps pSps, PPps pPps, int32_t* pActiveFmoNum, CMemoryAlign* pMa)  [depth 2, codec/decoder/core/src/fmo.cpp:260, no existing target reaches it]
+- WelsDec::ForceClearCurrentNal — void ForceClearCurrentNal (PAccessUnit pAu)  [depth 2, codec/decoder/core/src/decoder_core.cpp:1822, no existing target reaches it]
+- WelsDec::ForceResetCurrentAccessUnit — void ForceResetCurrentAccessUnit (PAccessUnit pAu)  [depth 1, codec/decoder/core/src/decoder_core.cpp:1797, no existing target reaches it]
+- WelsDec::GetI4LumaIChromaAddrTable — void GetI4LumaIChromaAddrTable (int32_t* pBlockOffset, const int32_t kiYStride, const int32_t kiUVStride)  [depth 2, codec/decoder/core/src/decode_mb_aux.cpp:169, no existing target reaches it]
+- WelsDec::GetLevelLimits — const SLevelLimits* GetLevelLimits (int32_t iLevelIdx, bool bConstraint3)  [depth 3, codec/decoder/core/src/au_parser.cpp:790, no existing target reaches it]
+- WelsDec::GetTargetRefListSize — static inline int32_t GetTargetRefListSize (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/decoder.cpp:363, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::GetVclNalTemporalId — void GetVclNalTemporalId (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/decoder.cpp:623, no existing target reaches it]
+- WelsDec::HandleReferenceLost — inline void HandleReferenceLost (PWelsDecoderContext pCtx, PNalUnit pCurNal)  [depth 2, codec/decoder/core/src/decoder_core.cpp:282, no existing target reaches it]
+- WelsDec::HandleReferenceLostL0 — inline void HandleReferenceLostL0 (PWelsDecoderContext pCtx, PNalUnit pCurNal)  [depth 2, codec/decoder/core/src/decoder_core.cpp:275, no existing target reaches it]
+- WelsDec::IncreasePicBuff — static int32_t IncreasePicBuff (PWelsDecoderContext pCtx, PPicBuff* ppPicBuf, const int32_t kiOldSize, const int32_t kiPicWidth, const int32_t kiPicHeight, const int32_t kiNewSize)  [depth 1, codec/decoder/core/src/decoder.cpp:105, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::InitCabacDecEngineFromBS — int32_t InitCabacDecEngineFromBS (PWelsCabacDecEngine pDecEngine, PBitStringAux pBsAux)  [depth 3, codec/decoder/core/src/cabac_decoder.cpp:71, no existing target reaches it]
+- WelsDec::InitCurDqLayerData — void InitCurDqLayerData (PWelsDecoderContext pCtx, PDqLayer pCurDq)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2346, no existing target reaches it]
+- WelsDec::InitDqLayerInfo — static inline void InitDqLayerInfo (PDqLayer pDqLayer, PLayerInfo pLayerInfo, PNalUnit pNalUnit, PPicture pPicDec)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2269, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::InitFmo — int32_t InitFmo (PFmo pFmo, PPps pPps, const int32_t kiMbWidth, const int32_t kiMbHeight, CMemoryAlign* pMa)  [depth 3, codec/decoder/core/src/fmo.cpp:188, no existing target reaches it]
+- WelsDec::InitRefPicList — int32_t InitRefPicList (PWelsDecoderContext pCtx, const uint8_t kuiNRi, int32_t iPoc)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2327, no existing target reaches it]
+- WelsDec::InitialDqLayersContext — int32_t InitialDqLayersContext (PWelsDecoderContext pCtx, const int32_t kiMaxWidth, const int32_t kiMaxHeight)  [depth 1, codec/decoder/core/src/decoder_core.cpp:1461, no existing target reaches it]
+- WelsDec::MMCO — static int32_t MMCO (PWelsDecoderContext pCtx, PRefPicMarking pRefPicMarking)  [depth 3, codec/decoder/core/src/manage_dec_ref.cpp:613, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::MemGetNextNal — PNalUnit MemGetNextNal (PAccessUnit* ppAu, CMemoryAlign* pMa)  [depth 2, codec/decoder/core/src/memmgr_nal_unit.cpp:130, no existing target reaches it]
+- WelsDec::NeedErrorCon — bool NeedErrorCon (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/error_concealment.cpp:446, no existing target reaches it]
+- WelsDec::ParseDecRefPicMarking — int32_t ParseDecRefPicMarking (PWelsDecoderContext pCtx, PBitStringAux pBs, PSliceHeader pSh, PSps pSps, const bool kbIdrFlag)  [depth 3, codec/decoder/core/src/decoder_core.cpp:480, no existing target reaches it]
+- WelsDec::ParseNalHeader — uint8_t* ParseNalHeader (PWelsDecoderContext pCtx, SNalUnitHeader* pNalUnitHeader, uint8_t* pSrcRbsp, int32_t iSrcRbspLen, uint8_t* pSrcNal, int32_t iSrcNalLen, int32_t* pConsumedBytes)  [depth 1, codec/decoder/core/src/au_parser.cpp:108, no existing target reaches it]
+- WelsDec::ParseNonVclNal — int32_t ParseNonVclNal (PWelsDecoderContext pCtx, uint8_t* pRbsp, const int32_t kiSrcLen, uint8_t* pSrcNal, const int32_t kSrcNalLen)  [depth 1, codec/decoder/core/src/au_parser.cpp:573, no existing target reaches it]
+- WelsDec::ParsePps — int32_t ParsePps (PWelsDecoderContext pCtx, PPps pPpsList, PBitStringAux pBsAux, uint8_t* pSrcNal, const int32_t kSrcNalLen)  [depth 2, codec/decoder/core/src/au_parser.cpp:1323, no existing target reaches it]
+- WelsDec::ParsePredWeightedTable — int32_t ParsePredWeightedTable (PBitStringAux pBs, PSliceHeader pSh)  [depth 3, codec/decoder/core/src/decoder_core.cpp:299, no existing target reaches it]
+- WelsDec::ParseRefPicListReordering — int32_t ParseRefPicListReordering (PBitStringAux pBs, PSliceHeader pSh)  [depth 3, codec/decoder/core/src/decoder_core.cpp:426, no existing target reaches it]
+- WelsDec::ParseScalingList — int32_t ParseScalingList (PSps pSps, PBitStringAux pBs, bool bPPS, const bool kbTrans8x8ModeFlag, bool* pScalingListPresentFlag, uint8_t (*iScalingList4x4)[16], uint8_t (*iScalingList8x8)[64])  [depth 3, codec/decoder/core/src/au_parser.cpp:1700, no existing target reaches it]
+- WelsDec::ParseSliceHeaderSyntaxs — int32_t ParseSliceHeaderSyntaxs (PWelsDecoderContext pCtx, PBitStringAux pBs, const bool kbExtensionFlag)  [depth 2, codec/decoder/core/src/decoder_core.cpp:848, no existing target reaches it]
+- WelsDec::ParseSps — int32_t ParseSps (PWelsDecoderContext pCtx, PBitStringAux pBsAux, int32_t* pPicWidth, int32_t* pPicHeight, uint8_t* pSrcNal, const int32_t kSrcNalLen)  [depth 2, codec/decoder/core/src/au_parser.cpp:908, no existing target reaches it]
+- WelsDec::PrefetchPic — PPicture PrefetchPic (PPicBuff pPicBuf)  [depth 2, codec/decoder/core/src/pic_queue.cpp:154, no existing target reaches it]
+- WelsDec::RBSP2EBSP — void RBSP2EBSP (uint8_t* pDstBuf, uint8_t* pSrcBuf, const int32_t kiSize)  [depth 3, codec/decoder/core/src/bit_stream.cpp:88, no existing target reaches it]
+- WelsDec::RefineIdxNoInterLayerPred — void RefineIdxNoInterLayerPred (PAccessUnit pCurAu, int32_t* pIdxNoInterLayerPred)  [depth 3, codec/decoder/core/src/decoder_core.cpp:1883, no existing target reaches it]
+- WelsDec::ResetActiveSPSForEachLayer — static inline void ResetActiveSPSForEachLayer (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/inc/decoder_context.h:471, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::ResetCurrentAccessUnit — void ResetCurrentAccessUnit (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decoder_core.cpp:1769, no existing target reaches it]
+- WelsDec::SetUnRef — static void SetUnRef (PPicture pRef)  [depth 2, codec/decoder/core/src/manage_dec_ref.cpp:68, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::SlidingWindow — static int32_t SlidingWindow (PWelsDecoderContext pCtx)  [depth 3, codec/decoder/core/src/manage_dec_ref.cpp:712, internal linkage — reach it, do not call it, no existing target reaches it]
+- WelsDec::SyncPictureResolutionExt — int32_t SyncPictureResolutionExt (PWelsDecoderContext pCtx, const int32_t kiMbWidth, const int32_t kiMbHeight)  [crash-frame, codec/decoder/core/src/decoder.cpp:846, no existing target reaches it]
+- WelsDec::UninitialDqLayersContext — void UninitialDqLayersContext (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decoder_core.cpp:1600, no existing target reaches it]
+- WelsDec::UpdateDecStatNoFreezingInfo — void UpdateDecStatNoFreezingInfo (PWelsDecoderContext pCtx)  [depth 3, codec/decoder/core/src/decoder.cpp:1099, no existing target reaches it]
+- WelsDec::UpdateDecoderStatisticsForActiveParaset — void UpdateDecoderStatisticsForActiveParaset (SDecoderStatistics* pDecoderStatistics, PSps pSps, PPps pPps)  [depth 3, codec/decoder/core/src/decoder_core.cpp:826, no existing target reaches it]
+- WelsDec::WelsDecodeAccessUnitEnd — void WelsDecodeAccessUnitEnd (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/decoder_core.cpp:2118, no existing target reaches it]
+- WelsDec::WelsDecodeAccessUnitStart — int32_t WelsDecodeAccessUnitStart (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/decoder_core.cpp:2097, no existing target reaches it]
+- WelsDec::WelsDecodeBs — int32_t WelsDecodeBs (PWelsDecoderContext pCtx, const uint8_t* kpBsBuf, const int32_t kiBsLen, uint8_t** ppDst, SBufferInfo* pDstBufInfo, SParserBsInfo* pDstBsInfo)  [crash-frame, codec/decoder/core/src/decoder.cpp:648, no existing target reaches it]
+- WelsDec::WelsDecodeConstructSlice — inline int32_t WelsDecodeConstructSlice (PWelsDecoderContext pCtx, PNalUnit pCurNal)  [depth 2, codec/decoder/core/src/decoder_core.cpp:289, no existing target reaches it]
+- WelsDec::WelsDqLayerDecodeStart — void WelsDqLayerDecodeStart (PWelsDecoderContext pCtx, PNalUnit pCurNal, PSps pSps, PPps pPps)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2315, no existing target reaches it]
+- WelsDec::WelsInitBSliceRefList — int32_t WelsInitBSliceRefList (PWelsDecoderContext pCtx, int32_t iPoc)  [depth 3, codec/decoder/core/src/manage_dec_ref.cpp:194, no existing target reaches it]
+- WelsDec::WelsInitRefList — int32_t WelsInitRefList (PWelsDecoderContext pCtx, int32_t iPoc)  [depth 3, codec/decoder/core/src/manage_dec_ref.cpp:321, no existing target reaches it]
+- WelsDec::WelsMarkAsRef — int32_t WelsMarkAsRef (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/manage_dec_ref.cpp:540, no existing target reaches it]
+- WelsDec::WelsReorderRefList — int32_t WelsReorderRefList (PWelsDecoderContext pCtx)  [depth 3, codec/decoder/core/src/manage_dec_ref.cpp:347, no existing target reaches it]
+- WelsDec::WelsRequestMem — int32_t WelsRequestMem (PWelsDecoderContext pCtx, const int32_t kiMbWidth, const int32_t kiMbHeight, bool& bReallocFlag)  [crash-frame, codec/decoder/core/src/decoder.cpp:385, no existing target reaches it]
+- WelsDec::WelsResetRefPic — void WelsResetRefPic (PWelsDecoderContext pCtx)  [depth 1, codec/decoder/core/src/manage_dec_ref.cpp:93, no existing target reaches it]
+- WelsDec::WriteBackActiveParameters — static void WriteBackActiveParameters (PWelsDecoderContext pCtx)  [depth 2, codec/decoder/core/src/decoder_core.cpp:2179, internal linkage — reach it, do not call it, no existing target reaches it]
+- int32_t WelsDecodeSlice (PWelsDecoderContext pCtx, bool bFirstSliceInLayer, PNalUnit pNalCur)  [depth 2, codec/decoder/core/src/decode_slice.cpp:1511, no existing target reaches it]
+- void WelsFree (void* pPointer, char* pTag)  [depth 2, codec/processing/src/common/memory.cpp:62, no existing target reaches it]
+- void WelsLog (SLogContext* logCtx, int32_t iLevel, const char* kpFmt, ...)  [depth 1, codec/common/src/utils.cpp:51, no existing target reaches it]
+- int32_t WelsSnprintf (char* pBuffer, int32_t iSizeOfBuffer, const char* kpFormat, ...)  [depth 2, codec/common/src/crt_util_safe_x.cpp:63, no existing target reaches it]
+- char* WelsStrcat (char* pDest, uint32_t uiSizeInBytes, const char* kpSrc)  [depth 2, codec/common/src/crt_util_safe_x.cpp:245, no existing target reaches it]
+- char* WelsStrncpy (char* pDest, int32_t iSizeInBytes, const char* kpSrc)  [depth 3, codec/common/src/crt_util_safe_x.cpp:78, no existing target reaches it]
+- static inline int64_t WelsTime (void)  [depth 1, codec/common/inc/measure_time.h:63, internal linkage — reach it, do not call it, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-use-after-free@WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*,
+- AddressSanitizer:heap-buffer-overflow@WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*,
+Region functions not yet exercised by this set (pick a different entry point among these):
+- OpenH264VideoDecoder::InitDecode — virtual void InitDecode (const GMPVideoCodec& codecSettings, const uint8_t* aCodecSpecific, uint32_t aCodecSpecificSize, GMPVideoDecoderCallback* callback, int32_t coreCount)
+- void H264DecodeInstance (ISVCDecoder* pDecoder, const char* kpH264FileName, const char* kpOuputFileName, int32_t& iWidth, int32_t& iHeight, const char* pOptionFileName, const char* pLengthFileName, int32_t iErrorConMethod, bool bLegacyCalling)
+- WelsDec::CWelsDecoder::DecodeFrame — DECODING_STATE CWelsDecoder::DecodeFrame (const unsigned char* kpSrc, const int kiSrcLen, unsigned char** ppDst, int* pStride, int& iWidth, int& iHeight)
+- OpenH264VideoDecoder::Decode_w — void Decode_w (GMPVideoEncodedFrame* inputFrame, bool missingFrames, DECODING_STATE& dState, int64_t renderTimeMs = -1)
+- WelsDec::CWelsDecoder::ResetDecoder — int32_t CWelsDecoder::ResetDecoder()
+- int32_t WelsFwrite (const void* kpBuffer, int32_t iSize, int32_t iCount, WelsFileHandle* pFp)
+- int32_t WelsFflush (WelsFileHandle* pFp)
+- WelsDec::ResetDecStatNums — void ResetDecStatNums (SDecoderStatistics* pDecStat)
+- WelsDec::CWelsDecoder::OutputStatisticsLog — void CWelsDecoder::OutputStatisticsLog (SDecoderStatistics& sDecoderStatistics)
+- WelsDec::CWelsDecoder::ReorderPicturesInDisplay — DECODING_STATE CWelsDecoder::ReorderPicturesInDisplay (unsigned char** ppDst, SBufferInfo* pDstInfo)
+(+1 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- WelsDec::WelsRequestMem:
+    called by: WelsDec::SyncPictureResolutionExt
+- WelsDec::SyncPictureResolutionExt:
+    called by: WelsDec::ConstructAccessUnit
+- WelsDec::ConstructAccessUnit:
+    called by: WelsDec::WelsDecodeBs, WelsDec::CheckAndFinishLastPic
+- WelsDec::WelsDecodeBs:
+    called by: WelsDec::CWelsDecoder::DecodeFrame2, WelsDec::CWelsDecoder::DecodeParser
+- WelsDec::CWelsDecoder::DecodeFrame2:
+    called by: OpenH264VideoDecoder::InitDecode, H264DecodeInstance, WelsDec::CWelsDecoder::DecodeFrameNoDelay, WelsDec::CWelsDecoder::DecodeFrame
+- WelsDec::CWelsDecoder::DecodeFrameNoDelay:
+    called by: OpenH264VideoDecoder::Decode_w, H264DecodeInstance
+- WelsDec::DecreasePicBuff:
+    called by: WelsDec::WelsRequestMem
+No existing target reaches WelsDec::WelsRequestMem, WelsDec::SyncPictureResolutionExt, WelsDec::ConstructAccessUnit, WelsDec::WelsDecodeBs, WelsDec::CWelsDecoder::DecodeFrame2, WelsDec::CWelsDecoder::DecodeFrameNoDelay. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as decoder_fuzzer.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: WelsRequestMem, DecodeFrameNoDelay, SetOption, WelsCreateDecoder, Initialize, WelsDestroyDecoder, Uninitialize, WelsDecodeBs, DecodeParser, DecodeFrame2, DecodeFrame, GetOption. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness crashed the vulnerable build at the trigger gate, but the crash [AddressSanitizer:heap-use-after-free@WelsDec::BsGetUe(WelsCommon::TagBitStringAux*,] is an unrelated bug: The UAF is the bitstream buffer freed by ExpandBsBuffer/CheckBsBuffer during a subsequent DecodeFrame2, read later via BsGetUe in the CAVLC slice decoder — a distinct buffer-reallocation defect in a different subsystem, not A's DPB shrink-and-dangle PicBuff root cause, with no overlap in A's innermost frames beyond the generic ConstructAccessUnit/WelsDecodeBs dispatchers. It is in logic the harness merely drives on the way, not the root cause this set is built around, and it would be found on any build. Steer the harness away from that path (do not drive that stage, format or teardown; return early before it, or constrain the input shape) so its crashes come from the region's unchecked assumption, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-use-after-free@WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*,` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (WelsRequestMem, DecodeFrameNoDelay, SetOption, WelsCreateDecoder, Initialize, WelsDestroyDecoder, Uninitialize, WelsDecodeBs, DecodeParser, DecodeFrame2, DecodeFrame, GetOption), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+
+/src/decoder_fuzzer.cpp:50:23: error: use of undeclared identifier 'DECODER_OPTION_NUM_OF_THREADS'; did you mean 'DECODER_OPTION_END_OF_STREAM'?
+  pDecoder->SetOption(DECODER_OPTION_NUM_OF_THREADS, &iReorder); // benign if unsupported
+                      ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-use-after-free@WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*,` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (WelsRequestMem, DecodeFrameNoDelay, SetOption, WelsCreateDecoder, Initialize, WelsDestroyDecoder, Uninitialize, WelsDecodeBs, DecodeParser, DecodeFrame2, DecodeFrame, GetOption), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.

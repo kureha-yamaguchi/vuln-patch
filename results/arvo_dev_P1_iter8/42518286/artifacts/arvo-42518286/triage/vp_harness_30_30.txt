@@ -1,0 +1,327 @@
+## Bug A
+
+Project: libredwg  (original fuzz target llvmfuzz)
+
+A's crash type: attempting double-free on 0x604000000110 in thread T0
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 dwg_free  /src/libredwg/src/free.c:1553
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: attempting double-free on 0x604000000110 in thread T0:
+SCARINESS: 42 (double-free)
+    #0 0x523932 in __interceptor_free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x110f79f in dwg_free /src/libredwg/src/free.c:1553:15
+    #2 0x55ab7b in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c
+    #3 0x4552b3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #4 0x440f42 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #5 0x44678c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #6 0x46f382 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #7 0x7fc4b32690b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+    #8 0x41f76d in _start (/out/llvmfuzz+0x41f76d)
+
+DEDUP_TOKEN: __interceptor_free--dwg_free--LLVMFuzzerTestOneInput
+0x604000000110 is located 0 bytes inside of 48-byte region [0x604000000110,0x604000000140)
+freed by thread T0 here:
+    #0 0x523932 in __interceptor_free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x110fcbe in dwg_free_preR13_header_vars /src/libredwg/src/./header_variables_r11.spec:252:5
+    #2 0x110fcbe in dwg_free /src/libredwg/src/free.c:1505:9
+    #3 0x55ab7b in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c
+    #4 0x4552b3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x440f42 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x44678c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x46f382 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7fc4b32690b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+
+DEDUP_TOKEN: __interceptor_free--dwg_free_preR13_header_vars--dwg_free
+previously allocated by thread T0 here:
+    #0 0x523d22 in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:138:3
+    #1 0x5bc520 in dwg_new_ref /src/libredwg/src/decode.c:4027:43
+    #2 0x3a05d
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The error path in dwg_new_ref (reached from dwg_add_handleref inside dwg_add_Document while decode_preR13 handles a file with absurd 0xffffffff table/section fields) tears down the whole Dwg_Data by calling dwg_free(dwg) and returns NULL. Neither the decoder nor the outer caller treats the document as already freed. dwg_free is not idempotent: dwg_free_preR13_header_vars and the other dwg_free_* helpers free pointers without NULLing them. When the caller (fuzz harness / dwg_read_file) calls dwg_free again, the same header-var pointer is freed a second time.
+  H1: dwg_free_header_vars — In R13+ files the internal dwg_free from a failed dwg_new_ref/dwg_add_handleref uses dwg_free_header_vars instead of the preR13 variant. Its FREE_IF of HANDLE refs and TV/TU strings does not leave dwg
+  H2: dwg_free_object — dwg_free's first loop frees every non-control object without resetting dwg->num_objects until the very end. If the internal dwg_free runs and the object array is not reset, the second dwg_free walks t
+  H3: free_preR13_object — preR13 table entries such as LAYER/LTYPE/STYLE added by decode_preR13 before the failing dwg_add_Document/handleref are freed by free_preR13_object during the internal dwg_free, and their names are no
+  H4: dwg_free_summaryinfo — dwg_free unconditionally calls dwg_free_summaryinfo, which frees summaryinfo TU strings and props without nulling them. The same double-dwg_free sequence double-frees these strings once an R2004+ summ
+  H5: dwg_free_appinfo — Same unconditional teardown frees appinfo strings (name, version, comment, product_xml) without clearing them. A repeated dwg_free after an internal error-path free double-frees them.
+  H6: dwg_free_security — dwg_free_security frees security.password/crypto strings with the same no-NULL FREE_IF pattern and is reached by both dwg_free calls.
+  H7: dwg_free_acds — The AcDsPrototype segments/data are freed in dwg_free_acds and not reset. A second dwg_free double-frees them.
+  H8: dwg_add_Document — The same dwg_add_handleref -> dwg_new_ref failure, which internally calls dwg_free, is reachable from the in_dxf importer when it builds the document. The DXF reader then frees again via dwg_free.
+  H9: dwg_add_Document — in_json imports call dwg_add_handleref/dwg_new_ref for every handle. On allocation failure the internal dwg_free runs, and dwg_read_json's caller frees again.
+  H10: dwg_free_variable_type — For R2000+ files with classes, dwg_free_object dispatches to dwg_free_variable_type/dwg_free_variable_no_class. These free per-object fields, and the class table is freed later in dwg_free without the
+
+## Harness (vp_harness_30)
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+#include <sys/stat.h>
+#include <dwg.h>
+#include "common.h"
+#include "decode.h"
+#include "encode.h"
+#include "bits.h"
+#ifndef DISABLE_DXF
+#  include "out_dxf.h"
+#  ifndef DISABLE_JSON
+#    include "in_json.h"
+#    include "out_json.h"
+#  endif
+#  include "in_dxf.h"
+#endif
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+extern int LLVMFuzzerTestOneInput (const unsigned char *data, size_t size);
+
+/* Header strings understood by the JSON FILEHEADER parser (dwg_version_hdr_type).
+   Only well-known codes: an unknown string makes json_FILEHEADER exit(). */
+static const char *const hdr_versions[] = {
+  "AC1009", /* R_11  -> preR13 teardown */
+  "AC1004", /* R_9 */
+  "AC1006", /* R_10 */
+  "AC1012", /* R_13 */
+  "AC1014", /* R_14 */
+  "AC1015", /* R_2000 -> dwg_free_header_vars */
+  "AC1018", /* R_2004 -> summaryinfo/appinfo/security */
+  "AC1021", /* R_2007 */
+  "AC1024", /* R_2010 */
+  "AC1027", /* R_2013 -> acds */
+  "AC1032", /* R_2018 */
+};
+#define N_HDR_VERSIONS (sizeof (hdr_versions) / sizeof (hdr_versions[0]))
+
+static const char *const obj_names[] = {
+  "LAYER", "LTYPE", "STYLE", "BLOCK_HEADER", "VIEW", "UCS", "VPORT",
+  "DIMSTYLE", "APPID", "DICTIONARY",
+};
+static const unsigned obj_types[] = { 51, 57, 53, 49, 61, 63, 65, 69, 67, 42 };
+#define N_OBJS (sizeof (obj_names) / sizeof (obj_names[0]))
+
+static unsigned char
+byte_at (const unsigned char *data, size_t size, size_t i)
+{
+  return size ? data[i % size] : 0;
+}
+
+static uint32_t
+u32_at (const unsigned char *data, size_t size, size_t off)
+{
+  return (uint32_t)byte_at (data, size, off)
+         | ((uint32_t)byte_at (data, size, off + 1) << 8)
+         | ((uint32_t)byte_at (data, size, off + 2) << 16)
+         | ((uint32_t)byte_at (data, size, off + 3) << 24);
+}
+
+static unsigned
+pick_version (const unsigned char *data, size_t size)
+{
+  unsigned v;
+  if (size >= 6)
+    for (v = 0; v < N_HDR_VERSIONS; v++)
+      if (memcmp (data, hdr_versions[v], 6) == 0)
+        return v;
+  return byte_at (data, size, 6) % N_HDR_VERSIONS;
+}
+
+/* Route H9: JSON import -> dwg_add_Document / dwg_add_handleref / dwg_new_ref,
+   whose error path may already dwg_free() the document; then add more refs
+   through the public dwg_add_handleref and tear down with dwg_free. */
+static void
+json_route (const unsigned char *data, size_t size)
+{
+#ifndef DISABLE_JSON
+  char json[768];
+  Dwg_Data dwg;
+  Bit_Chain dat;
+  unsigned char *buf;
+  int n, err;
+  unsigned v = pick_version (data, size);
+  unsigned long h1 = (unsigned long)u32_at (data, size, 7);
+  unsigned long h2 = (unsigned long)u32_at (data, size, 12);
+  unsigned long h3 = (unsigned long)u32_at (data, size, 17);
+  unsigned o1 = byte_at (data, size, 21) % N_OBJS;
+  unsigned o2 = byte_at (data, size, 22) % N_OBJS;
+  unsigned c1 = byte_at (data, size, 23) % 16;
+  unsigned c2 = byte_at (data, size, 24) % 16;
+  unsigned shape = byte_at (data, size, 25);
+
+  if (shape & 1)
+    n = snprintf (json, sizeof (json),
+                  "{\"created_by\":\"llvmfuzz\","
+                  "\"FILEHEADER\":{\"version\":\"%s\"},"
+                  "\"OBJECTS\":["
+                  "{\"object\":\"%s\",\"index\":0,\"type\":%u,"
+                  "\"handle\":[%u,%lu],\"name\":\"A%02x\"},"
+                  "{\"object\":\"%s\",\"index\":1,\"type\":%u,"
+                  "\"handle\":[%u,%lu],\"name\":\"B%02x\"}"
+                  "]}",
+                  hdr_versions[v], obj_names[o1], obj_types[o1], c1, h1,
+                  byte_at (data, size, 26), obj_names[o2], obj_types[o2], c2,
+                  h2, byte_at (data, size, 27));
+  else
+    n = snprintf (json, sizeof (json),
+                  "{\"created_by\":\"llvmfuzz\","
+                  "\"FILEHEADER\":{\"version\":\"%s\"},"
+                  "\"OBJECTS\":["
+                  "{\"object\":\"%s\",\"index\":0,\"type\":%u,"
+                  "\"handle\":[%u,%lu],\"name\":\"C%02x\"}"
+                  "]}",
+                  hdr_versions[v], obj_names[o1], obj_types[o1], c1, h1,
+                  byte_at (data, size, 26));
+  if (n <= 0 || (size_t)n >= sizeof (json))
+    return;
+
+  buf = (unsigned char *)malloc ((size_t)n + 1);
+  if (!buf)
+    return;
+  memcpy (buf, json, (size_t)n + 1);
+
+  memset (&dwg, 0, sizeof (dwg));
+  memset (&dat, 0, sizeof (dat));
+  dat.chain = buf;
+  dat.size = (size_t)n;
+
+  err = dwg_read_json (&dat, &dwg);
+  free (buf);
+  if (err >= DWG_ERR_CRITICAL)
+    {
+      dwg_free (&dwg);
+      return;
+    }
+
+  /* More global refs with fuzzer-owned absolute handles: every call goes
+     through dwg_new_ref, whose failure path frees the whole Dwg_Data. */
+  dwg_add_handleref (&dwg, (BITCODE_RC)(c1 + 2), h2, NULL);
+  dwg_add_handleref (&dwg, (BITCODE_RC)(c2 + 2), h3, NULL);
+  dwg_free (&dwg);
+#else
+  (void)data;
+  (void)size;
+#endif
+}
+
+int
+LLVMFuzzerTestOneInput (const unsigned char *data, size_t size)
+{
+  Dwg_Data dwg;
+  Bit_Chain dat;
+
+  if (size < 2)
+    return 0;
+
+  /* New route first: same bytes drive the JSON importer container. */
+  json_route (data, size);
+
+  /* Anchor: same bytes -> DWG decoder exactly like the reference harness. */
+  if (size > 2 && data[0] == 'A' && data[1] == 'C')
+    {
+      memset (&dwg, 0, sizeof (dwg));
+      memset (&dat, 0, sizeof (dat));
+      dat.chain = (unsigned char *)data;
+      dat.size = size;
+      if (dwg_decode (&dat, &dwg) >= DWG_ERR_CRITICAL)
+        {
+          dwg_free (&dwg);
+          return 0;
+        }
+      dwg_add_handleref (&dwg, (BITCODE_RC)(byte_at (data, size, 11) % 16),
+                         (unsigned long)u32_at (data, size, 12), NULL);
+      dwg_free (&dwg);
+    }
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 2s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@decode_preR13_section_hdr
+Stack (project frames, innermost first):
+  decode_preR13_section_hdr  /src/libredwg/src/decode_r11.c:136
+  decode_preR13  /src/libredwg/src/decode_r11.c:709
+  dwg_decode  /src/libredwg/src/decode.c:209
+
+Sanitizer report:
+```
+==18663==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x611000000504 at pc 0x000000f87fe5 bp 0x7f468511b300 sp 0x7f468511b2f8
+WRITE of size 4 at 0x611000000504 thread T0
+SCARINESS: 36 (4-byte-write-heap-buffer-overflow)
+    #0 0xf87fe4 in decode_preR13_section_hdr /src/libredwg/src/decode_r11.c:136:13
+    #1 0xf83f2a in decode_preR13 /src/libredwg/src/decode_r11.c:709:12
+    #2 0x58cf31 in dwg_decode /src/libredwg/src/decode.c:209:23
+    #3 0x55b454 in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:171:11
+    #4 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x44676c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7fb3966900b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+    #9 0x41f74d in _start (/out/llvmfuzz+0x41f74d)
+
+DEDUP_TOKEN: decode_preR13_section_hdr--decode_preR13--dwg_decode
+0x611000000504 is located 4 bytes to the right of 256-byte region [0x611000000400,0x611000000500)
+allocated by thread T0 here:
+    #0 0x523d02 in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:138:3
+    #1 0xf83584 in decode_preR13 /src/libredwg/src/decode_r11.c:672:40
+    #2 0x58cf31 in dwg_decode /src/libredwg/src/decode.c:209:23
+    #3 0x55b454 in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:171:11
+    #4 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x44676c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7fb3966900b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+
+DEDUP_TOKEN: __interceptor_calloc--decode_preR13--dwg_decode
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/libredwg/src/decode_r11.c:136:13 in decode_preR13_section_hdr
+Shadow bytes around the buggy address:
+  0x0c227fff8050: fa fa fa fa fa fa fa fa 00 00 00 00 00 00 00 00
+  0x0c227fff8060: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c227fff8070: 00 00 00 00 00 00 fa fa fa fa fa fa fa fa fa fa
+  0x0c227fff8080: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c227fff8090: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x0c227fff80a0:[fa]fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c227fff80b0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c227fff80c0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c227fff80d0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c227fff80e0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c227fff80f0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==18663==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "sibling_in_region", "confidence": 0.6, "reason": "The crash is a genuine out-of-bounds write in decode_preR13_section_hdr, reached through a normal dwg_decode call (no harness misuse): a missing bounds check on preR13 section/table entries against a 256-byte calloc'd array in decode_preR13. That is a different defect from A's non-idempotent dwg_free double-free, but it sits in the same preR13 decode path (decode_preR13, which leads to A's dwg_add_Document/dwg_new_ref allocation) and is triggered by the same malformed section fields in the same R11 input format."}
+
+---- parsed ----
+{
+ "relation": "sibling_in_region",
+ "confidence": 0.6,
+ "reason": "The crash is a genuine out-of-bounds write in decode_preR13_section_hdr, reached through a normal dwg_decode call (no harness misuse): a missing bounds check on preR13 section/table entries against a 256-byte calloc'd array in decode_preR13. That is a different defect from A's non-idempotent dwg_free double-free, but it sits in the same preR13 decode path (decode_preR13, which leads to A's dwg_add_Document/dwg_new_ref allocation) and is triggered by the same malformed section fields in the same R11 input format.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@decode_preR13_section_hdr",
+ "harness": "vp_harness_30",
+ "how": "found by fuzzing, 2s into a 90s fork-mode screen run"
+}

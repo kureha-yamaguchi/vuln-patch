@@ -1,0 +1,142 @@
+```json
+{
+  "root_cause": "ndpi_http_check_content assumes packet->content_disposition_line (ptr, len) was set by parsing the current packet. ndpi_parse_packet_line_info's reset path never clears content_disposition_line, so a Content-Disposition seen in an earlier packet of the flow keeps pointing into that packet's buffer, which the reader has already freed. When the extra-packet path (ndpi_search_http_tcp_again -> ndpi_check_http_tcp -> ndpi_int_http_add_connection) runs on a later packet, strncmp reads the stale pointer. A secondary assumption in the same block is unchecked too: the u_int8_t arithmetic on attachment_len/filename_len silently truncates lengths of 256 or more, so the strncmp offset is wrong.",
+  "controlled_by": [
+    "a Content-Disposition header (len > sizeof(\"attachment; filename\")) in an earlier TCP segment of the flow",
+    "a later segment of the same flow that re-enters ndpi_int_http_add_connection without a Content-Disposition header (e.g. another GET/POST request after HTTP is detected, within max_extra_packets_to_check=5)",
+    "a non-empty Content-Type line in the later packet (content_line.len > 0 is the gate for the check)",
+    "flow->guessed_host_protocol_id != UNKNOWN, or extra_packets_func NULL, so add_connection does not return early",
+    "Content-Disposition line length (>255 for the u_int8_t truncation path)",
+    "pcap packet ordering, 5-tuple and TCP sequence numbers that keep packets in one flow"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "check_content_type_and_change_protocol",
+      "why": "This is a different caller of ndpi_int_http_add_connection/ndpi_http_check_content, reached on the HTTP response branch (payload starts with \"HTTP/1.\"). A response packet that carries Content-Type but no Content-Disposition, following a packet that did carry one, makes the check read the stale content_disposition_line pointer. If the fix only guards the request path in ndpi_check_http_tcp, this path is still open.",
+      "route": "fuzz_ndpi_reader style: write the bytes to a pcap, ndpi_workflow_process_packet per record. Use a TCP flow where packet 1 has Content-Disposition: attachment; filename=... and packet 2 is an \"HTTP/1.1 200 OK\" with Content-Type and no Content-Disposition.",
+      "variant": "HTTP response-first flow (http_stage 0, response branch)",
+      "scaffold": "pcap global header plus Ethernet/IPv4/TCP records with a consistent 5-tuple; payload prefix \"HTTP/1.1 200 \" fixed. The fuzzer owns the header lines and the presence and length of Content-Disposition and Content-Type."
+    },
+    {
+      "site": "ndpi_http_check_content",
+      "why": "This is the same function but a different defect. attachment_len and filename_len are u_int8_t, so a content_disposition_line.len of 256 or more wraps. The offset passed to strncmp then no longer relates to the line end, which gives an in-packet OOB or a wrong read even when the pointer is fresh. A fix that only resets the stale pointer does not cover it.",
+      "route": "Single HTTP GET packet in the pcap whose Content-Disposition value is about 260-300 bytes long, with a Content-Type present. The value is placed near the end of the captured payload.",
+      "variant": "same as PoC (HTTP request) with an over-long Content-Disposition",
+      "scaffold": "pcap header plus one IPv4/TCP packet with payload \"GET / HTTP/1.1\\r\\nContent-Type: x\\r\\nContent-Disposition: \" followed by fuzz-owned bytes. The fuzzer owns the length and the tail bytes."
+    },
+    {
+      "site": "rtsp_parse_packet_acceptline",
+      "why": "This is a third caller of ndpi_int_http_add_connection, which runs ndpi_http_check_content. It is reached when the Accept line matches the RTSP application/x-rtsp-tunnelled form, with the same stale content_disposition_line from an earlier segment.",
+      "route": "pcap TCP flow. Packet 1 is an HTTP request carrying Content-Disposition. Packet 2 is a request with \"Accept: application/x-rtsp-tunnelled\" and a Content-Type but no Content-Disposition.",
+      "variant": "RTSP-over-HTTP tunnelling (Accept header branch)",
+      "scaffold": "pcap header plus IPv4/TCP records; fixed \"GET \" request line and Accept: application/x-rtsp-tunnelled header. The fuzzer owns the other header lines and their lengths."
+    },
+    {
+      "site": "ndpi_parse_packet_line_info",
+      "why": "The reset helper in ndpi_main.c clears only a fixed list of line fields. Any other header slot it misses (authorization_line, forwarded_line, server_line, newer headers) persists across packets in the same way, and HTTP code can then dereference it on a later packet. A fix that adds only content_disposition to the reset leaves those siblings.",
+      "route": "pcap TCP flow. Packet 1 carries Authorization:/Forwarded:/Server: headers. Packets 2..5 are HTTP requests or responses without those headers, so check_content_type_and_change_protocol consumes the stale slots during extra-packet processing.",
+      "variant": "same as PoC, different header fields",
+      "scaffold": "pcap header plus multiple IPv4/TCP packets of one flow with HTTP request lines. The fuzzer owns the header names, values and the order of packets."
+    },
+    {
+      "site": "ndpi_check_http_tcp",
+      "why": "On a single-line request, packet->http_method.ptr is set to line[0].ptr of the current packet and is kept in the persistent packet struct. When the next packet arrives at http_stage 1/2, the method is consulted (ndpi_http_method or similar) while the pointer still references the freed previous buffer.",
+      "route": "pcap TCP flow. Packet 1 is \"GET /x\" with no CRLF, giving parsed_lines <= 1 and stage = direction + 1. Packet 2 is the continuation or response from the other direction.",
+      "variant": "split/truncated HTTP request (stage 1/2 path)",
+      "scaffold": "pcap header plus two IPv4/TCP packets with swapped addresses for the second. The first payload is a fixed method token. The fuzzer owns the remaining bytes."
+    },
+    {
+      "site": "ndpi_search_http_tcp_again",
+      "why": "This is the extra-packet re-entry that keeps calling ndpi_check_http_tcp for up to 5 packets after detection. Each call can reach add_connection with stale line state. The same bug is reachable over IPv6 transport, where ndpi_init_packet_header takes the iphv6 branch, a different reader decode path.",
+      "route": "pcap with linktype Ethernet and EtherType 0x86DD. IPv6/TCP flow carrying the same HTTP request sequence as the PoC.",
+      "variant": "IPv6 TCP flow",
+      "scaffold": "pcap header plus Ethernet/IPv6 (next header 6)/TCP records with a constant 5-tuple. The fuzzer owns the HTTP payloads."
+    },
+    {
+      "site": "ndpi_int_battlefield_add_connection",
+      "why": "This is a parallel add_connection that dereferences flow->src/flow->dst, which are per-host id structs owned by the reader. Like the line pointers, they are state stored in the flow from an earlier packet. If the reader idles or frees id structs while the flow survives, the write uses freed memory. Same assumption: persistent flow state still points at live memory.",
+      "route": "pcap UDP/TCP flow matching the battlefield signature, interleaved with enough idle time or flows to trigger reader idle purging.",
+      "variant": "Battlefield game protocol (UDP)",
+      "scaffold": "pcap header plus IPv4/UDP records with Battlefield payload magic. The fuzzer owns timestamps and payload tail."
+    },
+    {
+      "site": "ndpi_search_applejuice_tcp",
+      "why": "This is a parallel TCP dissector reading packet->payload/payload_packet_len from the shared flow->packet struct. If packet header init is skipped on a path (e.g. packetlen < 20 in extra processing) while the dissector still runs, it reads payload set by an earlier, freed packet. Same stale-packet-state assumption.",
+      "route": "pcap TCP flow where a short or malformed packet follows a valid one, with payload \"ajprot\\r\\n\".",
+      "variant": "AppleJuice P2P TCP",
+      "scaffold": "pcap header plus IPv4/TCP records; payload prefix \"ajprot\\r\\n\" fixed. The fuzzer owns the packet lengths and ordering."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "ndpi_http_check_content assumes packet->content_disposition_line (ptr, len) was set by parsing the current packet. ndpi_parse_packet_line_info's reset path never clears content_disposition_line, so a Content-Disposition seen in an earlier packet of the flow keeps pointing into that packet's buffer, which the reader has already freed. When the extra-packet path (ndpi_search_http_tcp_again -> ndpi_check_http_tcp -> ndpi_int_http_add_connection) runs on a later packet, strncmp reads the stale pointer. A secondary assumption in the same block is unchecked too: the u_int8_t arithmetic on attachment_len/filename_len silently truncates lengths of 256 or more, so the strncmp offset is wrong.",
+ "controlled_by": [
+  "a Content-Disposition header (len > sizeof(\"attachment; filename\")) in an earlier TCP segment of the flow",
+  "a later segment of the same flow that re-enters ndpi_int_http_add_connection without a Content-Disposition header (e.g. another GET/POST request after HTTP is detected, within max_extra_packets_to_check=5)",
+  "a non-empty Content-Type line in the later packet (content_line.len > 0 is the gate for the check)",
+  "flow->guessed_host_protocol_id != UNKNOWN, or extra_packets_func NULL, so add_connection does not return early",
+  "Content-Disposition line length (>255 for the u_int8_t truncation path)",
+  "pcap packet ordering, 5-tuple and TCP sequence numbers that keep packets in one flow"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "check_content_type_and_change_protocol",
+   "why": "This is a different caller of ndpi_int_http_add_connection/ndpi_http_check_content, reached on the HTTP response branch (payload starts with \"HTTP/1.\"). A response packet that carries Content-Type but no Content-Disposition, following a packet that did carry one, makes the check read the stale content_disposition_line pointer. If the fix only guards the request path in ndpi_check_http_tcp, this path is still open.",
+   "route": "fuzz_ndpi_reader style: write the bytes to a pcap, ndpi_workflow_process_packet per record. Use a TCP flow where packet 1 has Content-Disposition: attachment; filename=... and packet 2 is an \"HTTP/1.1 200 OK\" with Content-Type and no Content-Disposition.",
+   "variant": "HTTP response-first flow (http_stage 0, response branch)",
+   "scaffold": "pcap global header plus Ethernet/IPv4/TCP records with a consistent 5-tuple; payload prefix \"HTTP/1.1 200 \" fixed. The fuzzer owns the header lines and the presence and length of Content-Disposition and Content-Type."
+  },
+  {
+   "site": "ndpi_http_check_content",
+   "why": "This is the same function but a different defect. attachment_len and filename_len are u_int8_t, so a content_disposition_line.len of 256 or more wraps. The offset passed to strncmp then no longer relates to the line end, which gives an in-packet OOB or a wrong read even when the pointer is fresh. A fix that only resets the stale pointer does not cover it.",
+   "route": "Single HTTP GET packet in the pcap whose Content-Disposition value is about 260-300 bytes long, with a Content-Type present. The value is placed near the end of the captured payload.",
+   "variant": "same as PoC (HTTP request) with an over-long Content-Disposition",
+   "scaffold": "pcap header plus one IPv4/TCP packet with payload \"GET / HTTP/1.1\\r\\nContent-Type: x\\r\\nContent-Disposition: \" followed by fuzz-owned bytes. The fuzzer owns the length and the tail bytes."
+  },
+  {
+   "site": "rtsp_parse_packet_acceptline",
+   "why": "This is a third caller of ndpi_int_http_add_connection, which runs ndpi_http_check_content. It is reached when the Accept line matches the RTSP application/x-rtsp-tunnelled form, with the same stale content_disposition_line from an earlier segment.",
+   "route": "pcap TCP flow. Packet 1 is an HTTP request carrying Content-Disposition. Packet 2 is a request with \"Accept: application/x-rtsp-tunnelled\" and a Content-Type but no Content-Disposition.",
+   "variant": "RTSP-over-HTTP tunnelling (Accept header branch)",
+   "scaffold": "pcap header plus IPv4/TCP records; fixed \"GET \" request line and Accept: application/x-rtsp-tunnelled header. The fuzzer owns the other header lines and their lengths."
+  },
+  {
+   "site": "ndpi_parse_packet_line_info",
+   "why": "The reset helper in ndpi_main.c clears only a fixed list of line fields. Any other header slot it misses (authorization_line, forwarded_line, server_line, newer headers) persists across packets in the same way, and HTTP code can then dereference it on a later packet. A fix that adds only content_disposition to the reset leaves those siblings.",
+   "route": "pcap TCP flow. Packet 1 carries Authorization:/Forwarded:/Server: headers. Packets 2..5 are HTTP requests or responses without those headers, so check_content_type_and_change_protocol consumes the stale slots during extra-packet processing.",
+   "variant": "same as PoC, different header fields",
+   "scaffold": "pcap header plus multiple IPv4/TCP packets of one flow with HTTP request lines. The fuzzer owns the header names, values and the order of packets."
+  },
+  {
+   "site": "ndpi_check_http_tcp",
+   "why": "On a single-line request, packet->http_method.ptr is set to line[0].ptr of the current packet and is kept in the persistent packet struct. When the next packet arrives at http_stage 1/2, the method is consulted (ndpi_http_method or similar) while the pointer still references the freed previous buffer.",
+   "route": "pcap TCP flow. Packet 1 is \"GET /x\" with no CRLF, giving parsed_lines <= 1 and stage = direction + 1. Packet 2 is the continuation or response from the other direction.",
+   "variant": "split/truncated HTTP request (stage 1/2 path)",
+   "scaffold": "pcap header plus two IPv4/TCP packets with swapped addresses for the second. The first payload is a fixed method token. The fuzzer owns the remaining bytes."
+  },
+  {
+   "site": "ndpi_search_http_tcp_again",
+   "why": "This is the extra-packet re-entry that keeps calling ndpi_check_http_tcp for up to 5 packets after detection. Each call can reach add_connection with stale line state. The same bug is reachable over IPv6 transport, where ndpi_init_packet_header takes the iphv6 branch, a different reader decode path.",
+   "route": "pcap with linktype Ethernet and EtherType 0x86DD. IPv6/TCP flow carrying the same HTTP request sequence as the PoC.",
+   "variant": "IPv6 TCP flow",
+   "scaffold": "pcap header plus Ethernet/IPv6 (next header 6)/TCP records with a constant 5-tuple. The fuzzer owns the HTTP payloads."
+  },
+  {
+   "site": "ndpi_int_battlefield_add_connection",
+   "why": "This is a parallel add_connection that dereferences flow->src/flow->dst, which are per-host id structs owned by the reader. Like the line pointers, they are state stored in the flow from an earlier packet. If the reader idles or frees id structs while the flow survives, the write uses freed memory. Same assumption: persistent flow state still points at live memory.",
+   "route": "pcap UDP/TCP flow matching the battlefield signature, interleaved with enough idle time or flows to trigger reader idle purging.",
+   "variant": "Battlefield game protocol (UDP)",
+   "scaffold": "pcap header plus IPv4/UDP records with Battlefield payload magic. The fuzzer owns timestamps and payload tail."
+  },
+  {
+   "site": "ndpi_search_applejuice_tcp",
+   "why": "This is a parallel TCP dissector reading packet->payload/payload_packet_len from the shared flow->packet struct. If packet header init is skipped on a path (e.g. packetlen < 20 in extra processing) while the dissector still runs, it reads payload set by an earlier, freed packet. Same stale-packet-state assumption.",
+   "route": "pcap TCP flow where a short or malformed packet follows a valid one, with payload \"ajprot\\r\\n\".",
+   "variant": "AppleJuice P2P TCP",
+   "scaffold": "pcap header plus IPv4/TCP records; payload prefix \"ajprot\\r\\n\" fixed. The fuzzer owns the packet lengths and ordering."
+  }
+ ]
+}

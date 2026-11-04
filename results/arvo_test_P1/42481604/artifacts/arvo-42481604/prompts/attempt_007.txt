@@ -1,0 +1,902 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x60c000000175 thread T0
+  crash stack (innermost first):
+    #0 read_bits_16  [libarchive/archive_read_support_format_rar5.c:1029]
+    #1 decode_number  [libarchive/archive_read_support_format_rar5.c:2412]
+    #2 do_uncompress_block  [libarchive/archive_read_support_format_rar5.c:2972]
+    #3 process_block  [libarchive/archive_read_support_format_rar5.c:3419]
+    #4 do_uncompress_file  [libarchive/archive_read_support_format_rar5.c:3588]
+    #5 uncompress_file  [libarchive/archive_read_support_format_rar5.c:3672]
+    #6 rar5_read_data  [libarchive/archive_read_support_format_rar5.c:3899]
+    #7 archive_read_data  [libarchive/archive_read.c:852]
+  the memory involved was allocated/freed at:
+    #0 merge_block  [libarchive/archive_read_support_format_rar5.c:3221]
+    #1 process_block  [libarchive/archive_read_support_format_rar5.c:3368]
+    #2 do_uncompress_file  [libarchive/archive_read_support_format_rar5.c:3588]
+    #3 uncompress_file  [libarchive/archive_read_support_format_rar5.c:3672]
+    #4 rar5_read_data  [libarchive/archive_read_support_format_rar5.c:3899]
+    #5 archive_read_data  [libarchive/archive_read.c:852]
+  the recorded PoC is 222 bytes
+  its first bytes: 52 61 72 21 1a 07 01 00 8d ef 02 d2 00 02 c7 20 1c 0c 20 20 20 b8 03 01 02 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 ff 20 20 20 20 20 20 20 20 20 20 20 20 20 86 b1 6d 20 54 34 73 7e 52  |Rar!........... ..   ....                .             ..m T4s~R|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `read_bits_16` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `read_bits_16` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int read_bits_16(struct rar5* rar, const uint8_t* p, uint16_t* value) {
+	int bits = (int) ((uint32_t) p[rar->bits.in_addr]) << 16;
+	bits |= (int) p[rar->bits.in_addr + 1] << 8;
+	bits |= (int) p[rar->bits.in_addr + 2];
+	bits >>= (8 - rar->bits.bit_addr);
+	*value = bits & 0xffff;
+	return ARCHIVE_OK;
+}
+```
+
+Function `decode_number` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int decode_number(struct archive_read* a, struct decode_table* table,
+    const uint8_t* p, uint16_t* num)
+{
+	int i, bits, dist;
+	uint16_t bitfield;
+	uint32_t pos;
+	struct rar5* rar = get_context(a);
+
+	if(ARCHIVE_OK != read_bits_16(rar, p, &bitfield)) {
+		return ARCHIVE_EOF;
+	}
+
+	bitfield &= 0xfffe;
+
+	if(bitfield < table->decode_len[table->quick_bits]) {
+		int code = bitfield >> (16 - table->quick_bits);
+		skip_bits(rar, table->quick_len[code]);
+		*num = table->quick_num[code];
+		return ARCHIVE_OK;
+	}
+
+	bits = 15;
+
+	for(i = table->quick_bits + 1; i < 15; i++) {
+		if(bitfield < table->decode_len[i]) {
+			bits = i;
+			break;
+		}
+	}
+
+	skip_bits(rar, bits);
+
+	dist = bitfield - table->decode_len[bits - 1];
+	dist >>= (16 - bits);
+	pos = table->decode_pos[bits] + dist;
+
+	if(pos >= table->size)
+		pos = 0;
+
+	*num = table->decode_num[pos];
+	return ARCHIVE_OK;
+}
+```
+
+Function `do_uncompress_block` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int do_uncompress_block(struct archive_read* a, const uint8_t* p) {
+	struct rar5* rar = get_context(a);
+	uint16_t num;
+	int ret;
+
+	const uint64_t cmask = rar->cstate.window_mask;
+	const struct compressed_block_header* hdr = &rar->last_block_hdr;
+	const uint8_t bit_size = 1 + bf_bit_size(hdr);
+
+	while(1) {
+		if(rar->cstate.write_ptr - rar->cstate.last_write_ptr >
+		    (rar->cstate.window_size >> 1)) {
+			/* Don't allow growing data by more than half of the
+			 * window size at a time. In such case, break the loop;
+			 *  next call to this function will continue processing
+			 *  from this moment. */
+			break;
+		}
+
+		if(rar->bits.in_addr > rar->cstate.cur_block_size - 1 ||
+		    (rar->bits.in_addr == rar->cstate.cur_block_size - 1 &&
+		    rar->bits.bit_addr >= bit_size))
+		{
+			/* If the program counter is here, it means the
+			 * function has finished processing the block. */
+			rar->cstate.block_parsing_finished = 1;
+			break;
+		}
+
+		/* Decode the next literal. */
+		if(ARCHIVE_OK != decode_number(a, &rar->cstate.ld, p, &num)) {
+			return ARCHIVE_EOF;
+		}
+
+		/* Num holds a decompression literal, or 'command code'.
+		 *
+		 * - Values lower than 256 are just bytes. Those codes
+		 *   can be stored in the output buffer directly.
+		 *
+		 * - Code 256 defines a new filter, which is later used to
+		 *   ransform the data block accordingly to the filter type.
+		 *   The data block needs to be fully uncompressed first.
+		 *
+		 * - Code bigger than 257 and smaller than 262 define
+		 *   a repetition pattern that should be copied from
+		 *   an already uncompressed chunk of data.
+		 */
+
+		if(num < 256) {
+			/* Directly store the byte. */
+			int64_t write_idx = rar->cstate.solid_offset +
+			    rar->cstate.write_ptr++;
+
+			rar->cstate.window_buf[write_idx & cmask] =
+			    (uint8_t) num;
+			continue;
+		} else if(num >= 262) {
+			uint16_t dist_slot;
+			int len = decode_code_length(rar, p, num - 262),
+				dbits,
+				dist = 1;
+
+			if(len == -1) {
+				archive_set_error(&a->archive,
+				    ARCHIVE_ERRNO_PROGRAMMER,
+				    "Failed to decode the code length");
+
+				return ARCHIVE_FATAL;
+			}
+
+			if(ARCHIVE_OK != decode_number(a, &rar->cstate.dd, p,
+			    &dist_slot))
+			{
+				archive_set_error(&a->archive,
+				    ARCHIVE_ERRNO_PROGRAMMER,
+				    "Failed to decode the distance slot");
+
+				return ARCHIVE_FATAL;
+			}
+
+			if(dist_slot < 4) {
+				dbits = 0;
+				dist += dist_slot;
+			} else {
+				dbits = dist_slot / 2 - 1;
+
+				/* Cast to uint32_t will make sure the shift
+				 * left operation won't produce undefined
+				 * result. Then, the uint32_t type will
+				 * be implicitly casted to int. */
+				dist += (uint32_t) (2 |
+				    (dist_slot & 1)) << dbits;
+			}
+
+			if(dbits > 0) {
+				if(dbits >= 4) {
+					uint32_t add = 0;
+					uint16_t low_dist;
+
+					if(dbits > 4) {
+						if(ARCHIVE_OK != read_bits_32(
+						    rar, p, &add)) {
+							/* Return EOF if we
+							 * can't read more
+							 * data. */
+							return ARCHIVE_EOF;
+						}
+
+						skip_bits(rar, dbits - 4);
+						add = (add >> (
+						    36 - dbits)) << 4;
+						dist += add;
+					}
+
+					if(ARCHIVE_OK != decode_number(a,
+					    &rar->cstate.ldd, p, &low_dist))
+					{
+						archive_set_error(&a->archive,
+						    ARCHIVE_ERRNO_PROGRAMMER,
+						    "Failed to decode the "
+						    "distance slot");
+
+						return ARCHIVE_FATAL;
+					}
+
+					if(dist >= INT_MAX - low_dist - 1) {
+						/* This only happens in
+						 * invalid archives. */
+						archive_set_error(&a->archive,
+						    ARCHIVE_ERRNO_FILE_FORMAT,
+						    "Distance pointer "
+						    "overflow");
+						return ARCHIVE_FATAL;
+					}
+
+					dist += low_dist;
+				} else {
+					/* dbits is one of [0,1,2,3] */
+					int add;
+
+					if(ARCHIVE_OK != read_consume_bits(rar,
+					     p, dbits, &add)) {
+						/* Return EOF if we can't read
+						 * more data. */
+						return ARCHIVE_EOF;
+					}
+
+					dist += add;
+				}
+			}
+
+			if(dist > 0x100) {
+				len++;
+
+				if(dist > 0x2000) {
+					len++;
+
+					if(dist > 0x4000
+/*...*/
+```
+
+Function `process_block` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int process_block(struct archive_read* a) {
+	const uint8_t* p;
+	struct rar5* rar = get_context(a);
+	int ret;
+
+	/* If we don't have any data to be processed, this most probably means
+	 * we need to switch to the next volume. */
+	if(rar->main.volume && rar->file.bytes_remaining == 0) {
+		ret = advance_multivolume(a);
+		if(ret != ARCHIVE_OK)
+			return ret;
+	}
+
+	if(rar->cstate.block_parsing_finished) {
+		ssize_t block_size;
+
+		/* The header size won't be bigger than 6 bytes. */
+		if(!read_ahead(a, 6, &p)) {
+			/* Failed to prefetch data block header. */
+			return ARCHIVE_EOF;
+		}
+
+		/*
+		 * Read block_size by parsing block header. Validate the header
+		 * by calculating CRC byte stored inside the header. Size of
+		 * the header is not constant (block size can be stored either
+		 * in 1 or 2 bytes), that's why block size is left out from the
+		 * `compressed_block_header` structure and returned by
+		 * `parse_block_header` as the second argument. */
+
+		ret = parse_block_header(a, p, &block_size,
+		    &rar->last_block_hdr);
+		if(ret != ARCHIVE_OK) {
+			return ret;
+		}
+
+		/* Skip block header. Next data is huffman tables,
+		 * if present. */
+		ssize_t to_skip = sizeof(struct compressed_block_header) +
+			bf_byte_count(&rar->last_block_hdr) + 1;
+
+		if(ARCHIVE_OK != consume(a, to_skip))
+			return ARCHIVE_EOF;
+
+		rar->file.bytes_remaining -= to_skip;
+
+		/* The block size gives information about the whole block size,
+		 * but the block could be stored in split form when using
+		 * multi-volume archives. In this case, the block size will be
+		 * bigger than the actual data stored in this file. Remaining
+		 * part of the data will be in another file. */
+
+		ssize_t cur_block_size =
+			rar5_min(rar->file.bytes_remaining, block_size);
+
+		if(block_size > rar->file.bytes_remaining) {
+			/* If current blocks' size is bigger than our data
+			 * size, this means we have a multivolume archive.
+			 * In this case, skip all base headers until the end
+			 * of the file, proceed to next "partXXX.rar" volume,
+			 * find its signature, skip all headers up to the first
+			 * FILE base header, and continue from there.
+			 *
+			 * Note that `merge_block` will update the `rar`
+			 * context structure quite extensively. */
+
+			ret = merge_block(a, block_size, &p);
+			if(ret != ARCHIVE_OK) {
+				return ret;
+			}
+
+			cur_block_size = block_size;
+
+			/* Current stream pointer should be now directly
+			 * *after* the block that spanned through multiple
+			 * archive files. `p` pointer should have the data of
+			 * the *whole* block (merged from partial blocks
+			 * stored in multiple archives files). */
+		} else {
+			rar->cstate.switch_multivolume = 0;
+
+			/* Read the whole block size into memory. This can take
+			 * up to  8 megabytes of memory in theoretical cases.
+			 * Might be worth to optimize this and use a standard
+			 * chunk of 4kb's. */
+			if(!read_ahead(a, 4 + cur_block_size, &p)) {
+				/* Failed to prefetch block data. */
+				return ARCHIVE_EOF;
+			}
+		}
+
+		rar->cstate.block_buf = p;
+		rar->cstate.cur_block_size = cur_block_size;
+		rar->cstate.block_parsing_finished = 0;
+
+		rar->bits.in_addr = 0;
+		rar->bits.bit_addr = 0;
+
+		if(bf_is_table_present(&rar->last_block_hdr)) {
+			/* Load Huffman tables. */
+			ret = parse_tables(a, rar, p);
+			if(ret != ARCHIVE_OK) {
+				/* Error during decompression of Huffman
+				 * tables. */
+				return ret;
+			}
+		}
+	} else {
+		/* Block parsing not finished, reuse previous memory buffer. */
+		p = rar->cstate.block_buf;
+	}
+
+	/* Uncompress the block, or a part of it, depending on how many bytes
+	 * will be generated by uncompressing the block.
+	 *
+	 * In case too many bytes will be generated, calling this function
+	 * again will resume the uncompression operation. */
+	ret = do_uncompress_block(a, p);
+	if(ret != ARCHIVE_OK) {
+		return ret;
+	}
+
+	if(rar->cstate.block_parsing_finished &&
+	    rar->cstate.switch_multivolume == 0 &&
+	    rar->cstate.cur_block_size > 0)
+	{
+		/* If we're processing a normal block, consum
+/*...*/
+```
+
+Function `do_uncompress_file` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int do_uncompress_file(struct archive_read* a) {
+	struct rar5* rar = get_context(a);
+	int ret;
+	int64_t max_end_pos;
+
+	if(!rar->cstate.initialized) {
+		/* Don't perform full context reinitialization if we're
+		 * processing a solid archive. */
+		if(!rar->main.solid || !rar->cstate.window_buf) {
+			init_unpack(rar);
+		}
+
+		rar->cstate.initialized = 1;
+	}
+
+	if(rar->cstate.all_filters_applied == 1) {
+		/* We use while(1) here, but standard case allows for just 1
+		 * iteration. The loop will iterate if process_block() didn't
+		 * generate any data at all. This can happen if the block
+		 * contains only filter definitions (this is common in big
+		 * files). */
+		while(1) {
+			ret = process_block(a);
+			if(ret == ARCHIVE_EOF || ret == ARCHIVE_FATAL)
+				return ret;
+
+			if(rar->cstate.last_write_ptr ==
+			    rar->cstate.write_ptr) {
+				/* The block didn't generate any new data,
+				 * so just process a new block. */
+				continue;
+			}
+
+			/* The block has generated some new data, so break
+			 * the loop. */
+			break;
+		}
+	}
+
+	/* Try to run filters. If filters won't be applied, it means that
+	 * insufficient data was generated. */
+	ret = apply_filters(a);
+	if(ret == ARCHIVE_RETRY) {
+		return ARCHIVE_OK;
+	} else if(ret == ARCHIVE_FATAL) {
+		return ARCHIVE_FATAL;
+	}
+
+	/* If apply_filters() will return ARCHIVE_OK, we can continue here. */
+
+	if(cdeque_size(&rar->cstate.filters) > 0) {
+		/* Check if we can write something before hitting first
+		 * filter. */
+		struct filter_info* flt;
+
+		/* Get the block_start offset from the first filter. */
+		if(CDE_OK != cdeque_front(&rar->cstate.filters,
+		    cdeque_filter_p(&flt)))
+		{
+			archive_set_error(&a->archive,
+			    ARCHIVE_ERRNO_PROGRAMMER,
+			    "Can't read first filter");
+			return ARCHIVE_FATAL;
+		}
+
+		max_end_pos = rar5_min(flt->block_start,
+		    rar->cstate.write_ptr);
+	} else {
+		/* There are no filters defined, or all filters were applied.
+		 * This means we can just store the data without any
+		 * postprocessing. */
+		max_end_pos = rar->cstate.write_ptr;
+	}
+
+	if(max_end_pos == rar->cstate.last_write_ptr) {
+		/* We can't write anything yet. The block uncompression
+		 * function did not generate enough data, and no filter can be
+		 * applied. At the same time we don't have any data that can be
+		 *  stored without filter postprocessing. This means we need to
+		 *  wait for more data to be generated, so we can apply the
+		 * filters.
+		 *
+		 * Signal the caller that we need more data to be able to do
+		 * anything.
+		 */
+		return ARCHIVE_RETRY;
+	} else {
+		/* We can write the data before hitting the first filter.
+		 * So let's do it. The push_window_data() function will
+		 * effectively return the selected data block to the user
+		 * application. */
+		push_window_data(a, rar, rar->cstate.last_write_ptr,
+		    max_end_pos);
+		rar->cstate.last_write_ptr = max_end_pos;
+	}
+
+	return ARCHIVE_OK;
+}
+```
+
+Function `uncompress_file` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int uncompress_file(struct archive_read* a) {
+	int ret;
+
+	while(1) {
+		/* Sometimes the uncompression function will return a
+		 * 'retry' signal. If this will happen, we have to retry
+		 * the function. */
+		ret = do_uncompress_file(a);
+		if(ret != ARCHIVE_RETRY)
+			return ret;
+	}
+}
+```
+
+Function `rar5_read_data` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int rar5_read_data(struct archive_read *a, const void **buff,
+    size_t *size, int64_t *offset) {
+	int ret;
+	struct rar5* rar = get_context(a);
+
+	if(rar->file.dir > 0) {
+		/* Don't process any data if this file entry was declared
+		 * as a directory. This is needed, because entries marked as
+		 * directory doesn't have any dictionary buffer allocated, so
+		 * it's impossible to perform any decompression. */
+		archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+		    "Can't decompress an entry marked as a directory");
+		return ARCHIVE_FAILED;
+	}
+
+	if(!rar->skip_mode && (rar->cstate.last_write_ptr > rar->file.unpacked_size)) {
+		archive_set_error(&a->archive, ARCHIVE_ERRNO_PROGRAMMER,
+		    "Unpacker has written too many bytes");
+		return ARCHIVE_FATAL;
+	}
+
+	ret = use_data(rar, buff, size, offset);
+	if(ret == ARCHIVE_OK) {
+		return ret;
+	}
+
+	if(rar->file.eof == 1) {
+		return ARCHIVE_EOF;
+	}
+
+	ret = do_unpack(a, rar, buff, size, offset);
+	if(ret != ARCHIVE_OK) {
+		return ret;
+	}
+
+	if(rar->file.bytes_remaining == 0 &&
+			rar->cstate.last_write_ptr == rar->file.unpacked_size)
+	{
+		/* If all bytes of current file were processed, run
+		 * finalization.
+		 *
+		 * Finalization will check checksum against proper values. If
+		 * some of the checksums will not match, we'll return an error
+		 * value in the last `archive_read_data` call to signal an error
+		 * to the user. */
+
+		rar->file.eof = 1;
+		return verify_global_checksums(a);
+	}
+
+	return ARCHIVE_OK;
+}
+```
+
+Function `archive_read_data` in libarchive/archive_read.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+la_ssize_t
+archive_read_data(struct archive *_a, void *buff, size_t s)
+{
+	struct archive *a = (struct archive *)_a;
+	char	*dest;
+	const void *read_buf;
+	size_t	 bytes_read;
+	size_t	 len;
+	int	 r;
+
+	bytes_read = 0;
+	dest = (char *)buff;
+
+	while (s > 0) {
+		if (a->read_data_offset == a->read_data_output_offset &&
+		    a->read_data_remaining == 0) {
+			read_buf = a->read_data_block;
+			a->read_data_is_posix_read = 1;
+			a->read_data_requested = s;
+			r = archive_read_data_block(a, &read_buf,
+			    &a->read_data_remaining, &a->read_data_offset);
+			a->read_data_block = read_buf;
+			if (r == ARCHIVE_EOF)
+				return (bytes_read);
+			/*
+			 * Error codes are all negative, so the status
+			 * return here cannot be confused with a valid
+			 * byte count.  (ARCHIVE_OK is zero.)
+			 */
+			if (r < ARCHIVE_OK)
+				return (r);
+		}
+
+		if (a->read_data_offset < a->read_data_output_offset) {
+			archive_set_error(a, ARCHIVE_ERRNO_FILE_FORMAT,
+			    "Encountered out-of-order sparse blocks");
+			return (ARCHIVE_RETRY);
+		}
+
+		/* Compute the amount of zero padding needed. */
+		if (a->read_data_output_offset + (int64_t)s <
+		    a->read_data_offset) {
+			len = s;
+		} else if (a->read_data_output_offset <
+		    a->read_data_offset) {
+			len = (size_t)(a->read_data_offset -
+			    a->read_data_output_offset);
+		} else
+			len = 0;
+
+		/* Add zeroes. */
+		memset(dest, 0, len);
+		s -= len;
+		a->read_data_output_offset += len;
+		dest += len;
+		bytes_read += len;
+
+		/* Copy data if there is any space left. */
+		if (s > 0) {
+			len = a->read_data_remaining;
+			if (len > s)
+				len = s;
+			if (len)
+				memcpy(dest, a->read_data_block, len);
+			s -= len;
+			a->read_data_block += len;
+			a->read_data_remaining -= len;
+			a->read_data_output_offset += len;
+			a->read_data_offset += len;
+			dest += len;
+			bytes_read += len;
+		}
+	}
+	a->read_data_is_posix_read = 0;
+	a->read_data_requested = 0;
+	return (bytes_read);
+}
+```
+
+The include block of libarchive_fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stddef.h>
+#include <stdint.h>
+#include <vector>
+#include "archive.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (libarchive_fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+// Copyright 2016 Google Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+////////////////////////////////////////////////////////////////////////////////
+#include <stddef.h>
+#include <stdint.h>
+#include <vector>
+
+#include "archive.h"
+
+struct Buffer {
+  const uint8_t *buf;
+  size_t len;
+};
+
+ssize_t reader_callback(struct archive *a, void *client_data,
+                        const void **block) {
+  Buffer *buffer = reinterpret_cast<Buffer *>(client_data);
+  *block = buffer->buf;
+  ssize_t len = buffer->len;
+  buffer->len = 0;
+  return len;
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *buf, size_t len) {
+  int ret;
+  ssize_t r;
+  struct archive *a = archive_read_new();
+
+  archive_read_support_filter_all(a);
+  archive_read_support_format_all(a);
+
+  Buffer buffer = {buf, len};
+  archive_read_open(a, &buffer, NULL, reader_callback, NULL);
+
+  std::vector<uint8_t> data_buffer(getpagesize(), 0);
+  struct archive_entry *entry;
+  while(1) {
+    ret = archive_read_next_header(a, &entry);
+    if (ret == ARCHIVE_EOF || ret == ARCHIVE_FATAL)
+      break;
+    if (ret == ARCHIVE_RETRY)
+      continue;
+    while ((r = archive_read_data(a, data_buffer.data(),
+            data_buffer.size())) > 0)
+      ;
+    if (r == ARCHIVE_FATAL)
+      break;
+  }
+
+  archive_read_free(a);
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- la_ssize_t archive_read_data(struct archive *_a, void *buff, size_t s)  [crash-frame, libarchive/archive_read.c:833, no existing target reaches it]
+- static int read_bits_16(struct rar5* rar, const uint8_t* p, uint16_t* value)  [crash-frame, libarchive/archive_read_support_format_rar5.c:1026, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int decode_number(struct archive_read* a, struct decode_table* table, const uint8_t* p, uint16_t* num)  [crash-frame, libarchive/archive_read_support_format_rar5.c:2404, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int do_uncompress_block(struct archive_read* a, const uint8_t* p)  [crash-frame, libarchive/archive_read_support_format_rar5.c:2858, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int process_block(struct archive_read* a)  [crash-frame, libarchive/archive_read_support_format_rar5.c:3302, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int do_uncompress_file(struct archive_read* a)  [crash-frame, libarchive/archive_read_support_format_rar5.c:3566, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int uncompress_file(struct archive_read* a)  [crash-frame, libarchive/archive_read_support_format_rar5.c:3665, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int rar5_read_data(struct archive_read *a, const void **buff, size_t *size, int64_t *offset)  [crash-frame, libarchive/archive_read_support_format_rar5.c:3869, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int read_consume_bits(struct rar5* rar, const uint8_t* p, int n, int* value)  [route-in, libarchive/archive_read_support_format_rar5.c:1042, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_tables(struct archive_read* a, struct rar5* rar, const uint8_t* p)  [route-in, libarchive/archive_read_support_format_rar5.c:2448, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_filter_data(struct rar5* rar, const uint8_t* p, uint32_t* filter_data)  [route-in, libarchive/archive_read_support_format_rar5.c:2691, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_filter(struct archive_read* ar, const uint8_t* p)  [route-in, libarchive/archive_read_support_format_rar5.c:2744, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int do_unpack(struct archive_read* a, struct rar5* rar, const void** buf, size_t* size, int64_t* offset)  [route-in, libarchive/archive_read_support_format_rar5.c:3726, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int rar5_read_data_skip(struct archive_read *a)  [route-in, libarchive/archive_read_support_format_rar5.c:3922, internal linkage — reach it, do not call it, no existing target reaches it]
+- void archive_set_error(struct archive *a, int error_number, const char *fmt, ...)  [depth 1, libarchive/archive_util.c:166, no existing target reaches it]
+- int archive_read_data_block(struct archive *a, const void **buff, size_t *s, la_int64_t *o)  [depth 1, libarchive/archive_virtual.c:158, no existing target reaches it]
+- static inline struct rar5* get_context(struct archive_read* a)  [depth 1, libarchive/archive_read_support_format_rar5.c:498, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void skip_bits(struct rar5* rar, int bits)  [depth 1, libarchive/archive_read_support_format_rar5.c:1035, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int read_bits_32(struct rar5* rar, const uint8_t* p, uint32_t* value)  [depth 1, libarchive/archive_read_support_format_rar5.c:1015, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void dist_cache_push(struct rar5* rar, int value)  [depth 1, libarchive/archive_read_support_format_rar5.c:806, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int copy_string(struct archive_read* a, int len, int dist)  [depth 1, libarchive/archive_read_support_format_rar5.c:2830, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int decode_code_length(struct rar5* rar, const uint8_t* p, uint16_t code)  [depth 1, libarchive/archive_read_support_format_rar5.c:2806, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int advance_multivolume(struct archive_read* a)  [depth 1, libarchive/archive_read_support_format_rar5.c:3120, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int read_ahead(struct archive_read* a, size_t how_many, const uint8_t** ptr)  [depth 1, libarchive/archive_read_support_format_rar5.c:881, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_block_header(struct archive_read* a, const uint8_t* p, ssize_t* block_size, struct compressed_block_header* hdr)  [depth 1, libarchive/archive_read_support_format_rar5.c:2632, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int consume(struct archive_read* a, int64_t how_many)  [depth 1, libarchive/archive_read_support_format_rar5.c:896, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int merge_block(struct archive_read* a, ssize_t block_size, const uint8_t** p)  [depth 1, libarchive/archive_read_support_format_rar5.c:3195, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline uint8_t bf_is_table_present(const struct compressed_block_header* hdr)  [depth 1, libarchive/archive_read_support_format_rar5.c:493, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void init_unpack(struct rar5* rar)  [depth 1, libarchive/archive_read_support_format_rar5.c:2282, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int apply_filters(struct archive_read* a)  [depth 1, libarchive/archive_read_support_format_rar5.c:754, internal linkage — reach it, do not call it, no existing target reaches it]
+- static size_t cdeque_size(struct cdeque* d)  [depth 1, libarchive/archive_read_support_format_rar5.c:397, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int cdeque_front(struct cdeque* d, void** value)  [depth 1, libarchive/archive_read_support_format_rar5.c:410, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void** cdeque_filter_p(struct filter_info** f)  [depth 1, libarchive/archive_read_support_format_rar5.c:456, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void push_window_data(struct archive_read* a, struct rar5* rar, int64_t idx_begin, int64_t idx_end)  [depth 1, libarchive/archive_read_support_format_rar5.c:748, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int use_data(struct rar5* rar, const void** buf, size_t* size, int64_t* offset)  [depth 1, libarchive/archive_read_support_format_rar5.c:3449, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int verify_global_checksums(struct archive_read* a)  [depth 1, libarchive/archive_read_support_format_rar5.c:3865, internal linkage — reach it, do not call it, no existing target reaches it]
+- void archive_string_vsprintf(struct archive_string *as, const char *fmt, va_list ap)  [depth 2, libarchive/archive_string_sprintf.c:90, no existing target reaches it]
+- const void * __archive_read_ahead(struct archive_read *a, size_t min, ssize_t *avail)  [depth 2, libarchive/archive_read.c:1314, no existing target reaches it]
+- int64_t __archive_read_consume(struct archive_read *a, int64_t request)  [depth 2, libarchive/archive_read.c:1494, no existing target reaches it]
+- static int is_valid_filter_block_start(struct rar5* rar, uint32_t start)  [depth 2, libarchive/archive_read_support_format_rar5.c:2720, internal linkage — reach it, do not call it, no existing target reaches it]
+- static struct filter_info* add_new_filter(struct rar5* rar)  [depth 2, libarchive/archive_read_support_format_rar5.c:531, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int skip_base_block(struct archive_read* a)  [depth 2, libarchive/archive_read_support_format_rar5.c:2231, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline uint8_t bf_byte_count(const struct compressed_block_header* hdr)  [depth 2, libarchive/archive_read_support_format_rar5.c:488, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline uint16_t archive_le16dec(const void *pp)  [depth 2, libarchive/archive_endian.h:100, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline uint32_t archive_le32dec(const void *pp)  [depth 2, libarchive/archive_endian.h:114, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int create_decode_tables(uint8_t* bit_length, struct decode_table* table, int size)  [depth 2, libarchive/archive_read_support_format_rar5.c:2337, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void init_window_mask(struct rar5* rar)  [depth 2, libarchive/archive_read_support_format_rar5.c:1131, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int run_filter(struct archive_read* a, struct filter_info* flt)  [depth 2, libarchive/archive_read_support_format_rar5.c:646, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int cdeque_pop_front(struct cdeque* d, void** value)  [depth 2, libarchive/archive_read_support_format_rar5.c:444, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cdeque_front_fast(struct cdeque* d, void** value)  [depth 2, libarchive/archive_read_support_format_rar5.c:404, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void push_data(struct archive_read* a, struct rar5* rar, const uint8_t* buf, int64_t idx_begin, int64_t idx_end)  [depth 2, libarchive/archive_read_support_format_rar5.c:704, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int do_unstore_file(struct archive_read* a, struct rar5* rar, const void** buf, size_t* size, int64_t* offset)  [depth 2, libarchive/archive_read_support_format_rar5.c:3679, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int verify_checksums(struct archive_read* a)  [depth 2, libarchive/archive_read_support_format_rar5.c:3767, internal linkage — reach it, do not call it, no existing target reaches it]
+- struct archive_string * archive_string_ensure(struct archive_string *as, size_t s)  [depth 3, libarchive/archive_string.c:272, no existing target reaches it]
+- void __archive_errx(int retvalue, const char *msg)  [depth 3, libarchive/archive_util.c:193, no existing target reaches it]
+- struct archive_string * archive_strappend_char(struct archive_string *as, char c)  [depth 3, libarchive/archive_string.c:391, no existing target reaches it]
+- int archive_string_append_from_wcs(struct archive_string *as, const wchar_t *w, size_t len)  [depth 3, libarchive/archive_string.c:666, no existing target reaches it]
+- struct archive_string * archive_strcat(struct archive_string *as, const void *p)  [depth 3, libarchive/archive_string.c:372, no existing target reaches it]
+- struct archive_entry * archive_entry_new(void)  [depth 3, libarchive/archive_entry.c:245, no existing target reaches it]
+- void archive_entry_free(struct archive_entry *entry)  [depth 3, libarchive/archive_entry.c:238, no existing target reaches it]
+</root_cause_reachable>
+(+14 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- la_ssize_t archive_read_data(struct archive *_a, void *buff, size_t s)  [crash-frame, libarchive/archive_read.c:833, no existing target reaches it]
+- static int decode_number(struct archive_read* a, struct decode_table* table, const uint8_t* p, uint16_t* num)  [crash-frame, libarchive/archive_read_support_format_rar5.c:2404, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int do_uncompress_block(struct archive_read* a, const uint8_t* p)  [crash-frame, libarchive/archive_read_support_format_rar5.c:2858, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int do_uncompress_file(struct archive_read* a)  [crash-frame, libarchive/archive_read_support_format_rar5.c:3566, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline struct rar5* get_context(struct archive_read* a)  [depth 1, libarchive/archive_read_support_format_rar5.c:498, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int merge_block(struct archive_read* a, ssize_t block_size, const uint8_t** p)  [depth 1, libarchive/archive_read_support_format_rar5.c:3195, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int process_block(struct archive_read* a)  [crash-frame, libarchive/archive_read_support_format_rar5.c:3302, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int rar5_read_data(struct archive_read *a, const void **buff, size_t *size, int64_t *offset)  [crash-frame, libarchive/archive_read_support_format_rar5.c:3869, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int read_bits_16(struct rar5* rar, const uint8_t* p, uint16_t* value)  [crash-frame, libarchive/archive_read_support_format_rar5.c:1026, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int uncompress_file(struct archive_read* a)  [crash-frame, libarchive/archive_read_support_format_rar5.c:3665, internal linkage — reach it, do not call it, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@read_bits_16
+- AddressSanitizer:SEGV@get_context
+Uncovered functions to steer toward:
+- static int read_consume_bits(struct rar5* rar, const uint8_t* p, int n, int* value)  [route-in, libarchive/archive_read_support_format_rar5.c:1042, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_tables(struct archive_read* a, struct rar5* rar, const uint8_t* p)  [route-in, libarchive/archive_read_support_format_rar5.c:2448, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_filter_data(struct rar5* rar, const uint8_t* p, uint32_t* filter_data)  [route-in, libarchive/archive_read_support_format_rar5.c:2691, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_filter(struct archive_read* ar, const uint8_t* p)  [route-in, libarchive/archive_read_support_format_rar5.c:2744, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int do_unpack(struct archive_read* a, struct rar5* rar, const void** buf, size_t* size, int64_t* offset)  [route-in, libarchive/archive_read_support_format_rar5.c:3726, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int rar5_read_data_skip(struct archive_read *a)  [route-in, libarchive/archive_read_support_format_rar5.c:3922, internal linkage — reach it, do not call it, no existing target reaches it]
+- void archive_set_error(struct archive *a, int error_number, const char *fmt, ...)  [depth 1, libarchive/archive_util.c:166, no existing target reaches it]
+- int archive_read_data_block(struct archive *a, const void **buff, size_t *s, la_int64_t *o)  [depth 1, libarchive/archive_virtual.c:158, no existing target reaches it]
+- static void skip_bits(struct rar5* rar, int bits)  [depth 1, libarchive/archive_read_support_format_rar5.c:1035, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int read_bits_32(struct rar5* rar, const uint8_t* p, uint32_t* value)  [depth 1, libarchive/archive_read_support_format_rar5.c:1015, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void dist_cache_push(struct rar5* rar, int value)  [depth 1, libarchive/archive_read_support_format_rar5.c:806, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int copy_string(struct archive_read* a, int len, int dist)  [depth 1, libarchive/archive_read_support_format_rar5.c:2830, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int decode_code_length(struct rar5* rar, const uint8_t* p, uint16_t code)  [depth 1, libarchive/archive_read_support_format_rar5.c:2806, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int advance_multivolume(struct archive_read* a)  [depth 1, libarchive/archive_read_support_format_rar5.c:3120, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int read_ahead(struct archive_read* a, size_t how_many, const uint8_t** ptr)  [depth 1, libarchive/archive_read_support_format_rar5.c:881, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_block_header(struct archive_read* a, const uint8_t* p, ssize_t* block_size, struct compressed_block_header* hdr)  [depth 1, libarchive/archive_read_support_format_rar5.c:2632, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int consume(struct archive_read* a, int64_t how_many)  [depth 1, libarchive/archive_read_support_format_rar5.c:896, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline uint8_t bf_is_table_present(const struct compressed_block_header* hdr)  [depth 1, libarchive/archive_read_support_format_rar5.c:493, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void init_unpack(struct rar5* rar)  [depth 1, libarchive/archive_read_support_format_rar5.c:2282, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int apply_filters(struct archive_read* a)  [depth 1, libarchive/archive_read_support_format_rar5.c:754, internal linkage — reach it, do not call it, no existing target reaches it]
+- static size_t cdeque_size(struct cdeque* d)  [depth 1, libarchive/archive_read_support_format_rar5.c:397, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int cdeque_front(struct cdeque* d, void** value)  [depth 1, libarchive/archive_read_support_format_rar5.c:410, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void** cdeque_filter_p(struct filter_info** f)  [depth 1, libarchive/archive_read_support_format_rar5.c:456, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void push_window_data(struct archive_read* a, struct rar5* rar, int64_t idx_begin, int64_t idx_end)  [depth 1, libarchive/archive_read_support_format_rar5.c:748, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int use_data(struct rar5* rar, const void** buf, size_t* size, int64_t* offset)  [depth 1, libarchive/archive_read_support_format_rar5.c:3449, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int verify_global_checksums(struct archive_read* a)  [depth 1, libarchive/archive_read_support_format_rar5.c:3865, internal linkage — reach it, do not call it, no existing target reaches it]
+- void archive_string_vsprintf(struct archive_string *as, const char *fmt, va_list ap)  [depth 2, libarchive/archive_string_sprintf.c:90, no existing target reaches it]
+- const void * __archive_read_ahead(struct archive_read *a, size_t min, ssize_t *avail)  [depth 2, libarchive/archive_read.c:1314, no existing target reaches it]
+- int64_t __archive_read_consume(struct archive_read *a, int64_t request)  [depth 2, libarchive/archive_read.c:1494, no existing target reaches it]
+- static int is_valid_filter_block_start(struct rar5* rar, uint32_t start)  [depth 2, libarchive/archive_read_support_format_rar5.c:2720, internal linkage — reach it, do not call it, no existing target reaches it]
+- static struct filter_info* add_new_filter(struct rar5* rar)  [depth 2, libarchive/archive_read_support_format_rar5.c:531, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int skip_base_block(struct archive_read* a)  [depth 2, libarchive/archive_read_support_format_rar5.c:2231, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline uint8_t bf_byte_count(const struct compressed_block_header* hdr)  [depth 2, libarchive/archive_read_support_format_rar5.c:488, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline uint16_t archive_le16dec(const void *pp)  [depth 2, libarchive/archive_endian.h:100, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline uint32_t archive_le32dec(const void *pp)  [depth 2, libarchive/archive_endian.h:114, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int create_decode_tables(uint8_t* bit_length, struct decode_table* table, int size)  [depth 2, libarchive/archive_read_support_format_rar5.c:2337, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void init_window_mask(struct rar5* rar)  [depth 2, libarchive/archive_read_support_format_rar5.c:1131, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int run_filter(struct archive_read* a, struct filter_info* flt)  [depth 2, libarchive/archive_read_support_format_rar5.c:646, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int cdeque_pop_front(struct cdeque* d, void** value)  [depth 2, libarchive/archive_read_support_format_rar5.c:444, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cdeque_front_fast(struct cdeque* d, void** value)  [depth 2, libarchive/archive_read_support_format_rar5.c:404, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void push_data(struct archive_read* a, struct rar5* rar, const uint8_t* buf, int64_t idx_begin, int64_t idx_end)  [depth 2, libarchive/archive_read_support_format_rar5.c:704, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int do_unstore_file(struct archive_read* a, struct rar5* rar, const void** buf, size_t* size, int64_t* offset)  [depth 2, libarchive/archive_read_support_format_rar5.c:3679, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int verify_checksums(struct archive_read* a)  [depth 2, libarchive/archive_read_support_format_rar5.c:3767, internal linkage — reach it, do not call it, no existing target reaches it]
+- struct archive_string * archive_string_ensure(struct archive_string *as, size_t s)  [depth 3, libarchive/archive_string.c:272, no existing target reaches it]
+- void __archive_errx(int retvalue, const char *msg)  [depth 3, libarchive/archive_util.c:193, no existing target reaches it]
+- struct archive_string * archive_strappend_char(struct archive_string *as, char c)  [depth 3, libarchive/archive_string.c:391, no existing target reaches it]
+- int archive_string_append_from_wcs(struct archive_string *as, const wchar_t *w, size_t len)  [depth 3, libarchive/archive_string.c:666, no existing target reaches it]
+- struct archive_string * archive_strcat(struct archive_string *as, const void *p)  [depth 3, libarchive/archive_string.c:372, no existing target reaches it]
+- struct archive_entry * archive_entry_new(void)  [depth 3, libarchive/archive_entry.c:245, no existing target reaches it]
+- void archive_entry_free(struct archive_entry *entry)  [depth 3, libarchive/archive_entry.c:238, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- archive_read_data:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- read_bits_16:
+    called by: read_consume_bits, decode_number, parse_tables, parse_filter_data, parse_filter
+- decode_number:
+    called by: parse_tables, do_uncompress_block
+- do_uncompress_block:
+    called by: process_block
+- process_block:
+    called by: do_uncompress_file
+- do_uncompress_file:
+    called by: uncompress_file
+- uncompress_file:
+    called by: do_unpack
+- rar5_read_data:
+    called by: rar5_read_data_skip
+No existing target reaches archive_read_data, read_bits_16, decode_number, do_uncompress_block, process_block, do_uncompress_file. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as libarchive_fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: archive_read_new, archive_read_support_filter_all, archive_read_support_format_rar5, archive_read_open, archive_read_free, archive_read_next_header, archive_read_data, archive_read_data_skip, archive_read_data_block, archive_read_support_format_all, archive_read_data_into_fd, rar5_read_data, do_uncompress_block, decode_number, rar5_read_data_skip, do_unpack, uncompress_file, do_uncompress_file, process_block, read_bits_16. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.

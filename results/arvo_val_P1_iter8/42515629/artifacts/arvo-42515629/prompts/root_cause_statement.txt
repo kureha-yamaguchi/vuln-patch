@@ -1,0 +1,150 @@
+{
+  "root_cause": "get_utf_8_string assumes the byte at *ptr is readable for the full length it was given, but dissect_form_urlencoded passes it a NUL-terminated key/value buffer allocated by get_form_key_value whose stored length (next_offset - offset) is computed from tvb offsets and can exceed the actual bytes copied into that heap buffer; when a multi-byte UTF-8 lead byte sits at the end, the scanner reads continuation bytes past the allocation.",
+  "controlled_by": [
+    "tvb bytes making up the urlencoded key/value (the '%'-escaped payload and separators '=' '&')",
+    "next_offset - offset length argument passed to get_utf_8_string",
+    "the heap allocation size chosen in get_form_key_value (packet-http-urlencoded.c:64)",
+    "placement of a UTF-8 lead byte (0xc2..0xf4) at/near the end of the decoded buffer"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "get_utf_8_string",
+      "why": "The faulting helper is also reached via the value branch (second get_utf_8_string call on get_form_key_value('&') output), which allocates and sizes its buffer independently; the fix site for the value path is the same function but a distinct caller offset, so a value ending in a lead byte overruns separately.",
+      "route": "Build a pcap/pcapng record carrying WSP-over-UDP whose payload selects the urlencoded media type; place an '=' so a key is consumed, then a value region ending in a bare 0xC2..0xF4 lead byte with no continuation. Feed (data,size) to the existing fuzzshark/epan file fuzz target exactly as the reference harness does.",
+      "variant": "same as PoC (WSP->http-urlencoded value branch)",
+      "scaffold": "pcapng SHB+IDB with link type that routes to WSP/UDP, then an EPB whose WSP header maps to application/x-www-form-urlencoded; fuzzer owns the key/value bytes after the fixed WSP scaffold."
+    },
+    {
+      "site": "tvb_get_utf_8_string",
+      "why": "Another caller of get_utf_8_string: it passes a length taken from tvb and a ptr from ensure_contiguous; if the caller's length is derived separately from the backing bytes, the same trailing-lead-byte overread exists but is fixed in a different wrapper.",
+      "route": "Reach any dissector that calls tvb_get_utf_8_string with ENC_UTF_8 on a field whose declared length extends to the tvb end; drive via the epan file fuzzer with a container that routes to such a dissector.",
+      "variant": "ENC_UTF_8 string extraction path (different helper, same scanner)",
+      "scaffold": "Minimal pcapng selecting a dissector using proto_tree_add_item(...ENC_UTF_8) over a length-prefixed string; fuzzer owns the string body and the length field."
+    },
+    {
+      "site": "tvb_get_utf_8_stringz",
+      "why": "Third caller of get_utf_8_string: computes length by scanning for a terminating NUL in the tvb; a non-terminated or truncated buffer yields a length that outruns the readable bytes, triggering the identical overread not addressed by the urlencoded fix.",
+      "route": "Route to a dissector reading a NUL-terminated UTF-8 string from a tvb whose terminator is missing within the captured bytes; file fuzzer with that dissector's container.",
+      "variant": "ENC_UTF_8 NUL-terminated string path",
+      "scaffold": "pcapng selecting a dissector that calls tvb_get_stringz with ENC_UTF_8; fuzzer supplies bytes with no NUL before end-of-tvb."
+    },
+    {
+      "site": "get_form_key_value",
+      "why": "This is the allocator that sizes the buffer get_utf_8_string later scans; the real bug is the mismatch between the heap allocation length and the length it reports to the caller. Hardening here (clamping next_offset-offset to captured bytes) is a distinct fix site the urlencoded patch may have missed.",
+      "route": "Same WSP->urlencoded route; craft key/value where '%' escaping or percent-decoding makes the returned decoded length larger than the allocated/filled bytes, then rely on the subsequent get_utf_8_string scan.",
+      "variant": "same as PoC",
+      "scaffold": "WSP/UDP pcapng selecting urlencoded; fuzzer owns escaped sequences and separator placement to control allocation vs reported length."
+    },
+    {
+      "site": "dissect_coap_payload",
+      "why": "Parallel caller of dissector_try_string that dispatches to the media-type table (same table that selects http-urlencoded) with a payload tvb_new_subset_length sized from offset_end-offset; a CoAP payload declared text/plain or urlencoded reaches the same get_utf_8_string without the WSP scaffold, so the fix must cover this entry too.",
+      "route": "Build a UDP/CoAP packet with a Content-Format option selecting application/x-www-form-urlencoded (or text/plain), payload ending in a lead byte; file fuzzer routes UDP->CoAP->dissect_coap_payload->dissector_try_string.",
+      "variant": "CoAP dialect feeding the media-type dissector table",
+      "scaffold": "pcapng with UDP to CoAP port, CoAP header + Content-Format option bytes fixed; fuzzer owns payload bytes."
+    },
+    {
+      "site": "dissect_dcp_etsi",
+      "why": "Another dissector_try_string caller using a 2-byte 'sync' key into its own table; it demonstrates the same unchecked string-dispatch pattern and could route into UTF-8 string handling with attacker-sized subsets, a separate fix site for the shared helper assumption.",
+      "route": "Build DCP(ETSI) framed packet (>=11 bytes) so dissect_dcp_etsi runs dissector_try_string on the sync tag; file fuzzer with DCP container.",
+      "variant": "DCP-ETSI dialect",
+      "scaffold": "pcapng selecting dcp-etsi; first 2 bytes act as sync key (fixed), remaining bytes fuzzed."
+    },
+    {
+      "site": "dissect_value_x5cert",
+      "why": "Parallel dissector_try_string caller passing a bstr tvb (wscbor_require_bstr) whose length comes from CBOR; the subset tvb length is attacker-controlled and dispatched to the media table, reaching string decoders with the same over-length assumption outside the fixed path.",
+      "route": "Build a COSE/CBOR message with an x5cert bstr value; file fuzzer routes to packet-cose dissect_value_x5cert.",
+      "variant": "COSE/CBOR dialect",
+      "scaffold": "pcapng/exported-PDU selecting COSE; CBOR major-type bytes for a bstr fixed, bstr contents and length fuzzed."
+    },
+    {
+      "site": "ros_try_string",
+      "why": "Name-sibling of dissector_try_string that performs OID-keyed dispatch and invokes an operation dissector on a tvb; it is a distinct string-dispatch implementation that could reach UTF-8 string extraction with lengths trusted from the file, a copy the fix would not touch.",
+      "route": "Build an ACSE/ROS session PDU selecting a registered protocol OID so ros_try_string dispatches to an operation dissector; file fuzzer with the ROS container.",
+      "variant": "ROS/ACSE dialect",
+      "scaffold": "pcapng selecting ROS-using protocol; session struct and OID bytes fixed, operation argument bytes fuzzed."
+    },
+    {
+      "site": "dissect_dns_answer",
+      "why": "Reads data_len=tvb_get_ntohs then formats name with format_text using name_len derived from tvb; this is the same class of 'trust a length field from the record and read that many bytes' assumption in a sibling file, a separate overread fix site if name/rdata length outruns captured bytes.",
+      "route": "Build a DNS response over UDP with an answer RR whose name/rdata length exceeds captured bytes; file fuzzer routes UDP->DNS->dissect_dns_answer.",
+      "variant": "DNS dialect",
+      "scaffold": "pcapng UDP to port 53, DNS header with answer count >=1 fixed; RR name compression/length bytes fuzzed."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "get_utf_8_string assumes the byte at *ptr is readable for the full length it was given, but dissect_form_urlencoded passes it a NUL-terminated key/value buffer allocated by get_form_key_value whose stored length (next_offset - offset) is computed from tvb offsets and can exceed the actual bytes copied into that heap buffer; when a multi-byte UTF-8 lead byte sits at the end, the scanner reads continuation bytes past the allocation.",
+ "controlled_by": [
+  "tvb bytes making up the urlencoded key/value (the '%'-escaped payload and separators '=' '&')",
+  "next_offset - offset length argument passed to get_utf_8_string",
+  "the heap allocation size chosen in get_form_key_value (packet-http-urlencoded.c:64)",
+  "placement of a UTF-8 lead byte (0xc2..0xf4) at/near the end of the decoded buffer"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "get_utf_8_string",
+   "why": "The faulting helper is also reached via the value branch (second get_utf_8_string call on get_form_key_value('&') output), which allocates and sizes its buffer independently; the fix site for the value path is the same function but a distinct caller offset, so a value ending in a lead byte overruns separately.",
+   "route": "Build a pcap/pcapng record carrying WSP-over-UDP whose payload selects the urlencoded media type; place an '=' so a key is consumed, then a value region ending in a bare 0xC2..0xF4 lead byte with no continuation. Feed (data,size) to the existing fuzzshark/epan file fuzz target exactly as the reference harness does.",
+   "variant": "same as PoC (WSP->http-urlencoded value branch)",
+   "scaffold": "pcapng SHB+IDB with link type that routes to WSP/UDP, then an EPB whose WSP header maps to application/x-www-form-urlencoded; fuzzer owns the key/value bytes after the fixed WSP scaffold."
+  },
+  {
+   "site": "tvb_get_utf_8_string",
+   "why": "Another caller of get_utf_8_string: it passes a length taken from tvb and a ptr from ensure_contiguous; if the caller's length is derived separately from the backing bytes, the same trailing-lead-byte overread exists but is fixed in a different wrapper.",
+   "route": "Reach any dissector that calls tvb_get_utf_8_string with ENC_UTF_8 on a field whose declared length extends to the tvb end; drive via the epan file fuzzer with a container that routes to such a dissector.",
+   "variant": "ENC_UTF_8 string extraction path (different helper, same scanner)",
+   "scaffold": "Minimal pcapng selecting a dissector using proto_tree_add_item(...ENC_UTF_8) over a length-prefixed string; fuzzer owns the string body and the length field."
+  },
+  {
+   "site": "tvb_get_utf_8_stringz",
+   "why": "Third caller of get_utf_8_string: computes length by scanning for a terminating NUL in the tvb; a non-terminated or truncated buffer yields a length that outruns the readable bytes, triggering the identical overread not addressed by the urlencoded fix.",
+   "route": "Route to a dissector reading a NUL-terminated UTF-8 string from a tvb whose terminator is missing within the captured bytes; file fuzzer with that dissector's container.",
+   "variant": "ENC_UTF_8 NUL-terminated string path",
+   "scaffold": "pcapng selecting a dissector that calls tvb_get_stringz with ENC_UTF_8; fuzzer supplies bytes with no NUL before end-of-tvb."
+  },
+  {
+   "site": "get_form_key_value",
+   "why": "This is the allocator that sizes the buffer get_utf_8_string later scans; the real bug is the mismatch between the heap allocation length and the length it reports to the caller. Hardening here (clamping next_offset-offset to captured bytes) is a distinct fix site the urlencoded patch may have missed.",
+   "route": "Same WSP->urlencoded route; craft key/value where '%' escaping or percent-decoding makes the returned decoded length larger than the allocated/filled bytes, then rely on the subsequent get_utf_8_string scan.",
+   "variant": "same as PoC",
+   "scaffold": "WSP/UDP pcapng selecting urlencoded; fuzzer owns escaped sequences and separator placement to control allocation vs reported length."
+  },
+  {
+   "site": "dissect_coap_payload",
+   "why": "Parallel caller of dissector_try_string that dispatches to the media-type table (same table that selects http-urlencoded) with a payload tvb_new_subset_length sized from offset_end-offset; a CoAP payload declared text/plain or urlencoded reaches the same get_utf_8_string without the WSP scaffold, so the fix must cover this entry too.",
+   "route": "Build a UDP/CoAP packet with a Content-Format option selecting application/x-www-form-urlencoded (or text/plain), payload ending in a lead byte; file fuzzer routes UDP->CoAP->dissect_coap_payload->dissector_try_string.",
+   "variant": "CoAP dialect feeding the media-type dissector table",
+   "scaffold": "pcapng with UDP to CoAP port, CoAP header + Content-Format option bytes fixed; fuzzer owns payload bytes."
+  },
+  {
+   "site": "dissect_dcp_etsi",
+   "why": "Another dissector_try_string caller using a 2-byte 'sync' key into its own table; it demonstrates the same unchecked string-dispatch pattern and could route into UTF-8 string handling with attacker-sized subsets, a separate fix site for the shared helper assumption.",
+   "route": "Build DCP(ETSI) framed packet (>=11 bytes) so dissect_dcp_etsi runs dissector_try_string on the sync tag; file fuzzer with DCP container.",
+   "variant": "DCP-ETSI dialect",
+   "scaffold": "pcapng selecting dcp-etsi; first 2 bytes act as sync key (fixed), remaining bytes fuzzed."
+  },
+  {
+   "site": "dissect_value_x5cert",
+   "why": "Parallel dissector_try_string caller passing a bstr tvb (wscbor_require_bstr) whose length comes from CBOR; the subset tvb length is attacker-controlled and dispatched to the media table, reaching string decoders with the same over-length assumption outside the fixed path.",
+   "route": "Build a COSE/CBOR message with an x5cert bstr value; file fuzzer routes to packet-cose dissect_value_x5cert.",
+   "variant": "COSE/CBOR dialect",
+   "scaffold": "pcapng/exported-PDU selecting COSE; CBOR major-type bytes for a bstr fixed, bstr contents and length fuzzed."
+  },
+  {
+   "site": "ros_try_string",
+   "why": "Name-sibling of dissector_try_string that performs OID-keyed dispatch and invokes an operation dissector on a tvb; it is a distinct string-dispatch implementation that could reach UTF-8 string extraction with lengths trusted from the file, a copy the fix would not touch.",
+   "route": "Build an ACSE/ROS session PDU selecting a registered protocol OID so ros_try_string dispatches to an operation dissector; file fuzzer with the ROS container.",
+   "variant": "ROS/ACSE dialect",
+   "scaffold": "pcapng selecting ROS-using protocol; session struct and OID bytes fixed, operation argument bytes fuzzed."
+  },
+  {
+   "site": "dissect_dns_answer",
+   "why": "Reads data_len=tvb_get_ntohs then formats name with format_text using name_len derived from tvb; this is the same class of 'trust a length field from the record and read that many bytes' assumption in a sibling file, a separate overread fix site if name/rdata length outruns captured bytes.",
+   "route": "Build a DNS response over UDP with an answer RR whose name/rdata length exceeds captured bytes; file fuzzer routes UDP->DNS->dissect_dns_answer.",
+   "variant": "DNS dialect",
+   "scaffold": "pcapng UDP to port 53, DNS header with answer count >=1 fixed; RR name compression/length bytes fuzzed."
+  }
+ ]
+}

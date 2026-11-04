@@ -1,0 +1,154 @@
+{
+  "root_cause": "The range_grid post-processing in PLYReader::read assumes every vertex index in each `range_grid` cell's `vertex_indices` list is smaller than the number of vertices actually stored in cloud_->data. It then memcpy's point_step bytes from cloud_->data[idx * point_step] without checking. The index list, the vertex count and the point_step all come from the file, so an index past the vertex block reads off the end of the heap vector. Here point_step is 10 and the vector was sized by the vertex begin callback's resize. The same block also assumes `r_size * point_step + offset` lies inside the new `data` vector when it writes NaNs for empty cells, which it never does.",
+  "controlled_by": [
+    "`element range_grid <M>` declaration and its `property list <t> <t> vertex_indices` values (first index of each cell)",
+    "`element vertex <N>` count, which sizes cloud_->data via resize in the vertex begin callback",
+    "vertex property list/types, which determine point_step and field offsets",
+    "empty range_grid cells (list length 0), which select the NaN-fill branch",
+    "format ascii vs binary_little_endian/binary_big_endian (which parser path delivers the indices)",
+    "obj_info num_cols/num_rows (width/height of the organized cloud)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "pcl::PLYReader::read (PCLPointCloud2 overload, range_grid empty-cell NaN branch)",
+      "why": "For empty cells the loop writes to &data[r_size * point_step + field.offset]. It uses r_size instead of r_count, so the write is always at or beyond data.size(), a heap write overflow. A fix that only bounds the vertex index in the non-empty branch leaves this untouched.",
+      "route": "Write fuzz bytes to a temp file and call PLYReader::read(path, PCLPointCloud2&). The file needs a range_grid with at least one cell whose list length is 0, plus float vertex fields.",
+      "variant": "range_grid with empty cells (ascii)",
+      "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex N\\nproperty float x\\nproperty float y\\nproperty float z\\nelement range_grid M\\nproperty list uchar int vertex_indices\\nend_header\\n' then vertex lines. Grid lines start with '0'. The fuzzer owns N, M, the vertex values and the per-cell list lengths."
+    },
+    {
+      "site": "pcl::PLYReader::read (PolygonMesh overload)",
+      "why": "The mesh overload parses into the same cloud_/range_grid_ state and repeats the range_grid remapping (memcpy from cloud_->data[(*range_grid_)[i][0] * point_step]). A fix applied only to the PCLPointCloud2 overload misses this copy.",
+      "route": "Write the PoC bytes to a temp file and call PLYReader::read(path, pcl::PolygonMesh&), or pcl::io::loadPLYFile(path, PolygonMesh&).",
+      "variant": "same as PoC, through the mesh entry point",
+      "scaffold": "Same file as the PoC. Optionally add 'element face K\\nproperty list uchar int vertex_indices' so polygons are also populated. The fuzzer owns all counts and indices."
+    },
+    {
+      "site": "pcl::PLYReader::read (range_grid indices via binary_little_endian)",
+      "why": "The binary parser delivers vertex_indices as raw ints, so negative or huge values (e.g. 0x7fffffff, or int -1 converted to size_t) reach the same unchecked multiply-and-index. A fix that clamps only small positive values, or that validates only in the ascii path, is bypassed.",
+      "route": "Temp file, then PLYReader::read(path, PCLPointCloud2&) with a binary header.",
+      "variant": "format binary_little_endian 1.0 (and binary_big_endian)",
+      "scaffold": "'ply\\nformat binary_little_endian 1.0\\nelement vertex N\\nproperty float x\\nproperty float y\\nproperty float z\\nelement range_grid M\\nproperty list uchar int vertex_indices\\nend_header\\n' followed by raw vertex floats and grid records (uchar count + int32 indices). The fuzzer owns the binary payload."
+    },
+    {
+      "site": "pcl::PLYReader::rangeImageListCallback / rangeImageBeginCallback",
+      "why": "The callbacks push indices into range_grid_->back() and assume a cell was begun. They store indices without comparing against vertex_count_, so validation has to happen here or later. A range_grid list element appearing before any begin callback, or with an index type mismatch, corrupts range_grid_.",
+      "route": "Call PLYReader::read(path, PCLPointCloud2&) with a range_grid whose property list uses unusual size/index types, e.g. 'property list uint uint vertex_indices' or 'list uchar short'.",
+      "variant": "range_grid with alternative list index types",
+      "scaffold": "PLY header with an element vertex block and 'element range_grid M\\nproperty list <sizetype> <idxtype> vertex_indices'. The fuzzer owns the types via mutation, plus the counts and indices."
+    },
+    {
+      "site": "pcl::PLYReader::vertexScalarPropertyCallback / vertexBeginCallback",
+      "why": "Vertex callbacks write at cloud_->data[vertex_count_ * point_step + vertex_offset_before_]. They assume the number of vertex records equals the declared count and that offsets fit in point_step. Mismatched property declarations (duplicate names, list properties in vertex, rgb/alpha packing) can push writes past the resized buffer.",
+      "route": "Call PLYReader::read(path, PCLPointCloud2&) with a vertex element carrying many or duplicate properties, rgb/red/green/blue/alpha, or a list property such as 'property list uchar float normals'.",
+      "variant": "vertex element with color/list properties",
+      "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex N\\nproperty float x\\nproperty uchar red\\nproperty uchar green\\nproperty uchar blue\\nproperty uchar alpha\\nproperty list uchar float extra\\nend_header\\n' then data. The fuzzer owns the data and N."
+    },
+    {
+      "site": "pcl::PLYReader::faceListPropertyBeginCallback / faceListPropertyContentCallback",
+      "why": "Face vertex indices are taken from the file and stored into polygons_ without checking them against the vertex count. They are later consumed by mesh users (and by the PolygonMesh read), which is the same trust-the-index assumption for face elements.",
+      "route": "Call PLYReader::read(path, PolygonMesh&) with an 'element face' whose vertex_indices exceed N, then iterate the mesh polygons and dereference into the cloud.",
+      "variant": "element face (mesh)",
+      "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex N\\nproperty float x\\nproperty float y\\nproperty float z\\nelement face K\\nproperty list uchar int vertex_indices\\nend_header\\n' then data. The fuzzer owns the indices."
+    },
+    {
+      "site": "pcl::io::ply::ply_parser::parse (io/src/ply/ply_parser.cpp)",
+      "why": "This is the parallel site in a different file. The parser reads list sizes and element counts from the file and drives the callbacks; it assumes the declared counts match the data that follows. An oversized list size or count leads to callbacks indexing state that was sized from a different count.",
+      "route": "Call PLYReader::read(path, PCLPointCloud2&), which runs parse() first. Feed headers with huge element counts and list sizes, in both ascii and binary formats.",
+      "variant": "ascii and binary formats with oversized counts",
+      "scaffold": "A minimal 'ply\\nformat <fmt> 1.0\\n...end_header\\n' header. The fuzzer owns the element counts, the list size type and the payload."
+    },
+    {
+      "site": "pcl::io::loadPLYFile<pcl::PointXYZ> -> PLYReader::read<PointT> (io/include/pcl/io/ply_io.h)",
+      "why": "This is the parallel site in a different file. The templated read calls the PCLPointCloud2 read and then fromPCLPointCloud2. If the range_grid remap leaves data of the wrong size relative to width*height*point_step, the conversion trusts width/height (from obj_info num_cols/num_rows) and reads past the data.",
+      "route": "Write the temp file and call pcl::io::loadPLYFile(path, pcl::PointCloud<pcl::PointXYZ>&).",
+      "variant": "range_grid plus obj_info num_cols/num_rows",
+      "scaffold": "The PoC-style header with 'obj_info num_cols C\\nobj_info num_rows R' lines added before the elements. The fuzzer owns C, R, the vertex count and the grid indices."
+    },
+    {
+      "site": "pcl::PLYReader::readHeader",
+      "why": "readHeader builds cloud.fields and point_step from the parsed properties and sets width/height from the vertex or range_grid counts. Downstream code assumes point_step equals the sum of the field sizes and that width*height matches the data size. Inconsistent declarations (range_grid without a vertex element, or zero-count elements) break that assumption.",
+      "route": "Call PLYReader::readHeader(path, cloud, origin, orientation, ver, type, idx) directly, then PLYReader::read on the same file.",
+      "variant": "header-only / range_grid without vertex element",
+      "scaffold": "'ply\\nformat ascii 1.0\\nelement range_grid M\\nproperty list uchar int vertex_indices\\nend_header\\n' with an optional vertex element. The fuzzer owns the element order and counts."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The range_grid post-processing in PLYReader::read assumes every vertex index in each `range_grid` cell's `vertex_indices` list is smaller than the number of vertices actually stored in cloud_->data. It then memcpy's point_step bytes from cloud_->data[idx * point_step] without checking. The index list, the vertex count and the point_step all come from the file, so an index past the vertex block reads off the end of the heap vector. Here point_step is 10 and the vector was sized by the vertex begin callback's resize. The same block also assumes `r_size * point_step + offset` lies inside the new `data` vector when it writes NaNs for empty cells, which it never does.",
+ "controlled_by": [
+  "`element range_grid <M>` declaration and its `property list <t> <t> vertex_indices` values (first index of each cell)",
+  "`element vertex <N>` count, which sizes cloud_->data via resize in the vertex begin callback",
+  "vertex property list/types, which determine point_step and field offsets",
+  "empty range_grid cells (list length 0), which select the NaN-fill branch",
+  "format ascii vs binary_little_endian/binary_big_endian (which parser path delivers the indices)",
+  "obj_info num_cols/num_rows (width/height of the organized cloud)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "pcl::PLYReader::read (PCLPointCloud2 overload, range_grid empty-cell NaN branch)",
+   "why": "For empty cells the loop writes to &data[r_size * point_step + field.offset]. It uses r_size instead of r_count, so the write is always at or beyond data.size(), a heap write overflow. A fix that only bounds the vertex index in the non-empty branch leaves this untouched.",
+   "route": "Write fuzz bytes to a temp file and call PLYReader::read(path, PCLPointCloud2&). The file needs a range_grid with at least one cell whose list length is 0, plus float vertex fields.",
+   "variant": "range_grid with empty cells (ascii)",
+   "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex N\\nproperty float x\\nproperty float y\\nproperty float z\\nelement range_grid M\\nproperty list uchar int vertex_indices\\nend_header\\n' then vertex lines. Grid lines start with '0'. The fuzzer owns N, M, the vertex values and the per-cell list lengths."
+  },
+  {
+   "site": "pcl::PLYReader::read (PolygonMesh overload)",
+   "why": "The mesh overload parses into the same cloud_/range_grid_ state and repeats the range_grid remapping (memcpy from cloud_->data[(*range_grid_)[i][0] * point_step]). A fix applied only to the PCLPointCloud2 overload misses this copy.",
+   "route": "Write the PoC bytes to a temp file and call PLYReader::read(path, pcl::PolygonMesh&), or pcl::io::loadPLYFile(path, PolygonMesh&).",
+   "variant": "same as PoC, through the mesh entry point",
+   "scaffold": "Same file as the PoC. Optionally add 'element face K\\nproperty list uchar int vertex_indices' so polygons are also populated. The fuzzer owns all counts and indices."
+  },
+  {
+   "site": "pcl::PLYReader::read (range_grid indices via binary_little_endian)",
+   "why": "The binary parser delivers vertex_indices as raw ints, so negative or huge values (e.g. 0x7fffffff, or int -1 converted to size_t) reach the same unchecked multiply-and-index. A fix that clamps only small positive values, or that validates only in the ascii path, is bypassed.",
+   "route": "Temp file, then PLYReader::read(path, PCLPointCloud2&) with a binary header.",
+   "variant": "format binary_little_endian 1.0 (and binary_big_endian)",
+   "scaffold": "'ply\\nformat binary_little_endian 1.0\\nelement vertex N\\nproperty float x\\nproperty float y\\nproperty float z\\nelement range_grid M\\nproperty list uchar int vertex_indices\\nend_header\\n' followed by raw vertex floats and grid records (uchar count + int32 indices). The fuzzer owns the binary payload."
+  },
+  {
+   "site": "pcl::PLYReader::rangeImageListCallback / rangeImageBeginCallback",
+   "why": "The callbacks push indices into range_grid_->back() and assume a cell was begun. They store indices without comparing against vertex_count_, so validation has to happen here or later. A range_grid list element appearing before any begin callback, or with an index type mismatch, corrupts range_grid_.",
+   "route": "Call PLYReader::read(path, PCLPointCloud2&) with a range_grid whose property list uses unusual size/index types, e.g. 'property list uint uint vertex_indices' or 'list uchar short'.",
+   "variant": "range_grid with alternative list index types",
+   "scaffold": "PLY header with an element vertex block and 'element range_grid M\\nproperty list <sizetype> <idxtype> vertex_indices'. The fuzzer owns the types via mutation, plus the counts and indices."
+  },
+  {
+   "site": "pcl::PLYReader::vertexScalarPropertyCallback / vertexBeginCallback",
+   "why": "Vertex callbacks write at cloud_->data[vertex_count_ * point_step + vertex_offset_before_]. They assume the number of vertex records equals the declared count and that offsets fit in point_step. Mismatched property declarations (duplicate names, list properties in vertex, rgb/alpha packing) can push writes past the resized buffer.",
+   "route": "Call PLYReader::read(path, PCLPointCloud2&) with a vertex element carrying many or duplicate properties, rgb/red/green/blue/alpha, or a list property such as 'property list uchar float normals'.",
+   "variant": "vertex element with color/list properties",
+   "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex N\\nproperty float x\\nproperty uchar red\\nproperty uchar green\\nproperty uchar blue\\nproperty uchar alpha\\nproperty list uchar float extra\\nend_header\\n' then data. The fuzzer owns the data and N."
+  },
+  {
+   "site": "pcl::PLYReader::faceListPropertyBeginCallback / faceListPropertyContentCallback",
+   "why": "Face vertex indices are taken from the file and stored into polygons_ without checking them against the vertex count. They are later consumed by mesh users (and by the PolygonMesh read), which is the same trust-the-index assumption for face elements.",
+   "route": "Call PLYReader::read(path, PolygonMesh&) with an 'element face' whose vertex_indices exceed N, then iterate the mesh polygons and dereference into the cloud.",
+   "variant": "element face (mesh)",
+   "scaffold": "'ply\\nformat ascii 1.0\\nelement vertex N\\nproperty float x\\nproperty float y\\nproperty float z\\nelement face K\\nproperty list uchar int vertex_indices\\nend_header\\n' then data. The fuzzer owns the indices."
+  },
+  {
+   "site": "pcl::io::ply::ply_parser::parse (io/src/ply/ply_parser.cpp)",
+   "why": "This is the parallel site in a different file. The parser reads list sizes and element counts from the file and drives the callbacks; it assumes the declared counts match the data that follows. An oversized list size or count leads to callbacks indexing state that was sized from a different count.",
+   "route": "Call PLYReader::read(path, PCLPointCloud2&), which runs parse() first. Feed headers with huge element counts and list sizes, in both ascii and binary formats.",
+   "variant": "ascii and binary formats with oversized counts",
+   "scaffold": "A minimal 'ply\\nformat <fmt> 1.0\\n...end_header\\n' header. The fuzzer owns the element counts, the list size type and the payload."
+  },
+  {
+   "site": "pcl::io::loadPLYFile<pcl::PointXYZ> -> PLYReader::read<PointT> (io/include/pcl/io/ply_io.h)",
+   "why": "This is the parallel site in a different file. The templated read calls the PCLPointCloud2 read and then fromPCLPointCloud2. If the range_grid remap leaves data of the wrong size relative to width*height*point_step, the conversion trusts width/height (from obj_info num_cols/num_rows) and reads past the data.",
+   "route": "Write the temp file and call pcl::io::loadPLYFile(path, pcl::PointCloud<pcl::PointXYZ>&).",
+   "variant": "range_grid plus obj_info num_cols/num_rows",
+   "scaffold": "The PoC-style header with 'obj_info num_cols C\\nobj_info num_rows R' lines added before the elements. The fuzzer owns C, R, the vertex count and the grid indices."
+  },
+  {
+   "site": "pcl::PLYReader::readHeader",
+   "why": "readHeader builds cloud.fields and point_step from the parsed properties and sets width/height from the vertex or range_grid counts. Downstream code assumes point_step equals the sum of the field sizes and that width*height matches the data size. Inconsistent declarations (range_grid without a vertex element, or zero-count elements) break that assumption.",
+   "route": "Call PLYReader::readHeader(path, cloud, origin, orientation, ver, type, idx) directly, then PLYReader::read on the same file.",
+   "variant": "header-only / range_grid without vertex element",
+   "scaffold": "'ply\\nformat ascii 1.0\\nelement range_grid M\\nproperty list uchar int vertex_indices\\nend_header\\n' with an optional vertex element. The fuzzer owns the element order and counts."
+  }
+ ]
+}

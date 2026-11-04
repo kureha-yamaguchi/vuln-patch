@@ -1,0 +1,290 @@
+## Bug A
+
+Project: lwan  (original fuzz target template_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 post_process_template  /src/lwan/src/lib/lwan-template.c:1007
+  #1 parser_shutdown  /src/lwan/src/lib/lwan-template.c:1153
+  #2 parse_string  /src/lwan/src/lib/lwan-template.c:1185
+  #3 lwan_tpl_compile_string_full  /src/lwan/src/lib/lwan-template.c:1301
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6130000001c0 at pc 0x00000058ab48 bp 0x7f96240107b0 sp 0x7f96240107a8
+READ of size 4 at 0x6130000001c0 thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x58ab47 in post_process_template /src/lwan/src/lib/lwan-template.c:1007:28
+    #1 0x5867b2 in parser_shutdown /src/lwan/src/lib/lwan-template.c:1153:26
+    #2 0x584ee8 in parse_string /src/lwan/src/lib/lwan-template.c:1185:12
+    #3 0x584ca4 in lwan_tpl_compile_string_full /src/lwan/src/lib/lwan-template.c:1301:13
+    #4 0x59a89e in LLVMFuzzerTestOneInput /src/lwan/src/bin/fuzz/template_fuzzer.cc:65:11
+    #5 0x45dcb1 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #6 0x4488d1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:292:6
+    #7 0x44e58e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #8 0x478702 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #9 0x7fcc16fdc82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #10 0x421c88 in _start (/out/template_fuzzer+0x421c88)
+
+DEDUP_TOKEN: post_process_template--parser_shutdown--parse_string
+0x6130000001c0 is located 0 bytes to the right of 384-byte region [0x613000000040,0x6130000001c0)
+allocated by thread T0 here:
+    #0 0x5257f9 in realloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cpp:164:3
+    #1 0x55b9ff in lwan_array_append_heap /src/lwan/src/lib/lwan-array.c:80:20
+    #2 0x586b65 in emit_chunk /src/lwan/src/lib/lwan-template.c:563:13
+    #3 0x587231 in parser_identifier /src/lwan/src/lib/lwan-template.c:780:9
+    #4 0x584eb0 in parse_string /src/lwan/src/lib/lwan-template.c:1182:17
+    #5 0x584ca4 in lwan_tpl_compile_string_full /src/lwan/src/lib/lwan-template.c:1301:13
+    #6 0x59a89e in LLVMFuzzerTestOneInput /src/lwan/src/bin/fuzz/template_fuzzer.cc:65:11
+    #7 0x45dcb1 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #8 0x4488d1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:292:6
+    #9 0x44e58e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigne
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): post_process_template assumes two things about the chunk array built by the parser. First, that it always ends with an ACTION_LAST sentinel. Second, that every ACTION_IF_VARIABLE_NOT_EMPTY or ACTION_START_ITER has a matching end chunk before that sentinel. It walks forward with an unbounded `chunk++` and never checks the walk against the array length. A template such as `{{rel_path?}}{{/rel_path}}` breaks this: parse_string's loop can end (lex_next returns NULL or a state returns NULL) without ACTION_LAST being emitted, and no matching END chunk is reached. parser_shutdown still reports success, so the inner scan runs past the heap array and reads `chunk->action` out of bounds.
+  H1: post_process_template — The ACTION_START_ITER branch runs the same unbounded `for (;; chunk++)` scan, looking for an ACTION_END_ITER whose stored start index equals prev_index. If the array lacks ACTION_LAST, or no END_ITER 
+  H2: post_process_template — The not-empty search matches on `chunk->data == prev_chunk->data`. With a negated opener `{{^rel_path?}}`, the FLAGS_NEGATE path, or nested conditionals on the same or different variables, the END chu
+  H3: parser_shutdown — It calls post_process_template whenever the stack and symtab are clean. It never verifies that the last chunk is ACTION_LAST, so any parser path that leaves the state loop early still feeds an untermi
+  H4: free_chunk_array — On a failed post-process it frees chunks and their chunk_descriptors. Once post_process_template has rewritten some chunks' data into descriptors (flags cleared of FLAGS_NO_FREE) and then returns fals
+  H5: lwan_tpl_compile_string_full — The same compile path is reachable via the public wrapper lwan_tpl_compile_string, which uses default flags (not CONST_TEMPLATE). The lexeme values are then not owned the same way, which changes chunk
+  H6: dump_program — It iterates the compiled chunk program and follows cd->chunk pointers set by post_process_template. A cd->chunk pointing at or past the array end (the `chunk + 1` after END_ITER, or a `chunk` that is 
+  H7: parse_string — Its `while (state)` loop breaks on a NULL lex_next without emitting ACTION_LAST, then hands off to parser_shutdown. Any lexer error path that returns NULL inside identifiers or after a closer reproduc
+  H8: parse_config — This is a parallel state-machine parser in lwan-config.c with the same `state = state(parser)` / lex_next loop. It may end without a terminating item, leaving consumers to walk a ring buffer assuming 
+  H9: parse_key_value — It loops over lex_next and the lexeme ring buffer, assuming well-formed terminators (string after a variable default, linefeed or EOF). Truncated input at EOF can leave lexeme state inconsistent, para
+
+## Harness (vp_harness_19)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+extern "C" {
+#include "lwan.h"
+#include "lwan-template.h"
+#include "lwan-strbuf.h"
+}
+
+/*
+ * H7 route: parse_string -> unterminated chunk array, but reached and then
+ * CONSUMED by template application (lwan_tpl_apply*) rather than only by the
+ * compile-time post_process_template. The apply path walks the compiled chunk
+ * program until ACTION_LAST; if post_process_template rewrote cd->chunk to a
+ * position at/past the array end, or if a chunk program lacks a sentinel, the
+ * consumer dereferences out of bounds along a DIFFERENT path than the one the
+ * accepted harnesses walked.
+ *
+ * We also open a genuinely different public entry point by using the
+ * lwan_strbuf API as the output sink for application, and we drive the same
+ * fuzzed bytes through lwan_tpl_apply_with_buffer which no accepted harness
+ * calls.
+ */
+
+struct file_list {
+    const char *full_path;
+    const char *rel_path;
+    const char *readme;
+    struct {
+        coro_function_t generator;
+
+        const char *icon;
+        const char *icon_alt;
+        const char *name;
+        const char *type;
+
+        int size;
+        const char *unit;
+
+        const char *zebra_class;
+    } file_list;
+};
+
+static int directory_list_generator(struct coro *, void *)
+{
+    return 0;
+}
+
+#undef TPL_STRUCT
+#define TPL_STRUCT struct file_list
+static const struct lwan_var_descriptor file_list_desc[] = {
+    TPL_VAR_STR_ESCAPE(full_path),
+    TPL_VAR_STR_ESCAPE(rel_path),
+    TPL_VAR_STR_ESCAPE(readme),
+    TPL_VAR_SEQUENCE(file_list,
+                     directory_list_generator,
+                     ((const struct lwan_var_descriptor[]){
+                         TPL_VAR_STR(file_list.icon),
+                         TPL_VAR_STR(file_list.icon_alt),
+                         TPL_VAR_STR(file_list.name),
+                         TPL_VAR_STR(file_list.type),
+                         TPL_VAR_INT(file_list.size),
+                         TPL_VAR_STR(file_list.unit),
+                         TPL_VAR_STR(file_list.zebra_class),
+                         TPL_VAR_SENTINEL,
+                     })),
+    TPL_VAR_SENTINEL,
+};
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size == 0)
+        return 0;
+
+    /* Carve: first byte selects compile-flag mode, rest is the template text.
+     * The template text (fuzzer owns it, including the PoC) is what reaches
+     * parse_string. We deliberately give the whole range to the flag chooser
+     * so both CONST and non-CONST template ownership paths are explored. */
+    uint8_t mode = data[0];
+    const uint8_t *text = data + 1;
+    size_t text_len = size - 1;
+
+    char *copy = (char *)malloc(text_len + 1);
+    if (!copy)
+        return 0;
+    memcpy(copy, text, text_len);
+    copy[text_len] = '\0';
+
+    struct lwan_tpl *tpl = NULL;
+
+    /* Two distinct public compile entry points, selected by carved byte.
+     * lwan_tpl_compile_string uses default flags (non-const template
+     * ownership), a path the accepted set reaches but which here feeds
+     * directly into the application consumer below. */
+    if (mode & 1) {
+        tpl = lwan_tpl_compile_string_full(copy, file_list_desc,
+                                           LWAN_TPL_FLAG_CONST_TEMPLATE);
+    } else {
+        tpl = lwan_tpl_compile_string(copy, file_list_desc);
+    }
+
+    free(copy);
+
+    if (!tpl)
+        return 0;
+
+    /* NEW ROUTE: drive the compiled chunk program through APPLICATION, not
+     * just compile. The application walker consumes chunks up to ACTION_LAST
+     * and follows cd->chunk pointers written by post_process_template. This
+     * exercises the same unterminated-array / dangling-cd->chunk root cause
+     * from the consumer side, a path not walked by any accepted harness. */
+    struct file_list binding = {};
+    binding.full_path = "fp";
+    binding.rel_path = "rp";
+    binding.readme = "rm";
+    binding.file_list.generator = directory_list_generator;
+    binding.file_list.icon = "ic";
+    binding.file_list.icon_alt = "ia";
+    binding.file_list.name = "nm";
+    binding.file_list.type = "ty";
+    binding.file_list.size = 0;
+    binding.file_list.unit = "un";
+    binding.file_list.zebra_class = "zc";
+
+    struct lwan_strbuf *out = lwan_strbuf_new();
+    if (out) {
+        /* lwan_tpl_apply_with_buffer walks the compiled program into the
+         * strbuf. If any chunk list is unterminated or holds a cd->chunk
+         * past the array end, the walk reads OOB here instead of at compile
+         * time -- a different innermost frame for the same root cause. */
+        lwan_tpl_apply_with_buffer(tpl, out, &binding);
+        lwan_strbuf_free(out);
+    }
+
+    lwan_tpl_free(tpl);
+
+    return 1;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==4751==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x000000000000 bp 0xbebebebebebebebe sp 0x62d00001c680 T0)
+==4751==Hint: pc points to the zero page.
+==4751==The signal is caused by a READ memory access.
+==4751==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (<unknown module>) 
+==4751==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+artifact_prefix='/tmp/vp-art-9jezrfc6/'; Test unit written to /tmp/vp-art-9jezrfc6/crash-c69272e5010cb42a9f06e652df9829eebca3c8bb
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/5 base64_validate /src/lwan/src/lib/base64.c:50
+UNCOVERED_FUNC: hits: 0 edges: 0/13 base64_encode /src/lwan/src/lib/base64.c:73
+UNCOVERED_FUNC: hits: 0 edges: 0/19 base64_decode /src/lwan/src/lib/base64.c:136
+UNCOVERED_FUNC: hits: 0 edges: 0/1 initialize_odd_constant /src/lwan/src/lib/hash.c:169
+UNCOVERED_FUNC: hits: 0 edges: 0/7 get_random_unsigned /src/lwan/src/lib/hash.c:84
+UNCOVERED_FUNC: hits: 0 edges: 0/5 hash_int_new /src/lwan/src/lib/hash.c:225
+COVERED_FUNC: hits: 1 edges: 2/4 hash_internal_new /src/lwan/src/lib/hash.c:199
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:202
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:207
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hash_int_key_cmp /src/lwan/src/lib/hash.c:185
+COVERED_FUNC: hits: 1 edges: 1/1 no_op /src/lwan/src/lib/hash.c:192
+COVERED_FUNC: hits: 1 edges: 3/5 hash_str_new /src/lwan/src/lib/hash.c:233
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:236
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:236
+COVERED_FUNC: hits: 1 edges: 5/8 hash_free /src/lwan/src/lib/hash.c:246
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:249
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:254
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:258
+COVERED_FUNC: hits: 1 edges: 1/1 hash_n_buckets /src/lwan/src/lib/hash.c:241
+COVERED_FUNC: hits: 1 edges: 2/4 hash_add /src/lwan/src/lib/hash.c:379
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:383
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:392
+COVERED_FUNC: hits: 1 edges: 1/1 hash_add_entry /src/lwan/src/lib/hash.c:366
+UNCOVERED_FUNC: hits: 0 edges: 0/18 rehash /src/lwan/src/lib/hash.c:311
+UNCOVERED_FUNC: hits: 0 edges: 0/6 hash_add_unique /src/lwan/src/lib/hash.c:399
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hash_find /src/lwan/src/lib/hash.c:437
+UNCOVERED_FUNC: hits: 0 edges: 0/7 hash_find_entry /src/lwan/src/lib/hash.c:419
+UNCOVERED_FUNC: hits: 0 edges: 0/11 hash_del /src/lwan/src/lib/hash.c:447
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hash_get_count /src/lwan/src/lib/hash.c:494
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hash_iter_init /src/lwan/src/lib/hash.c:497
+UNCOVERED_FUNC: hits: 0 edges: 0/9 hash_iter_next /src/lwan/src/lib/hash.c:506
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hash_int_shift_mult /src/lwan/src/lib/hash.c:111
+COVERED_FUNC: hits: 1 edges: 3/11 hash_add_entry_hashed /src/lwan/src/lib/hash.c:270
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:275
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:280
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:285
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:295
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:297
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:297
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:294
+  UNCOVERED_PC: /src/lwan/src/lib/hash.c:294
+UNCOVERED_FUNC: hits: 0 edges: 0/3 uint_to_string_2_digits /src/lwan/src/lib/int-to-str.c:35
+UNCOVERED_FUNC: hits: 0 edges: 0/6 uint_to_string /src/lwan/src/lib/int-to-str.c:43
+UNCOVERED_FUNC: hits: 0 edges: 0/11 int_to_string /src/lwan/src/lib/int-to-str.c:74
+UNCOVERED_FUNC: hits: 0 edges: 0/5 list_check_node /src/lwan/src/lib/list.c:50
+UNCOVERED_FUNC: hits: 0 edges: 0/3 corrupt /src/lwan/src/lib/list.c:39
+UNCOVERED_FUNC: hits: 0 edges: 0/3 list_check /src/lwan/src/lib/list.c:67
+COVERED_FUNC: hits: 1 edges: 2/3 lwan_array_init /src/lwan/src/lib/lwan-array.c:31
+  UNCOVERED_PC: /src/lwan/src/lib/lwan-array.c:32
+COVERED_FUNC: hits: 1 edges: 2/4 lwan_array_reset /src/lwan/src/lib/lwan-array.c:42
+  UNCOVERED_PC: /src/lwan/src/l
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "harness_fault", "confidence": 0.55, "reason": "The crash is a jump to pc 0 on a heap-allocated stack (sp 0x62d0…) with no project frames, so it happened while the harness's own coroutine generator ran during lwan_tpl_apply_with_buffer. The likely cause is the harness's stub sequence generator and descriptor setup, not the post_process_template chunk-array overrun that A's compile-time stack shows. The source shows the stub but not a clear contract violation, so this could instead be an unrelated defect in lwan's coroutine-based apply path; neither reading touches A's code."}
+```
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.55,
+ "reason": "The crash is a jump to pc 0 on a heap-allocated stack (sp 0x62d0\u2026) with no project frames, so it happened while the harness's own coroutine generator ran during lwan_tpl_apply_with_buffer. The likely cause is the harness's stub sequence generator and descriptor setup, not the post_process_template chunk-array overrun that A's compile-time stack shows. The source shows the stub but not a clear contract violation, so this could instead be an unrelated defect in lwan's coroutine-based apply path; neither reading touches A's code.",
+ "signature": "AddressSanitizer:SEGV",
+ "harness": "vp_harness_19",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

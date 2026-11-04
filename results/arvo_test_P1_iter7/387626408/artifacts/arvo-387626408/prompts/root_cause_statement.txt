@@ -1,0 +1,154 @@
+```json
+{
+  "root_cause": "PngDecoder::readHeader assumes every ancillary chunk returned by read_chunk() is long enough for the fixed offsets it reads. bKGD is read as a 4-byte value at p+8. fcTL is read through p+33. read_chunk() allocates exactly length+12 bytes from the file's 32-bit chunk length and nothing checks chunk.size against those offsets. A bKGD (or fcTL) whose declared length is shorter than the layout makes the field reads run past the heap buffer.",
+  "controlled_by": [
+    "PNG chunk length field (big-endian u32) of bKGD / fcTL / acTL / PLTE / tRNS chunks before IDAT",
+    "chunk type id (bKGD, fcTL, acTL, PLTE, tRNS)",
+    "IHDR presence and length (must equal 13, so m_chunkIHDR.size == 25) to enter the chunk loop",
+    "imdecode flags (IMREAD_UNCHANGED / COLOR / GRAYSCALE / REDUCED_*), which select later readData/processing paths",
+    "use of the multi-page/animation API (imdecodemulti) versus single-image imdecode"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "cv::PngDecoder::readHeader",
+      "why": "The fcTL branch reads chunk.p+12..p+33 (w0, h0, x0, y0, delays, dop, bop) with no chunk.size check. If the fix only bounded bKGD, a short fcTL before IDAT still over-reads the length+12 buffer.",
+      "route": "cv::imdecode(Mat(1,size,CV_8U,data), IMREAD_UNCHANGED) on a PNG whose pre-IDAT chunks include an fcTL with length < 26",
+      "variant": "APNG (fcTL before IDAT) instead of plain PNG bKGD",
+      "scaffold": "PN G signature, valid IHDR (length 13, so size==25), then an fcTL chunk with the fuzzer-controlled length byte set small; terminate with an IDAT so the loop processes fcTL. Keep CRCs anything (not validated here)."
+    },
+    {
+      "site": "cv::PngDecoder::readHeader",
+      "why": "The acTL branch reads chunk.p+8 and chunk.p+12 guarded only by 'chunk.size == 20'; but the read_chunk allocation uses the file length. A mismatch between the stored chunk.size and actually allocated bytes (e.g. truncated read) leaves p+12 over the end. Same unchecked-offset family as the crash.",
+      "route": "cv::imdecode(buf, IMREAD_UNCHANGED) with an acTL chunk whose on-disk length field says 20 but the file is truncated after the length/type",
+      "variant": "APNG acTL chunk, truncated tail",
+      "scaffold": "PNG sig + valid IHDR, then bytes '00 00 00 14 acTL' with the chunk body cut short by truncating the overall buffer; fuzzer owns the trailing byte count."
+    },
+    {
+      "site": "cv::PngDecoder::read_chunk",
+      "why": "This is the allocator frame in the crash (grfmt_png.cpp:676). It trusts the 32-bit chunk length to size the buffer and returns chunk.p/chunk.size; it does not clamp length against remaining input. Any fixed-offset reader downstream over-reads. A fix at the reader sites may leave read_chunk's unbounded allocation/short-read behaviour unhardened for other callers.",
+      "route": "cv::imdecode(buf, IMREAD_UNCHANGED) with a chunk whose declared length is huge or exceeds the remaining buffer",
+      "variant": "same as PoC (plain PNG), but giant/overflowing chunk length",
+      "scaffold": "PNG sig + valid IHDR, then a chunk with length field 0xFFFFFFF0 and a short body; fuzzer owns the length bytes and trailing size."
+    },
+    {
+      "site": "cv::PngDecoder::readData",
+      "why": "The same decoder re-walks chunks on the readData pass after readHeader succeeds; it reuses m_chunksInfo (PLTE/tRNS chunks pushed in readHeader) and the IDAT reposition, applying the same trust in chunk.size for palette/transparency. A short PLTE/tRNS survives readHeader but is dereferenced during data decode.",
+      "route": "cv::imdecode(buf, IMREAD_COLOR) with a valid IHDR, a short PLTE or tRNS chunk, then IDAT with minimal compressed data so readData runs",
+      "variant": "palette PNG (color_type 3) with truncated PLTE/tRNS",
+      "scaffold": "PNG sig, IHDR with color_type=3, a PLTE chunk with length < 3*entries, a tRNS chunk, a minimal zlib IDAT, IEND. Fuzzer owns PLTE/tRNS length bytes."
+    },
+    {
+      "site": "cv::GifDecoder::readData",
+      "why": "Parallel sibling: reads global/local color table entries (globalColorTable[bgColor*3+...]) indexed by bgColor/transparentColor taken from the stream, asserting only globalColorTableSize>0, not that bgColor is within table bounds. Same 'index/offset trusted from file without bound' assumption.",
+      "route": "cv::imdecode(buf, IMREAD_UNCHANGED) on a GIF whose background/transparent color index exceeds the declared color-table size",
+      "variant": "GIF89a with Background disposal mode",
+      "scaffold": "GIF header 'GIF89a', logical screen descriptor with global color table flag set and small size, graphic control extension setting transparent color, image descriptor; fuzzer owns the bgColor/transparentColor bytes."
+    },
+    {
+      "site": "cv::BmpDecoder::readData",
+      "why": "Parallel sibling computing src_pitch and reading m_strm.getBytes(src, src_pitch) with m_bpp/m_width taken from header; CvtPaletteToGray uses 1<<m_bpp palette entries. Same pattern of trusting header-derived sizes for fixed-size buffer reads/palette indexing.",
+      "route": "cv::imdecode(buf, IMREAD_GRAYSCALE) on a crafted BMP with inconsistent bpp/width/palette",
+      "variant": "BMP with paletted (<=8bpp) format",
+      "scaffold": "BM magic, BITMAPINFOHEADER with small/odd biBitCount and biWidth, truncated palette and pixel data; fuzzer owns bpp/width/palette-size fields."
+    },
+    {
+      "site": "cv::PAMDecoder::readData",
+      "why": "Parallel sibling: allocates _src(src_elems_per_row*2) and calls m_strm.getBytes(data, src_stride*m_height) with sizes derived from header fields (m_width, m_channels, m_sampledepth) and a palette[256] indexed by stream bytes. Same header-trust-for-buffer-size assumption, unchecked.",
+      "route": "cv::imdecode(buf, IMREAD_UNCHANGED) on a PAM with mismatched WIDTH/HEIGHT/DEPTH/MAXVAL versus actual data",
+      "variant": "PAM (P7) format",
+      "scaffold": "'P7\\n' header with WIDTH/HEIGHT/DEPTH/MAXVAL/TUPLTYPE lines then ENDHDR and short pixel data; fuzzer owns the header numeric fields."
+    },
+    {
+      "site": "cv::AvifDecoder::readData",
+      "why": "Parallel sibling calling CopyToMat with channels_/m_width/m_height from the decoder; CopyToMat copies based on those dims into read_img sized by m_height/m_width. If dimensions from the container disagree with the decoded image, the copy over-reads/writes. Same dimension-trust assumption.",
+      "route": "cv::imdecode(buf, IMREAD_UNCHANGED) on a crafted AVIF (only if AVIF codec compiled in)",
+      "variant": "AVIF container",
+      "scaffold": "Minimal ISOBMFF/AVIF ftyp+meta+mdat boxes with controllable ispe width/height; fuzzer owns dimension fields. Requires AVIF build."
+    },
+    {
+      "site": "imdecode_",
+      "why": "Caller that establishes mat size from decoder->width()/height() via validateInputImageSize but then calls readData which trusts separately-parsed chunk sizes; the mismatch between validated Mat size and decoder's internal per-chunk reads is the broader assumption. A fix in readHeader doesn't harden the second (readData) pass driven from the same unvalidated chunk state.",
+      "route": "cv::imdecode(buf, IMREAD_UNCHANGED) with any format whose header dims pass validateInputImageSize but data chunks are inconsistent",
+      "variant": "same as PoC (PNG), continuing into readData",
+      "scaffold": "PNG sig + valid IHDR giving modest width/height, then minimal IDAT so readHeader succeeds and readData runs on inconsistent chunk state; fuzzer owns IHDR dims and chunk lengths."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "PngDecoder::readHeader assumes every ancillary chunk returned by read_chunk() is long enough for the fixed offsets it reads. bKGD is read as a 4-byte value at p+8. fcTL is read through p+33. read_chunk() allocates exactly length+12 bytes from the file's 32-bit chunk length and nothing checks chunk.size against those offsets. A bKGD (or fcTL) whose declared length is shorter than the layout makes the field reads run past the heap buffer.",
+ "controlled_by": [
+  "PNG chunk length field (big-endian u32) of bKGD / fcTL / acTL / PLTE / tRNS chunks before IDAT",
+  "chunk type id (bKGD, fcTL, acTL, PLTE, tRNS)",
+  "IHDR presence and length (must equal 13, so m_chunkIHDR.size == 25) to enter the chunk loop",
+  "imdecode flags (IMREAD_UNCHANGED / COLOR / GRAYSCALE / REDUCED_*), which select later readData/processing paths",
+  "use of the multi-page/animation API (imdecodemulti) versus single-image imdecode"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "cv::PngDecoder::readHeader",
+   "why": "The fcTL branch reads chunk.p+12..p+33 (w0, h0, x0, y0, delays, dop, bop) with no chunk.size check. If the fix only bounded bKGD, a short fcTL before IDAT still over-reads the length+12 buffer.",
+   "route": "cv::imdecode(Mat(1,size,CV_8U,data), IMREAD_UNCHANGED) on a PNG whose pre-IDAT chunks include an fcTL with length < 26",
+   "variant": "APNG (fcTL before IDAT) instead of plain PNG bKGD",
+   "scaffold": "PN G signature, valid IHDR (length 13, so size==25), then an fcTL chunk with the fuzzer-controlled length byte set small; terminate with an IDAT so the loop processes fcTL. Keep CRCs anything (not validated here)."
+  },
+  {
+   "site": "cv::PngDecoder::readHeader",
+   "why": "The acTL branch reads chunk.p+8 and chunk.p+12 guarded only by 'chunk.size == 20'; but the read_chunk allocation uses the file length. A mismatch between the stored chunk.size and actually allocated bytes (e.g. truncated read) leaves p+12 over the end. Same unchecked-offset family as the crash.",
+   "route": "cv::imdecode(buf, IMREAD_UNCHANGED) with an acTL chunk whose on-disk length field says 20 but the file is truncated after the length/type",
+   "variant": "APNG acTL chunk, truncated tail",
+   "scaffold": "PNG sig + valid IHDR, then bytes '00 00 00 14 acTL' with the chunk body cut short by truncating the overall buffer; fuzzer owns the trailing byte count."
+  },
+  {
+   "site": "cv::PngDecoder::read_chunk",
+   "why": "This is the allocator frame in the crash (grfmt_png.cpp:676). It trusts the 32-bit chunk length to size the buffer and returns chunk.p/chunk.size; it does not clamp length against remaining input. Any fixed-offset reader downstream over-reads. A fix at the reader sites may leave read_chunk's unbounded allocation/short-read behaviour unhardened for other callers.",
+   "route": "cv::imdecode(buf, IMREAD_UNCHANGED) with a chunk whose declared length is huge or exceeds the remaining buffer",
+   "variant": "same as PoC (plain PNG), but giant/overflowing chunk length",
+   "scaffold": "PNG sig + valid IHDR, then a chunk with length field 0xFFFFFFF0 and a short body; fuzzer owns the length bytes and trailing size."
+  },
+  {
+   "site": "cv::PngDecoder::readData",
+   "why": "The same decoder re-walks chunks on the readData pass after readHeader succeeds; it reuses m_chunksInfo (PLTE/tRNS chunks pushed in readHeader) and the IDAT reposition, applying the same trust in chunk.size for palette/transparency. A short PLTE/tRNS survives readHeader but is dereferenced during data decode.",
+   "route": "cv::imdecode(buf, IMREAD_COLOR) with a valid IHDR, a short PLTE or tRNS chunk, then IDAT with minimal compressed data so readData runs",
+   "variant": "palette PNG (color_type 3) with truncated PLTE/tRNS",
+   "scaffold": "PNG sig, IHDR with color_type=3, a PLTE chunk with length < 3*entries, a tRNS chunk, a minimal zlib IDAT, IEND. Fuzzer owns PLTE/tRNS length bytes."
+  },
+  {
+   "site": "cv::GifDecoder::readData",
+   "why": "Parallel sibling: reads global/local color table entries (globalColorTable[bgColor*3+...]) indexed by bgColor/transparentColor taken from the stream, asserting only globalColorTableSize>0, not that bgColor is within table bounds. Same 'index/offset trusted from file without bound' assumption.",
+   "route": "cv::imdecode(buf, IMREAD_UNCHANGED) on a GIF whose background/transparent color index exceeds the declared color-table size",
+   "variant": "GIF89a with Background disposal mode",
+   "scaffold": "GIF header 'GIF89a', logical screen descriptor with global color table flag set and small size, graphic control extension setting transparent color, image descriptor; fuzzer owns the bgColor/transparentColor bytes."
+  },
+  {
+   "site": "cv::BmpDecoder::readData",
+   "why": "Parallel sibling computing src_pitch and reading m_strm.getBytes(src, src_pitch) with m_bpp/m_width taken from header; CvtPaletteToGray uses 1<<m_bpp palette entries. Same pattern of trusting header-derived sizes for fixed-size buffer reads/palette indexing.",
+   "route": "cv::imdecode(buf, IMREAD_GRAYSCALE) on a crafted BMP with inconsistent bpp/width/palette",
+   "variant": "BMP with paletted (<=8bpp) format",
+   "scaffold": "BM magic, BITMAPINFOHEADER with small/odd biBitCount and biWidth, truncated palette and pixel data; fuzzer owns bpp/width/palette-size fields."
+  },
+  {
+   "site": "cv::PAMDecoder::readData",
+   "why": "Parallel sibling: allocates _src(src_elems_per_row*2) and calls m_strm.getBytes(data, src_stride*m_height) with sizes derived from header fields (m_width, m_channels, m_sampledepth) and a palette[256] indexed by stream bytes. Same header-trust-for-buffer-size assumption, unchecked.",
+   "route": "cv::imdecode(buf, IMREAD_UNCHANGED) on a PAM with mismatched WIDTH/HEIGHT/DEPTH/MAXVAL versus actual data",
+   "variant": "PAM (P7) format",
+   "scaffold": "'P7\\n' header with WIDTH/HEIGHT/DEPTH/MAXVAL/TUPLTYPE lines then ENDHDR and short pixel data; fuzzer owns the header numeric fields."
+  },
+  {
+   "site": "cv::AvifDecoder::readData",
+   "why": "Parallel sibling calling CopyToMat with channels_/m_width/m_height from the decoder; CopyToMat copies based on those dims into read_img sized by m_height/m_width. If dimensions from the container disagree with the decoded image, the copy over-reads/writes. Same dimension-trust assumption.",
+   "route": "cv::imdecode(buf, IMREAD_UNCHANGED) on a crafted AVIF (only if AVIF codec compiled in)",
+   "variant": "AVIF container",
+   "scaffold": "Minimal ISOBMFF/AVIF ftyp+meta+mdat boxes with controllable ispe width/height; fuzzer owns dimension fields. Requires AVIF build."
+  },
+  {
+   "site": "imdecode_",
+   "why": "Caller that establishes mat size from decoder->width()/height() via validateInputImageSize but then calls readData which trusts separately-parsed chunk sizes; the mismatch between validated Mat size and decoder's internal per-chunk reads is the broader assumption. A fix in readHeader doesn't harden the second (readData) pass driven from the same unvalidated chunk state.",
+   "route": "cv::imdecode(buf, IMREAD_UNCHANGED) with any format whose header dims pass validateInputImageSize but data chunks are inconsistent",
+   "variant": "same as PoC (PNG), continuing into readData",
+   "scaffold": "PNG sig + valid IHDR giving modest width/height, then minimal IDAT so readHeader succeeds and readData runs on inconsistent chunk state; fuzzer owns IHDR dims and chunk lengths."
+  }
+ ]
+}

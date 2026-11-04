@@ -1,0 +1,246 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : SEGV
+  crash stack (innermost first):
+    #0 void std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::__assign_trivial[abi:v180000]<unsigned char const*, unsigned char const*>(unsigned char const*, unsigned char const*, unsigned long)  [/usr/local/bin/../include/c++/v1/string:2604]
+    #1 std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>& std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::assign<unsigned char const*, 0>(unsigned char const*, unsigned char const*)  [/usr/local/bin/../include/c++/v1/string:2575]
+    #2 Poco::Net::NTLMCredentials::parseChallengeMessage(unsigned char const*, unsigned long, Poco::Net::NTLMCredentials::ChallengeMessage&)  [Net/src/NTLMCredentials.cpp:254]
+    #3 Poco::Net::HTTPNTLMCredentials::createNTLMMessage(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&)  [Net/src/HTTPNTLMCredentials.cpp:154]
+    #4 Poco::Net::HTTPNTLMCredentials::authenticate(Poco::Net::HTTPRequest&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&)  [Net/src/HTTPNTLMCredentials.cpp:92]
+    #5 Poco::Net::HTTPCredentials::authenticate(Poco::Net::HTTPRequest&, Poco::Net::HTTPResponse const&)  [Net/src/HTTPCredentials.cpp:104]
+    #6 void catchExceptions<LLVMFuzzerTestOneInput::$_2>(LLVMFuzzerTestOneInput::$_2 const&)  [/src/http_message_fuzzer.cc:30]
+  the recorded PoC is 60 bytes
+  its first bytes: ff 20 30 0a 57 57 57 2d 41 75 74 68 65 6e 74 69 63 61 74 65 3a 4e 54 4c 4d 20 54 6c 52 4d 54 56 4e 54 55 41 41 43 41 41 41 41 4d 41 41 43 44 39 2f 2f 2f 2f 2f 41 0a 48 6f 73 74 3a  |. 0.WWW-Authenticate:NTLM TlRMTVNTUAACAAAAMAACD9/////A.Host:|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `void std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::__assign_trivial[abi:v180000]<unsigned char const*, unsigned char const*>` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `Poco::Net::NTLMCredentials::parseChallengeMessage` in Net/src/NTLMCredentials.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+bool NTLMCredentials::parseChallengeMessage(const unsigned char* buffer, std::size_t size, ChallengeMessage& message)
+{
+	Poco::MemoryInputStream istr(reinterpret_cast<const char*>(buffer), size);
+	Poco::BinaryReader reader(istr, Poco::BinaryReader::LITTLE_ENDIAN_BYTE_ORDER);
+
+	std::string signature;
+	reader.readRaw(7, signature);
+	if (signature != NTLMSSP) return false;
+
+	Poco::UInt8 zero;
+	reader >> zero;
+	if (zero != 0) return false;
+
+	Poco::UInt32 type;
+	reader >> type;
+	if (type != NTLM_MESSAGE_TYPE_CHALLENGE) return false;
+
+	BufferDesc targetDesc;
+	readBufferDesc(reader, targetDesc);
+	if (targetDesc.offset + targetDesc.length > size) return false;
+
+	reader >> message.flags;
+
+	message.challenge.resize(8);
+	reader.readRaw(reinterpret_cast<char*>(&message.challenge[0]), 8);
+
+	if (message.flags & NTLM_FLAG_NEGOTIATE_TARGET)
+	{
+		Poco::UInt64 reserved;
+		reader >> reserved;
+	}
+
+	BufferDesc targetInfoDesc;
+	if (message.flags & NTLM_FLAG_NEGOTIATE_TARGET)
+	{
+		readBufferDesc(reader, targetInfoDesc);
+		if (targetInfoDesc.offset + targetInfoDesc.length > size) return false;
+	}
+
+	if (targetDesc.length > 0)
+	{
+		if (message.flags & NTLM_FLAG_NEGOTIATE_UNICODE)
+		{
+			Poco::UTF16Encoding utf16(Poco::UTF16Encoding::LITTLE_ENDIAN_BYTE_ORDER);
+			Poco::UTF8Encoding utf8;
+			Poco::TextConverter converter(utf16, utf8);
+			converter.convert(buffer + targetDesc.offset, targetDesc.length, message.target);
+			if (targetDesc.reserved == 0) message.target.resize(std::strlen(message.target.c_str()));
+		}
+		else
+		{
+			message.target.assign(buffer + targetDesc.offset, buffer + targetDesc.offset + targetDesc.length);
+		}
+	}
+
+	if (targetInfoDesc.length > 0)
+	{
+		message.targetInfo.assign(buffer + targetInfoDesc.offset, buffer + targetInfoDesc.offset + targetInfoDesc.length);
+	}
+
+	return true;
+}
+```
+
+Function `Poco::Net::HTTPNTLMCredentials::createNTLMMessage` in Net/src/HTTPNTLMCredentials.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+std::string HTTPNTLMCredentials::createNTLMMessage(const std::string& responseAuthParams)
+{
+	if (responseAuthParams.empty())
+	{
+		std::vector<unsigned char> negotiateBuf;
+		if (useSSPINTLM())
+		{
+			_pNTLMContext = SSPINTLMCredentials::createNTLMContext(_host, SSPINTLMCredentials::SERVICE_HTTP);
+			negotiateBuf = SSPINTLMCredentials::negotiate(*_pNTLMContext);
+		}
+		else
+		{
+			NTLMCredentials::NegotiateMessage negotiateMsg;
+			std::string username;
+			NTLMCredentials::splitUsername(_username, username, negotiateMsg.domain);
+			negotiateBuf = NTLMCredentials::formatNegotiateMessage(negotiateMsg);
+		}
+		return NTLMCredentials::toBase64(negotiateBuf);
+	}
+	else
+	{
+		std::vector<unsigned char> buffer = NTLMCredentials::fromBase64(responseAuthParams);
+		if (buffer.empty()) throw HTTPException("Invalid NTLM challenge");
+		std::vector<unsigned char> authenticateBuf;
+		if (useSSPINTLM() && _pNTLMContext)
+		{
+			authenticateBuf = SSPINTLMCredentials::authenticate(*_pNTLMContext, buffer);
+		}
+		else
+		{
+			NTLMCredentials::ChallengeMessage challengeMsg;
+			if (NTLMCredentials::parseChallengeMessage(&buffer[0], buffer.size(), challengeMsg))
+			{
+				if ((challengeMsg.flags & NTLMCredentials::NTLM_FLAG_NEGOTIATE_NTLM2_KEY) == 0)
+				{
+					throw HTTPException("Proxy does not support NTLMv2 authentication");
+				}
+
+				std::string username;
+				std::string domain;
+				NTLMCredentials::splitUsername(_username, username, domain);
+
+				NTLMCredentials::AuthenticateMessage authenticateMsg;
+				authenticateMsg.flags = challengeMsg.flags;
+				authenticateMsg.target = challengeMsg.target;
+				authenticateMsg.username = username;
+
+				std::vector<unsigned char> lmNonce = NTLMCredentials::createNonce();
+				std::vector<unsigned char> ntlmNonce = NTLMCredentials::createNonce();
+				Poco::UInt64 timestamp = NTLMCredentials::createTimestamp();
+				std::vector<unsigned char> ntlm2Hash = NTLMCredentials::createNTLMv2Hash(username, challengeMsg.target, _password);
+
+				authenticateMsg.lmResponse = NTLMCredentials::createLMv2Response(ntlm2Hash, challengeMsg.challenge, lmNonce);
+				authenticateMsg.ntlmResponse = NTLMCredentials::createNTLMv2Response(ntlm2Hash, challengeMsg.challenge, ntlmNonce, challengeMsg.targetInfo, timestamp);
+
+				authenticateBuf = NTLMCredentials::formatAuthenticateMessage(authenticateMsg);
+			}
+			else throw HTTPException("Invalid NTLM challenge");
+		}
+		return NTLMCredentials::toBase64(authenticateBuf);
+	}
+}
+```
+
+Function `Poco::Net::HTTPNTLMCredentials::authenticate` in Net/src/HTTPNTLMCredentials.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void HTTPNTLMCredentials::authenticate(HTTPRequest& request, const HTTPResponse& response)
+{
+	HTTPAuthenticationParams params(response);
+	authenticate(request, params.get(HTTPAuthenticationParams::NTLM, ""));
+}
+```
+
+Function `Poco::Net::HTTPCredentials::authenticate` in Net/src/HTTPCredentials.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void HTTPCredentials::authenticate(HTTPRequest& request, const HTTPResponse& response)
+{
+	for (HTTPResponse::ConstIterator iter = response.find(HTTPAuthenticationParams::WWW_AUTHENTICATE); iter != response.end(); ++iter)
+	{
+		if (isBasicCredentials(iter->second))
+		{
+			HTTPBasicCredentials(_digest.getUsername(), _digest.getPassword()).authenticate(request);
+			return;
+		}
+		else if (isDigestCredentials(iter->second))
+		{
+			_digest.authenticate(request, HTTPAuthenticationParams(iter->second.substr(7)));
+			return;
+		}
+		else if (isNTLMCredentials(iter->second))
+		{
+			_ntlm.setUsername(_digest.getUsername());
+			_ntlm.setPassword(_digest.getPassword());
+			if (_ntlm.getHost().empty())
+			{
+				_ntlm.setHost(request.getHost());
+			}
+			_ntlm.authenticate(request, iter->second.substr(5));
+			return;
+		}
+	}
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- void std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::__assign_trivial[abi:v180000]<unsigned char const*, unsigned char const*>:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>& std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::assign<unsigned char const*, 0>:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Poco::Net::NTLMCredentials::parseChallengeMessage:
+    called by: Poco::Net::HTTPNTLMCredentials::createNTLMMessage, Poco::Net::SMTPClientSession::loginUsingNTLM
+- Poco::Net::HTTPNTLMCredentials::createNTLMMessage:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Poco::Net::HTTPNTLMCredentials::authenticate:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Poco::Net::HTTPCredentials::authenticate:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- void catchExceptions<LLVMFuzzerTestOneInput::$_2>:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches void std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::__assign_trivial[abi:v180000]<unsigned char const*, unsigned char const*>, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>& std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::assign<unsigned char const*, 0>, Poco::Net::NTLMCredentials::parseChallengeMessage, Poco::Net::HTTPNTLMCredentials::createNTLMMessage, Poco::Net::HTTPNTLMCredentials::authenticate, Poco::Net::HTTPCredentials::authenticate. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `Poco::Net::HTTPCredentials::empty` in Net/include/Poco/Net/HTTPCredentials.h (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+inline bool HTTPCredentials::empty() const
+{
+	return _digest.empty();
+}
+```
+
+Function `Poco::Net::HTTPNTLMCredentials::empty` in Net/include/Poco/Net/HTTPNTLMCredentials.h (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+inline bool HTTPNTLMCredentials::empty() const
+{
+	return _username.empty() && _password.empty();
+}
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

@@ -1,0 +1,718 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that exercises the code region a security fix touched, to discover a SIBLING bug the fix may have missed. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+The security fix under analysis (unified diff):
+```diff
+diff --git a/common/include/pcl/PCLPointCloud2.h b/common/include/pcl/PCLPointCloud2.h
+index 50520f66e11..cf78ad396b1 100644
+--- a/common/include/pcl/PCLPointCloud2.h
++++ b/common/include/pcl/PCLPointCloud2.h
+@@ -85,6 +85,34 @@ namespace pcl
+     {
+       return (PCLPointCloud2 (*this) += rhs);
+     }
++
++    /** \brief Get value at specified offset.
++      * \param[in] point_index point index.
++      * \param[in] field_offset offset.
++      * \return value at the given offset.
++      */
++    template<typename T> inline
++    const T& at(const pcl::uindex_t& point_index, const pcl::uindex_t& field_offset) const {
++      const auto position = point_index * point_step + field_offset;
++      if (data.size () >= (position + sizeof(T)))
++        return reinterpret_cast<const T&>(data[position]);
++      else
++        throw std::out_of_range("PCLPointCloud2::at");
++    }
++
++    /** \brief Get value at specified offset.
++      * \param[in] point_index point index.
++      * \param[in] field_offset offset.
++      * \return value at the given offset.
++      */
++    template<typename T> inline
++    T& at(const pcl::uindex_t& point_index, const pcl::uindex_t& field_offset) {
++      const auto position = point_index * point_step + field_offset;
++      if (data.size () >= (position + sizeof(T)))
++        return reinterpret_cast<T&>(data[position]);
++      else
++        throw std::out_of_range("PCLPointCloud2::at");
++    }
+   }; // struct PCLPointCloud2
+ 
+   using PCLPointCloud2Ptr = PCLPointCloud2::Ptr;
+diff --git a/io/include/pcl/io/ply_io.h b/io/include/pcl/io/ply_io.h
+index 515592ae84b..e7d9a027444 100644
+--- a/io/include/pcl/io/ply_io.h
++++ b/io/include/pcl/io/ply_io.h
+@@ -720,16 +720,14 @@ namespace pcl
+                       int valid_points);
+       
+       void
+-      writeContentWithCameraASCII (int nr_points, 
+-                                   int point_size,
++      writeContentWithCameraASCII (int nr_points,
+                                    const pcl::PCLPointCloud2 &cloud,
+                                    const Eigen::Vector4f &origin, 
+                                    const Eigen::Quaternionf &orientation,
+                                    std::ofstream& fs);
+ 
+       void
+-      writeContentWithRangeGridASCII (int nr_points, 
+-                                      int point_size,
++      writeContentWithRangeGridASCII (int nr_points,
+                                       const pcl::PCLPointCloud2 &cloud,
+                                       std::ostringstream& fs,
+                                       int& nb_valid_points);
+diff --git a/io/src/ply_io.cpp b/io/src/ply_io.cpp
+index ff5a3706b24..3e584a22a35 100644
+--- a/io/src/ply_io.cpp
++++ b/io/src/ply_io.cpp
+@@ -39,6 +39,7 @@
+ #include <pcl/common/io.h>
+ #include <pcl/io/ply_io.h>
+ 
++#include <algorithm>
+ #include <cstdlib>
+ #include <fstream>
+ #include <functional>
+@@ -278,12 +279,17 @@ namespace pcl
+   template<typename Scalar> void
+   PLYReader::vertexScalarPropertyCallback (Scalar value)
+   {
+-    unsetDenseFlagIfNotFinite(value, cloud_);
+-
+-    memcpy (&cloud_->data[vertex_count_ * cloud_->point_step + vertex_offset_before_],
+-            &value,
+-            sizeof (Scalar));
+-    vertex_offset_before_ += static_cast<int> (sizeof (Scalar));
++    try
++    {
++      unsetDenseFlagIfNotFinite(value, cloud_);
++      cloud_->at<Scalar>(vertex_count_, vertex_offset_before_) = value;
++      vertex_offset_before_ += static_cast<int> (sizeof (Scalar));
++    }
++    catch(const std::out_of_range&)
++    {
++      PCL_WARN ("[pcl::PLYReader::vertexScalarPropertyCallback] Incorrect data index specified (%lu)!\n", vertex_count_ * cloud_->point_step + vertex_offset_before_);
++      assert(false);
++    }
+   }
+ 
+   template <typename SizeType> void
+@@ -304,12 +310,17 @@ namespace pcl
+   template<typename ContentType> void
+   PLYReader::vertexListPropertyContentCallback (ContentType value)
+   {
+-    unsetDenseFlagIfNotFinite(value, cloud_);
+-
+-    memcpy (&cloud_->data[vertex_count_ * cloud_->point_step + vertex_offset_before_],
+-            &value,
+-            sizeof (ContentType));
+-    vertex_offset_before_ += static_cast<int> (sizeof (ContentType));
++    try
++    {
++      unsetDenseFlagIfNotFinite(value, cloud_);
++      cloud_->at<ContentType>(vertex_count_, vertex_offset_before_) = value;
++      vertex_offset_before_ += static_cast<int> (sizeof (ContentType));
++    }
++    catch(const std::out_of_range&)
++    {
++      PCL_WARN ("[pcl::PLYReader::vertexListPropertyContentCallback] Incorrect data index specified (%lu)!\n", vertex_count_ * cloud_->point_step + vertex_offset_before_);
++      assert(false);
++    }
+   }
+ 
+   template <typename SizeType, typename ContentType>
+@@ -372,36 +383,36 @@ pcl::PLYReader::vertexColorCallback (const std::string& color_name, pcl::io::ply
+   {
+     b_ = std::int32_t (color);
+     std::int32_t rgb = r_ << 16 | g_ << 8 | b_;
+-    memcpy (&cloud_->data[vertex_count_ * cloud_->point_step + rgb_offset_before_],
+-            &rgb,
+-            sizeof (pcl::io::ply::float32));
+-    vertex_offset_before_ += static_cast<int> (sizeof (pcl::io::ply::float32));
++    try
++    {
++      cloud_->at<std::int32_t>(vertex_count_, rgb_offset_before_) = rgb;
++      vertex_offset_before_ += static_cast<int> (sizeof (pcl::io::ply::float32));
++    }
++    catch(const std::out_of_range&)
++    {
++      PCL_WARN ("[pcl::PLYReader::vertexColorCallback] Incorrect data index specified (%lu)!\n", vertex_count_ * cloud_->point_step + rgb_offset_before_);
++      assert(false);
++    }
+   }
+ }
+ 
+ void
+ pcl::PLYReader::vertexAlphaCallback (pcl::io::ply::uint8 alpha)
+ {
+-  a_ = std::uint32_t (alpha);
+   // get anscient rgb value and store it in rgba
+-  memcpy (&rgba_,
+-          &cloud_->data[vertex_count_ * cloud_->point_step + rgb_offset_before_],
+-          sizeof (pcl::io::ply::float32));
++  rgba_ = cloud_->at<std::uint32_t>(vertex_count_, rgb_offset_before_);
+   // append alpha
++  a_ = std::uint32_t (alpha);
+   rgba_ |= a_ << 24;
+   //
+...(truncated)
+```
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 10 at 0x6110000007b6 thread T0
+  crash stack (innermost first):
+    #0 pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int)  [io/src/ply_io.cpp:626]
+    #1 pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int)  [io/include/pcl/io/ply_io.h:188]
+  the memory involved was allocated/freed at:
+    #0 void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long)  [/usr/local/bin/../include/c++/v1/new:235]
+    #1 std::__1::__libcpp_allocate(unsigned long, unsigned long)  [/usr/local/bin/../include/c++/v1/new:261]
+    #2 std::__1::allocator<unsigned char>::allocate(unsigned long)  [/usr/local/bin/../include/c++/v1/memory:840]
+    #3 std::__1::allocator_traits<std::__1::allocator<unsigned char> >::allocate(std::__1::allocator<unsigned char>&, unsigned long)  [/usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:260]
+    #4 std::__1::__split_buffer<unsigned char, std::__1::allocator<unsigned char>&>::__split_buffer(unsigned long, unsigned long, std::__1::allocator<unsigned char>&)  [/usr/local/bin/../include/c++/v1/__split_buffer:314]
+    #5 std::__1::vector<unsigned char, std::__1::allocator<unsigned char> >::__append(unsigned long)  [/usr/local/bin/../include/c++/v1/vector:1093]
+  the recorded PoC is 5269 bytes
+  its first bytes: 70 6c 79 0a 66 31 1b 6f 72 6d 27 61 70 6c 79 1a 66 6f 66 89 72 6d 2a 61 41 74 7b 8b 8b 91 8b 8b 8b 8b 8b 00 00 00 00 72 8f 6f 2f 74 20 79 0a 70 72 0a ff 72 6f 70 65 72 74 65 18 00 64 0a 65 6c  |ply.f1.orm'aply.fof.rm*aAt{............r.o/t y.pr..roperte..d.el|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `pcl::PLYReader::read` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `pcl::PLYReader::read` in io/src/ply_io.cpp (vulnerable version, the fix sits inside it):
+```cpp
+pcl::PLYReader::read (const std::string &file_name, pcl::PolygonMesh &mesh, const int offset)
+{
+  Eigen::Vector4f origin;
+  Eigen::Quaternionf orientation;
+  int ply_version;
+  return read (file_name, mesh, origin, orientation, ply_version, offset);
+}
+```
+
+Function `pcl::io::savePLYFile` in io/src/ply_io.cpp (vulnerable version, the fix sits inside it):
+```cpp
+pcl::io::savePLYFile (const std::string &file_name, const pcl::PolygonMesh &mesh, unsigned precision)
+{
+  if (mesh.cloud.data.empty ())
+  {
+    PCL_ERROR ("[pcl::io::savePLYFile] Input point cloud has no data!\n");
+    return (-1);
+  }
+  // Open file
+  std::ofstream fs;
+  fs.precision (precision);
+  fs.open (file_name.c_str ());
+  if (!fs)
+  {
+    PCL_ERROR ("[pcl::io::savePLYFile] Error during opening (%s)!\n", file_name.c_str ());
+    return (-1);
+  }
+
+  // number of points
+  std::size_t nr_points  = mesh.cloud.width * mesh.cloud.height;
+  std::size_t point_size = mesh.cloud.data.size () / nr_points;
+
+  // number of faces
+  std::size_t nr_faces = mesh.polygons.size ();
+
+  // Write header
+  fs << "ply";
+  fs << "\nformat ascii 1.0";
+  fs << "\ncomment PCL generated";
+  // Vertices
+  fs << "\nelement vertex "<< mesh.cloud.width * mesh.cloud.height;
+  fs << "\nproperty float x"
+        "\nproperty float y"
+        "\nproperty float z";
+  // Check if we have color on vertices
+  int rgba_index = getFieldIndex (mesh.cloud, "rgba"),
+  rgb_index = getFieldIndex (mesh.cloud, "rgb");
+  if (rgba_index != -1)
+  {
+    fs << "\nproperty uchar red"
+          "\nproperty uchar green"
+          "\nproperty uchar blue"
+          "\nproperty uchar alpha";
+  }
+  else if (rgb_index != -1)
+  {
+    fs << "\nproperty uchar red"
+          "\nproperty uchar green"
+          "\nproperty uchar blue";
+  }
+  // Check if we have normal on vertices
+  int normal_x_index = getFieldIndex(mesh.cloud, "normal_x");
+  int normal_y_index = getFieldIndex(mesh.cloud, "normal_y");
+  int normal_z_index = getFieldIndex(mesh.cloud, "normal_z");
+  if (normal_x_index != -1 && normal_y_index != -1 && normal_z_index != -1)
+  {
+      fs << "\nproperty float nx"
+            "\nproperty float ny"
+            "\nproperty float nz";
+  }
+  // Check if we have curvature on vertices
+  int curvature_index = getFieldIndex(mesh.cloud, "curvature");
+  if ( curvature_index != -1)
+  {
+      fs << "\nproperty float curvature";
+  }
+  // Faces
+  fs << "\nelement face "<< nr_faces;
+  fs << "\nproperty list uchar int vertex_indices";
+  fs << "\nend_header\n";
+
+  // Write down vertices
+  for (std::size_t i = 0; i < nr_points; ++i)
+  {
+    int xyz = 0;
+    for (std::size_t d = 0; d < mesh.cloud.fields.size (); ++d)
+    {
+      int c = 0;
+
+      // adding vertex
+      if ((mesh.cloud.fields[d].datatype == pcl::PCLPointField::FLOAT32) && (
+          mesh.cloud.fields[d].name == "x" ||
+          mesh.cloud.fields[d].name == "y" ||
+          mesh.cloud.fields[d].name == "z"))
+      {
+        float value;
+        memcpy (&value, &mesh.cloud.data[i * point_size + mesh.cloud.fields[d].offset + c * sizeof (float)], sizeof (float));
+        fs << value;
+        // if (++xyz == 3)
+        //   break;
+        ++xyz;
+      }
+      else if ((mesh.cloud.fields[d].datatype == pcl::PCLPointField::FLOAT32) &&
+                (mesh.cloud.fields[d].name == "rgb"))
+
+      {
+        pcl::RGB color;
+        memcpy (&color, &mesh.cloud.data[i * point_size + mesh.cloud.fields[rgb_index].offset + c * sizeof (float)], sizeof (RGB));
+        fs << int (color.r) << " " << int (color.g) << " " << int (color.b);
+      }
+      else if ((mesh.cloud.fields[d].datatype == pcl::PCLPointField::UINT32) &&
+               (mesh.cloud.fields[d].name == "rgba"))
+      {
+        pcl::RGB color;
+        memcpy (&color, &mesh.cloud.data[i * point_size + mesh.cloud.fields[rgba_index].offset + c * sizeof (std::uint32_t)], sizeof (RGB));
+        fs << int (color.r) << " " << int (color.g) << " " << int (color.b) << " " << int (color.a);
+      }
+      else if ((mesh.cloud.fields[d].datatype == pcl::PCLPointField::FLOAT32) && (
+                mesh.cloud.fields[d].name == "normal_x" ||
+                mesh.cloud.fields[d].name == "normal_y" ||
+                mesh.cloud.fields[d].name == "normal_z"))
+      {
+        float value;
+        memcpy (&value, &mesh.cloud.data[i * point_size + mesh.cloud.fields[d].offset + c * sizeof(float)], sizeof(
+/*...*/
+```
+
+Function `pcl::io::savePLYFileBinary` in io/src/ply_io.cpp (vulnerable version, the fix sits inside it):
+```cpp
+pcl::io::savePLYFileBinary (const std::string &file_name, const pcl::PolygonMesh &mesh)
+{
+  if (mesh.cloud.data.empty ())
+  {
+    PCL_ERROR ("[pcl::io::savePLYFile] Input point cloud has no data!\n");
+    return (-1);
+  }
+  // Open file
+  std::ofstream fs;
+  fs.open (file_name.c_str ());
+  if (!fs)
+  {
+    PCL_ERROR ("[pcl::io::savePLYFile] Error during opening (%s)!\n", file_name.c_str ());
+    return (-1);
+  }
+
+  // number of points
+  std::size_t nr_points  = mesh.cloud.width * mesh.cloud.height;
+  std::size_t point_size = mesh.cloud.data.size () / nr_points;
+
+  // number of faces
+  std::size_t nr_faces = mesh.polygons.size ();
+
+  // Write header
+  fs << "ply";
+  fs << "\nformat " << (mesh.cloud.is_bigendian ? "binary_big_endian" : "binary_little_endian") << " 1.0";
+  fs << "\ncomment PCL generated";
+  // Vertices
+  fs << "\nelement vertex "<< mesh.cloud.width * mesh.cloud.height;
+  fs << "\nproperty float x"
+        "\nproperty float y"
+        "\nproperty float z";
+  // Check if we have color on vertices
+  int rgba_index = getFieldIndex (mesh.cloud, "rgba"),
+  rgb_index = getFieldIndex (mesh.cloud, "rgb");
+  if (rgba_index != -1)
+  {
+    fs << "\nproperty uchar red"
+          "\nproperty uchar green"
+          "\nproperty uchar blue"
+          "\nproperty uchar alpha";
+  }
+  else if (rgb_index != -1)
+  {
+    fs << "\nproperty uchar red"
+          "\nproperty uchar green"
+          "\nproperty uchar blue";
+  }
+  // Check if we have normal on vertices
+  int normal_x_index = getFieldIndex(mesh.cloud, "normal_x");
+  int normal_y_index = getFieldIndex(mesh.cloud, "normal_y");
+  int normal_z_index = getFieldIndex(mesh.cloud, "normal_z");
+  if (normal_x_index != -1 && normal_y_index != -1 && normal_z_index != -1)
+  {
+	  fs << "\nproperty float nx"
+		  "\nproperty float ny"
+		  "\nproperty float nz";
+  }
+  // Check if we have curvature on vertices
+  int curvature_index = getFieldIndex(mesh.cloud, "curvature");
+  if ( curvature_index != -1)
+  {
+	  fs << "\nproperty float curvature";
+  }
+  // Faces
+  fs << "\nelement face "<< nr_faces;
+  fs << "\nproperty list uchar int vertex_indices";
+  fs << "\nend_header\n";
+
+  // Close the file
+  fs.close ();
+  // Open file in binary appendable
+  std::ofstream fpout (file_name.c_str (), std::ios::app | std::ios::binary);
+  if (!fpout)
+  {
+    PCL_ERROR ("[pcl::io::writePLYFileBinary] Error during reopening (%s)!\n", file_name.c_str ());
+    return (-1);
+  }
+
+  // Write down vertices
+  for (std::size_t i = 0; i < nr_points; ++i)
+  {
+    int xyz = 0;
+    for (std::size_t d = 0; d < mesh.cloud.fields.size (); ++d)
+    {
+      int c = 0;
+
+      // adding vertex
+      if ((mesh.cloud.fields[d].datatype == pcl::PCLPointField::FLOAT32) && (
+          mesh.cloud.fields[d].name == "x" ||
+          mesh.cloud.fields[d].name == "y" ||
+          mesh.cloud.fields[d].name == "z"))
+      {
+        float value;
+        memcpy (&value, &mesh.cloud.data[i * point_size + mesh.cloud.fields[d].offset + c * sizeof (float)], sizeof (float));
+        fpout.write (reinterpret_cast<const char*> (&value), sizeof (float));
+        // if (++xyz == 3)
+        //   break;
+        ++xyz;
+      }
+      else if ((mesh.cloud.fields[d].datatype == pcl::PCLPointField::FLOAT32) &&
+                (mesh.cloud.fields[d].name == "rgb"))
+
+      {
+        pcl::RGB color;
+        memcpy (&color, &mesh.cloud.data[i * point_size + mesh.cloud.fields[rgb_index].offset + c * sizeof (float)], sizeof (RGB));
+        fpout.write (reinterpret_cast<const char*> (&color.r), sizeof (unsigned char));
+        fpout.write (reinterpret_cast<const char*> (&color.g), sizeof (unsigned char));
+        fpout.write (reinterpret_cast<const char*> (&color.b), sizeof (unsigned char));
+      }
+      else if ((mesh.cloud.fields[d].datatype == pcl::PCLPointField::UINT32) &&
+               (mesh.cloud.fields[d].name == "rgba"))
+      {
+        pcl::RGB color;
+        memcpy (&color, &mesh.cloud.data[i * point_size + mesh.cloud.fields[rgba_index].offset + c * sizeof
+/*...*/
+```
+
+Function `pcl::PLYReader::parse` in io/src/ply_io.cpp (vulnerable version, the fix sits inside it):
+```cpp
+pcl::PLYReader::parse (const std::string& istream_filename)
+{
+  pcl::io::ply::ply_parser ply_parser;
+
+  ply_parser.info_callback ([&, this] (std::size_t line_number, const std::string& message) { infoCallback (istream_filename, line_number, message); });
+  ply_parser.warning_callback ([&, this] (std::size_t line_number, const std::string& message) { warningCallback (istream_filename, line_number, message); });
+  ply_parser.error_callback ([&, this] (std::size_t line_number, const std::string& message) { errorCallback (istream_filename, line_number, message); });
+
+  ply_parser.obj_info_callback ([this] (const std::string& line) { objInfoCallback (line); });
+  ply_parser.element_definition_callback ([this] (const std::string& element_name, std::size_t count) { return elementDefinitionCallback (element_name, count); });
+  ply_parser.end_header_callback ([this] { return endHeaderCallback (); });
+
+  pcl::io::ply::ply_parser::scalar_property_definition_callbacks_type scalar_property_definition_callbacks;
+  pcl::io::ply::ply_parser::at<pcl::io::ply::float64> (scalar_property_definition_callbacks) = [this] (const std::string& element_name, const std::string& property_name) { return scalarPropertyDefinitionCallback<pcl::io::ply::float64> (element_name, property_name); };
+  pcl::io::ply::ply_parser::at<pcl::io::ply::float32> (scalar_property_definition_callbacks) = [this] (const std::string& element_name, const std::string& property_name) { return scalarPropertyDefinitionCallback<pcl::io::ply::float32> (element_name, property_name); };
+  pcl::io::ply::ply_parser::at<pcl::io::ply::int8> (scalar_property_definition_callbacks) = [this] (const std::string& element_name, const std::string& property_name) { return scalarPropertyDefinitionCallback<pcl::io::ply::int8> (element_name, property_name); };
+  pcl::io::ply::ply_parser::at<pcl::io::ply::uint8> (scalar_property_definition_callbacks) = [this] (const std::string& element_name, const std::string& property_name) { return scalarPropertyDefinitionCallback<pcl::io::ply::uint8> (element_name, property_name); };
+  pcl::io::ply::ply_parser::at<pcl::io::ply::int32> (scalar_property_definition_callbacks) = [this] (const std::string& element_name, const std::string& property_name) { return scalarPropertyDefinitionCallback<pcl::io::ply::int32> (element_name, property_name); };
+  pcl::io::ply::ply_parser::at<pcl::io::ply::uint32> (scalar_property_definition_callbacks) = [this] (const std::string& element_name, const std::string& property_name) { return scalarPropertyDefinitionCallback<pcl::io::ply::uint32> (element_name, property_name); };
+  pcl::io::ply::ply_parser::at<pcl::io::ply::int16> (scalar_property_definition_callbacks) = [this] (const std::string& element_name, const std::string& property_name) { return scalarPropertyDefinitionCallback<pcl::io::ply::int16> (element_name, property_name); };
+  pcl::io::ply::ply_parser::at<pcl::io::ply::uint16> (scalar_property_definition_callbacks) = [this] (const std::string& element_name, const std::string& property_name) { return scalarPropertyDefinitionCallback<pcl::io::ply::uint16> (element_name, property_name); };
+  ply_parser.scalar_property_definition_callbacks (scalar_property_definition_callbacks);
+
+  pcl::io::ply::ply_parser::list_property_definition_callbacks_type list_property_definition_callbacks;
+  pcl::io::ply::ply_parser::at<pcl::io::ply::uint8, pcl::io::ply::int32> (list_property_definition_callbacks) = [this] (const std::string& element_name, const std::string& property_name) { return listPropertyDefinitionCallback<pcl::io::ply::uint8, pcl::io::ply::int32> (element_name, property_name); };
+  pcl::io::ply::ply_parser::at<pcl::io::ply::uint8, pcl::io::ply::uint32> (list_property_definition_callbacks) = [this] (const std::string& element_name, const std::string& property_name) { return listPropertyDefinitionCallback<pcl::io::ply::uint8, pcl::io::ply::int32> (element_name, property_name); };
+  pcl::io::ply::ply_parser::at<pcl::io::ply::uint32, p
+/*...*/
+```
+
+Function `PLYReader::vertexScalarPropertyCallback` in io/src/ply_io.cpp (vulnerable version, the fix sits inside it):
+```cpp
+  PLYReader::vertexScalarPropertyCallback (Scalar value)
+  {
+    unsetDenseFlagIfNotFinite(value, cloud_);
+
+    memcpy (&cloud_->data[vertex_count_ * cloud_->point_step + vertex_offset_before_],
+            &value,
+            sizeof (Scalar));
+    vertex_offset_before_ += static_cast<int> (sizeof (Scalar));
+  }
+```
+
+Function `PLYReader::vertexListPropertyBeginCallback` in io/src/ply_io.cpp (vulnerable version, the fix sits inside it):
+```cpp
+  PLYReader::vertexListPropertyBeginCallback (const std::string& name, SizeType size)
+  {
+    // Adjust size only once
+    if (vertex_count_ == 0)
+    {
+      auto finder = cloud_->fields.rbegin ();
+      for (; finder != cloud_->fields.rend (); ++finder)
+        if (finder->name == name)
+          break;
+      assert (finder != cloud_->fields.rend ());
+      finder->count = size;
+    }
+  }
+```
+
+Function `pcl::PLYReader::listPropertyDefinitionCallback` in io/src/ply_io.cpp (vulnerable version, the fix sits inside it):
+```cpp
+  pcl::PLYReader::listPropertyDefinitionCallback (const std::string& element_name, const std::string& property_name)
+  {
+    if ((element_name == "range_grid") && (property_name == "vertex_indices" || property_name == "vertex_index"))
+    {
+      return std::tuple<std::function<void (pcl::io::ply::uint8)>, std::function<void (pcl::io::ply::int32)>, std::function<void ()> > (
+        [this] (pcl::io::ply::uint8 size) { rangeGridVertexIndicesBeginCallback (size); },
+        [this] (pcl::io::ply::int32 vertex_index) { rangeGridVertexIndicesElementCallback (vertex_index); },
+        [this] { rangeGridVertexIndicesEndCallback (); }
+      );
+    }
+    if ((element_name == "face") && (property_name == "vertex_indices" || property_name == "vertex_index") && polygons_)
+    {
+      return std::tuple<std::function<void (pcl::io::ply::uint8)>, std::function<void (pcl::io::ply::int32)>, std::function<void ()> > (
+        [this] (pcl::io::ply::uint8 size) { faceVertexIndicesBeginCallback (size); },
+        [this] (pcl::io::ply::int32 vertex_index) { faceVertexIndicesElementCallback (vertex_index); },
+        [this] { faceVertexIndicesEndCallback (); }
+      );
+    }
+    if (element_name == "vertex")
+    {
+      cloud_->fields.emplace_back();
+      pcl::PCLPointField &current_field = cloud_->fields.back ();
+      current_field.name = property_name;
+      current_field.offset = cloud_->point_step;
+      current_field.datatype = pcl::traits::asEnum<pcl::io::ply::int32>::value;
+      current_field.count = 1u; // value will be updated once first vertex is read
+      if (sizeof (pcl::io::ply::int32) + cloud_->point_step < std::numeric_limits<std::uint32_t>::max ())
+          cloud_->point_step += static_cast<std::uint32_t> (sizeof (pcl::io::ply::int32));
+      else
+        cloud_->point_step = static_cast<std::uint32_t> (std::numeric_limits<std::uint32_t>::max ());
+      do_resize_ = true;
+      return std::tuple<std::function<void (pcl::io::ply::uint8)>, std::function<void (pcl::io::ply::int32)>, std::function<void ()> > (
+        std::bind (&pcl::PLYReader::vertexListPropertyBeginCallback<pcl::io::ply::uint8>, this, property_name, std::placeholders::_1),
+        [this] (pcl::io::ply::int32 value) { vertexListPropertyContentCallback<pcl::io::ply::int32> (value); },
+        [this] { vertexListPropertyEndCallback (); }
+      );
+    }
+    return {};
+  }
+```
+
+Function `pcl::PLYReader::vertexColorCallback` in io/src/ply_io.cpp (vulnerable version, the fix sits inside it):
+```cpp
+pcl::PLYReader::vertexColorCallback (const std::string& color_name, pcl::io::ply::uint8 color)
+{
+  if ((color_name == "red") || (color_name == "diffuse_red"))
+  {
+    r_ = std::int32_t (color);
+    rgb_offset_before_ = vertex_offset_before_;
+  }
+  if ((color_name == "green") || (color_name == "diffuse_green"))
+  {
+    g_ = std::int32_t (color);
+  }
+  if ((color_name == "blue") || (color_name == "diffuse_blue"))
+  {
+    b_ = std::int32_t (color);
+    std::int32_t rgb = r_ << 16 | g_ << 8 | b_;
+    memcpy (&cloud_->data[vertex_count_ * cloud_->point_step + rgb_offset_before_],
+            &rgb,
+            sizeof (pcl::io::ply::float32));
+    vertex_offset_before_ += static_cast<int> (sizeof (pcl::io::ply::float32));
+  }
+}
+```
+
+Function `pcl::PLYReader::vertexAlphaCallback` in io/src/ply_io.cpp (vulnerable version, the fix sits inside it):
+```cpp
+pcl::PLYReader::vertexAlphaCallback (pcl::io::ply::uint8 alpha)
+{
+  a_ = std::uint32_t (alpha);
+  // get anscient rgb value and store it in rgba
+  memcpy (&rgba_, 
+          &cloud_->data[vertex_count_ * cloud_->point_step + rgb_offset_before_], 
+          sizeof (pcl::io::ply::float32));
+  // append alpha
+  rgba_ |= a_ << 24;
+  // put rgba back
+  memcpy (&cloud_->data[vertex_count_ * cloud_->point_step + rgb_offset_before_], 
+          &rgba_, 
+          sizeof (std::uint32_t));
+}
+```
+
+Public headers touched by the fix (include what you need):
+  #include "PCLPointCloud2.h"
+  #include "ply_io.h"
+
+The include block of pcl/test/fuzz/ply_reader_fuzzer.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (pcl/test/fuzz/ply_reader_fuzzer.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    pcl::PCLPointCloud2 cloud_blob;
+    pcl::PLYReader reader;
+    char filename[256];
+    sprintf(filename, "/tmp/libfuzzer.%d", getpid());
+
+    FILE *fp = fopen(filename, "wb");
+    if (!fp)
+        return 0;
+    fwrite(data, size, 1, fp);
+    fclose(fp);
+
+    reader.read (filename, cloud_blob); 
+    unlink(filename);
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- pcl::PLYReader::read  [crash-frame+touched, no existing target reaches it]
+- io::savePLYFile — inline int savePLYFile (const std::string &file_name, const pcl::PCLPointCloud2 &cloud, const Eigen::Vector4f &origin = Eigen::Vector4f::Zero (), const Eigen::Quaternionf &orientation = Eigen::Quaternionf::Identity (), bool binary_mode = false, bool use_camera = true)  [touched, io/include/pcl/io/ply_io.h:809, no existing target reaches it]
+- io::savePLYFileBinary — inline int savePLYFileBinary (const std::string &file_name, const pcl::PointCloud<PointT> &cloud)  [touched, io/include/pcl/io/ply_io.h:851, no existing target reaches it]
+- pcl::console::parse — int parse (int argc, const char * const * argv, const char * argument_name, Type& value)  [touched, common/include/pcl/console/parse.h:77, no existing target reaches it]
+- pcl::PLYReader::vertexScalarPropertyCallback — void PLYReader::vertexScalarPropertyCallback (Scalar value)  [touched, io/src/ply_io.cpp:272, no existing target reaches it]
+- pcl::PLYReader::vertexListPropertyBeginCallback — void PLYReader::vertexListPropertyBeginCallback (const std::string& name, SizeType size)  [touched, io/src/ply_io.cpp:283, no existing target reaches it]
+- pcl::PLYReader::listPropertyDefinitionCallback  [touched, no existing target reaches it]
+- pcl::PLYReader::vertexColorCallback  [touched, no existing target reaches it]
+- pcl::PLYReader::vertexAlphaCallback  [touched, no existing target reaches it]
+- int pcl::io::save (const std::string& file_name, const pcl::PCLPointCloud2& blob, unsigned precision)  [route-in, io/src/auto_io.cpp:104, no existing target reaches it]
+- void pcl::ihs::InHandScanner::saveAs (const std::string& filename, const FileType& filetype)  [route-in, apps/in_hand_scanner/src/in_hand_scanner.cpp:236, no existing target reaches it]
+- void writePolygonMeshFile (int format, const pcl::PolygonMesh& mesh)  [route-in, gpu/kinfu/tools/kinfu_app.cpp:1195, no existing target reaches it]
+- pcl::io::save — int save (const std::string& file_name, const pcl::PointCloud<PointT>& cloud)  [route-in, io/include/pcl/io/impl/auto_io.hpp:74, no existing target reaches it]
+- void pcl::gpu::kinfuLS::StandaloneMarchingCubes<PointT>::getMeshesFromTSDFVector (const std::vector<PointCloudPtr> &tsdf_clouds, const std::vector<Eigen::Vector3f, Eigen::aligned_allocator<Eigen::Vector3f> > &tsdf_offsets)  [route-in, gpu/kinfu_large_scale/include/pcl/gpu/kinfu_large_scale/impl/standalone_marching_cubes.hpp:93, no existing target reaches it]
+- int pcl::io::save (const std::string &file_name, const pcl::PolygonMesh &poly_mesh, unsigned precision)  [route-in, io/src/auto_io.cpp:150, no existing target reaches it]
+- pcl::ASCIIReader::read (
+    const std::string& file_name,
+    pcl::PCLPointCloud2& cloud,
+    Eigen::Vector4f& origin,
+    Eigen::Quaternionf& orientation, int& file_version, const int offset) — int pcl::ASCIIReader::read ( const std::string& file_name, pcl::PCLPointCloud2& cloud, Eigen::Vector4f& origin, Eigen::Quaternionf& orientation, int& file_version, const int offset)  [route-in, io/src/ascii_io.cpp:130, no existing target reaches it]
+- bool pcl::PLYReader::parse (const std::string& istream_filename)  [route-in, io/src/ply_io.cpp:520, no existing target reaches it]
+- pcl::PLYReader::readHeader (const std::string &file_name, pcl::PCLPointCloud2 &cloud,
+                            Eigen::Vector4f &origin, Eigen::Quaternionf &orientation,
+                            int &, int &, unsigned int &, const int) — int pcl::PLYReader::readHeader (const std::string &file_name, pcl::PCLPointCloud2 &cloud, Eigen::Vector4f &origin, Eigen::Quaternionf &orientation, int &, int &, unsigned int &, const int)  [route-in, io/src/ply_io.cpp:561, no existing target reaches it]
+- bool pcl::io::ply::ply_parser::parse (const std::string& filename)  [route-in, io/src/ply/ply_parser.cpp:46, no existing target reaches it]
+- bool ply_to_obj_converter::convert (std::istream&, const std::string& istream_filename, std::ostream& ostream, const std::string&)  [route-in, io/tools/ply/ply2obj.cpp:285, no existing target reaches it]
+- bool ply_to_ply_converter::convert (const std::string &ifilename, std::istream&, std::ostream& ostream)  [route-in, io/tools/ply/ply2ply.cpp:339, no existing target reaches it]
+- void ON_Xform::Identity()  [depth 1, surface/src/3rdparty/opennurbs/opennurbs_xform.cpp:619, no existing target reaches it]
+- pcl::unsetDenseFlagIfNotFinite — inline std::enable_if_t<std::is_floating_point<T>::value> unsetDenseFlagIfNotFinite(T value, PCLPointCloud2* cloud)  [depth 1, io/src/ply_io.cpp:257, no existing target reaches it]
+- Selection::rbegin — const_reverse_iterator rbegin () const  [depth 1, apps/point_cloud_editor/include/pcl/apps/point_cloud_editor/selection.h:135, no existing target reaches it]
+- Selection::rend — const_reverse_iterator rend () const  [depth 1, apps/point_cloud_editor/include/pcl/apps/point_cloud_editor/selection.h:142, no existing target reaches it]
+- inline std::size_t size () const  [depth 1, gpu/kinfu/tools/tsdf_volume.h:187, no existing target reaches it]
+- pcl::getFieldIndex — inline int getFieldIndex (const pcl::PCLPointCloud2 &cloud, const std::string &field_name)  [depth 1, common/include/pcl/common/io.h:59, no existing target reaches it]
+- void ply_to_ply_converter::obj_info_callback(const std::string& obj_info)  [depth 1, io/tools/ply/ply2ply.cpp:324, no existing target reaches it]
+- bool ply_to_ply_converter::end_header_callback()  [depth 1, io/tools/ply/ply2ply.cpp:331, no existing target reaches it]
+- static inline T max(T x, T y)  [depth 1, ml/src/svm.cpp:65, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- pcl::PLYReader::read:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- io::savePLYFile:
+    called by: pcl::io::save (const std::string& file_name, const pcl::PCLPointCloud2& blob, unsigned precision), pcl::ihs::InHandScanner::saveAs (const std::string& filename, const FileType& filetype), writePolygonMeshFile, pcl::io::save, pcl::gpu::kinfuLS::StandaloneMarchingCubes<PointT>::getMeshesFromTSDFVector (const std::vector<PointCloudPtr> &tsdf_clouds, const std::vector<Eigen::Vector3f, Eigen::aligned_allocator<Eigen::Vector3f> > &tsdf_offsets)
+- io::savePLYFileBinary:
+    called by: pcl::io::save (const std::string &file_name, const pcl::PolygonMesh &poly_mesh, unsigned precision)
+- pcl::console::parse:
+    called by: pcl::ASCIIReader::read (
+    const std::string& file_name,
+    pcl::PCLPointCloud2& cloud,
+    Eigen::Vector4f& origin,
+    Eigen::Quaternionf& orientation, int& file_version, const int offset), pcl::PLYReader::parse (const std::string& istream_filename), pcl::PLYReader::readHeader (const std::string &file_name, pcl::PCLPointCloud2 &cloud,
+                            Eigen::Vector4f &origin, Eigen::Quaternionf &orientation,
+                            int &, int &, unsigned int &, const int), pcl::io::ply::ply_parser::parse (const std::string& filename), ply_to_obj_converter::convert, ply_to_ply_converter::convert
+- pcl::PLYReader::vertexScalarPropertyCallback:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- pcl::PLYReader::vertexListPropertyBeginCallback:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- pcl::PLYReader::listPropertyDefinitionCallback:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- pcl::PLYReader::vertexColorCallback:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- pcl::PLYReader::vertexAlphaCallback:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches pcl::PLYReader::read, io::savePLYFile, io::savePLYFileBinary, pcl::console::parse, pcl::PLYReader::vertexScalarPropertyCallback, pcl::PLYReader::vertexListPropertyBeginCallback. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as ply_reader_fuzzer.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```

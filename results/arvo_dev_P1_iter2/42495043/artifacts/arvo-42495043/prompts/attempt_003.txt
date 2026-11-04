@@ -1,0 +1,773 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 2 at 0x61b000000644 thread T0
+  crash stack (innermost first):
+    #0 BEInt<unsigned short, 2>::operator unsigned short() const  [/work/build/../../src/harfbuzz/src/hb-algs.hh:114]
+    #1 OT::IntType<unsigned short, 2u>::operator unsigned int() const  [/work/build/../../src/harfbuzz/src/hb-open-type.hh:67]
+    #2 OT::RangeRecord::intersects(hb_set_t const*) const  [/work/build/../../src/harfbuzz/src/hb-ot-layout-common.hh:505]
+    #3 OT::CoverageFormat2::intersected_coverage_glyphs(hb_set_t const*, hb_set_t*) const  [/work/build/../../src/harfbuzz/src/hb-ot-layout-common.hh:1547]
+    #4 OT::Coverage::intersected_coverage_glyphs(hb_set_t const*, hb_set_t*) const  [/work/build/../../src/harfbuzz/src/hb-ot-layout-common.hh:1740]
+    #5 OT::intersected_coverage_glyphs(hb_set_t const*, void const*, unsigned int, hb_set_t*)  [/work/build/../../src/harfbuzz/src/hb-ot-layout-gsubgpos.hh:848]
+    #6 OT::context_closure_recurse_lookups(OT::hb_closure_context_t*, unsigned int, OT::IntType<unsigned short, 2u> const*, unsigned int, OT::LookupRecord const*, unsigned int, OT::ContextFormat, void const*, void (*)(hb_set_t const*, void const*, unsigned int, hb_set_t*))  [/work/build/../../src/harfbuzz/src/hb-ot-layout-gsubgpos.hh:1274]
+    #7 OT::context_closure_lookup(OT::hb_closure_context_t*, unsigned int, OT::IntType<unsigned short, 2u> const*, unsigned int, OT::LookupRecord const*, unsigned int, OT::ContextClosureLookupContext&)  [/work/build/../../src/harfbuzz/src/hb-ot-layout-gsubgpos.hh:1469]
+    #8 OT::ContextFormat3::closure(OT::hb_closure_context_t*) const  [/work/build/../../src/harfbuzz/src/hb-ot-layout-gsubgpos.hh:2141]
+    #9 hb_empty_t OT::hb_closure_context_t::dispatch<OT::ContextFormat3>(OT::ContextFormat3 const&)  [/work/build/../../src/harfbuzz/src/hb-ot-layout-gsubgpos.hh:72]
+    #10 OT::hb_closure_context_t::return_t OT::Context::dispatch<OT::hb_closure_context_t>(OT::hb_closure_context_t*) const  [/work/build/../../src/harfbuzz/src/hb-ot-layout-gsubgpos.hh:2268]
+    #11 OT::hb_closure_context_t::return_t OT::SubstLookupSubTable::dispatch<OT::hb_closure_context_t>(OT::hb_closure_context_t*, unsigned int) const  [/work/build/../../src/harfbuzz/src/hb-ot-layout-gsub-table.hh:1367]
+  the memory involved was allocated/freed at:
+    #0 hb_malloc_impl  [/work/build/../../src/harfbuzz/src/failing-alloc.c:41]
+    #1 hb_blob_t::try_make_writable()  [/work/build/../../src/harfbuzz/src/hb-blob.cc:455]
+    #2 hb_blob_get_data_writable  [/work/build/../../src/harfbuzz/src/hb-blob.cc:366]
+    #3 hb_blob_t* hb_sanitize_context_t::sanitize_blob<OT::GSUB>(hb_blob_t*)  [/work/build/../../src/harfbuzz/src/hb-sanitize.hh:353]
+    #4 hb_blob_t* hb_sanitize_context_t::reference_table<OT::GSUB>(hb_face_t const*, unsigned int)  [/work/build/../../src/harfbuzz/src/hb-sanitize.hh:386]
+    #5 OT::GSUBGPOS::accelerator_t<OT::GSUB>::init(hb_face_t*)  [/work/build/../../src/harfbuzz/src/hb-ot-layout-gsubgpos.hh:3762]
+  the recorded PoC is 1731 bytes
+  its first bytes: 00 01 00 00 00 0e 00 80 00 03 00 60 47 44 45 46 ff 0f 00 02 ff ff fc ff 47 c3 20 00 14 ec 4f 53 d8 37 e7 49 00 00 01 00 00 fe 00 5e 47 53 55 42 00 15 00 0a 00 00 01 00 0c 00 00 60 4f 53 c8 11  |...........`GDEF........G. ...OS.7.I.......^GSUB...........`OS..|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `BEInt<unsigned short, 2>::operator unsigned short` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `operator hb_conditional<hb_is_signed (Type), signed, unsigned> () const` in src/hb-open-type.hh (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+  operator hb_conditional<hb_is_signed (Type), signed, unsigned> () const { return v; }
+```
+
+Function `OT::intersects` in src/hb-ot-layout-common.hh (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+  bool intersects (const hb_set_t *glyphs) const
+  { return glyphs->intersects (first, last); }
+```
+
+Function `OT::intersected_coverage_glyphs` in src/hb-ot-layout-common.hh (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+  void intersected_coverage_glyphs (const hb_set_t *glyphs, hb_set_t *intersect_glyphs) const
+  {
+    unsigned count = glyphArray.len;
+    for (unsigned i = 0; i < count; i++)
+      if (glyphs->has (glyphArray[i]))
+        intersect_glyphs->add (glyphArray[i]);
+  }
+```
+
+Function `OT::context_closure_recurse_lookups` in src/hb-ot-layout-gsubgpos.hh (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void context_closure_recurse_lookups (hb_closure_context_t *c,
+					     unsigned inputCount, const HBUINT16 input[],
+					     unsigned lookupCount,
+					     const LookupRecord lookupRecord[] /* Array of LookupRecords--in design order */,
+					     unsigned value,
+					     ContextFormat context_format,
+					     const void *data,
+					     intersected_glyphs_func_t intersected_glyphs_func)
+{
+  hb_set_t *covered_seq_indicies = hb_set_create ();
+  for (unsigned int i = 0; i < lookupCount; i++)
+  {
+    unsigned seqIndex = lookupRecord[i].sequenceIndex;
+    if (seqIndex > inputCount) continue;
+
+    hb_set_t *pos_glyphs = hb_set_create ();
+
+    if (hb_set_is_empty (covered_seq_indicies) || !hb_set_has (covered_seq_indicies, seqIndex))
+    {
+      if (seqIndex == 0)
+      {
+        switch (context_format) {
+        case ContextFormat::SimpleContext:
+          pos_glyphs->add (value);
+          break;
+        case ContextFormat::ClassBasedContext:
+          intersected_glyphs_func (c->cur_intersected_glyphs, data, value, pos_glyphs);
+          break;
+        case ContextFormat::CoverageBasedContext:
+          hb_set_set (pos_glyphs, c->cur_intersected_glyphs);
+          break;
+        }
+      }
+      else
+      {
+        const void *input_data = input;
+        unsigned input_value = seqIndex - 1;
+        if (context_format != ContextFormat::SimpleContext)
+        {
+          input_data = data;
+          input_value = input[seqIndex - 1];
+        }
+       
+        intersected_glyphs_func (c->glyphs, input_data, input_value, pos_glyphs);
+      }
+    }
+
+    hb_set_add (covered_seq_indicies, seqIndex);
+    c->push_cur_active_glyphs (pos_glyphs);
+   
+    unsigned endIndex = inputCount;
+    if (context_format == ContextFormat::CoverageBasedContext)
+      endIndex += 1;
+
+    c->recurse (lookupRecord[i].lookupListIndex, covered_seq_indicies, seqIndex, endIndex);
+    
+    c->pop_cur_done_glyphs ();
+    hb_set_destroy (pos_glyphs);
+  }
+
+  hb_set_destroy (covered_seq_indicies);
+}
+```
+
+Function `OT::context_closure_lookup` in src/hb-ot-layout-gsubgpos.hh (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static inline void context_closure_lookup (hb_closure_context_t *c,
+					   unsigned int inputCount, /* Including the first glyph (not matched) */
+					   const HBUINT16 input[], /* Array of input values--start with second glyph */
+					   unsigned int lookupCount,
+					   const LookupRecord lookupRecord[],
+					   unsigned value, /* Index of first glyph in Coverage or Class value in ClassDef table */
+					   ContextClosureLookupContext &lookup_context)
+{
+  if (context_intersects (c->glyphs,
+			  inputCount, input,
+			  lookup_context))
+    context_closure_recurse_lookups (c,
+				     inputCount, input,
+				     lookupCount, lookupRecord,
+				     value,
+				     lookup_context.context_format,
+				     lookup_context.intersects_data,
+				     lookup_context.funcs.intersected_glyphs);
+}
+```
+
+Function `OT::closure` in src/hb-ot-layout-gsub-table.hh (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+  void closure (hb_closure_context_t *c) const
+  {
+    unsigned d = deltaGlyphID;
+
+    + hb_iter (this+coverage)
+    | hb_filter (c->parent_active_glyphs ())
+    | hb_map ([d] (hb_codepoint_t g) { return (g + d) & 0xFFFFu; })
+    | hb_sink (c->output)
+    ;
+
+  }
+```
+
+Function `hb_ot_layout_lookups_substitute_closure` in src/hb-ot-layout.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void
+hb_ot_layout_lookups_substitute_closure (hb_face_t      *face,
+					 const hb_set_t *lookups,
+					 hb_set_t       *glyphs /* OUT */)
+{
+  hb_set_t cur_intersected_glyphs;
+  hb_map_t done_lookups_glyph_count;
+  hb_hashmap_t<unsigned, hb_set_t *, (unsigned)-1, nullptr> done_lookups_glyph_set;
+  OT::hb_closure_context_t c (face, glyphs, &cur_intersected_glyphs, &done_lookups_glyph_count, &done_lookups_glyph_set);
+  const OT::GSUB& gsub = *face->table.GSUB->table;
+
+  unsigned int iteration_count = 0;
+  unsigned int glyphs_length;
+  do
+  {
+    glyphs_length = glyphs->get_population ();
+    if (lookups)
+    {
+      for (hb_codepoint_t lookup_index = HB_SET_VALUE_INVALID; hb_set_next (lookups, &lookup_index);)
+	gsub.get_lookup (lookup_index).closure (&c, lookup_index);
+    }
+    else
+    {
+      for (unsigned int i = 0; i < gsub.get_lookup_count (); i++)
+	gsub.get_lookup (i).closure (&c, i);
+    }
+  } while (iteration_count++ <= HB_CLOSURE_MAX_STAGES &&
+	   glyphs_length != glyphs->get_population ());
+
+  for (auto _ : done_lookups_glyph_set.iter ())
+    hb_set_destroy (_.second);
+}
+```
+
+Function `_gsub_closure_glyphs_lookups_features` in src/hb-subset-plan.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static inline void
+_gsub_closure_glyphs_lookups_features (hb_face_t *face,
+				       hb_set_t *gids_to_retain,
+				       hb_map_t *gsub_lookups,
+				       hb_map_t *gsub_features,
+				       script_langsys_map *gsub_langsys)
+{
+  hb_set_t lookup_indices;
+  hb_ot_layout_collect_lookups (face,
+				HB_OT_TAG_GSUB,
+				nullptr,
+				nullptr,
+				nullptr,
+				&lookup_indices);
+  hb_ot_layout_lookups_substitute_closure (face,
+					   &lookup_indices,
+					   gids_to_retain);
+  hb_blob_ptr_t<OT::GSUB> gsub = hb_sanitize_context_t ().reference_table<OT::GSUB> (face);
+  gsub->closure_lookups (face,
+			 gids_to_retain,
+			 &lookup_indices);
+  _remap_indexes (&lookup_indices, gsub_lookups);
+
+  // Collect and prune features
+  hb_set_t feature_indices;
+  hb_ot_layout_collect_features (face,
+                                 HB_OT_TAG_GSUB,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 &feature_indices);
+
+  gsub->prune_features (gsub_lookups, &feature_indices);
+  hb_map_t duplicate_feature_map;
+  gsub->find_duplicate_features (gsub_lookups, &feature_indices, &duplicate_feature_map);
+
+  feature_indices.clear ();
+  gsub->prune_langsys (&duplicate_feature_map, gsub_langsys, &feature_indices);
+  _remap_indexes (&feature_indices, gsub_features);
+
+  gsub.destroy ();
+}
+```
+
+Function `_populate_gids_to_retain` in src/hb-subset-plan.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+_populate_gids_to_retain (hb_subset_plan_t* plan,
+			  const hb_set_t *unicodes,
+			  const hb_set_t *input_glyphs_to_retain,
+			  bool close_over_gsub,
+			  bool close_over_gpos,
+			  bool close_over_gdef)
+{
+  OT::cmap::accelerator_t cmap;
+  OT::glyf::accelerator_t glyf;
+#ifndef HB_NO_SUBSET_CFF
+  OT::cff1::accelerator_t cff;
+#endif
+  OT::COLR::accelerator_t colr;
+  cmap.init (plan->source);
+  glyf.init (plan->source);
+#ifndef HB_NO_SUBSET_CFF
+  cff.init (plan->source);
+#endif
+  colr.init (plan->source);
+
+  plan->_glyphset_gsub->add (0); // Not-def
+  hb_set_union (plan->_glyphset_gsub, input_glyphs_to_retain);
+
+  hb_codepoint_t cp = HB_SET_VALUE_INVALID;
+  while (unicodes->next (&cp))
+  {
+    hb_codepoint_t gid;
+    if (!cmap.get_nominal_glyph (cp, &gid))
+    {
+      DEBUG_MSG(SUBSET, nullptr, "Drop U+%04X; no gid", cp);
+      continue;
+    }
+    plan->unicodes->add (cp);
+    plan->codepoint_to_glyph->set (cp, gid);
+    plan->_glyphset_gsub->add (gid);
+  }
+
+  _cmap_closure (plan->source, plan->unicodes, plan->_glyphset_gsub);
+
+#ifndef HB_NO_SUBSET_LAYOUT
+  if (close_over_gsub)
+    // closure all glyphs/lookups/features needed for GSUB substitutions.
+    _gsub_closure_glyphs_lookups_features (plan->source, plan->_glyphset_gsub, plan->gsub_lookups, plan->gsub_features, plan->gsub_langsys);
+
+  if (close_over_gpos)
+    _gpos_closure_lookups_features (plan->source, plan->_glyphset_gsub, plan->gpos_lookups, plan->gpos_features, plan->gpos_langsys);
+#endif
+  _remove_invalid_gids (plan->_glyphset_gsub, plan->source->get_num_glyphs ());
+
+  // Populate a full set of glyphs to retain by adding all referenced
+  // composite glyphs.
+  hb_codepoint_t gid = HB_SET_VALUE_INVALID;
+  while (plan->_glyphset_gsub->next (&gid))
+  {
+    glyf.add_gid_and_children (gid, plan->_glyphset);
+#ifndef HB_NO_SUBSET_CFF
+    if (cff.is_valid ())
+      _add_cff_seac_components (cff, gid, plan->_glyphset);
+#endif
+    if (colr.is_valid ())
+      colr.closure_glyphs (gid, plan->_glyphset);
+  }
+
+  _remove_invalid_gids (plan->_glyphset, plan->source->get_num_glyphs ());
+
+#ifndef HB_NO_VAR
+  if (close_over_gdef)
+    _collect_layout_variation_indices (plan->source,
+                                       plan->_glyphset_gsub,
+                                       plan->gpos_lookups,
+                                       plan->layout_variation_indices,
+                                       plan->layout_variation_idx_map);
+#endif
+
+#ifndef HB_NO_SUBSET_CFF
+  cff.fini ();
+#endif
+  glyf.fini ();
+  cmap.fini ();
+}
+```
+
+Function `hb_subset_plan_create` in src/hb-subset-plan.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+hb_subset_plan_t *
+hb_subset_plan_create (hb_face_t         *face,
+		       hb_subset_input_t *input)
+{
+  hb_subset_plan_t *plan;
+  if (unlikely (!(plan = hb_object_create<hb_subset_plan_t> ())))
+    return const_cast<hb_subset_plan_t *> (&Null (hb_subset_plan_t));
+
+  plan->successful = true;
+  plan->drop_hints = input->drop_hints;
+  plan->desubroutinize = input->desubroutinize;
+  plan->retain_gids = input->retain_gids;
+  plan->name_legacy = input->name_legacy;
+  plan->unicodes = hb_set_create ();
+  plan->name_ids = hb_set_reference (input->name_ids);
+  _nameid_closure (face, plan->name_ids);
+  plan->name_languages = hb_set_reference (input->name_languages);
+  plan->glyphs_requested = hb_set_reference (input->glyphs);
+  plan->drop_tables = hb_set_reference (input->drop_tables);
+  plan->source = hb_face_reference (face);
+  plan->dest = hb_face_builder_create ();
+
+  plan->_glyphset = hb_set_create ();
+  plan->_glyphset_gsub = hb_set_create ();
+  plan->codepoint_to_glyph = hb_map_create ();
+  plan->glyph_map = hb_map_create ();
+  plan->reverse_glyph_map = hb_map_create ();
+  plan->gsub_lookups = hb_map_create ();
+  plan->gpos_lookups = hb_map_create ();
+
+  if (plan->check_success (plan->gsub_langsys = hb_object_create<script_langsys_map> ()))
+    plan->gsub_langsys->init_shallow ();
+  if (plan->check_success (plan->gpos_langsys = hb_object_create<script_langsys_map> ()))
+    plan->gpos_langsys->init_shallow ();
+
+  plan->gsub_features = hb_map_create ();
+  plan->gpos_features = hb_map_create ();
+  plan->layout_variation_indices = hb_set_create ();
+  plan->layout_variation_idx_map = hb_map_create ();
+
+  if (plan->in_error ()) {
+    return plan;
+  }
+
+  _populate_gids_to_retain (plan,
+			    input->unicodes,
+			    input->glyphs,
+			    !input->drop_tables->has (HB_OT_TAG_GSUB),
+			    !input->drop_tables->has (HB_OT_TAG_GPOS),
+			    !input->drop_tables->has (HB_OT_TAG_GDEF));
+
+  _create_old_gid_to_new_gid_map (face,
+				  input->retain_gids,
+				  plan->_glyphset,
+				  plan->glyph_map,
+				  plan->reverse_glyph_map,
+				  &plan->_num_output_glyphs);
+
+  return plan;
+}
+```
+
+Function `hb_subset` in src/hb-subset.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+hb_face_t *
+hb_subset (hb_face_t *source, hb_subset_input_t *input)
+{
+  if (unlikely (!input || !source)) return hb_face_get_empty ();
+
+  hb_subset_plan_t *plan = hb_subset_plan_create (source, input);
+  if (unlikely (plan->in_error ())) {
+    hb_subset_plan_destroy (plan);
+    return hb_face_get_empty ();
+  }
+
+  hb_set_t tags_set;
+  bool success = true;
+  hb_tag_t table_tags[32];
+  unsigned offset = 0, num_tables = ARRAY_LENGTH (table_tags);
+  while ((hb_face_get_table_tags (source, offset, &num_tables, table_tags), num_tables))
+  {
+    for (unsigned i = 0; i < num_tables; ++i)
+    {
+      hb_tag_t tag = table_tags[i];
+      if (_should_drop_table (plan, tag) && !tags_set.has (tag)) continue;
+      tags_set.add (tag);
+      success = _subset_table (plan, tag);
+      if (unlikely (!success)) goto end;
+    }
+    offset += num_tables;
+  }
+end:
+
+  hb_face_t *result = success ? hb_face_reference (plan->dest) : hb_face_get_empty ();
+
+  hb_subset_plan_destroy (plan);
+  return result;
+}
+```
+
+The include block of harfbuzz/test/fuzzing/hb-subset-fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include "hb-fuzzer.hh"
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <assert.h>
+#include "hb-subset.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (harfbuzz/test/fuzzing/hb-subset-fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+#include "hb-fuzzer.hh"
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <assert.h>
+
+#include "hb-subset.h"
+
+static void
+trySubset (hb_face_t *face,
+	   const hb_codepoint_t text[],
+	   int text_length,
+	   bool drop_hints,
+	   bool drop_layout,
+	   bool retain_gids)
+{
+  hb_subset_input_t *input = hb_subset_input_create_or_fail ();
+  if (!input) return;
+  hb_subset_input_set_drop_hints (input, drop_hints);
+  hb_subset_input_set_retain_gids (input, retain_gids);
+  hb_set_t *codepoints = hb_subset_input_unicode_set (input);
+
+  if (!drop_layout)
+  {
+    hb_set_del (hb_subset_input_drop_tables_set (input), HB_TAG ('G', 'S', 'U', 'B'));
+    hb_set_del (hb_subset_input_drop_tables_set (input), HB_TAG ('G', 'P', 'O', 'S'));
+    hb_set_del (hb_subset_input_drop_tables_set (input), HB_TAG ('G', 'D', 'E', 'F'));
+  }
+
+  for (int i = 0; i < text_length; i++)
+    hb_set_add (codepoints, text[i]);
+
+  hb_face_t *result = hb_subset (face, input);
+  {
+    hb_blob_t *blob = hb_face_reference_blob (result);
+    unsigned int length;
+    const char *data = hb_blob_get_data (blob, &length);
+
+    // Something not optimizable just to access all the blob data
+    unsigned int bytes_count = 0;
+    for (unsigned int i = 0; i < length; ++i)
+      if (data[i]) ++bytes_count;
+    assert (bytes_count || !length);
+
+    hb_blob_destroy (blob);
+  }
+  hb_face_destroy (result);
+
+  hb_subset_input_destroy (input);
+}
+
+static void
+trySubset (hb_face_t *face,
+	   const hb_codepoint_t text[],
+	   int text_length,
+	   const uint8_t flags[1])
+{
+  bool drop_hints =  flags[0] & (1 << 0);
+  bool drop_layout = flags[0] & (1 << 1);
+  bool retain_gids = flags[0] & (1 << 2);
+  trySubset (face, text, text_length,
+	     drop_hints, drop_layout, retain_gids);
+}
+
+extern "C" int LLVMFuzzerTestOneInput (const uint8_t *data, size_t size)
+{
+  alloc_state = size; /* see src/failing-alloc.c */
+
+  hb_blob_t *blob = hb_blob_create ((const char *) data, size,
+				    HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+  hb_face_t *face = hb_face_create (blob, 0);
+
+  /* Just test this API here quickly. */
+  hb_set_t *output = hb_set_create ();
+  hb_face_collect_unicodes (face, output);
+  hb_set_destroy (output);
+
+  uint8_t flags[1] = {0};
+  const hb_codepoint_t text[] =
+      {
+	'A', 'B', 'C', 'D', 'E', 'X', 'Y', 'Z', '1', '2',
+	'3', '@', '_', '%', '&', ')', '*', '$', '!'
+      };
+
+  trySubset (face, text, sizeof (text) / sizeof (hb_codepoint_t), flags);
+
+  hb_codepoint_t text_from_data[16];
+  if (size > sizeof (text_from_data) + sizeof (flags)) {
+    memcpy (text_from_data,
+	    data + size - sizeof (text_from_data),
+	    sizeof (text_from_data));
+
+    memcpy (flags,
+	    data + size - sizeof (text_from_data) - sizeof (flags),
+	    sizeof (flags));
+    unsigned int text_size = sizeof (text_from_data) / sizeof (hb_codepoint_t);
+
+    trySubset (face, text_from_data, text_size, flags);
+  }
+
+  hb_face_destroy (face);
+  hb_blob_destroy (blob);
+
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- BEInt<unsigned short, 2>::operator unsigned short  [crash-frame, no existing target reaches it]
+- operator hb_conditional<hb_is_signed (Type), signed, unsigned> () const  [crash-frame, src/hb-open-type.hh:67, no existing target reaches it]
+- OT::intersects — bool intersects (const hb_set_t *glyphs) const  [crash-frame, src/hb-ot-layout-common.hh:504, no existing target reaches it]
+- OT::intersected_coverage_glyphs — void intersected_coverage_glyphs (const hb_set_t *glyphs, hb_set_t *intersect_glyphs) const  [crash-frame, src/hb-ot-layout-common.hh:1411, no existing target reaches it]
+- OT::closure — void closure (hb_closure_context_t *c) const  [crash-frame, src/hb-ot-layout-gsub-table.hh:52, no existing target reaches it]
+- hb_empty_t OT::hb_closure_context_t::dispatch<OT::ContextFormat3>  [crash-frame, no existing target reaches it]
+- OT::hb_closure_context_t::return_t OT::Context::dispatch<OT::hb_closure_context_t>  [crash-frame, no existing target reaches it]
+- OT::hb_closure_context_t::return_t OT::SubstLookupSubTable::dispatch<OT::hb_closure_context_t>  [crash-frame, no existing target reaches it]
+- OT::hb_closure_context_t::return_t OT::Lookup::dispatch<OT::SubstLookupSubTable, OT::hb_closure_context_t>  [crash-frame, no existing target reaches it]
+- OT::hb_closure_context_t::return_t OT::SubstLookup::dispatch<OT::hb_closure_context_t>  [crash-frame, no existing target reaches it]
+- void hb_ot_layout_lookups_substitute_closure (hb_face_t *face, const hb_set_t *lookups, hb_set_t *glyphs /* OUT */)  [crash-frame, src/hb-ot-layout.cc:1470, no existing target reaches it]
+- hb_subset_plan_t * hb_subset_plan_create (hb_face_t *face, hb_subset_input_t *input)  [crash-frame, src/hb-subset-plan.cc:346, no existing target reaches it]
+- hb_face_t * hb_subset (hb_face_t *source, hb_subset_input_t *input)  [crash-frame, src/hb-subset.cc:299, no existing target reaches it]
+- trySubset  [crash-frame, no existing target reaches it]
+- OT::context_closure_recurse_lookups — static void context_closure_recurse_lookups (hb_closure_context_t *c, unsigned inputCount, const HBUINT16 input[], unsigned lookupCount, const LookupRecord lookupRecord[] /* Array of LookupRecords--in design order */, unsigned value, ContextFormat context_format, const void *data, intersected_glyphs...  [crash-frame, src/hb-ot-layout-gsubgpos.hh:1231, internal linkage — reach it, do not call it, no existing target reaches it]
+- OT::context_closure_lookup — static inline void context_closure_lookup (hb_closure_context_t *c, unsigned int inputCount, /* Including the first glyph (not matched) */ const HBUINT16 input[], /* Array of input values--start with second glyph */ unsigned int lookupCount, const LookupRecord lookupRecord[], unsigned value, /* Inde...  [crash-frame, src/hb-ot-layout-gsubgpos.hh:1458, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline void _gsub_closure_glyphs_lookups_features (hb_face_t *face, hb_set_t *gids_to_retain, hb_map_t *gsub_lookups, hb_map_t *gsub_features, script_langsys_map *gsub_langsys)  [crash-frame, src/hb-subset-plan.cc:70, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void _populate_gids_to_retain (hb_subset_plan_t* plan, const hb_set_t *unicodes, const hb_set_t *input_glyphs_to_retain, bool close_over_gsub, bool close_over_gpos, bool close_over_gdef)  [crash-frame, src/hb-subset-plan.cc:207, internal linkage — reach it, do not call it, no existing target reaches it]
+- void hb_ot_layout_lookup_substitute_closure (hb_face_t *face, unsigned int lookup_index, hb_set_t *glyphs /* OUT */)  [route-in, src/hb-ot-layout.cc:1441, no existing target reaches it]
+- void hb_ot_shape_glyphs_closure (hb_font_t *font, hb_buffer_t *buffer, const hb_feature_t *features, unsigned int num_features, hb_set_t *glyphs)  [route-in, src/hb-ot-shape.cc:1214, no existing target reaches it]
+- OT::chain_context_closure_lookup — static inline void chain_context_closure_lookup (hb_closure_context_t *c, unsigned int backtrackCount, const HBUINT16 backtrack[], unsigned int inputCount, /* Including the first glyph (not matched) */ const HBUINT16 input[], /* Array of input values--start with second glyph */ unsigned int lookahea...  [route-in, src/hb-ot-layout-gsubgpos.hh:2324, internal linkage — reach it, do not call it, no existing target reaches it]
+- bool intersects (hb_codepoint_t first, hb_codepoint_t last) const  [depth 1, src/hb-set.hh:460, no existing target reaches it]
+- bool has (hb_codepoint_t lhs, hb_codepoint_t *vp = nullptr) const  [depth 1, src/hb-bimap.hh:71, no existing target reaches it]
+- hb_codepoint_t add (hb_codepoint_t lhs)  [depth 1, src/hb-bimap.hh:108, no existing target reaches it]
+- hb_set_t * hb_set_create ()  [depth 1, src/hb-set.cc:51, no existing target reaches it]
+- hb_bool_t hb_set_is_empty (const hb_set_t *set)  [depth 1, src/hb-set.cc:202, no existing target reaches it]
+- hb_bool_t hb_set_has (const hb_set_t *set, hb_codepoint_t codepoint)  [depth 1, src/hb-set.cc:219, no existing target reaches it]
+- void hb_set_set (hb_set_t *set, const hb_set_t *other)  [depth 1, src/hb-set.cc:342, no existing target reaches it]
+- void hb_set_add (hb_set_t *set, hb_codepoint_t codepoint)  [depth 1, src/hb-set.cc:235, no existing target reaches it]
+- OT::push_cur_active_glyphs — void push_cur_active_glyphs (hb_set_t* cur_active_glyph_set)  [depth 1, src/hb-ot-layout-gsubgpos.hh:131, no existing target reaches it]
+- OT::recurse — void recurse (unsigned lookup_index, hb_set_t *covered_seq_indicies, unsigned seq_index, unsigned end_index)  [depth 1, src/hb-ot-layout-gsubgpos.hh:74, no existing target reaches it]
+- OT::pop_cur_done_glyphs — bool pop_cur_done_glyphs ()  [depth 1, src/hb-ot-layout-gsubgpos.hh:136, no existing target reaches it]
+- void hb_set_destroy (hb_set_t *set)  [depth 1, src/hb-set.cc:105, no existing target reaches it]
+- OT::parent_active_glyphs — hb_set_t* parent_active_glyphs ()  [depth 1, src/hb-ot-layout-gsubgpos.hh:123, no existing target reaches it]
+- unsigned int get_population () const  [depth 1, src/hb-bimap.hh:87, no existing target reaches it]
+- hb_bool_t hb_set_next (const hb_set_t *set, hb_codepoint_t *codepoint)  [depth 1, src/hb-set.cc:493, no existing target reaches it]
+- OT::get_lookup_count — unsigned int get_lookup_count () const  [depth 1, src/hb-ot-layout-common.hh:1079, no existing target reaches it]
+- void hb_ot_layout_collect_lookups (hb_face_t *face, hb_tag_t table_tag, const hb_tag_t *scripts, const hb_tag_t *languages, const hb_tag_t *features, hb_set_t *lookup_indexes /* OUT */)  [depth 1, src/hb-ot-layout.cc:1180, no existing target reaches it]
+- hb_sanitize_context_t () : start (nullptr), end (nullptr), max_ops (0), max_subtables (0), writable (false), edit_count (0), blob (nullptr), num_glyphs (65536), num_glyphs_set (false)  [depth 1, src/hb-sanitize.hh:123, no existing target reaches it]
+- OT::closure_lookups — void closure_lookups (hb_closure_lookups_context_t *c) const  [depth 1, src/hb-ot-layout-gpos-table.hh:717, no existing target reaches it]
+- void hb_ot_layout_collect_features (hb_face_t *face, hb_tag_t table_tag, const hb_tag_t *scripts, const hb_tag_t *languages, const hb_tag_t *features, hb_set_t *feature_indexes /* OUT */)  [depth 1, src/hb-ot-layout.cc:1129, no existing target reaches it]
+- OT::prune_features — void prune_features (const hb_map_t *lookup_indices, /* IN */ hb_set_t *feature_indices /* IN/OUT */) const  [depth 1, src/hb-ot-layout-gsubgpos.hh:3701, no existing target reaches it]
+- OT::find_duplicate_features — void find_duplicate_features (const hb_map_t *lookup_indices, const hb_set_t *feature_indices, hb_map_t *duplicate_feature_map /* OUT */) const  [depth 1, src/hb-ot-layout-gsubgpos.hh:3644, no existing target reaches it]
+- OT::prune_langsys — void prune_langsys (hb_prune_langsys_context_t *c, unsigned script_index) const  [depth 1, src/hb-ot-layout-common.hh:695, no existing target reaches it]
+- void destroy ()  [depth 1, src/hb-blob.hh:91, no existing target reaches it]
+- void hb_set_union (hb_set_t *set, const hb_set_t *other)  [depth 1, src/hb-set.cc:358, no existing target reaches it]
+- bool next (hb_codepoint_t *codepoint) const  [depth 1, src/hb-set.hh:122, no existing target reaches it]
+- OT::add_gid_and_children — void add_gid_and_children (hb_codepoint_t gid, hb_set_t *gids_to_retain, unsigned int depth = 0) const  [depth 1, src/hb-ot-glyf-table.hh:1048, no existing target reaches it]
+- OT::closure_glyphs — void closure_glyphs (const hb_set_t *unicodes, hb_set_t *glyphset) const  [depth 1, src/hb-ot-cmap-table.hh:905, no existing target reaches it]
+- hb_set_t * hb_set_reference (hb_set_t *set)  [depth 1, src/hb-set.cc:89, no existing target reaches it]
+- hb_face_t * hb_face_reference (hb_face_t *face)  [depth 1, src/hb-face.cc:259, no existing target reaches it]
+- hb_face_t * hb_face_builder_create ()  [depth 1, src/hb-face.cc:728, no existing target reaches it]
+- hb_map_t * hb_map_create ()  [depth 1, src/hb-map.cc:51, no existing target reaches it]
+- bool check_success (bool success)  [depth 1, src/hb-repacker.hh:442, no existing target reaches it]
+- void init_shallow ()  [depth 1, src/hb-map.hh:73, no existing target reaches it]
+- hb_face_t * hb_face_get_empty ()  [depth 1, src/hb-face.cc:242, no existing target reaches it]
+- void hb_subset_plan_destroy (hb_subset_plan_t *plan)  [depth 1, src/hb-subset-plan.cc:412, no existing target reaches it]
+- unsigned int hb_face_get_table_tags (const hb_face_t *face, unsigned int start_offset, unsigned int *table_count, /* IN/OUT */ hb_tag_t *table_tags /* OUT */)  [depth 1, src/hb-face.cc:539, no existing target reaches it]
+- OT::context_intersects — static inline bool context_intersects (const hb_set_t *glyphs, unsigned int inputCount, /* Including the first glyph (not matched) */ const HBUINT16 input[], /* Array of input values--start with second glyph */ ContextClosureLookupContext &lookup_context)  [depth 1, src/hb-ot-layout-gsubgpos.hh:1448, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void _remap_indexes (const hb_set_t *indexes, hb_map_t *mapping /* OUT */)  [depth 1, src/hb-subset-plan.cc:59, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+(+94 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- BEInt<unsigned short, 2>::operator unsigned short  [crash-frame, no existing target reaches it]
+- OT::closure — void closure (hb_closure_context_t *c) const  [crash-frame, src/hb-ot-layout-gsub-table.hh:52, no existing target reaches it]
+- OT::context_closure_lookup — static inline void context_closure_lookup (hb_closure_context_t *c, unsigned int inputCount, /* Including the first glyph (not matched) */ const HBUINT16 input[], /* Array of input values--start with second glyph */ unsigned int lookupCount, const LookupRecord lookupRecord[], unsigned value, /* Inde...  [crash-frame, src/hb-ot-layout-gsubgpos.hh:1458, internal linkage — reach it, do not call it, no existing target reaches it]
+- OT::context_closure_recurse_lookups — static void context_closure_recurse_lookups (hb_closure_context_t *c, unsigned inputCount, const HBUINT16 input[], unsigned lookupCount, const LookupRecord lookupRecord[] /* Array of LookupRecords--in design order */, unsigned value, ContextFormat context_format, const void *data, intersected_glyphs...  [crash-frame, src/hb-ot-layout-gsubgpos.hh:1231, internal linkage — reach it, do not call it, no existing target reaches it]
+- OT::hb_closure_context_t::return_t OT::Context::dispatch<OT::hb_closure_context_t>  [crash-frame, no existing target reaches it]
+- OT::hb_closure_context_t::return_t OT::Lookup::dispatch<OT::SubstLookupSubTable, OT::hb_closure_context_t>  [crash-frame, no existing target reaches it]
+- OT::hb_closure_context_t::return_t OT::SubstLookup::dispatch<OT::hb_closure_context_t>  [crash-frame, no existing target reaches it]
+- OT::hb_closure_context_t::return_t OT::SubstLookupSubTable::dispatch<OT::hb_closure_context_t>  [crash-frame, no existing target reaches it]
+- OT::intersected_coverage_glyphs — void intersected_coverage_glyphs (const hb_set_t *glyphs, hb_set_t *intersect_glyphs) const  [crash-frame, src/hb-ot-layout-common.hh:1411, no existing target reaches it]
+- OT::intersects — bool intersects (const hb_set_t *glyphs) const  [crash-frame, src/hb-ot-layout-common.hh:504, no existing target reaches it]
+- OT::recurse — void recurse (unsigned lookup_index, hb_set_t *covered_seq_indicies, unsigned seq_index, unsigned end_index)  [depth 1, src/hb-ot-layout-gsubgpos.hh:74, no existing target reaches it]
+- int get () const  [depth 2, src/hb-atomic.hh:160, no existing target reaches it]
+- static const OT::GSUBGPOS& get_gsubgpos_table (hb_face_t *face, hb_tag_t table_tag)  [depth 2, src/hb-ot-layout.cc:398, internal linkage — reach it, do not call it, no existing target reaches it]
+- hb_empty_t OT::hb_closure_context_t::dispatch<OT::ContextFormat3>  [crash-frame, no existing target reaches it]
+- void hb_ot_layout_collect_lookups (hb_face_t *face, hb_tag_t table_tag, const hb_tag_t *scripts, const hb_tag_t *languages, const hb_tag_t *features, hb_set_t *lookup_indexes /* OUT */)  [depth 1, src/hb-ot-layout.cc:1180, no existing target reaches it]
+- void hb_ot_layout_lookups_substitute_closure (hb_face_t *face, const hb_set_t *lookups, hb_set_t *glyphs /* OUT */)  [crash-frame, src/hb-ot-layout.cc:1470, no existing target reaches it]
+- bool intersects (hb_codepoint_t first, hb_codepoint_t last) const  [depth 1, src/hb-set.hh:460, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@BEInt<unsigned
+Uncovered functions to steer toward:
+- operator hb_conditional<hb_is_signed (Type), signed, unsigned> () const  [crash-frame, src/hb-open-type.hh:67, no existing target reaches it]
+- hb_subset_plan_t * hb_subset_plan_create (hb_face_t *face, hb_subset_input_t *input)  [crash-frame, src/hb-subset-plan.cc:346, no existing target reaches it]
+- hb_face_t * hb_subset (hb_face_t *source, hb_subset_input_t *input)  [crash-frame, src/hb-subset.cc:299, no existing target reaches it]
+- trySubset  [crash-frame, no existing target reaches it]
+- static inline void _gsub_closure_glyphs_lookups_features (hb_face_t *face, hb_set_t *gids_to_retain, hb_map_t *gsub_lookups, hb_map_t *gsub_features, script_langsys_map *gsub_langsys)  [crash-frame, src/hb-subset-plan.cc:70, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void _populate_gids_to_retain (hb_subset_plan_t* plan, const hb_set_t *unicodes, const hb_set_t *input_glyphs_to_retain, bool close_over_gsub, bool close_over_gpos, bool close_over_gdef)  [crash-frame, src/hb-subset-plan.cc:207, internal linkage — reach it, do not call it, no existing target reaches it]
+- void hb_ot_layout_lookup_substitute_closure (hb_face_t *face, unsigned int lookup_index, hb_set_t *glyphs /* OUT */)  [route-in, src/hb-ot-layout.cc:1441, no existing target reaches it]
+- void hb_ot_shape_glyphs_closure (hb_font_t *font, hb_buffer_t *buffer, const hb_feature_t *features, unsigned int num_features, hb_set_t *glyphs)  [route-in, src/hb-ot-shape.cc:1214, no existing target reaches it]
+- OT::chain_context_closure_lookup — static inline void chain_context_closure_lookup (hb_closure_context_t *c, unsigned int backtrackCount, const HBUINT16 backtrack[], unsigned int inputCount, /* Including the first glyph (not matched) */ const HBUINT16 input[], /* Array of input values--start with second glyph */ unsigned int lookahea...  [route-in, src/hb-ot-layout-gsubgpos.hh:2324, internal linkage — reach it, do not call it, no existing target reaches it]
+- bool has (hb_codepoint_t lhs, hb_codepoint_t *vp = nullptr) const  [depth 1, src/hb-bimap.hh:71, no existing target reaches it]
+- hb_codepoint_t add (hb_codepoint_t lhs)  [depth 1, src/hb-bimap.hh:108, no existing target reaches it]
+- hb_set_t * hb_set_create ()  [depth 1, src/hb-set.cc:51, no existing target reaches it]
+- hb_bool_t hb_set_is_empty (const hb_set_t *set)  [depth 1, src/hb-set.cc:202, no existing target reaches it]
+- hb_bool_t hb_set_has (const hb_set_t *set, hb_codepoint_t codepoint)  [depth 1, src/hb-set.cc:219, no existing target reaches it]
+- void hb_set_set (hb_set_t *set, const hb_set_t *other)  [depth 1, src/hb-set.cc:342, no existing target reaches it]
+- void hb_set_add (hb_set_t *set, hb_codepoint_t codepoint)  [depth 1, src/hb-set.cc:235, no existing target reaches it]
+- OT::push_cur_active_glyphs — void push_cur_active_glyphs (hb_set_t* cur_active_glyph_set)  [depth 1, src/hb-ot-layout-gsubgpos.hh:131, no existing target reaches it]
+- OT::pop_cur_done_glyphs — bool pop_cur_done_glyphs ()  [depth 1, src/hb-ot-layout-gsubgpos.hh:136, no existing target reaches it]
+- void hb_set_destroy (hb_set_t *set)  [depth 1, src/hb-set.cc:105, no existing target reaches it]
+- OT::parent_active_glyphs — hb_set_t* parent_active_glyphs ()  [depth 1, src/hb-ot-layout-gsubgpos.hh:123, no existing target reaches it]
+- unsigned int get_population () const  [depth 1, src/hb-bimap.hh:87, no existing target reaches it]
+- hb_bool_t hb_set_next (const hb_set_t *set, hb_codepoint_t *codepoint)  [depth 1, src/hb-set.cc:493, no existing target reaches it]
+- OT::get_lookup_count — unsigned int get_lookup_count () const  [depth 1, src/hb-ot-layout-common.hh:1079, no existing target reaches it]
+- hb_sanitize_context_t () : start (nullptr), end (nullptr), max_ops (0), max_subtables (0), writable (false), edit_count (0), blob (nullptr), num_glyphs (65536), num_glyphs_set (false)  [depth 1, src/hb-sanitize.hh:123, no existing target reaches it]
+- OT::closure_lookups — void closure_lookups (hb_closure_lookups_context_t *c) const  [depth 1, src/hb-ot-layout-gpos-table.hh:717, no existing target reaches it]
+- void hb_ot_layout_collect_features (hb_face_t *face, hb_tag_t table_tag, const hb_tag_t *scripts, const hb_tag_t *languages, const hb_tag_t *features, hb_set_t *feature_indexes /* OUT */)  [depth 1, src/hb-ot-layout.cc:1129, no existing target reaches it]
+- OT::prune_features — void prune_features (const hb_map_t *lookup_indices, /* IN */ hb_set_t *feature_indices /* IN/OUT */) const  [depth 1, src/hb-ot-layout-gsubgpos.hh:3701, no existing target reaches it]
+- OT::find_duplicate_features — void find_duplicate_features (const hb_map_t *lookup_indices, const hb_set_t *feature_indices, hb_map_t *duplicate_feature_map /* OUT */) const  [depth 1, src/hb-ot-layout-gsubgpos.hh:3644, no existing target reaches it]
+- OT::prune_langsys — void prune_langsys (hb_prune_langsys_context_t *c, unsigned script_index) const  [depth 1, src/hb-ot-layout-common.hh:695, no existing target reaches it]
+- void destroy ()  [depth 1, src/hb-blob.hh:91, no existing target reaches it]
+- void hb_set_union (hb_set_t *set, const hb_set_t *other)  [depth 1, src/hb-set.cc:358, no existing target reaches it]
+- bool next (hb_codepoint_t *codepoint) const  [depth 1, src/hb-set.hh:122, no existing target reaches it]
+- OT::add_gid_and_children — void add_gid_and_children (hb_codepoint_t gid, hb_set_t *gids_to_retain, unsigned int depth = 0) const  [depth 1, src/hb-ot-glyf-table.hh:1048, no existing target reaches it]
+- OT::closure_glyphs — void closure_glyphs (const hb_set_t *unicodes, hb_set_t *glyphset) const  [depth 1, src/hb-ot-cmap-table.hh:905, no existing target reaches it]
+- hb_set_t * hb_set_reference (hb_set_t *set)  [depth 1, src/hb-set.cc:89, no existing target reaches it]
+- hb_face_t * hb_face_reference (hb_face_t *face)  [depth 1, src/hb-face.cc:259, no existing target reaches it]
+- hb_face_t * hb_face_builder_create ()  [depth 1, src/hb-face.cc:728, no existing target reaches it]
+- hb_map_t * hb_map_create ()  [depth 1, src/hb-map.cc:51, no existing target reaches it]
+- bool check_success (bool success)  [depth 1, src/hb-repacker.hh:442, no existing target reaches it]
+- void init_shallow ()  [depth 1, src/hb-map.hh:73, no existing target reaches it]
+- hb_face_t * hb_face_get_empty ()  [depth 1, src/hb-face.cc:242, no existing target reaches it]
+- void hb_subset_plan_destroy (hb_subset_plan_t *plan)  [depth 1, src/hb-subset-plan.cc:412, no existing target reaches it]
+- unsigned int hb_face_get_table_tags (const hb_face_t *face, unsigned int start_offset, unsigned int *table_count, /* IN/OUT */ hb_tag_t *table_tags /* OUT */)  [depth 1, src/hb-face.cc:539, no existing target reaches it]
+- OT::context_intersects — static inline bool context_intersects (const hb_set_t *glyphs, unsigned int inputCount, /* Including the first glyph (not matched) */ const HBUINT16 input[], /* Array of input values--start with second glyph */ ContextClosureLookupContext &lookup_context)  [depth 1, src/hb-ot-layout-gsubgpos.hh:1448, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void _remap_indexes (const hb_set_t *indexes, hb_map_t *mapping /* OUT */)  [depth 1, src/hb-subset-plan.cc:59, internal linkage — reach it, do not call it, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- BEInt<unsigned short, 2>::operator unsigned short:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- operator hb_conditional<hb_is_signed (Type), signed, unsigned> () const:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- OT::intersects:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- OT::intersected_coverage_glyphs:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- OT::closure:
+    called by: hb_ot_layout_lookup_substitute_closure
+- hb_empty_t OT::hb_closure_context_t::dispatch<OT::ContextFormat3>:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- OT::hb_closure_context_t::return_t OT::Context::dispatch<OT::hb_closure_context_t>:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- OT::hb_closure_context_t::return_t OT::SubstLookupSubTable::dispatch<OT::hb_closure_context_t>:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- OT::hb_closure_context_t::return_t OT::Lookup::dispatch<OT::SubstLookupSubTable, OT::hb_closure_context_t>:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- OT::hb_closure_context_t::return_t OT::SubstLookup::dispatch<OT::hb_closure_context_t>:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- hb_ot_layout_lookups_substitute_closure:
+    called by: hb_ot_shape_glyphs_closure, _gsub_closure_glyphs_lookups_features
+- hb_subset_plan_create:
+    called by: hb_subset
+No existing target reaches BEInt<unsigned short, 2>::operator unsigned short, operator hb_conditional<hb_is_signed (Type), signed, unsigned> () const, OT::intersects, OT::intersected_coverage_glyphs, OT::closure, hb_empty_t OT::hb_closure_context_t::dispatch<OT::ContextFormat3>. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as hb-subset-fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: closure, a, hb_subset, hb_subset_input_create_or_fail, hb_subset_input_set_drop_hints, hb_subset_input_set_retain_gids, hb_subset_input_drop_tables_set, hb_set_del, hb_subset_input_unicode_set, hb_set_add, hb_face_reference_blob, hb_blob_get_data, hb_blob_destroy, hb_face_destroy, hb_subset_input_destroy, hb_blob_create, hb_face_create, hb_set_create, hb_ot_layout_collect_lookups, hb_ot_layout_lookups_substitute_closure, hb_set_next, hb_set_set, hb_ot_layout_lookup_substitute_closure, hb_set_destroy. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+of undeclared identifier 'buffer'
+   * This takes the *font*/*buffer* entry point that no accepted harness uses,
+                            ^
+../../src/harfbuzz/test/fuzzing/hb-subset-fuzzer.cc:40:37: error: use of undeclared identifier 'entry'
+   * This takes the *font*/*buffer* entry point that no accepted harness uses,
+                                    ^
+../../src/harfbuzz/test/fuzzing/hb-subset-fuzzer.cc:40:43: error: unknown type name 'point'
+   * This takes the *font*/*buffer* entry point that no accepted harness uses,
+                                          ^
+../../src/harfbuzz/test/fuzzing/hb-subset-fuzzer.cc:40:53: error: expected ';' at end of declaration
+   * This takes the *font*/*buffer* entry point that no accepted harness uses,
+                                                    ^
+                                                    ;
+../../src/harfbuzz/test/fuzzing/hb-subset-fuzzer.cc:44:7: error: use of undeclared identifier 'font'
+  if (font)
+      ^
+../../src/harfbuzz/test/fuzzing/hb-subset-fuzzer.cc:77:30: error: use of undeclared identifier 'font'; did you mean 'for'?
+        hb_ot_shape_glyphs_closure (font, buffer, nullptr, 0, glyphs);
+                                    ^~~~
+                                    for
+../../src/harfbuzz/test/fuzzing/hb-subset-fuzzer.cc:77:30: error: expected expression
+../../src/harfbuzz/test/fuzzing/hb-subset-fuzzer.cc:98:22: error: use of undeclared identifier 'font'
+    hb_font_destroy (font);
+                     ^

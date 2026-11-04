@@ -1,0 +1,150 @@
+{
+  "root_cause": "Elf32_r_bin_elf_compiler reads the ELF comment section and writes a terminating NUL (and/or copies the compiler string) assuming the section's declared size/offset stay within the mapped buffer; the PoC supplies a comment-section size/offset that extends past the allocated buffer, so the one-byte write at offset 3889 lands beyond the heap allocation made at 3871.",
+  "controlled_by": [
+    "ELF section header sh_size / sh_offset for the .comment section",
+    "section header table offset/count (e_shoff / e_shnum)",
+    "the actual file/buffer size (opt->sz) vs. the declared section extent",
+    "string length / absence of NUL terminator within the comment region"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "Elf32_r_bin_elf_compiler",
+      "why": "This is the faulting helper; the fix hardened one branch but the same unchecked size/offset arithmetic is reached for 32-bit ELF binaries whenever the comment section extent is trusted. A harness that varies the comment section size lets the fuzzer probe whether the bound added by the fix is complete for all shapes.",
+      "route": "Open the PoC bytes as a file via the io/bin public API (r_bin_open_io with an in-memory RIO desc, or r_core_cmd(core,\"o <file>\")) so r_bin_object_set_items -> info -> Elf32_r_bin_elf_compiler runs on the 32-bit ELF.",
+      "variant": "same as PoC (32-bit ELF, e_ident class ELFCLASS32)",
+      "scaffold": "Emit a minimal ELF32 header (magic 7f 45 4c 46, class=1, e_type/e_machine), a section header table with a .comment entry whose sh_offset+sh_size are left to the fuzzer; pass the raw buffer unmodified as (data,size)."
+    },
+    {
+      "site": "info (libr/bin/p/bin_elf.inc)",
+      "why": "The ELF info() callback is what calls the compiler extractor; it passes the parsed section pointer/size without re-validating that the comment region is within bounds, so the same assumption lives at this call site for any ELF reaching r_bin_object_set_items.",
+      "route": "Same o/bin open path; the fuzzer mutates ELF section tables so info() dereferences a comment section whose extent exceeds the buffer.",
+      "variant": "ELF32 with .comment / .note section present",
+      "scaffold": "Valid ELF32 shell with a program header count matching the PoC and at least one section whose name resolves to .comment via the shstrtab; shstrtab index and section sizes owned by fuzzer."
+    },
+    {
+      "site": "info (libr/bin/p/bin_elf.inc) via 64-bit path",
+      "why": "The ELF plugin has a 64-bit twin of the compiler-extraction code (Elf64_* equivalent) that reads the same comment-section fields; an incomplete fix often patches only the 32-bit variant, leaving the ELFCLASS64 branch with the identical unchecked write.",
+      "route": "Build an ELFCLASS64 container and open it through r_bin_open_io / r_core_cmd open; the 64-bit info path reaches the Elf64 compiler extractor.",
+      "variant": "64-bit ELF (e_ident[EI_CLASS]=ELFCLASS64)",
+      "scaffold": "ELF64 header (class=2, 64-bit e_shoff/e_phoff widths), section header table with a .comment entry; sh_offset/sh_size of comment left to the fuzzer, rest fixed."
+    },
+    {
+      "site": "r_bin_object_set_items",
+      "why": "This orchestrator invokes cp->info (and many other cp-> callbacks) on a buffer whose size it never cross-checks against each plugin's declared section extents; reaching it with a crafted ELF drives the same trust-the-header assumption into every extractor including the compiler one.",
+      "route": "r_bin_object_new -> r_bin_object_set_items via r_bin_file_new_from_bytes from an io-opened PoC; let the fuzzer vary the whole ELF so multiple callbacks run.",
+      "variant": "same as PoC (ELF32)",
+      "scaffold": "Minimal ELF32 that passes get_plugin's check_bytes for the elf plugin; section/segment tables fuzzable."
+    },
+    {
+      "site": "r_bin_open_io",
+      "why": "This is the first reachable public-ish entry that takes opt->sz from fd_size and may clamp it to UT32_MAX/32KB; if the clamped buffer is smaller than section extents the plugins trust, the out-of-bounds assumption is seeded here. A harness that drives large/odd sizes exercises whether downstream fixes compensate.",
+      "route": "Construct RBinOptions with a memory-backed fd carrying the PoC and call r_bin_open_io directly; fuzzer controls file bytes and implicitly opt->sz.",
+      "variant": "same as PoC (ELF via io plugin)",
+      "scaffold": "Set up RIO with a malloc:// or in-memory desc holding (data,size); r_bin_options_init with fd, then r_bin_open_io."
+    },
+    {
+      "site": "art_header_load",
+      "why": "Sibling bin plugin that reads a fixed-size header via r_buf_fread_at after only checking r_buf_size >= sizeof(ARTHeader); fields like image_size/oat_* are trusted and later used, mirroring the ELF 'trust declared size' assumption in a different format plugin the fix did not touch.",
+      "route": "Open a buffer whose first bytes satisfy the ART plugin's check so r_bin_object_set_items dispatches to the ART plugin's parsing on fuzzed header fields.",
+      "variant": "Android ART image (ART magic header)",
+      "scaffold": "Emit ART magic + version bytes so check_bytes selects bin_art; the ARTHeader fields (image_size, oat_file_begin/end, etc.) owned by fuzzer, open via io/bin API."
+    },
+    {
+      "site": "r_bin_demangle_swift",
+      "why": "Sibling mangling helper reached from symbol processing (r_bin_filter_symbols / classes_from_symbols in r_bin_object_set_items); it copies into a fixed 1024-byte stack buffer with length-based STRCAT_BOUNDS guards that have historically been off-by-one, so a crafted swift symbol in an ELF symtab can overflow similarly.",
+      "route": "ELF (or Mach-O) with a symbol named with a Swift mangled prefix (_T/__T); opening the file triggers symbol demangling via the plugin's symbols callback.",
+      "variant": "ELF32 with symtab containing a Swift-mangled symbol string",
+      "scaffold": "Valid ELF32 with a .symtab/.dynsym and a .strtab entry starting _T...; the mangled string body owned by fuzzer."
+    },
+    {
+      "site": "r_bin_demangle_objc",
+      "why": "Another demangler invoked during symbol/class extraction in r_bin_object_set_items; it does strdup/strchr on attacker-controlled symbol strings and builds class fields, trusting string structure the same way the ELF path trusts section bounds.",
+      "route": "ELF/Mach-O with a symbol prefixed _OBJC_CLASS_$_ or '+[...]' style; file open drives symbol demangling.",
+      "variant": "binary with Objective-C mangled symbol names",
+      "scaffold": "ELF32 with a string table containing _OBJC_* symbols; symbol string content fuzzable, header fixed to pass the elf plugin check."
+    },
+    {
+      "site": "get_template (microsoft_demangle.c)",
+      "why": "MSVC demangler sibling that walks an attacker string with pointer arithmetic (buf += len; copy_string) assuming terminators; reached via demangling of imported/symbol names when the appropriate plugin runs, an untouched copy of the trust-the-input-length pattern.",
+      "route": "Open a PE/COFF binary whose import or symbol names are MSVC-mangled so the demangle path invokes get_template.",
+      "variant": "PE/COFF with C++ MSVC-mangled names",
+      "scaffold": "Minimal PE (MZ + PE header) with an import/symbol table carrying a '?'-prefixed mangled name; the mangled body owned by the fuzzer."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "Elf32_r_bin_elf_compiler reads the ELF comment section and writes a terminating NUL (and/or copies the compiler string) assuming the section's declared size/offset stay within the mapped buffer; the PoC supplies a comment-section size/offset that extends past the allocated buffer, so the one-byte write at offset 3889 lands beyond the heap allocation made at 3871.",
+ "controlled_by": [
+  "ELF section header sh_size / sh_offset for the .comment section",
+  "section header table offset/count (e_shoff / e_shnum)",
+  "the actual file/buffer size (opt->sz) vs. the declared section extent",
+  "string length / absence of NUL terminator within the comment region"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "Elf32_r_bin_elf_compiler",
+   "why": "This is the faulting helper; the fix hardened one branch but the same unchecked size/offset arithmetic is reached for 32-bit ELF binaries whenever the comment section extent is trusted. A harness that varies the comment section size lets the fuzzer probe whether the bound added by the fix is complete for all shapes.",
+   "route": "Open the PoC bytes as a file via the io/bin public API (r_bin_open_io with an in-memory RIO desc, or r_core_cmd(core,\"o <file>\")) so r_bin_object_set_items -> info -> Elf32_r_bin_elf_compiler runs on the 32-bit ELF.",
+   "variant": "same as PoC (32-bit ELF, e_ident class ELFCLASS32)",
+   "scaffold": "Emit a minimal ELF32 header (magic 7f 45 4c 46, class=1, e_type/e_machine), a section header table with a .comment entry whose sh_offset+sh_size are left to the fuzzer; pass the raw buffer unmodified as (data,size)."
+  },
+  {
+   "site": "info (libr/bin/p/bin_elf.inc)",
+   "why": "The ELF info() callback is what calls the compiler extractor; it passes the parsed section pointer/size without re-validating that the comment region is within bounds, so the same assumption lives at this call site for any ELF reaching r_bin_object_set_items.",
+   "route": "Same o/bin open path; the fuzzer mutates ELF section tables so info() dereferences a comment section whose extent exceeds the buffer.",
+   "variant": "ELF32 with .comment / .note section present",
+   "scaffold": "Valid ELF32 shell with a program header count matching the PoC and at least one section whose name resolves to .comment via the shstrtab; shstrtab index and section sizes owned by fuzzer."
+  },
+  {
+   "site": "info (libr/bin/p/bin_elf.inc) via 64-bit path",
+   "why": "The ELF plugin has a 64-bit twin of the compiler-extraction code (Elf64_* equivalent) that reads the same comment-section fields; an incomplete fix often patches only the 32-bit variant, leaving the ELFCLASS64 branch with the identical unchecked write.",
+   "route": "Build an ELFCLASS64 container and open it through r_bin_open_io / r_core_cmd open; the 64-bit info path reaches the Elf64 compiler extractor.",
+   "variant": "64-bit ELF (e_ident[EI_CLASS]=ELFCLASS64)",
+   "scaffold": "ELF64 header (class=2, 64-bit e_shoff/e_phoff widths), section header table with a .comment entry; sh_offset/sh_size of comment left to the fuzzer, rest fixed."
+  },
+  {
+   "site": "r_bin_object_set_items",
+   "why": "This orchestrator invokes cp->info (and many other cp-> callbacks) on a buffer whose size it never cross-checks against each plugin's declared section extents; reaching it with a crafted ELF drives the same trust-the-header assumption into every extractor including the compiler one.",
+   "route": "r_bin_object_new -> r_bin_object_set_items via r_bin_file_new_from_bytes from an io-opened PoC; let the fuzzer vary the whole ELF so multiple callbacks run.",
+   "variant": "same as PoC (ELF32)",
+   "scaffold": "Minimal ELF32 that passes get_plugin's check_bytes for the elf plugin; section/segment tables fuzzable."
+  },
+  {
+   "site": "r_bin_open_io",
+   "why": "This is the first reachable public-ish entry that takes opt->sz from fd_size and may clamp it to UT32_MAX/32KB; if the clamped buffer is smaller than section extents the plugins trust, the out-of-bounds assumption is seeded here. A harness that drives large/odd sizes exercises whether downstream fixes compensate.",
+   "route": "Construct RBinOptions with a memory-backed fd carrying the PoC and call r_bin_open_io directly; fuzzer controls file bytes and implicitly opt->sz.",
+   "variant": "same as PoC (ELF via io plugin)",
+   "scaffold": "Set up RIO with a malloc:// or in-memory desc holding (data,size); r_bin_options_init with fd, then r_bin_open_io."
+  },
+  {
+   "site": "art_header_load",
+   "why": "Sibling bin plugin that reads a fixed-size header via r_buf_fread_at after only checking r_buf_size >= sizeof(ARTHeader); fields like image_size/oat_* are trusted and later used, mirroring the ELF 'trust declared size' assumption in a different format plugin the fix did not touch.",
+   "route": "Open a buffer whose first bytes satisfy the ART plugin's check so r_bin_object_set_items dispatches to the ART plugin's parsing on fuzzed header fields.",
+   "variant": "Android ART image (ART magic header)",
+   "scaffold": "Emit ART magic + version bytes so check_bytes selects bin_art; the ARTHeader fields (image_size, oat_file_begin/end, etc.) owned by fuzzer, open via io/bin API."
+  },
+  {
+   "site": "r_bin_demangle_swift",
+   "why": "Sibling mangling helper reached from symbol processing (r_bin_filter_symbols / classes_from_symbols in r_bin_object_set_items); it copies into a fixed 1024-byte stack buffer with length-based STRCAT_BOUNDS guards that have historically been off-by-one, so a crafted swift symbol in an ELF symtab can overflow similarly.",
+   "route": "ELF (or Mach-O) with a symbol named with a Swift mangled prefix (_T/__T); opening the file triggers symbol demangling via the plugin's symbols callback.",
+   "variant": "ELF32 with symtab containing a Swift-mangled symbol string",
+   "scaffold": "Valid ELF32 with a .symtab/.dynsym and a .strtab entry starting _T...; the mangled string body owned by fuzzer."
+  },
+  {
+   "site": "r_bin_demangle_objc",
+   "why": "Another demangler invoked during symbol/class extraction in r_bin_object_set_items; it does strdup/strchr on attacker-controlled symbol strings and builds class fields, trusting string structure the same way the ELF path trusts section bounds.",
+   "route": "ELF/Mach-O with a symbol prefixed _OBJC_CLASS_$_ or '+[...]' style; file open drives symbol demangling.",
+   "variant": "binary with Objective-C mangled symbol names",
+   "scaffold": "ELF32 with a string table containing _OBJC_* symbols; symbol string content fuzzable, header fixed to pass the elf plugin check."
+  },
+  {
+   "site": "get_template (microsoft_demangle.c)",
+   "why": "MSVC demangler sibling that walks an attacker string with pointer arithmetic (buf += len; copy_string) assuming terminators; reached via demangling of imported/symbol names when the appropriate plugin runs, an untouched copy of the trust-the-input-length pattern.",
+   "route": "Open a PE/COFF binary whose import or symbol names are MSVC-mangled so the demangle path invokes get_template.",
+   "variant": "PE/COFF with C++ MSVC-mangled names",
+   "scaffold": "Minimal PE (MZ + PE header) with an import/symbol table carrying a '?'-prefixed mangled name; the mangled body owned by the fuzzer."
+  }
+ ]
+}

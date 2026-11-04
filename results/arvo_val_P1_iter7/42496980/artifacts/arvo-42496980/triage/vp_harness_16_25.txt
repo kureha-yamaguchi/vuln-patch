@@ -1,0 +1,240 @@
+## Bug A
+
+Project: espeak-ng  (original fuzz target ssml-fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 string_decoder_getc_utf_8  /src/espeak-ng/src/libespeak-ng/encoding.c:539
+  #1 text_decoder_getc  /src/espeak-ng/src/libespeak-ng/encoding.c:769
+  #2 GetC  /src/espeak-ng/src/libespeak-ng/readclause.c:174
+  #3 ReadClause  /src/espeak-ng/src/libespeak-ng/readclause.c:610
+  #4 TranslateClause  /src/espeak-ng/src/libespeak-ng/translate.c:2045
+  #5 SpeakNextClause  /src/espeak-ng/src/libespeak-ng/synthesize.c:1566
+  #6 Synthesize  /src/espeak-ng/src/libespeak-ng/speech.c:453
+  #7 sync_espeak_Synth  /src/espeak-ng/src/libespeak-ng/speech.c:566
+  #8 espeak_ng_Synthesize  /src/espeak-ng/src/libespeak-ng/speech.c:674
+  #9 espeak_Synth  /src/espeak-ng/src/libespeak-ng/espeak_api.c:90
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000153 at pc 0x0000005d933d bp 0x7f445c2d5f20 sp 0x7f445c2d5f18
+READ of size 1 at 0x602000000153 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x5d933c in string_decoder_getc_utf_8 /src/espeak-ng/src/libespeak-ng/encoding.c:539:15
+    #1 0x5d8bc6 in text_decoder_getc /src/espeak-ng/src/libespeak-ng/encoding.c:769:9
+    #2 0x5f12bd in GetC /src/espeak-ng/src/libespeak-ng/readclause.c:174:9
+    #3 0x5ed9e0 in ReadClause /src/espeak-ng/src/libespeak-ng/readclause.c:610:11
+    #4 0x574b0b in TranslateClause /src/espeak-ng/src/libespeak-ng/translate.c:2045:15
+    #5 0x5694e3 in SpeakNextClause /src/espeak-ng/src/libespeak-ng/synthesize.c:1566:2
+    #6 0x5574e6 in Synthesize /src/espeak-ng/src/libespeak-ng/speech.c:453:2
+    #7 0x5571e9 in sync_espeak_Synth /src/espeak-ng/src/libespeak-ng/speech.c:566:29
+    #8 0x55809e in espeak_ng_Synthesize /src/espeak-ng/src/libespeak-ng/speech.c:674:10
+    #9 0x555b8c in espeak_Synth /src/espeak-ng/src/libespeak-ng/espeak_api.c:90:32
+    #10 0x555810 in LLVMFuzzerTestOneInput /src/espeak-ng/tests/ssml-fuzzer.c:64:8
+    #11 0x458aa3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #12 0x444012 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #13 0x449ca1 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #14 0x473672 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #15 0x7f9611d5483f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #16 0x41ed38 in _start (/out/ssml-fuzzer+0x41ed38)
+
+DEDUP_TOKEN: string_decoder_getc_utf_8--text_decoder_getc--GetC
+0x602000000153 is located 0 bytes to the right of 3-byte region [0x602000000150,0x602000000153)
+allocated by thread T0 here:
+    #0 0x5220cd in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x5557c5 in LLVMFuzzerTestOneInput /src/espeak-ng/tests/ssml-fuzzer.c:61:20
+    #2 0x458aa3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #3 0x444012 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriv
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The string decoders in encoding.c dereference `decoder->current` without first checking `current < end`. They rely on every caller to have checked `text_decoder_eof()` before each read. ReadClause and its helpers break that assumption: they call GetC() several times in a row, or again right after the clause's last character, without an Eof() check (the SSML tag scan `c1 = GetC()`, the post-loop `c2 = GetC()`, look-ahead after punctuation). A short input such as "<w" therefore drives GetC → string_decoder_getc_utf_8 one byte past the copied input buffer.
+  H1: ReadClause — In the SSML '&' entity branch, the loop `while (!Eof() && ...) c1 = GetC();` is followed by an unconditional `c2 = GetC();` that has no Eof() check. Input ending in "&abc" reads one char past end, sep
+  H2: string_decoder_getc_wchar — This wchar_t decoder does the same unchecked `*decoder->current++` read. If any ReadClause path reads at EOF, a 4-byte over-read occurs on a wchar_t buffer. A fix that only guarded the UTF-8 path or t
+  H3: string_decoder_getc_codepage — The 8-bit codepage decoder (ISO-8859-x per voice encoding) indexes `*decoder->current++` without an end check, so the same look-ahead over-read applies.
+  H4: string_decoder_getc_auto — The auto decoder tries UTF-8 and falls back to the codepage decoder. Invalid lead bytes (0xC0-0xF7) near the end make it re-read `current` after a failed sequence and go past end on the fallback.
+  H5: AnnouncePunctuation — This readclause.c caller of GetC reads ahead to count repeated punctuation (`while ((c2 = GetC()) == c1 ...)`) without checking Eof(). Input ending in punctuation reads past end.
+  H6: TranslateClause — TranslateClause is reached via espeak_TextToPhonemes, which installs its own decoder over the caller's string and calls ReadClause repeatedly. There the end-of-text state is driven by the textptr upda
+  H7: Synthesize — espeak_Synth_Mark (sync_espeak_Synth_Mark) runs the same Synthesize/ReadClause loop with a skip-to-SSML-mark state. Clause returns mid-tag with ungot state set keep Eof() false and allow a GetC at end
+  H8: ReadClause — The skip_characters / end_character_position paths call UngetC(c2) and return early. Leftover ungot_char at end of text makes the loop condition true while the decoder is already at end, so the next G
+  H9: Synthesize — espeak_Char and espeak_Key enter Synthesize with tiny internally built strings. If GetC look-ahead ignores end, these short buffers are over-read too.
+
+## Harness (vp_harness_16)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "config.h"
+#include <espeak-ng/espeak_ng.h>
+#include <espeak-ng/speak_lib.h>
+
+static int initialized = 0;
+
+static int SynthCallback(short *wav, int numsamples, espeak_EVENT *events) {
+	(void)wav; (void)numsamples; (void)events;
+	return 0;
+}
+
+/* Voices whose translator->encoding is an 8-bit codepage (ISO-8859-x / KOI8-R),
+ * so that espeakCHARS_8BIT installs string_decoder_getc_codepage as ->get. */
+static const char *codepage_voices[] = {
+	"ru",   /* KOI8-R */
+	"el",   /* ISO-8859-7 */
+	"pl",   /* ISO-8859-2 */
+	"tr",   /* ISO-8859-9 */
+	"cs",   /* ISO-8859-2 */
+};
+#define N_CPV ((int)(sizeof(codepage_voices)/sizeof(codepage_voices[0])))
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+	if (!initialized) {
+		/* OSS-Fuzz sets ESPEAK_DATA_PATH via the project build; if the generic
+		 * harness used dirname(argv[0]) we cannot replicate that here without
+		 * LLVMFuzzerInitialize, so rely on the environment / default path.
+		 * espeak_Initialize returning <0 would exit(); to avoid the init-time
+		 * exit being counted as a harness fault we only init once and proceed. */
+		espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS, 0, NULL, 0);
+		espeak_SetSynthCallback(SynthCallback);
+		initialized = 1;
+	}
+
+	if (size < 1)
+		return 0;
+
+	/* Carve the controlling field: first byte selects the codepage voice,
+	 * giving the fuzzer the whole range over which decoder gets installed. */
+	int vsel = data[0] % N_CPV;
+	espeak_SetVoiceByName(codepage_voices[vsel]);
+
+	/* The remaining bytes are the raw payload. Keep the reference harness's
+	 * bytes-to-API mapping: NUL-terminated byte copy, no re-encoding, no length
+	 * prefix. We splice from offset 1 so the voice-select byte is the header. */
+	const uint8_t *payload = data + 1;
+	size_t plen = size - 1;
+
+	char *str = (char *)malloc(plen + 1);
+	if (!str)
+		return 0;
+	if (plen)
+		memcpy(str, payload, plen);
+	str[plen] = 0;
+
+	/* NEW ROUTE: espeak_TextToPhonemes -> TranslateClause -> ReadClause -> GetC
+	 * -> text_decoder_getc -> string_decoder_getc_codepage.
+	 * This public entry point is not exercised by any accepted harness, and it
+	 * installs its own decoder over the caller's string then calls ReadClause,
+	 * driving the same unchecked `current < end` look-ahead through a codepage
+	 * decoder (espeakCHARS_8BIT) rather than the UTF-8 path the PoC used.
+	 *
+	 * We request phonememode so output stays compact and we lean on the
+	 * clause-boundary / SSML look-ahead (the over-read site) rather than
+	 * dragging every character through the full dictionary letter-translation
+	 * stage that owns the unrelated LookupDict2 crashes. */
+	int textmode = espeakCHARS_8BIT | espeakSSML;
+	int phmode = 0; /* plain phoneme output, no IPA/tie expansion */
+
+	const void *tp = (const void *)str;
+	/* espeak_TextToPhonemes advances textptr across clauses; loop until the
+	 * decoder has consumed all input, so the look-ahead at each clause's end
+	 * (including the final clause, where current==end) is exercised. A short
+	 * 8-bit payload ending in '<', '&', punctuation or a tail byte drives the
+	 * unchecked read one past the copied codepage buffer. */
+	int guard = 0;
+	while (tp != NULL && *(const char *)tp != 0 && guard < 64) {
+		espeak_TextToPhonemes(&tp, textmode, phmode);
+		guard++;
+	}
+	/* One trailing call with the (now possibly NULL/empty) pointer still forces
+	 * ReadClause to run its post-loop GetC at EOF on the codepage decoder. */
+	if (tp != NULL)
+		espeak_TextToPhonemes(&tp, textmode, phmode);
+
+	free(str);
+	return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 10s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:stack-buffer-overflow@MemcmpInterceptorCommon(void*,
+Stack (project frames, innermost first):
+  MemcmpInterceptorCommon  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:843
+  memcmp  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:875
+  LookupDict2  /src/espeak-ng/src/libespeak-ng/dictionary.c:2661
+  LookupDictList  /src/espeak-ng/src/libespeak-ng/dictionary.c:2883
+  Lookup  /src/espeak-ng/src/libespeak-ng/dictionary.c:2972
+  LookupLetter2  /src/espeak-ng/src/libespeak-ng/numbers.c:404
+  LookupAccentedLetter  /src/espeak-ng/src/libespeak-ng/numbers.c:451
+  LookupLetter  /src/espeak-ng/src/libespeak-ng/numbers.c:535
+  TranslateLetter  /src/espeak-ng/src/libespeak-ng/numbers.c:712
+  SpeakIndividualLetters  /src/espeak-ng/src/libespeak-ng/translate.c:477
+  TranslateWord3  /src/espeak-ng/src/libespeak-ng/translate.c:814
+  TranslateWord  /src/espeak-ng/src/libespeak-ng/translate.c:1167
+
+Sanitizer report:
+```
+==899==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7f35b4360a6a at pc 0x0000004bdae6 bp 0x7ffe839f6660 sp 0x7ffe839f5e08
+READ of size 8 at 0x7f35b4360a6a thread T0
+SCARINESS: 38 (8-byte-read-stack-buffer-overflow)
+    #0 0x4bdae5 in MemcmpInterceptorCommon(void*, int (*)(void const*, void const*, unsigned long), void const*, void const*, unsigned long) /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:843:7
+    #1 0x4bdfd9 in memcmp /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:875:10
+    #2 0x5d605f in LookupDict2 /src/espeak-ng/src/libespeak-ng/dictionary.c:2661:9
+    #3 0x5d4eaa in LookupDictList /src/espeak-ng/src/libespeak-ng/dictionary.c:2883:10
+    #4 0x5d072d in Lookup /src/espeak-ng/src/libespeak-ng/dictionary.c:2972:16
+    #5 0x5dfc99 in LookupLetter2 /src/espeak-ng/src/libespeak-ng/numbers.c:404:7
+    #6 0x5df7af in LookupAccentedLetter /src/espeak-ng/src/libespeak-ng/numbers.c:451:8
+    #7 0x5e02ea in LookupLetter /src/espeak-ng/src/libespeak-ng/numbers.c:535:3
+    #8 0x5e09ca in TranslateLetter /src/espeak-ng/src/libespeak-ng/numbers.c:712:2
+    #9 0x57f530 in SpeakIndividualLetters /src/espeak-ng/src/libespeak-ng/translate.c:477:11
+    #10 0x572140 in TranslateWord3 /src/espeak-ng/src/libespeak-ng/translate.c:814:19
+    #11 0x56ec8a in TranslateWord /src/espeak-ng/src/libespeak-ng/translate.c:1167:14
+    #12 0x57c623 in TranslateWord2 /src/espeak-ng/src/libespeak-ng/translate.c:1418:11
+    #13 0x5796f4 in TranslateClause /src/espeak-ng/src/libespeak-ng/translate.c:2663:17
+    #14 0x5695c3 in SpeakNextClause /src/espeak-ng/src/libespeak-ng/synthesize.c:1566:2
+    #15 0x5575c6 in Synthesize /src/espeak-ng/src/libespeak-ng/speech.c:453:2
+    #16 0x5572c9 in sync_espeak_Synth /src/espeak-ng/src/libespeak-ng/speech.c:566:29
+    #17 0x55817e in espeak_ng_Synthesize /src/espeak-ng/src/libespeak-ng/speech.c:674:10
+    #18 0x555c6c in espeak_Synth /src/espeak-ng/src/libespeak-ng/espeak_api.c:90:32
+    #19 0x5558d0 in LLVMFuzzerTestOneInput /src/espeak-ng/tests/ssml-fuzzer.c:115:2
+    #20 0x458aa3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #21 0x444012 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #22 0x449ca1 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #23 0x473672 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #24 0x7f35b332383f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #25 0x41ed38 in _start (/out/ssml-fuzzer+0x41ed38)
+
+DEDUP_TOKEN: MemcmpInterceptorCommon(void*, int (*)(void const*, void const*, unsigned long), void const*, void const*, unsigned long)--memcmp--LookupDict2
+Address 0x7f35b4360a6a is located in stack of thread T0 at offset 42 in frame
+    #0 0x5dfaff in LookupLetter2 /src/espeak-ng/src/libespeak-ng/numbers.c:392
+
+DEDUP_TOKEN: LookupLetter2
+  This frame has 1 object(s):
+    [32, 42) 'single_letter' (line 394) <== Memory access at offset 42 overflows this variable
+HINT: this may be a false positive if your program uses some custom stack unwind mechanism, swapcontext or vfork
+      (longjmp and C++ exceptions *are* supported)
+SUMMARY: AddressSanitizer: stack-buffer-overflow /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:843:7 in MemcmpInterceptorCommon(void*, int (*)(void const*, void const*, unsigned long), void const*, void const*, unsigned long)
+Shadow bytes around the buggy address:
+  0x0fe7368640f0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0fe736864100: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0fe736864110: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0fe736864120: f5 f5 f5 f5 f5 f5 f5 
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.86, "reason": "The crash is a stack over-read of LookupLetter2's 10-byte 'single_letter' buffer by memcmp in LookupDict2. That is word/letter dictionary translation (TranslateWord → SpeakIndividualLetters → LookupLetter → LookupDict2), a different stage from A's unchecked `current < end` read in the encoding.c decoders reached via ReadClause/GetC. The innermost frames are not on A's stack or its direct callees, and the harness itself anticipates this as the separate LookupDict2 crash family."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.86,
+ "reason": "The crash is a stack over-read of LookupLetter2's 10-byte 'single_letter' buffer by memcmp in LookupDict2. That is word/letter dictionary translation (TranslateWord \u2192 SpeakIndividualLetters \u2192 LookupLetter \u2192 LookupDict2), a different stage from A's unchecked `current < end` read in the encoding.c decoders reached via ReadClause/GetC. The innermost frames are not on A's stack or its direct callees, and the harness itself anticipates this as the separate LookupDict2 crash family.",
+ "signature": "AddressSanitizer:stack-buffer-overflow@MemcmpInterceptorCommon(void*,",
+ "harness": "vp_harness_16",
+ "how": "found by fuzzing, 10s into a 90s fork-mode screen run"
+}

@@ -1,0 +1,152 @@
+{
+  "root_cause": "HashMgr::free_table() treats ONLYUPCASEFLAG (65511) in an entry's flag vector as proof that the vector was privately allocated, so it deletes it even when aliases (AF) are in use. ~HashMgr() then deletes every aliasf[] vector as well. decode_flags() lets a user-supplied flag value equal that internal sentinel: with FLAG num, \"-25\" wraps to 65511, and parse_aliasf() and load_tables() store the result without rejecting it. A dictionary word that references such an alias (\"/1\") therefore shares a pointer that is freed twice.",
+  "controlled_by": [
+    "aff FLAG mode (num / long / UTF-8 / default char)",
+    "AF alias-table lines whose decoded flag equals 65511 (num: -25 or 65511; long: bytes FF E7; UTF-8: U+FFE7 = EF BF A7)",
+    "dic entries that reference that alias index (word/N)",
+    "harness layout: first byte = word length, then word bytes, then the bytes written as the .aff (and .dic) file",
+    "runtime API calls that create entries sharing alias pointers (add_with_affix, add, remove, add_dic)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "HashMgr::decode_flags (FLAG long branch)",
+      "why": "The long-flag branch builds each flag as (c1<<8)|c2. The bytes \"\\xff\\xe7\" yield 65511 = ONLYUPCASEFLAG with no sign trick at all. A fix that only rejects negative atoi results in the num branch leaves this branch open, and free_table then frees the shared alias vector before ~HashMgr frees it again.",
+      "route": "Hunspell(aff, dic) constructor -> HashMgr::load_config -> parse_aliasf -> decode_flags; dic word 'x/1' -> load_tables -> add_word sharing aliasf[0]; then ~Hunspell -> ~HunspellImpl -> ~HashMgr -> free_table + aliasf loop",
+      "variant": "FLAG long",
+      "scaffold": "Leading length byte + word, then aff text 'FLAG long\\nAF 1\\nAF <2 fuzz bytes>\\n' and a dic '1\\nword/1\\n'. The fuzzer owns the two flag bytes, the AF count and the word list."
+    },
+    {
+      "site": "HashMgr::decode_flags (FLAG UTF-8 branch)",
+      "why": "In UTF-8 mode, u8_u16 converts each character to a 16-bit flag. U+FFE7 (EF BF A7) decodes to 65511 and is stored in aliasf unchecked, giving the same ONLYUPCASEFLAG aliasing and double delete.",
+      "route": "Hunspell ctor with aff 'FLAG UTF-8' (plus SET UTF-8) -> parse_aliasf -> decode_flags -> add_word with alias -> ~HashMgr",
+      "variant": "FLAG UTF-8",
+      "scaffold": "aff 'SET UTF-8\\nFLAG UTF-8\\nAF 1\\nAF \\xef\\xbf\\xa7\\n', dic '1\\nw/1\\n'. The fuzzer owns the UTF-8 flag characters."
+    },
+    {
+      "site": "HashMgr::decode_flags (FLAG num, positive 65511 or comma lists)",
+      "why": "The fix may reject negative values but still accept 65511 written directly, or still accept a sentinel appearing in a later element of a comma list ('1,65511') because each element goes through the same atoi path. Either way free_table's TESTAFF test fires on a shared alias vector.",
+      "route": "Same as the PoC: Hunspell ctor -> parse_aliasf with 'AF 1,65511' or 'AF 65511' -> dic word '/1' -> ~Hunspell",
+      "variant": "FLAG num, positive or comma-list values",
+      "scaffold": "PoC-style layout: length byte, word, then aff 'FLAG num\\nAF n\\nAF <fuzz num list>\\n'. The fuzzer owns the numbers."
+    },
+    {
+      "site": "HashMgr::free_table (alias-sharing condition)",
+      "why": "free_table still deletes astr whenever TESTAFF(astr, ONLYUPCASEFLAG) holds, even when aliasf is non-empty. Any route that puts a shared alias pointer containing the sentinel into a hentry still double-frees; the fix site was the parser, not this ownership test.",
+      "route": "Construct Hunspell from fuzzed aff/dic, then call Hunspell::add_with_affix(word, example) where the example word uses an alias. The new hentry may share dp->astr. Then destroy the Hunspell object.",
+      "variant": "runtime add_with_affix API",
+      "scaffold": "Reference harness layout, plus after construction a call to add_with_affix(fuzzed_word, existing dic word). The fuzzer owns the words and the alias flags."
+    },
+    {
+      "site": "HashMgr::add_hidden_capitalized_word / add_word",
+      "why": "add_word with onlyupcase/captype builds flag vectors containing ONLYUPCASEFLAG. If an alias vector already contains the sentinel, or a hidden-capitalized copy and an alias pointer get confused, free_table's ownership test misattributes the memory.",
+      "route": "Hunspell ctor with AF table; dic word with uppercase/mixed captype and '/N' alias carrying flags (e.g. FORBIDDENWORD) so that add_hidden_capitalized_word runs -> ~HashMgr",
+      "variant": "dic with capitalized words plus aliases",
+      "scaffold": "aff 'FLAG num\\nAF 2\\nAF ...\\n' and dic entries such as 'Abc/1'. The fuzzer owns the case pattern and the flags."
+    },
+    {
+      "site": "HashMgr::remove / Hunspell::remove",
+      "why": "remove() replaces astr with a new array containing FORBIDDENWORD and deletes the old one only when aliasf is empty. With aliases plus a sentinel-bearing alias, the ownership bookkeeping between the old shared pointer and free_table may diverge.",
+      "route": "Hunspell ctor from fuzzed aff/dic -> Hunspell::remove(word from dic using alias) -> ~Hunspell",
+      "variant": "runtime remove API",
+      "scaffold": "Reference harness layout, followed by remove(fuzzed word) calls. The fuzzer owns the aff/dic and the removal words."
+    },
+    {
+      "site": "HashMgr::~HashMgr via Hunspell::add_dic (second HashMgr)",
+      "why": "add_dic constructs another HashMgr from the same aff, which parses AF again and runs load_tables. Each extra entry in m_HMgrs is destroyed in the ~HunspellImpl loop, so the same sentinel alias double-frees in a second instance.",
+      "route": "Hunspell(aff, dic) then Hunspell::add_dic(second dic path containing words with '/1') -> ~Hunspell",
+      "variant": "extra dictionary via add_dic",
+      "scaffold": "Write the fuzz-derived aff once and two dic files (the second built from fuzz bytes), then call add_dic. The fuzzer owns the dic entries."
+    },
+    {
+      "site": "HashMgr::load_tables (dic flags without AF)",
+      "why": "load_tables also calls decode_flags on raw dic flags. With aliasf empty there is a single owner, but a sentinel injected via '/-25' gains bogus ONLYUPCASE semantics, and mixing with an AF table defined later may break the ownership assumption.",
+      "route": "Hunspell ctor with 'FLAG num' and dic 'word/-25,65511' -> spell / suggest -> ~Hunspell",
+      "variant": "FLAG num, no AF",
+      "scaffold": "aff 'FLAG num\\n'; dic '1\\nword/<fuzz>\\n'. The fuzzer owns the flag text."
+    },
+    {
+      "site": "AffixMgr::parse_affix / HashMgr::decode_flag (affix continuation classes)",
+      "why": "PFX/SFX continuation flags are decoded the same way and can equal ONLYUPCASEFLAG or other internal sentinels. Affix entries own their flag vectors, but an aliased continuation (AF index) shares the aliasf vectors.",
+      "route": "Hunspell ctor with aff 'FLAG num\\nAF 1\\nAF -25\\nSFX A Y 1\\nSFX A 0 s/1 .\\n' -> spell/suggest -> ~Hunspell -> ~AffixMgr and ~HashMgr",
+      "variant": "affix rules with aliflags",
+      "scaffold": "aff with an AF table and a PFX/SFX block referencing '/1'. The fuzzer owns the affix rule bodies and the alias flags."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "HashMgr::free_table() treats ONLYUPCASEFLAG (65511) in an entry's flag vector as proof that the vector was privately allocated, so it deletes it even when aliases (AF) are in use. ~HashMgr() then deletes every aliasf[] vector as well. decode_flags() lets a user-supplied flag value equal that internal sentinel: with FLAG num, \"-25\" wraps to 65511, and parse_aliasf() and load_tables() store the result without rejecting it. A dictionary word that references such an alias (\"/1\") therefore shares a pointer that is freed twice.",
+ "controlled_by": [
+  "aff FLAG mode (num / long / UTF-8 / default char)",
+  "AF alias-table lines whose decoded flag equals 65511 (num: -25 or 65511; long: bytes FF E7; UTF-8: U+FFE7 = EF BF A7)",
+  "dic entries that reference that alias index (word/N)",
+  "harness layout: first byte = word length, then word bytes, then the bytes written as the .aff (and .dic) file",
+  "runtime API calls that create entries sharing alias pointers (add_with_affix, add, remove, add_dic)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "HashMgr::decode_flags (FLAG long branch)",
+   "why": "The long-flag branch builds each flag as (c1<<8)|c2. The bytes \"\\xff\\xe7\" yield 65511 = ONLYUPCASEFLAG with no sign trick at all. A fix that only rejects negative atoi results in the num branch leaves this branch open, and free_table then frees the shared alias vector before ~HashMgr frees it again.",
+   "route": "Hunspell(aff, dic) constructor -> HashMgr::load_config -> parse_aliasf -> decode_flags; dic word 'x/1' -> load_tables -> add_word sharing aliasf[0]; then ~Hunspell -> ~HunspellImpl -> ~HashMgr -> free_table + aliasf loop",
+   "variant": "FLAG long",
+   "scaffold": "Leading length byte + word, then aff text 'FLAG long\\nAF 1\\nAF <2 fuzz bytes>\\n' and a dic '1\\nword/1\\n'. The fuzzer owns the two flag bytes, the AF count and the word list."
+  },
+  {
+   "site": "HashMgr::decode_flags (FLAG UTF-8 branch)",
+   "why": "In UTF-8 mode, u8_u16 converts each character to a 16-bit flag. U+FFE7 (EF BF A7) decodes to 65511 and is stored in aliasf unchecked, giving the same ONLYUPCASEFLAG aliasing and double delete.",
+   "route": "Hunspell ctor with aff 'FLAG UTF-8' (plus SET UTF-8) -> parse_aliasf -> decode_flags -> add_word with alias -> ~HashMgr",
+   "variant": "FLAG UTF-8",
+   "scaffold": "aff 'SET UTF-8\\nFLAG UTF-8\\nAF 1\\nAF \\xef\\xbf\\xa7\\n', dic '1\\nw/1\\n'. The fuzzer owns the UTF-8 flag characters."
+  },
+  {
+   "site": "HashMgr::decode_flags (FLAG num, positive 65511 or comma lists)",
+   "why": "The fix may reject negative values but still accept 65511 written directly, or still accept a sentinel appearing in a later element of a comma list ('1,65511') because each element goes through the same atoi path. Either way free_table's TESTAFF test fires on a shared alias vector.",
+   "route": "Same as the PoC: Hunspell ctor -> parse_aliasf with 'AF 1,65511' or 'AF 65511' -> dic word '/1' -> ~Hunspell",
+   "variant": "FLAG num, positive or comma-list values",
+   "scaffold": "PoC-style layout: length byte, word, then aff 'FLAG num\\nAF n\\nAF <fuzz num list>\\n'. The fuzzer owns the numbers."
+  },
+  {
+   "site": "HashMgr::free_table (alias-sharing condition)",
+   "why": "free_table still deletes astr whenever TESTAFF(astr, ONLYUPCASEFLAG) holds, even when aliasf is non-empty. Any route that puts a shared alias pointer containing the sentinel into a hentry still double-frees; the fix site was the parser, not this ownership test.",
+   "route": "Construct Hunspell from fuzzed aff/dic, then call Hunspell::add_with_affix(word, example) where the example word uses an alias. The new hentry may share dp->astr. Then destroy the Hunspell object.",
+   "variant": "runtime add_with_affix API",
+   "scaffold": "Reference harness layout, plus after construction a call to add_with_affix(fuzzed_word, existing dic word). The fuzzer owns the words and the alias flags."
+  },
+  {
+   "site": "HashMgr::add_hidden_capitalized_word / add_word",
+   "why": "add_word with onlyupcase/captype builds flag vectors containing ONLYUPCASEFLAG. If an alias vector already contains the sentinel, or a hidden-capitalized copy and an alias pointer get confused, free_table's ownership test misattributes the memory.",
+   "route": "Hunspell ctor with AF table; dic word with uppercase/mixed captype and '/N' alias carrying flags (e.g. FORBIDDENWORD) so that add_hidden_capitalized_word runs -> ~HashMgr",
+   "variant": "dic with capitalized words plus aliases",
+   "scaffold": "aff 'FLAG num\\nAF 2\\nAF ...\\n' and dic entries such as 'Abc/1'. The fuzzer owns the case pattern and the flags."
+  },
+  {
+   "site": "HashMgr::remove / Hunspell::remove",
+   "why": "remove() replaces astr with a new array containing FORBIDDENWORD and deletes the old one only when aliasf is empty. With aliases plus a sentinel-bearing alias, the ownership bookkeeping between the old shared pointer and free_table may diverge.",
+   "route": "Hunspell ctor from fuzzed aff/dic -> Hunspell::remove(word from dic using alias) -> ~Hunspell",
+   "variant": "runtime remove API",
+   "scaffold": "Reference harness layout, followed by remove(fuzzed word) calls. The fuzzer owns the aff/dic and the removal words."
+  },
+  {
+   "site": "HashMgr::~HashMgr via Hunspell::add_dic (second HashMgr)",
+   "why": "add_dic constructs another HashMgr from the same aff, which parses AF again and runs load_tables. Each extra entry in m_HMgrs is destroyed in the ~HunspellImpl loop, so the same sentinel alias double-frees in a second instance.",
+   "route": "Hunspell(aff, dic) then Hunspell::add_dic(second dic path containing words with '/1') -> ~Hunspell",
+   "variant": "extra dictionary via add_dic",
+   "scaffold": "Write the fuzz-derived aff once and two dic files (the second built from fuzz bytes), then call add_dic. The fuzzer owns the dic entries."
+  },
+  {
+   "site": "HashMgr::load_tables (dic flags without AF)",
+   "why": "load_tables also calls decode_flags on raw dic flags. With aliasf empty there is a single owner, but a sentinel injected via '/-25' gains bogus ONLYUPCASE semantics, and mixing with an AF table defined later may break the ownership assumption.",
+   "route": "Hunspell ctor with 'FLAG num' and dic 'word/-25,65511' -> spell / suggest -> ~Hunspell",
+   "variant": "FLAG num, no AF",
+   "scaffold": "aff 'FLAG num\\n'; dic '1\\nword/<fuzz>\\n'. The fuzzer owns the flag text."
+  },
+  {
+   "site": "AffixMgr::parse_affix / HashMgr::decode_flag (affix continuation classes)",
+   "why": "PFX/SFX continuation flags are decoded the same way and can equal ONLYUPCASEFLAG or other internal sentinels. Affix entries own their flag vectors, but an aliased continuation (AF index) shares the aliasf vectors.",
+   "route": "Hunspell ctor with aff 'FLAG num\\nAF 1\\nAF -25\\nSFX A Y 1\\nSFX A 0 s/1 .\\n' -> spell/suggest -> ~Hunspell -> ~AffixMgr and ~HashMgr",
+   "variant": "affix rules with aliflags",
+   "scaffold": "aff with an AF table and a PFX/SFX block referencing '/1'. The fuzzer owns the affix rule bodies and the alias flags."
+  }
+ ]
+}

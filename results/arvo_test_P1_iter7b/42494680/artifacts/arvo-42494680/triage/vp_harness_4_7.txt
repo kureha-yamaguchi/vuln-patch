@@ -1,0 +1,204 @@
+## Bug A
+
+Project: pcl  (original fuzz target ply_reader_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 pcl::PLYReader::read  /src/pcl/io/include/pcl/io/ply_io.h:188
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6110000007b6 at pc 0x000000523967 bp 0x7f1605ad4450 sp 0x7f1605ad3c18
+READ of size 10 at 0x6110000007b6 thread T0
+SCARINESS: 36 (multi-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x523966 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x56caef in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int) /src/pcl/io/src/ply_io.cpp:626:9
+    #2 0x558c23 in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int) /src/pcl/io/include/pcl/io/ply_io.h:188:16
+    #3 0x558c23 in LLVMFuzzerTestOneInput /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:20:12
+    #4 0x45aff3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #5 0x444eb2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #6 0x44acad in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #7 0x476452 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7fe4cb3c083f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #9 0x41fb78 in _start (/out/ply_reader_fuzzer+0x41fb78)
+
+DEDUP_TOKEN: __asan_memcpy--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int)--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int)
+0x6110000007b6 is located 1670 bytes to the right of 240-byte region [0x611000000040,0x611000000130)
+allocated by thread T0 here:
+    #0 0x55567d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:99:3
+    #1 0x5a5efa in void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:235:10
+    #2 0x5a5efa in std::__1::__libcpp_allocate(unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:261:10
+   
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The range_grid post-processing in PLYReader::read assumes every vertex index in each `range_grid` cell's `vertex_indices` list is smaller than the number of vertices actually stored in cloud_->data. It then memcpy's point_step bytes from cloud_->data[idx * point_step] without checking. The index list, the vertex count and the point_step all come from the file, so an index past the vertex block reads off the end of the heap vector. Here point_step is 10 and the vector was sized by the vertex begin callback's resize. The same block also assumes `r_size * point_step + offset` lies inside the new `data` vector when it writes NaNs for empty cells, which it never does.
+  H1: pcl::PLYReader::read (PCLPointCloud2 overload, range_grid empty-cell NaN branch) — For empty cells the loop writes to &data[r_size * point_step + field.offset]. It uses r_size instead of r_count, so the write is always at or beyond data.size(), a heap write overflow. A fix that only
+  H2: pcl::PLYReader::read (PolygonMesh overload) — The mesh overload parses into the same cloud_/range_grid_ state and repeats the range_grid remapping (memcpy from cloud_->data[(*range_grid_)[i][0] * point_step]). A fix applied only to the PCLPointCl
+  H3: pcl::PLYReader::read (range_grid indices via binary_little_endian) — The binary parser delivers vertex_indices as raw ints, so negative or huge values (e.g. 0x7fffffff, or int -1 converted to size_t) reach the same unchecked multiply-and-index. A fix that clamps only s
+  H4: pcl::PLYReader::rangeImageListCallback / rangeImageBeginCallback — The callbacks push indices into range_grid_->back() and assume a cell was begun. They store indices without comparing against vertex_count_, so validation has to happen here or later. A range_grid lis
+  H5: pcl::PLYReader::vertexScalarPropertyCallback / vertexBeginCallback — Vertex callbacks write at cloud_->data[vertex_count_ * point_step + vertex_offset_before_]. They assume the number of vertex records equals the declared count and that offsets fit in point_step. Misma
+  H6: pcl::PLYReader::faceListPropertyBeginCallback / faceListPropertyContentCallback — Face vertex indices are taken from the file and stored into polygons_ without checking them against the vertex count. They are later consumed by mesh users (and by the PolygonMesh read), which is the 
+  H7: pcl::io::ply::ply_parser::parse (io/src/ply/ply_parser.cpp) — This is the parallel site in a different file. The parser reads list sizes and element counts from the file and drives the callbacks; it assumes the declared counts match the data that follows. An ove
+  H8: pcl::io::loadPLYFile<pcl::PointXYZ> -> PLYReader::read<PointT> (io/include/pcl/io/ply_io.h) — This is the parallel site in a different file. The templated read calls the PCLPointCloud2 read and then fromPCLPointCloud2. If the range_grid remap leaves data of the wrong size relative to width*hei
+  H9: pcl::PLYReader::readHeader — readHeader builds cloud.fields and point_step from the parsed properties and sets width/height from the vertex or range_grid counts. Downstream code assumes point_step equals the sum of the field size
+
+## Harness (vp_harness_4)
+
+```c
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+
+// H5: drive PLYReader through a vertex element carrying color + list
+// properties so that vertexBeginCallback / vertexScalarPropertyCallback /
+// vertexListPropertyCallback write into cloud_->data sized by the declared
+// vertex count. The fuzzer controls the declared N and the body data, so a
+// mismatch between declared count/property layout and the actual records
+// pushes writes past the resized buffer. We build the header in the harness
+// and splice the fuzz bytes into the body + the count field.
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // Carve the declared vertex count from the first 2 bytes so the fuzzer
+    // owns it directly (full range, no clamping to "safe" values).
+    if (size < 2)
+        return 0;
+
+    unsigned int declared_n =
+        static_cast<unsigned int>(data[0]) |
+        (static_cast<unsigned int>(data[1]) << 8);
+
+    const uint8_t *body = data + 2;
+    size_t body_size = size - 2;
+
+    // Build a vertex element rich in color + list properties. This is the
+    // branch H5 targets: vertexBeginCallback resizes cloud_->data to
+    // declared_n * point_step, and the per-record callbacks index into it.
+    char header[512];
+    int hn = snprintf(header, sizeof(header),
+        "ply\n"
+        "format ascii 1.0\n"
+        "element vertex %u\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        "property uchar red\n"
+        "property uchar green\n"
+        "property uchar blue\n"
+        "property uchar alpha\n"
+        "property list uchar float extra\n"
+        "end_header\n",
+        declared_n);
+
+    if (hn <= 0)
+        return 0;
+
+    // Assemble the full file: fixed header + fuzz-controlled body.
+    std::string file;
+    file.reserve(static_cast<size_t>(hn) + body_size);
+    file.append(header, static_cast<size_t>(hn));
+    file.append(reinterpret_cast<const char *>(body), body_size);
+
+    // Write to a temp file (PLYReader::read takes a path). Keep per-input
+    // work small; the reference harness uses the same mechanism so the PoC
+    // remains a valid seed.
+    char filename[256];
+    snprintf(filename, sizeof(filename), "/tmp/ply_h5.%d", getpid());
+
+    FILE *fp = fopen(filename, "wb");
+    if (!fp)
+        return 0;
+    fwrite(file.data(), 1, file.size(), fp);
+    fclose(fp);
+
+    // Route 1 (new): drive the parsed vertex state through the templated
+    // loadPLYFile -> PLYReader::read<PointT> path which then performs
+    // fromPCLPointCloud2, exercising a different consumer of the possibly
+    // under-sized data buffer than the raw PCLPointCloud2 read.
+    {
+        pcl::PointCloud<pcl::PointXYZRGBA> typed;
+        pcl::io::loadPLYFile(filename, typed);
+        (void)typed;
+    }
+
+    // Route 2 (anchor region): the raw PCLPointCloud2 read, exercising
+    // vertexBeginCallback/vertexScalarPropertyCallback/vertexListProperty
+    // directly against a buffer sized from the fuzzer-controlled count.
+    {
+        pcl::PCLPointCloud2 cloud_blob;
+        pcl::PLYReader reader;
+        Eigen::Vector4f origin = Eigen::Vector4f::Zero();
+        Eigen::Quaternionf orientation = Eigen::Quaternionf::Identity();
+        int ply_version = 0;
+        reader.read(std::string(filename), cloud_blob, origin, orientation,
+                    ply_version);
+
+        // Oracle: for a successfully parsed cloud, the data buffer must be
+        // large enough to hold width*height records at point_step. Any
+        // correct implementation keeps data.size() >= width*height*point_step;
+        // a short buffer here means a downstream reader would overrun.
+        if (cloud_blob.point_step != 0 &&
+            cloud_blob.width != 0 && cloud_blob.height != 0) {
+            // guard against multiply overflow before comparing
+            unsigned long long need =
+                static_cast<unsigned long long>(cloud_blob.width) *
+                static_cast<unsigned long long>(cloud_blob.height) *
+                static_cast<unsigned long long>(cloud_blob.point_step);
+            if (need <= (1ull << 40)) {  // ignore absurd declared sizes
+                if (cloud_blob.data.size() <
+                    static_cast<size_t>(need)) {
+                    fprintf(stderr,
+                        "[oracle:H5] data buffer (%zu) smaller than "
+                        "width*height*point_step (%llu)\n",
+                        cloud_blob.data.size(), need);
+                    std::abort();
+                }
+            }
+        }
+    }
+
+    unlink(filename);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@__sanitizer::internal_strcmp(char
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==2940==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x000000538af0 bp 0x7f8c90e003b8 sp 0x7f9f60f92ff8 T0)
+==2940==The signal is caused by a READ memory access.
+==2940==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+
+    #0 0x000000538af0 in __sanitizer::internal_strcmp(char const*, char const*) (frame recovered from the pc; report truncated)
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.6, "reason": "The crash is a null-deref inside sanitizer internals with no project frames and a signature unrelated to A's heap-buffer-overflow; it is not reproducing A or its range_grid defect, and most plausibly stems from harness setup/API-driving rather than a library defect in A's region."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.6,
+ "reason": "The crash is a null-deref inside sanitizer internals with no project frames and a signature unrelated to A's heap-buffer-overflow; it is not reproducing A or its range_grid defect, and most plausibly stems from harness setup/API-driving rather than a library defect in A's region.",
+ "signature": "AddressSanitizer:SEGV@__sanitizer::internal_strcmp(char",
+ "harness": "vp_harness_4",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

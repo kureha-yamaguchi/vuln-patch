@@ -1,0 +1,138 @@
+{
+  "root_cause": "The per-flow packet line descriptors, in particular packet->content_disposition_line, are assumed to point into the current packet's payload. ndpi_reset_packet_line_info / ndpi_parse_packet_line_info do not clear content_disposition_line, so it keeps a ptr/len into an earlier packet's buffer, which the reader has already freed. When a later HTTP packet on the same flow (here an extra packet after detection) has a Content-Type but no Content-Disposition, ndpi_http_check_content still trusts the stale len > 0 and calls strncmp on the freed memory.",
+  "controlled_by": [
+    "Content-Disposition header present in an earlier HTTP packet of the flow, with length > sizeof(\"attachment; filename\") + ATTACHMENT_LEN",
+    "Later packet on the same TCP 5-tuple that carries a Content-Type line but no Content-Disposition line",
+    "http_stage / packet direction, which decide which ndpi_check_http_tcp branch calls ndpi_int_http_add_connection",
+    "flow->check_extra_packets / extra_packets_func state (detected HTTP, fewer than 5 extra packets)",
+    "pcap record order and lengths, which decide when the reader frees and reallocates packet buffers"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "check_content_type_and_change_protocol",
+      "why": "Reached from the stage-0 'HTTP/1.' response branch of ndpi_check_http_tcp. It calls ndpi_int_http_add_connection, and so ndpi_http_check_content, after a fresh ndpi_parse_packet_line_info. That parse still leaves content_disposition_line, and any other unreset line, from the previous packet, so the stale pointer is read along a different call site than line 855.",
+      "route": "LLVMFuzzerTestOneInput (fuzz_ndpi_reader) -> ndpi_workflow_process_packet -> ndpi_detection_process_packet -> HTTP dissector. Packet 1 is a client request carrying 'Content-Disposition: attachment; filename=xxxxxxxx.exe'. Packet 2 is a server reply 'HTTP/1.1 200 OK\\r\\nContent-Type: application/x\\r\\n' with no disposition.",
+      "variant": "HTTP response-first / response-branch path (not the extra-packet path)",
+      "scaffold": "pcap global header (a1b2c3d4 or the PoC's nanosecond magic), Ethernet + IPv4 + TCP with the same 5-tuple reversed for the reply. The fuzzer owns the HTTP header text and lengths."
+    },
+    {
+      "site": "ndpi_check_http_tcp (ookla_found path)",
+      "why": "Here ndpi_int_http_add_connection is called on a 23-byte '<policy-file-request/>' payload without parsing lines for the current packet. ndpi_http_check_content then consumes content_line and content_disposition_line left over from any earlier packet of the flow.",
+      "route": "Same pcap reader harness. An earlier packet on the flow gets lines parsed (e.g. by another dissector or an HTTP-looking packet that did not set http_stage). It is followed by a 23-byte '<policy-file-request/>' payload while http_stage==0.",
+      "variant": "Ookla policy-file request over TCP",
+      "scaffold": "pcap + Eth/IPv4/TCP frames on one 5-tuple. Packet 2 payload is fixed to '<policy-file-request/>\\0'. The fuzzer owns packet 1's payload and the headers."
+    },
+    {
+      "site": "ndpi_parse_packet_line_info (ndpi_main.c)",
+      "why": "This is the fix site. Besides content_disposition_line, other header descriptors it fills (authorization_line, forwarded_line, accept_line, server_line, user_agent_line, http_cookie, http_origin, x-session-type and similar) may also survive ndpi_reset_packet_line_info. Any consumer of those then reads a freed buffer.",
+      "route": "pcap reader harness. Packet 1 carries many distinct headers; packet 2 on the same flow carries a minimal request with none of them. Downstream HTTP code reads the stale descriptors.",
+      "variant": "same as PoC (multi-packet HTTP flow)",
+      "scaffold": "pcap + Eth/IPv4/TCP with consistent 5-tuple and sequence. The fuzzer owns the header names and values."
+    },
+    {
+      "site": "rtsp_parse_packet_acceptline",
+      "why": "It reads packet->accept_line, and on a match it calls ndpi_int_http_add_connection, which reads content_disposition_line. Both may be stale from a previous packet of the flow.",
+      "route": "pcap reader harness. Packet 1 is HTTP with Content-Disposition; packet 2 is a request with 'Accept: application/x-rtsp-tunnelled' and Content-Type but no disposition.",
+      "variant": "RTSP-over-HTTP tunnelling (Accept header)",
+      "scaffold": "pcap + Eth/IPv4/TCP, with the HTTP request line fixed to 'GET / HTTP/1.1'. The fuzzer owns the Accept and disposition values."
+    },
+    {
+      "site": "ndpi_http_check_content (content_line / ndpi_strncasestr branch)",
+      "why": "The same function reads content_line.ptr[app_len] through ndpi_strncasestr and the 'e'/'v'/'x' mime tables. If content_line is not freshly set for the packet, this is the same stale-pointer read but in ndpi_strncasestr instead of strncmp.",
+      "route": "pcap reader harness via the extra-packet path (ndpi_search_http_tcp_again). The flow is detected as HTTP, then later packets have truncated or missing Content-Type.",
+      "variant": "same as PoC, different read site (mime check)",
+      "scaffold": "pcap + Eth/IPv4/TCP HTTP request/response pair. The fuzzer owns the Content-Type value, starting with 'application/x...'."
+    },
+    {
+      "site": "ndpi_process_extra_packet",
+      "why": "It re-enters dissectors through extra_packets_func. It sets packet_lines_parsed_complete only via the dissector, so any extra_packets_func that reads packet->line[] or header lines before calling ndpi_parse_packet_line_info (e.g. ndpi_search_http_tcp_again stage 1/2 checks) uses descriptors from the freed previous packet.",
+      "route": "pcap reader harness. An HTTP flow is detected, then up to 5 extra packets in alternating directions vary http_stage.",
+      "variant": "extra-packet path with direction flip (stage 1 vs stage 2)",
+      "scaffold": "pcap with a TCP handshake-less flow: client request, server response, then further client packets. The fuzzer owns the payloads."
+    },
+    {
+      "site": "ndpi_check_http_tcp (stage 1/2 response handling)",
+      "why": "This branch handles a response in the opposite direction after a one-line request. It calls ndpi_parse_packet_line_info and check_content_type_and_change_protocol, and those inherit the unreset descriptors.",
+      "route": "pcap reader harness. Packet 1 is a single-line 'GET /x HTTP/1.1\\r\\n' (parsed_lines<=1 sets http_stage). Packet 2 is a server response without disposition after a disposition-bearing packet.",
+      "variant": "split-request (one-line first packet) HTTP",
+      "scaffold": "pcap + Eth/IPv4/TCP. Packet 1's payload is fixed to a one-line request. The fuzzer owns the response headers."
+    },
+    {
+      "site": "ndpi_http_check_content (IPv6 transport)",
+      "why": "The same stale descriptor is reached when ndpi_init_packet_header takes the IPv6 path, which differs in flow lookup and buffer handling inside reader_util.",
+      "route": "pcap reader harness with Ethernet type 0x86DD frames carrying the same multi-packet HTTP exchange.",
+      "variant": "IPv6 over Ethernet",
+      "scaffold": "pcap header, Eth with ethertype 86DD, a 40-byte IPv6 header with next-header 6, then TCP. The fuzzer owns the HTTP payloads."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The per-flow packet line descriptors, in particular packet->content_disposition_line, are assumed to point into the current packet's payload. ndpi_reset_packet_line_info / ndpi_parse_packet_line_info do not clear content_disposition_line, so it keeps a ptr/len into an earlier packet's buffer, which the reader has already freed. When a later HTTP packet on the same flow (here an extra packet after detection) has a Content-Type but no Content-Disposition, ndpi_http_check_content still trusts the stale len > 0 and calls strncmp on the freed memory.",
+ "controlled_by": [
+  "Content-Disposition header present in an earlier HTTP packet of the flow, with length > sizeof(\"attachment; filename\") + ATTACHMENT_LEN",
+  "Later packet on the same TCP 5-tuple that carries a Content-Type line but no Content-Disposition line",
+  "http_stage / packet direction, which decide which ndpi_check_http_tcp branch calls ndpi_int_http_add_connection",
+  "flow->check_extra_packets / extra_packets_func state (detected HTTP, fewer than 5 extra packets)",
+  "pcap record order and lengths, which decide when the reader frees and reallocates packet buffers"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "check_content_type_and_change_protocol",
+   "why": "Reached from the stage-0 'HTTP/1.' response branch of ndpi_check_http_tcp. It calls ndpi_int_http_add_connection, and so ndpi_http_check_content, after a fresh ndpi_parse_packet_line_info. That parse still leaves content_disposition_line, and any other unreset line, from the previous packet, so the stale pointer is read along a different call site than line 855.",
+   "route": "LLVMFuzzerTestOneInput (fuzz_ndpi_reader) -> ndpi_workflow_process_packet -> ndpi_detection_process_packet -> HTTP dissector. Packet 1 is a client request carrying 'Content-Disposition: attachment; filename=xxxxxxxx.exe'. Packet 2 is a server reply 'HTTP/1.1 200 OK\\r\\nContent-Type: application/x\\r\\n' with no disposition.",
+   "variant": "HTTP response-first / response-branch path (not the extra-packet path)",
+   "scaffold": "pcap global header (a1b2c3d4 or the PoC's nanosecond magic), Ethernet + IPv4 + TCP with the same 5-tuple reversed for the reply. The fuzzer owns the HTTP header text and lengths."
+  },
+  {
+   "site": "ndpi_check_http_tcp (ookla_found path)",
+   "why": "Here ndpi_int_http_add_connection is called on a 23-byte '<policy-file-request/>' payload without parsing lines for the current packet. ndpi_http_check_content then consumes content_line and content_disposition_line left over from any earlier packet of the flow.",
+   "route": "Same pcap reader harness. An earlier packet on the flow gets lines parsed (e.g. by another dissector or an HTTP-looking packet that did not set http_stage). It is followed by a 23-byte '<policy-file-request/>' payload while http_stage==0.",
+   "variant": "Ookla policy-file request over TCP",
+   "scaffold": "pcap + Eth/IPv4/TCP frames on one 5-tuple. Packet 2 payload is fixed to '<policy-file-request/>\\0'. The fuzzer owns packet 1's payload and the headers."
+  },
+  {
+   "site": "ndpi_parse_packet_line_info (ndpi_main.c)",
+   "why": "This is the fix site. Besides content_disposition_line, other header descriptors it fills (authorization_line, forwarded_line, accept_line, server_line, user_agent_line, http_cookie, http_origin, x-session-type and similar) may also survive ndpi_reset_packet_line_info. Any consumer of those then reads a freed buffer.",
+   "route": "pcap reader harness. Packet 1 carries many distinct headers; packet 2 on the same flow carries a minimal request with none of them. Downstream HTTP code reads the stale descriptors.",
+   "variant": "same as PoC (multi-packet HTTP flow)",
+   "scaffold": "pcap + Eth/IPv4/TCP with consistent 5-tuple and sequence. The fuzzer owns the header names and values."
+  },
+  {
+   "site": "rtsp_parse_packet_acceptline",
+   "why": "It reads packet->accept_line, and on a match it calls ndpi_int_http_add_connection, which reads content_disposition_line. Both may be stale from a previous packet of the flow.",
+   "route": "pcap reader harness. Packet 1 is HTTP with Content-Disposition; packet 2 is a request with 'Accept: application/x-rtsp-tunnelled' and Content-Type but no disposition.",
+   "variant": "RTSP-over-HTTP tunnelling (Accept header)",
+   "scaffold": "pcap + Eth/IPv4/TCP, with the HTTP request line fixed to 'GET / HTTP/1.1'. The fuzzer owns the Accept and disposition values."
+  },
+  {
+   "site": "ndpi_http_check_content (content_line / ndpi_strncasestr branch)",
+   "why": "The same function reads content_line.ptr[app_len] through ndpi_strncasestr and the 'e'/'v'/'x' mime tables. If content_line is not freshly set for the packet, this is the same stale-pointer read but in ndpi_strncasestr instead of strncmp.",
+   "route": "pcap reader harness via the extra-packet path (ndpi_search_http_tcp_again). The flow is detected as HTTP, then later packets have truncated or missing Content-Type.",
+   "variant": "same as PoC, different read site (mime check)",
+   "scaffold": "pcap + Eth/IPv4/TCP HTTP request/response pair. The fuzzer owns the Content-Type value, starting with 'application/x...'."
+  },
+  {
+   "site": "ndpi_process_extra_packet",
+   "why": "It re-enters dissectors through extra_packets_func. It sets packet_lines_parsed_complete only via the dissector, so any extra_packets_func that reads packet->line[] or header lines before calling ndpi_parse_packet_line_info (e.g. ndpi_search_http_tcp_again stage 1/2 checks) uses descriptors from the freed previous packet.",
+   "route": "pcap reader harness. An HTTP flow is detected, then up to 5 extra packets in alternating directions vary http_stage.",
+   "variant": "extra-packet path with direction flip (stage 1 vs stage 2)",
+   "scaffold": "pcap with a TCP handshake-less flow: client request, server response, then further client packets. The fuzzer owns the payloads."
+  },
+  {
+   "site": "ndpi_check_http_tcp (stage 1/2 response handling)",
+   "why": "This branch handles a response in the opposite direction after a one-line request. It calls ndpi_parse_packet_line_info and check_content_type_and_change_protocol, and those inherit the unreset descriptors.",
+   "route": "pcap reader harness. Packet 1 is a single-line 'GET /x HTTP/1.1\\r\\n' (parsed_lines<=1 sets http_stage). Packet 2 is a server response without disposition after a disposition-bearing packet.",
+   "variant": "split-request (one-line first packet) HTTP",
+   "scaffold": "pcap + Eth/IPv4/TCP. Packet 1's payload is fixed to a one-line request. The fuzzer owns the response headers."
+  },
+  {
+   "site": "ndpi_http_check_content (IPv6 transport)",
+   "why": "The same stale descriptor is reached when ndpi_init_packet_header takes the IPv6 path, which differs in flow lookup and buffer handling inside reader_util.",
+   "route": "pcap reader harness with Ethernet type 0x86DD frames carrying the same multi-packet HTTP exchange.",
+   "variant": "IPv6 over Ethernet",
+   "scaffold": "pcap header, Eth with ethertype 86DD, a 40-byte IPv6 header with next-header 6, then TCP. The fuzzer owns the HTTP payloads."
+  }
+ ]
+}

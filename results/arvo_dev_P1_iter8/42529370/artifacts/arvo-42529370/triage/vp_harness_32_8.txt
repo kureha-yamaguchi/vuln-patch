@@ -1,0 +1,241 @@
+## Bug A
+
+Project: libredwg  (original fuzz target llvmfuzz)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 memcpy  /usr/include/x86_64-linux-gnu/bits/string_fortified.h:34
+  #1 decode_preR13_entities  /src/libredwg/src/decode.c:6898
+  #2 decode_preR13  /src/libredwg/src/decode_r11.c:728
+  #3 dwg_decode  /src/libredwg/src/decode.c:218
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x615000000770 at pc 0x00000052e421 bp 0x7ff782034ed0 sp 0x7ff7820346a0
+READ of size 8406 at 0x615000000770 thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x52e420 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x7d01b0 in memcpy /usr/include/x86_64-linux-gnu/bits/string_fortified.h:34:10
+    #2 0x7d01b0 in decode_preR13_entities /src/libredwg/src/decode.c:6898:31
+    #3 0x11a3440 in decode_preR13 /src/libredwg/src/decode_r11.c:728:12
+    #4 0x58f183 in dwg_decode /src/libredwg/src/decode.c:218:17
+    #5 0x56c74a in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:95:11
+    #6 0x43df03 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #7 0x429662 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #8 0x42ef0c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #9 0x458442 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7fc7a02d4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+    #11 0x41f82d in _start (/out/llvmfuzz+0x41f82d)
+
+DEDUP_TOKEN: __asan_memcpy--memcpy--decode_preR13_entities
+0x615000000770 is located 0 bytes to the right of 496-byte region [0x615000000580,0x615000000770)
+allocated by thread T0 here:
+    #0 0x52f096 in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x4ada97 in operator new(unsigned long) cxa_noexception.cpp
+    #2 0x429662 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #3 0x42ef0c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #4 0x458442 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7fc7a02d4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+
+DEDUP_TOKEN: __interceptor_malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): decode_preR13_entities trusts the entities section bounds (entities_start/entities_end and the derived size) read from the file header without validating them against the actual dat buffer size; a read of `size` bytes via bit_read_TF/memcpy can run past the end of the input buffer when size exceeds the remaining data.
+  H1: decode_preR13_entities — Reached again for the BLOCKS section with blocks_start/blocks_size which are masked (&0xffffff) but never checked against dat->size, so the same unbounded memcpy of `size` bytes recurs on a different 
+  H2: decode_preR13_entities — Same function reached with EXTRAS_SECTION_INDEX using extras_start/extras_size which are also only masked to 24 bits and never bounded against dat->size, giving an identical overread on a distinct cod
+  H3: decode_preR13_section_hdr — Another callee of decode_preR13 that reads per-table record counts/offsets (BLOCK/LAYER/STYLE/LTYPE/VIEW) from the header and iterates them; the same assumption that file-supplied counts fit dat->size
+  H4: decode_preR13_header_variables — Called by decode_preR13 before the entities decode; it reads header variables (incl. dwg_size/numentities) that later become the trusted entities_end/size, so an out-of-range value introduced or copie
+  H5: decode_entity_preR13 — Sibling in decode_r11.c that decodes an individual preR13 entity via common_entity_data.spec; it trusts obj->address/size and bit positions from the stream, so per-entity reads can run past the sectio
+  H6: dwg_decode_preR13_handleref — Sibling helper in decode_r11.c reading a handle reference of `size` (2 or 1) bytes via bit_read_RS/bit_read_RC without checking dat->byte against dat->size; called during preR13 object decode so it sh
+  H7: encode_preR13_entities — Parallel encode counterpart in encode.c iterating dwg->object[] by index/num_objects; if the decode path populated num_objects/object sizes from unchecked file fields, re-encoding trusts those same co
+  H8: read_data_section — Parallel r2007 implementation that allocates decomp of max_decomp_size = section->data_size and copies pages into it; it trusts section->data_size (only capped at 790Mb) against page copy lengths, the
+  H9: obj_string_stream — Parallel r2007 string-stream decoder that computes str->size from obj->bitsize and reads data_size via bit_read_RS; the overflow guard compares str->byte to old_size-old_byte but data_size itself (inc
+
+## Harness (vp_harness_32)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <dwg.h>
+#include "common.h"
+#include "decode.h"
+#include "encode.h"
+#include "bits.h"
+
+/* Open a NEW route: steer dwg_decode into the R2004/R2007 container path
+ * (decode_R2004 / decode_R2007 / read_r2007_init -> read_data_section),
+ * which no accepted harness exercises. H8: read_data_section trusts
+ * section->data_size (only capped at 790Mb) when sizing/copying pages,
+ * the same unvalidated-length-vs-buffer assumption as the preR13 memcpy.
+ *
+ * We keep the reference harness's byte-to-API mapping for the anchor:
+ * raw (data,size) handed to dwg_decode through a Bit_Chain, no prefix
+ * consumed, no re-encoding. The PoC (AC1006...) still decodes verbatim
+ * so the seed anchors. A carved selector then also drives a COPY of the
+ * same bytes with an overlaid R2004/R2007 magic into the new route.
+ */
+
+int
+LLVMFuzzerTestOneInput (const uint8_t *data, size_t size)
+{
+  if (size < 58)
+    return 0;
+
+  /* ---- New route first: R2004/R2007 container path. -------------------
+   * Build a copy of the fuzzer's bytes and overlay a fixed AC1018/AC1021
+   * magic so dwg_decode routes into decode_R2004 / decode_R2007 ->
+   * read_r2007_init / read_data_section. The section/page map fields that
+   * feed section->data_size live deeper in the buffer and are fully
+   * fuzzer-owned via the copied payload, so libFuzzer's mutations of the
+   * PoC vary the controlling length fields. We never emit AC1012..AC1015,
+   * to avoid the unrelated R13-R2000 header-variable overreads.          */
+  {
+    uint8_t *copy = (uint8_t *)malloc (size);
+    if (copy)
+      {
+        Dwg_Data dwg;
+        Bit_Chain dat;
+
+        memcpy (copy, data, size);
+
+        /* Pick the container dialect from a carved selector byte, but
+         * keep the remaining bytes identical so the stream shape is the
+         * fuzzer's. Only R2004 (AC1018) and R2007 (AC1021) are chosen. */
+        if ((copy[21] & 1) == 0)
+          memcpy (copy, "AC1018", 6); /* -> decode_R2004 */
+        else
+          memcpy (copy, "AC1021", 6); /* -> decode_R2007 (read_r2007_init) */
+
+        memset (&dwg, 0, sizeof (dwg));
+        dat.chain = copy;
+        dat.size = size;
+        dat.byte = 0;
+        dat.bit = 0;
+        dat.opts = 0;
+        dat.version = R_INVALID;
+        dat.from_version = R_INVALID;
+        dat.fh = NULL;
+
+        (void)dwg_decode (&dat, &dwg);
+        dwg_free (&dwg);
+        free (copy);
+      }
+  }
+
+  /* ---- Anchor: feed the PoC bytes to the API exactly as the reference
+   * harness does, so the recorded AC1006 PoC still reaches the preR13
+   * entities decode verbatim. ------------------------------------------ */
+  if (size > 2 && data[0] == 'A' && data[1] == 'C')
+    {
+      Dwg_Data dwg2;
+      Bit_Chain dat2;
+
+      memset (&dwg2, 0, sizeof (dwg2));
+      dat2.chain = (unsigned char *)data;
+      dat2.size = size;
+      dat2.byte = 0;
+      dat2.bit = 0;
+      dat2.opts = 0;
+      dat2.version = R_INVALID;
+      dat2.from_version = R_INVALID;
+      dat2.fh = NULL;
+
+      (void)dwg_decode (&dat2, &dwg2);
+      dwg_free (&dwg2);
+    }
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 5s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@bit_read_B
+Stack (project frames, innermost first):
+  bit_read_B  /src/libredwg/src/bits.c:164
+  dwg_decode_header_variables  /src/libredwg/src/./header_variables.spec:95
+  decode_R13_R2000  /src/libredwg/src/decode.c:505
+  dwg_decode  /src/libredwg/src/decode.c:228
+
+Sanitizer report:
+```
+==16569==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60b000000208 at pc 0x000002590cd8 bp 0x7fe7ba650090 sp 0x7fe7ba650088
+READ of size 1 at 0x60b000000208 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x2590cd7 in bit_read_B /src/libredwg/src/bits.c:164:10
+    #1 0x5bb7ef in dwg_decode_header_variables /src/libredwg/src/./header_variables.spec:95:5
+    #2 0x57f575 in decode_R13_R2000 /src/libredwg/src/decode.c:505:12
+    #3 0x56d598 in dwg_decode /src/libredwg/src/decode.c:228:12
+    #4 0x56ca13 in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:91:13
+    #5 0x43def3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #6 0x429652 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #7 0x42eefc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #8 0x458432 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f7c825a9082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+    #10 0x41f81d in _start (/out/llvmfuzz+0x41f81d)
+
+DEDUP_TOKEN: bit_read_B--dwg_decode_header_variables--decode_R13_R2000
+0x60b000000208 is located 0 bytes to the right of 104-byte region [0x60b0000001a0,0x60b000000208)
+allocated by thread T0 here:
+    #0 0x52f086 in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x4ada87 in operator new(unsigned long) cxa_noexception.cpp
+    #2 0x429652 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #3 0x42eefc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #4 0x458432 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7f7c825a9082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+
+DEDUP_TOKEN: __interceptor_malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/libredwg/src/bits.c:164:10 in bit_read_B
+Shadow bytes around the buggy address:
+  0x0c167fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c167fff8000: fa fa fa fa fa fa fa fa fd fd fd fd fd fd fd fd
+  0x0c167fff8010: fd fd fd fd fd fa fa fa fa fa fa fa fa fa 00 00
+  0x0c167fff8020: 00 00 00 00 00 00 00 00 00 00 00 fa fa fa fa fa
+  0x0c167fff8030: fa fa fa fa 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x0c167fff8040: 00[fa]fa fa fa fa fa fa fa fa fd fd fd fd fd fd
+  0x0c167fff8050: fd fd fd fd fd fd fd fa fa fa fa fa fa fa fa fa
+  0x0c167fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c167fff8070: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c167fff8080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c167fff8090: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==16569==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.85, "reason": "The crash is in decode_R13_R2000 -> dwg_decode_header_variables -> bit_read_B, a different decoder stage (R13-R2000 header variables) than A's preR13 entities memcpy path; none of A's stack functions appear, and the harness's anchor path reached it via a mutated AC101x magic, exercising a distinct parser subsystem."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.85,
+ "reason": "The crash is in decode_R13_R2000 -> dwg_decode_header_variables -> bit_read_B, a different decoder stage (R13-R2000 header variables) than A's preR13 entities memcpy path; none of A's stack functions appear, and the harness's anchor path reached it via a mutated AC101x magic, exercising a distinct parser subsystem.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@bit_read_B",
+ "harness": "vp_harness_32",
+ "how": "found by fuzzing, 5s into a 90s fork-mode screen run"
+}

@@ -1,0 +1,192 @@
+## Bug A
+
+Project: hunspell  (original fuzz target affdicfuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 AffixMgr::compound_check  /src/hunspell/src/hunspell/affixmgr.cxx:1874
+  #1 SuggestMgr::checkword  /src/hunspell/src/hunspell/suggestmgr.cxx:1653
+  #2 SuggestMgr::testsug  /src/hunspell/src/hunspell/suggestmgr.cxx:173
+  #3 SuggestMgr::swapchar  /src/hunspell/src/hunspell/suggestmgr.cxx:913
+  #4 SuggestMgr::suggest  /src/hunspell/src/hunspell/suggestmgr.cxx:261
+  #5 HunspellImpl::suggest_internal  /src/hunspell/src/hunspell/hunspell.cxx:1063
+  #6 HunspellImpl::suggest  /src/hunspell/src/hunspell/hunspell.cxx:991
+  #7 Hunspell::suggest  /src/hunspell/src/hunspell/hunspell.cxx:2079
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x606000079081 at pc 0x00000061e0b1 bp 0x7fb9c45da790 sp 0x7fb9c45da788
+READ of size 1 at 0x606000079081 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x61e0b0 in AffixMgr::compound_check(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, short, short, short, short, hentry**, hentry**, char, char, int*) /src/hunspell/src/hunspell/affixmgr.cxx:1874:35
+    #1 0x5b47af in SuggestMgr::checkword(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, int, int*, long*) /src/hunspell/src/hunspell/suggestmgr.cxx:1653:21
+    #2 0x5b44b0 in SuggestMgr::testsug(std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, std::__1::allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > >&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, int, int*, long*) /src/hunspell/src/hunspell/suggestmgr.cxx:173:17
+    #3 0x5bb87b in SuggestMgr::swapchar(std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, std::__1::allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > >&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, int) /src/hunspell/src/hunspell/suggestmgr.cxx:913:5
+    #4 0x5b70b6 in SuggestMgr::suggest(std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, std::__1::allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > >&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, int*) /src/hunspell/src/hunspell/suggestmgr.cxx:261:9
+    #5 0x584cda in HunspellImpl::suggest_internal(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, std::__1::allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > >&, std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, std::__1::allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > >&, bool&, unsigned long
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): AffixMgr::compound_check assumes every split index `i` it computes (from setcminmax/cpdmin, the UTF-8 continuation-byte skip, and the CHECKCOMPOUNDPATTERN replacement that recomputes `len`/`cmax` from the rewritten `st`) is still a valid index into the candidate `word`, and that neighbours such as `word[i+1]` / `st[i]` exist. With a .aff that makes `cmax` reach or exceed `word.size()` (COMPOUNDMIN <= 0 or odd values, UTF-8 words ending in continuation bytes, or replacement patterns that make `st` longer than `word`), the code reads one byte past the heap copy of the suggestion candidate made in SuggestMgr::suggest/swapchar.
+  H1: HunspellImpl::checkword (-> AffixMgr::compound_check, is_sug=0) — spell() calls compound_check directly with the cleaned word and words==NULL. The same cmin/cmax/word[i±1] assumptions hold there, and this path has no suggestion mutation. A fix applied only in Sugges
+  H2: SuggestMgr::swapchar_utf -> testsug -> checkword -> AffixMgr::compound_check — In UTF-8 mode, candidates are rebuilt from w_char and re-encoded. setcminmax walks continuation bytes, and the `for (; (st[i]&0xc0)==0x80; i++)` skip can push i to len before the `i>=cmax` test. This 
+  H3: SuggestMgr::longswapchar / extrachar / forgotchar / movechar / badcharkey (-> testsug -> checkword cpdsuggest=1) — Every edit-distance generator in the same SuggestMgr::suggest pass feeds freshly allocated candidate strings of differing lengths (forgotchar gives +1, extrachar gives -1) into the same compound_check
+  H4: SuggestMgr::twowords / replchars / mapchars (checkword on split substrings) — These call checkword with substrings or replaced strings (REP and MAP tables), so compound_check receives words whose length is set by .aff REP/MAP entries rather than the input word. The same cmax-vs
+  H5: AffixMgr::compound_check (CHECKCOMPOUNDPATTERN replacement branch, scpd>0) — After st.replace with pattern/pattern2, `len` and `cmax = len - cpdmin + 1` are recomputed from `st`, but later code still indexes the original `word` with the same `i`. When the replacement is longer
+  H6: AffixMgr::compound_check_morph (via Hunspell::analyze / stem) — The morphological twin of compound_check has the same setcminmax and split loop and the same neighbour indexing. It is a separate implementation that a fix in compound_check or the suggest path would 
+  H7: HunspellImpl::spellml -> suggest/analyze — The XML simplified API re-extracts the word from `<word>` and dispatches to suggest/analyze. The word reaching compound_check comes through a different string construction, possibly unclean, which can
+  H8: TextParser::change_token — This is a parallel string-rewrite site. It assumes the stored `token`/`head` offsets are still within line[actual] after earlier edits, which is the same kind of stale-index assumption as compound_che
+  H9: XMLParser::get_word2 — A parallel site that erases [pos, endpos+len) using find offsets on a token. Indices taken from one string state are reused after mutation, mirroring the compound_check pattern/replacement bug.
+
+## Harness (vp_harness_11)
+
+```c
+/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+/* H4 variant: drive the fuzzed dictionary + word through the morphological
+ * analysis entry points (Hunspell::analyze / Hunspell::stem) which reach the
+ * compound_check_morph twin and the same setcminmax/split logic, in addition
+ * to the suggest anchor. This opens a public route into the region that no
+ * accepted harness has taken (analyze/stem), while preserving the reference
+ * harness's exact byte-to-API mapping so the recorded PoC still anchors.
+ */
+
+#include <hunspell/hunspell.hxx>
+#include <fstream>
+#include <sstream>
+
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data_u, size_t size) {
+    if (size < 1)
+        return 0;
+
+    // --- EXACT reference byte-to-API mapping (keep the PoC valid) ---
+    const char* data = reinterpret_cast<const char*>(data_u);
+
+    // use first byte as len of following word to feed into the spell checking
+    int wordlen = data[0];
+    ++data;
+    --size;
+    if (wordlen > (int)size)
+        return 0;
+
+    std::ofstream wrd("/tmp/test.word",
+                      std::ios_base::out | std::ios_base::trunc | std::ios_base::binary);
+    wrd.write(data, wordlen);
+    wrd.close();
+
+    std::string word(data, wordlen);
+    data += wordlen;
+    size -= wordlen;
+
+    // take the rest and split into two, to make aff and dic
+    size_t affsize = size / 2;
+    std::ofstream aff("/tmp/test.aff",
+                      std::ios_base::out | std::ios_base::trunc | std::ios_base::binary);
+    aff.write(data, affsize);
+    aff.close();
+
+    size_t dicsize = size - affsize;
+    std::ofstream dic("/tmp/test.dic",
+                      std::ios_base::out | std::ios_base::trunc | std::ios_base::binary);
+    dic.write(data + affsize, dicsize);
+    dic.close();
+
+    Hunspell dict("/tmp/test.aff", "/tmp/test.dic");
+
+    // --- NEW ROUTE FIRST: morphological analysis entry points ---
+    // analyze() / stem() are public Hunspell APIs that no accepted harness
+    // drives. They walk the same cleaned word through compound_check_morph /
+    // the same setcminmax + split-index logic as the suggest path, so a fix
+    // confined to the suggest/compound_check branch would leave them exposed.
+    // On the fixed build (where the suggest crash is gone) this whole block
+    // runs and the fuzzer explores the morphology region from here.
+    {
+        std::vector<std::string> morph = dict.analyze(word);
+        (void)morph;
+    }
+    {
+        std::vector<std::string> stems = dict.stem(word);
+        (void)stems;
+
+        // feed the stem results back through analyze/stem (re-entrant use of
+        // the same parsed dictionary state with differently-sized words that
+        // still carry the compound flags).
+        for (size_t j = 0; j < stems.size() && j < 4; ++j) {
+            std::vector<std::string> a2 = dict.analyze(stems[j]);
+            (void)a2;
+            std::vector<std::string> s2 = dict.stem(stems[j]);
+            (void)s2;
+        }
+    }
+
+    // --- ANCHOR: original suggest route (keeps the PoC reproducing) ---
+    if (!dict.spell(word))
+        dict.suggest(word);
+
+    return 0;
+}
+
+/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+```
+
+## Crash on the unpatched build (found by fuzzing, 1s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  demangling_terminate_handler
+  std::__terminate
+  __cxxabiv1::failed_throw
+  std::__1::__throw_length_error  /usr/local/bin/../include/c++/v1/stdexcept:256
+  std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >::__throw_length_error  /usr/local/bin/../include/c++/v1/string:1694
+  __init  /usr/local/bin/../include/c++/v1/string:1847
+  basic_string  /usr/local/bin/../include/c++/v1/string:1882
+
+Sanitizer report:
+```
+==53049==ERROR: AddressSanitizer: ABRT on unknown address 0x00000000cf39 (pc 0x7faf72d5100b bp 0x7f04016f2360 sp 0x7f04016f1b80 T0)
+SCARINESS: 10 (signal)
+    #0 0x7faf72d5100b in raise (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #1 0x7faf72d30858 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x22858) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #2 0x6dea35 in abort_message (/out/affdicfuzzer+0x6dea35)
+    #3 0x6e809e in demangling_terminate_handler() cxa_default_handlers.cpp
+    #4 0x6de4d2 in std::__terminate(void (*)()) (/out/affdicfuzzer+0x6de4d2)
+    #5 0x6e0275 in __cxxabiv1::failed_throw(__cxxabiv1::__cxa_exception*) cxa_exception.cpp
+    #6 0x6e020f in __cxa_throw (/out/affdicfuzzer+0x6e020f)
+    #7 0x573405 in std::__1::__throw_length_error(char const*) /usr/local/bin/../include/c++/v1/stdexcept:256:5
+    #8 0x5733a2 in std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >::__throw_length_error() const /usr/local/bin/../include/c++/v1/string:1694:9
+    #9 0x56f118 in __init /usr/local/bin/../include/c++/v1/string:1847:9
+    #10 0x56f118 in basic_string /usr/local/bin/../include/c++/v1/string:1882:5
+    #11 0x56f118 in LLVMFuzzerTestOneInput /src/hunspell/./src/tools/affdicfuzzer.cxx:41:17
+    #12 0x43ec23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #13 0x42a382 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #14 0x42fc2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #15 0x459162 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #16 0x7faf72d32082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #17 0x42054d in _start (/out/affdicfuzzer+0x42054d)
+
+DEDUP_TOKEN: raise--abort--abort_message
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee) in raise
+==53049==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.97, "reason": "The abort is an uncaught std::length_error thrown while building `std::string word(data, wordlen)` inside LLVMFuzzerTestOneInput; no Hunspell library frame is on the stack. `wordlen` comes from a signed `char` (data[0]), so a first byte >= 0x80 makes it negative, passes the `wordlen > size` check, and becomes a huge size_t length in the harness's own code."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.97,
+ "reason": "The abort is an uncaught std::length_error thrown while building `std::string word(data, wordlen)` inside LLVMFuzzerTestOneInput; no Hunspell library frame is on the stack. `wordlen` comes from a signed `char` (data[0]), so a first byte >= 0x80 makes it negative, passes the `wordlen > size` check, and becomes a huge size_t length in the harness's own code.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_11",
+ "how": "found by fuzzing, 1s into a 90s fork-mode screen run"
+}

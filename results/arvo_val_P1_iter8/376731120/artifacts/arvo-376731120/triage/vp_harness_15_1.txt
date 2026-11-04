@@ -1,0 +1,283 @@
+## Bug A
+
+Project: wamr  (original fuzz target wasm_mutator_fuzz_loader)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 bh_leb_read  /src/wamr/core/shared/utils/bh_leb128.c:27
+  #1 read_leb  /src/wamr/core/iwasm/common/wasm_loader_common.c:141
+  #2 wasm_loader_prepare_bytecode  /src/wamr/core/iwasm/interpreter/wasm_loader.c:12722
+  #3 load_from_sections  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6026
+  #4 load  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6435
+  #5 wasm_loader_load  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6612
+  #6 wasm_runtime_load_ex  /src/wamr/core/iwasm/common/wasm_runtime_common.c:1457
+  #7 wasm_runtime_load  /src/wamr/core/iwasm/common/wasm_runtime_common.c:1510
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x50600000017c at pc 0x555bc035ca5d bp 0x7fd205e11870 sp 0x7fd205e11868
+READ of size 1 at 0x50600000017c thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x555bc035ca5c in bh_leb_read /src/wamr/core/shared/utils/bh_leb128.c:27:16
+    #1 0x555bc02faff1 in read_leb /src/wamr/core/iwasm/common/wasm_loader_common.c:141:9
+    #2 0x555bc032b526 in wasm_loader_prepare_bytecode /src/wamr/core/iwasm/interpreter/wasm_loader.c:12722:17
+    #3 0x555bc0323acf in load_from_sections /src/wamr/core/iwasm/interpreter/wasm_loader.c:6026:14
+    #4 0x555bc0327122 in load /src/wamr/core/iwasm/interpreter/wasm_loader.c:6435:13
+    #5 0x555bc0327122 in wasm_loader_load /src/wamr/core/iwasm/interpreter/wasm_loader.c:6612:10
+    #6 0x555bc028dd36 in wasm_runtime_load_ex /src/wamr/core/iwasm/common/wasm_runtime_common.c:1457:33
+    #7 0x555bc028e2d6 in wasm_runtime_load /src/wamr/core/iwasm/common/wasm_runtime_common.c:1510:12
+    #8 0x555bc028bda3 in LLVMFuzzerTestOneInput /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:34:9
+    #9 0x555bc013e670 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #10 0x555bc0128e04 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #11 0x555bc012e89a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #12 0x555bc015ac92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7f695ae80082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 5792732f783158c66fb4f3756458ca24e46e827d)
+    #14 0x555bc011f8dd in _start (/out/wasm_mutator_fuzz_loader+0xa48dd)
+
+DEDUP_TOKEN: bh_leb_read--read_leb--wasm_loader_prepare_bytecode
+0x50600000017c is located 0 bytes after 60-byte region [0x506000000140,0x50600000017c)
+allocated by thread T0 here:
+    #0 0x555bc028999d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:95:3
+    #1 0x555bc028c19d in void* std::__1::__libcpp_operator_new[abi:v180000]<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:268:10
+    #2 0x555bc028c19d in std::__1::__libcpp_allocate[abi:v180000](unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:294:10
+    #3 0x555bc02
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): bh_leb_read trusts that maxbits/7 bytes of LEB data fit inside the already-parsed bytecode buffer, but when a function body's declared code_size extends past the actual section/file bounds (or the body ends mid-LEB), func->code_end no longer bounds the real buffer, so reading the opcode immediate walks off the allocation. The crash is actually the final 1-byte read at func->code_end's boundary where buf_end was derived from an unvalidated code_size rather than the true allocation end.
+  H1: wasm_loader_prepare_bytecode — This is the crashing caller; it reads many LEB immediates (local_count, type_idx, func_idx, global_idx, mem_offset, align/data_seg_idx) across dozens of opcodes via read_leb against func->code_end. Th
+  H2: read_leb — read_leb is the thin wrapper translating bh_leb_read status; every loader that parses LEB fields (sections headers, counts, type indices) calls it with a buf_end that may be derived from a length fiel
+  H3: load_from_sections — AOT loader sets buf_end = section_body + section_body_size from the AOT container's own size field, then hands those buffers to load_* helpers that call read_leb-equivalent readers; if section_body_si
+  H4: load_function_section — A callee of load_from_sections that reads per-function LEB fields from buf..buf_end; the AOT path's equivalent of the code-size assumption lives here and would miss the same fix applied only to the in
+  H5: load_init_data_section — Another load_from_sections callee parsing LEB-prefixed init/data entries (load_mem_init_data_list, load_table_init_data_list) against a size-derived buf_end; same unchecked bound on a count/length fie
+  H6: load_export_section — load_exports reads export name lengths and indices as LEBs; a name-length or count field trusted from the section body can push the read cursor past buf_end, repeating the same bound-trusting assumpti
+  H7: load_types — Type-section parsing (load_type_info / load_types) reads param_count/result_count and value-type bytes with read_leb against a size-derived buf_end; an inflated count causes reads beyond the allocatio
+  H8: load — The AOT top-level load reads magic/version via read_uint32 and then creates sections from size; it is the public AOT entry equivalent of wasm_loader_load and anchors the whole over-sized-section famil
+
+## Harness (vp_harness_15)
+
+```c
+// Copyright (C) 2019 Intel Corporation. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#include "wasm_runtime_common.h"
+#include "wasm_export.h"
+#include "bh_read_file.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include <errno.h>
+#include <string.h>
+#include <iostream>
+#include <vector>
+
+/*
+ * H1 harness: drive wasm_loader_prepare_bytecode through a second public
+ * entry point (wasm_runtime_load_from_sections -> wasm_loader_load_from_sections
+ * -> load_from_sections -> wasm_loader_prepare_bytecode) where each section
+ * body lives in its OWN exactly-sized heap allocation, so any LEB read that
+ * walks past a body's real end (e.g. an over-declared function code_size or a
+ * truncated immediate of the last opcode) is caught precisely by ASan.
+ * Afterwards, the raw bytes are fed unchanged to wasm_runtime_load exactly as
+ * the reference harness does (PoC anchor).
+ */
+
+static bool g_inited = false;
+
+static void
+init_runtime_once()
+{
+    if (g_inited)
+        return;
+    RuntimeInitArgs init_args;
+    memset(&init_args, 0, sizeof(init_args));
+    init_args.mem_alloc_type = Alloc_With_System_Allocator;
+    if (!wasm_runtime_full_init(&init_args)) {
+        /* fall back to the simple initialiser */
+        wasm_runtime_init();
+    }
+    g_inited = true;
+}
+
+/* decode an unsigned LEB128 u32 in the harness (bounded, never over-reads) */
+static bool
+harness_read_u32_leb(const uint8_t *p, const uint8_t *end, uint32_t *out,
+                     size_t *consumed)
+{
+    uint64_t result = 0;
+    uint32_t shift = 0;
+    size_t i = 0;
+    while (i < 5) {
+        if (p + i >= end)
+            return false;
+        uint8_t b = p[i];
+        result |= (uint64_t)(b & 0x7f) << shift;
+        shift += 7;
+        i++;
+        if (!(b & 0x80)) {
+            *out = (uint32_t)result;
+            *consumed = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+run_sections_route(const uint8_t *data, size_t size)
+{
+    if (size < 8)
+        return;
+    /* Only take this route for wasm bytecode dialect inputs. */
+    if (!(data[0] == 0x00 && data[1] == 0x61 && data[2] == 0x73
+          && data[3] == 0x6d))
+        return;
+
+    const uint8_t *p = data + 8;
+    const uint8_t *end = data + size;
+
+    std::vector<wasm_section_t *> nodes;
+    std::vector<uint8_t *> bodies;
+
+    while (p < end && nodes.size() < 64) {
+        uint8_t id = *p++;
+        uint32_t sec_size = 0;
+        size_t used = 0;
+        if (!harness_read_u32_leb(p, end, &sec_size, &used))
+            break;
+        p += used;
+        size_t remain = (size_t)(end - p);
+        size_t len = sec_size;
+        /* never let the harness itself claim more than exists: the body
+           buffer is exactly what the input provides */
+        if (len > remain)
+            len = remain;
+
+        uint8_t *body = (uint8_t *)malloc(len ? len : 1);
+        if (!body)
+            break;
+        if (len)
+            memcpy(body, p, len);
+        p += len;
+
+        wasm_section_t *sec = (wasm_section_t *)calloc(1, sizeof(wasm_section_t));
+        if (!sec) {
+            free(body);
+            break;
+        }
+        sec->next = NULL;
+        sec->section_type = (int)id;
+        sec->section_body = body;
+        sec->section_body_size = (uint32_t)len;
+
+        if (!nodes.empty())
+            nodes.back()->next = sec;
+        nodes.push_back(sec);
+        bodies.push_back(body);
+    }
+
+    if (!nodes.empty()) {
+        char error_buf[128] = { 0 };
+        wasm_module_t module = wasm_runtime_load_from_sections(
+            nodes.front(), false, error_buf, sizeof(error_buf));
+        if (module) {
+            wasm_runtime_unload(module);
+        }
+    }
+
+    for (size_t i = 0; i < nodes.size(); i++)
+        free(nodes[i]);
+    for (size_t i = 0; i < bodies.size(); i++)
+        free(bodies[i]);
+}
+
+extern "C" int
+LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
+{
+    init_runtime_once();
+
+    /* 1) new route: section-list loader with exact-size per-section buffers */
+    run_sections_route(Data, Size);
+
+    /* 2) anchored route: same mapping as the reference harness */
+    std::vector<uint8_t> myData(Data, Data + Size);
+    char error_buf[128] = { 0 };
+    wasm_module_t module = wasm_runtime_load((uint8_t *)myData.data(),
+                                             (uint32_t)Size, error_buf,
+                                             sizeof(error_buf));
+    if (module) {
+        wasm_runtime_unload(module);
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 5s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@load_global_import
+Stack (project frames, innermost first):
+  load_global_import  /src/wamr/core/iwasm/interpreter/wasm_loader.c:3000
+  load_import_section  /src/wamr/core/iwasm/interpreter/wasm_loader.c:3402
+  load_from_sections  /src/wamr/core/iwasm/interpreter/wasm_loader.c:5732
+  wasm_loader_load_from_sections  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6259
+  wasm_runtime_load_from_sections  /src/wamr/core/iwasm/common/wasm_runtime_common.c:1521
+  run_sections_route  /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:121
+
+Sanitizer report:
+```
+==5346==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x50c000000488 at pc 0x56109a84eabf bp 0x7f5c6af62f20 sp 0x7f5c6af62f18
+WRITE of size 8 at 0x50c000000488 thread T0
+SCARINESS: 52 (8-byte-write-heap-buffer-overflow-far-from-bounds)
+    #0 0x56109a84eabe in load_global_import /src/wamr/core/iwasm/interpreter/wasm_loader.c:3000:25
+    #1 0x56109a829cc0 in load_import_section /src/wamr/core/iwasm/interpreter/wasm_loader.c:3402:26
+    #2 0x56109a829cc0 in load_from_sections /src/wamr/core/iwasm/interpreter/wasm_loader.c:5732:22
+    #3 0x56109a821a95 in wasm_loader_load_from_sections /src/wamr/core/iwasm/interpreter/wasm_loader.c:6259:10
+    #4 0x56109a79674a in wasm_runtime_load_from_sections /src/wamr/core/iwasm/common/wasm_runtime_common.c:1521:45
+    #5 0x56109a7926e5 in run_sections_route(unsigned char const*, unsigned long) /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:121:32
+    #6 0x56109a7926e5 in LLVMFuzzerTestOneInput /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:140:5
+    #7 0x56109a644670 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #8 0x56109a62ee04 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #9 0x56109a63489a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #10 0x56109a660c92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7f780ffa9082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 5792732f783158c66fb4f3756458ca24e46e827d)
+    #12 0x56109a6258dd in _start (/out/wasm_mutator_fuzz_loader+0xa58dd)
+
+DEDUP_TOKEN: load_global_import--load_import_section--load_from_sections
+0x50c000000488 is located 8 bytes after 128-byte region [0x50c000000400,0x50c000000480)
+allocated by thread T0 here:
+    #0 0x56109a752c0e in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x56109a8236bf in loader_malloc /src/wamr/core/iwasm/interpreter/wasm_loader.c:331:39
+    #2 0x56109a8236bf in load_import_section /src/wamr/core/iwasm/interpreter/wasm_loader.c:3194:19
+    #3 0x56109a8236bf in load_from_sections /src/wamr/core/iwasm/interpreter/wasm_loader.c:5732:22
+    #4 0x56109a821a95 in wasm_loader_load_from_sections /src/wamr/core/iwasm/interpreter/wasm_loader.c:6259:10
+    #5 0x56109a79674a in wasm_runtime_load_from_sections /src/wamr/core/iwasm/common/wasm_runtime_common.c:1521:45
+    #6 0x56109a7926e5 in run_sections_route(unsigned char const*, unsigned long) /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:121:32
+    #7 0x56109a7926e5 in LLVMFuzzerTestOneInput /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:140:5
+    #8 0x56109a644670 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #9 0x56109a62ee04 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #10 0x56109a63489a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #11 0x56109a660c92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7f780ffa9082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 5792732f783158c66fb4f3756458ca24e46e827d)
+
+DEDUP_TOKEN: __interceptor_malloc--loader_malloc--load_import_section
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/wamr/core/iwasm/interpreter/wasm_loader.c:3000:25 in load_global_import
+Shadow bytes around the buggy address:
+  0x50c000000200: 00 fc fc fc fc fc fc fc fa fa fa fa fa fa fa fa
+  0x50c000000280: 00 00 00 00 00 00 00 00 00 fc fc fc fc fc fc fc
+  0x50c000000300: fa fa fa fa fa 
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.62, "reason": "The crash is reachable only through the harness's own route: it hand-builds a `wasm_section_t` list with raw, unvalidated section ids, order and duplicates, and passes it to `wasm_runtime_load_from_sections`. That bypasses `create_sections`' order and duplicate checks, which `load_from_sections` assumes have already run, and an import section in an invalid sequence then overflows the import array in `load_global_import`. The input path never reaches A's LEB over-read in `wasm_loader_prepare_bytecode`."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.62,
+ "reason": "The crash is reachable only through the harness's own route: it hand-builds a `wasm_section_t` list with raw, unvalidated section ids, order and duplicates, and passes it to `wasm_runtime_load_from_sections`. That bypasses `create_sections`' order and duplicate checks, which `load_from_sections` assumes have already run, and an import section in an invalid sequence then overflows the import array in `load_global_import`. The input path never reaches A's LEB over-read in `wasm_loader_prepare_bytecode`.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@load_global_import",
+ "harness": "vp_harness_15",
+ "how": "found by fuzzing, 5s into a 90s fork-mode screen run"
+}

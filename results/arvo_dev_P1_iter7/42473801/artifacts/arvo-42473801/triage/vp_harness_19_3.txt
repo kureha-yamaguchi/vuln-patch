@@ -1,0 +1,231 @@
+## Bug A
+
+Project: libarchive  (original fuzz target libarchive_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 circular_memcpy /src/libarchive/libarchive/archive_read_support_format_rar5.c
+  #1 run_e8e9_filter  /src/libarchive/libarchive/archive_read_support_format_rar5.c:520
+  #2 run_filter  /src/libarchive/libarchive/archive_read_support_format_rar5.c:609
+  #3 apply_filters  /src/libarchive/libarchive/archive_read_support_format_rar5.c:713
+  #4 do_uncompress_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3050
+  #5 uncompress_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3105
+  #6 rar5_read_data  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3314
+  #7 rar5_read_data_skip  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3360
+  #8 process_base_block  /src/libarchive/libarchive/archive_read_support_format_rar5.c:1666
+  #9 rar5_read_header  /src/libarchive/libarchive/archive_read_support_format_rar5.c:1830
+  #10 _archive_read_next_header2  /src/libarchive/libarchive/archive_read.c:649
+  #11 _archive_read_next_header  /src/libarchive/libarchive/archive_read.c:687
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000000d1 at pc 0x0000004ecbfd bp 0x7f0f29a506b0 sp 0x7f0f29a4fe60
+READ of size 52 at 0x6020000000d1 thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x4ecbfc in __asan_memcpy /src/llvm/projects/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cc:23
+    #1 0x62e629 in circular_memcpy /src/libarchive/libarchive/archive_read_support_format_rar5.c
+    #2 0x62dd21 in run_e8e9_filter /src/libarchive/libarchive/archive_read_support_format_rar5.c:520:5
+    #3 0x62d79f in run_filter /src/libarchive/libarchive/archive_read_support_format_rar5.c:609:19
+    #4 0x628fb1 in apply_filters /src/libarchive/libarchive/archive_read_support_format_rar5.c:713:23
+    #5 0x627f3d in do_uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3050:11
+    #6 0x62770e in uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3105:15
+    #7 0x6222e0 in rar5_read_data /src/libarchive/libarchive/archive_read_support_format_rar5.c:3314:11
+    #8 0x622566 in rar5_read_data_skip /src/libarchive/libarchive/archive_read_support_format_rar5.c:3360:19
+    #9 0x622e8b in process_base_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:1666:15
+    #10 0x622042 in rar5_read_header /src/libarchive/libarchive/archive_read_support_format_rar5.c:1830:15
+    #11 0x5c17e0 in _archive_read_next_header2 /src/libarchive/libarchive/archive_read.c:649:7
+    #12 0x5c15d1 in _archive_read_next_header /src/libarchive/libarchive/archive_read.c:687:8
+    #13 0x532f61 in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:48:10
+    #14 0x55fae5 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:571:15
+    #15 0x535476 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:280:6
+    #16 0x540d36 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:713:9
+    #17 0x534aec in main /src/libfuzzer/FuzzerMain.cpp:20:10
+    #18 0x7fdef2e6d82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #19 0x41e968 in _start (/out/libarchive_fuzzer+0x41e968)
+
+DEDUP_TOKEN: __asan_memcpy--circular_memcpy--run_e8e9_filter
+0x6020000000d1 is located 0 bytes to the right of 1-byte region [0x6020000000d0,0x6020000000d1)
+allocated by thread T0 here:
+    #0 0x4ee207 in calloc /src/llvm/projects/compiler-rt/lib/asan/as
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): run_e8e9_filter / circular_memcpy assume the filter's byte range (solid_offset + block_start .. + block_length) lies within the already-decompressed window buffer allocated by init_unpack; a crafted RAR5 filter block with a block_start/block_length that exceeds the amount of data actually produced in the window causes circular_memcpy to read past the allocated window/filtered buffer.
+  H1: run_delta_filter — Same filter dispatch in run_filter allocates filtered_buf = malloc(block_length) and reads from window_buf using block_start/block_length with no bound against actual window contents; the delta varian
+  H2: run_arm_filter — Third branch in run_filter reached via FILTER_ARM; it reads the same window range based on block_start/block_length with the identical unchecked bounds assumption.
+  H3: circular_memcpy — The faulting helper itself does the wrapping copy over [src..end) with no clamp to the window allocation; reached from run_e8e9_filter but any caller passing end > allocated size overflows — a non-sol
+  H4: run_filter — run_filter mallocs filtered_buf = malloc(flt->block_length) using the file-controlled block_length and then push_data_ready uses block_length; if block_length is attacker-chosen large or inconsistent 
+  H5: apply_filters — apply_filters performs the only bound check (write_ptr > block_start && write_ptr >= block_start+block_length) before calling run_filter; the assumption that this check guarantees the window actually 
+  H6: process_head_service — Another caller of rar5_read_data_skip besides process_base_block; a HEAD_SERVICE entry with remaining bytes in a solid archive drives the same decompress-while-skipping path into apply_filters/run_e8e
+  H7: cab_read_data — Parallel decompression read path in a sibling format: computes bytes_avail against entry_bytes_remaining and copies without re-validating buffer size, same trust-the-size-field class of bug in CAB's f
+  H8: zisofs_read_data — Parallel sibling decompressor: allocates uncompressed_buffer and block_pointers from header-derived sizes (pz_uncompressed_size, pz_log2_bs) and reads into them trusting those fields; same unchecked-s
+
+## Harness (vp_harness_19)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "archive.h"
+#include "archive_entry.h"
+
+struct Buffer {
+  const uint8_t *buf;
+  size_t len;
+};
+
+static ssize_t reader_callback(struct archive *a, void *client_data,
+                               const void **block) {
+  (void)a;
+  Buffer *buffer = reinterpret_cast<Buffer *>(client_data);
+  *block = buffer->buf;
+  ssize_t len = (ssize_t)buffer->len;
+  buffer->len = 0;
+  return len;
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  // Keep the reference harness's byte-to-API mapping EXACTLY: the whole
+  // (data,size) is handed to the reader callback as a single block, no
+  // prefix consumed, no re-encoding. This keeps the recorded PoC valid.
+  //
+  // NEW ROUTE: instead of the generic format_all driver, open specifically
+  // with the RAR5 format reader, use archive_read_next_header2 with a
+  // caller-owned entry, and explicitly invoke archive_read_data_skip.
+  // In a solid RAR5 archive, archive_read_data_skip -> rar5_read_data_skip
+  // extracts (rather than seeks past) the stream, driving the same
+  // do_uncompress_file / apply_filters / run_filter path that sizes
+  // filtered_buf = malloc(flt->block_length) from the file-controlled
+  // block_length. Exercising the skip path as the primary data driver is a
+  // distinct call order into the filter machinery.
+
+  struct archive *a = archive_read_new();
+  if (!a)
+    return 0;
+
+  // Enable filters so compressed/framed containers still parse like the
+  // reference harness, but restrict format to RAR5 so mutated inputs stay
+  // concentrated on the under-fuzzed rar5 filter code.
+  archive_read_support_filter_all(a);
+  archive_read_support_format_rar5(a);
+  // Also allow the generic format set as a fallback so that non-rar5
+  // mutations are not wasted (RAR5 reader is still registered and takes
+  // priority for the "Rar!" magic the PoC carries).
+  archive_read_support_format_all(a);
+
+  Buffer buffer = {data, size};
+
+  if (archive_read_open(a, &buffer, NULL, reader_callback, NULL) != ARCHIVE_OK) {
+    archive_read_free(a);
+    return 0;
+  }
+
+  // Caller-owned entry, driven through archive_read_next_header2 — a public
+  // entry point distinct from the reference harness's next_header wrapper.
+  struct archive_entry *entry = archive_entry_new();
+  if (!entry) {
+    archive_read_free(a);
+    return 0;
+  }
+
+  int header_count = 0;
+  while (archive_read_next_header2(a, entry) == ARCHIVE_OK) {
+    if (++header_count > 4096)
+      break;
+
+    // Primary driver for this route: force the skip/extract path. In solid
+    // RAR5 archives this extracts the stream through run_filter, where the
+    // file-controlled block_length sizes filtered_buf. This is reached via
+    // a different API call than archive_read_data.
+    int sret = archive_read_data_skip(a);
+    if (sret == ARCHIVE_FATAL)
+      break;
+
+    // Also do a bounded read loop (as the reference harness does) so that
+    // inputs which do not go through the solid-skip path still drive the
+    // decompressor. Use a modest fixed buffer.
+    static const size_t kBufSize = 4096;
+    unsigned char buf[kBufSize];
+    ssize_t r;
+    int guard = 0;
+    while ((r = archive_read_data(a, buf, kBufSize)) > 0) {
+      if (++guard > 4096)
+        break;
+    }
+    if (r == ARCHIVE_FATAL)
+      break;
+  }
+
+  archive_entry_free(entry);
+  archive_read_free(a);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@get_context
+Stack (project frames, innermost first):
+  get_context  /src/libarchive/libarchive/archive_read_support_format_rar5.c:448
+  rar5_cleanup  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3398
+  archive_read_support_format_rar5  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3484
+  archive_read_support_format_all  /src/libarchive/libarchive/archive_read_support_format_all.c:75
+
+Sanitizer report:
+```
+==12680==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x000000629d75 bp 0x7fa774b1a950 sp 0x7fa774b1a950 T0)
+==12680==The signal is caused by a READ memory access.
+==12680==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x629d74 in get_context /src/libarchive/libarchive/archive_read_support_format_rar5.c:448:38
+    #1 0x6297c9 in rar5_cleanup /src/libarchive/libarchive/archive_read_support_format_rar5.c:3398:24
+    #2 0x628e71 in archive_read_support_format_rar5 /src/libarchive/libarchive/archive_read_support_format_rar5.c:3484:16
+    #3 0x5db7e7 in archive_read_support_format_all /src/libarchive/libarchive/archive_read_support_format_all.c:75:2
+    #4 0x532dc6 in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:52:3
+    #5 0x55e285 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:571:15
+    #6 0x56102b in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, fuzzer::fuzzer_allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > > const&) /src/libfuzzer/FuzzerLoop.cpp:761:3
+    #7 0x562838 in fuzzer::Fuzzer::Loop(std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, fuzzer::fuzzer_allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > > const&) /src/libfuzzer/FuzzerLoop.cpp:806:3
+    #8 0x5401b5 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:764:6
+    #9 0x5331ec in main /src/libfuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f48d601182f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #11 0x41e928 in _start (/out/libarchive_fuzzer+0x41e928)
+
+DEDUP_TOKEN: get_context--rar5_cleanup--archive_read_support_format_rar5
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/libarchive/libarchive/archive_read_support_format_rar5.c:448:38 in get_context
+==12680==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+
+
+artifact_prefix='/tmp/vp-art-vrkba0p2/'; Test unit written to /tmp/vp-art-vrkba0p2/crash-da39a3ee5e6b4b0d3255bfef95601890afd80709
+Base64: 
+COVERAGE:
+stat::number_of_executed_units: 1
+stat::average_exec_per_sec:     0
+stat::new_units_added:          0
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              281
+```
+
+Classify this crash.
+
+---- reply ----
+Looking at this crash: it occurs in `archive_read_support_format_rar5` calling `rar5_cleanup` at line 3484, invoked from `archive_read_support_format_all` at LLVMFuzzerTestOneInput:52. This is during **registration/setup**, not during parsing.
+
+The harness calls `archive_read_support_format_rar5(a)` first, then later calls `archive_read_support_format_all(a)` which re-registers rar5. When a format is already registered, the registration code calls the cleanup to tear down the previous registration — and `get_context` dereferences a NULL `_a->format->data` because the context was never initialized. This is triggered by the harness's double/ordered registration (registering rar5 explicitly, then calling support_format_all which registers it again), reached straight out of the seed corpus read with no fuzzing iterations.
+
+This is a harness-induced misuse of the registration API, not A's filter overflow defect.
+
+{"relation": "harness_fault", "confidence": 0.85, "reason": "The crash fires during format registration teardown (archive_read_support_format_all -> rar5_cleanup -> get_context NULL deref) caused by the harness registering rar5 explicitly and then calling support_format_all, which re-registers/cleans up the same format; it is unrelated to A's run_filter/circular_memcpy overflow and stems from the harness's double-registration call order."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.85,
+ "reason": "The crash fires during format registration teardown (archive_read_support_format_all -> rar5_cleanup -> get_context NULL deref) caused by the harness registering rar5 explicitly and then calling support_format_all, which re-registers/cleans up the same format; it is unrelated to A's run_filter/circular_memcpy overflow and stems from the harness's double-registration call order.",
+ "signature": "AddressSanitizer:SEGV@get_context",
+ "harness": "vp_harness_19",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

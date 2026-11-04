@@ -1,0 +1,114 @@
+```json
+{
+  "root_cause": "dissect_form_urlencoded assumes the heap string returned by get_form_key_value is as long as the raw tvb span (next_offset - offset). It passes that span as `length` to get_utf_8_string. get_form_key_value percent-decodes, so each '%XX' triplet becomes 1 byte and the g_malloc'd buffer is shorter than the span. get_utf_8_string then trusts `length` and reads past the decoded buffer. In the PoC, '%AA' gives a 1-2 byte buffer but length 3.",
+  "controlled_by": [
+    "Number of '%XX' percent-escapes in a key or value; each one shrinks the decoded buffer by 2 bytes relative to the span length",
+    "Position of the '=' and '&' delimiters, which set next_offset - offset for the key and value calls",
+    "Truncated or invalid escapes ('%' at end, '%A', '%G1') and '+' handling in get_form_key_value",
+    "UTF-8 lead bytes (0xE0-0xF4) inside the decoded data, which make get_utf_8_string advance ptr/length in multi-byte steps",
+    "Carrier content type that routes the body to the media_type table entry 'application/x-www-form-urlencoded' (the WSP well-known content type 0x12, encoded as 0x92 in the PoC)",
+    "UDP source/destination port 2948 (WSP connectionless) chosen by the fuzzshark ip_proto-udp target, and the WSP PDU type / header-length bytes"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "dissect_form_urlencoded (value branch: get_form_key_value(...,'&') -> get_utf_8_string(value, next_offset - offset))",
+      "why": "The value is decoded by the same get_form_key_value and passed with the raw span length, exactly like the key. A fix that only corrected the key call, or only clamped when '=' is absent, leaves the value overread.",
+      "route": "Same fuzzshark ip_proto-udp target: UDP to port 2948 -> dissect_wsp_fromudp -> dissect_wsp_common -> dissector_try_string(media_type, 'application/x-www-form-urlencoded') -> dissect_form_urlencoded, with body 'k=%AA%AA%E0' or 'a=%41%42&b=%C3'.",
+      "variant": "same as PoC (WSP/UDP), but with a key=value body so the second call is reached",
+      "scaffold": "8-byte UDP header with src port 0x0b84; WSP TID byte, PDU type 0x04 (Reply) or 0x06 (Push), header-length uintvar, content-type byte 0x92. The fuzzer owns the body bytes after the content type, especially '=' / '&' placement and the number of '%' escapes."
+    },
+    {
+      "site": "get_form_key_value",
+      "why": "This function decides both the allocation size and the decoded length. Malformed escapes ('%' as the last byte, '%A' then delimiter, non-hex digits) may make the allocated or terminated length diverge from the span differently. A fix done here, e.g. returning the decoded length, must handle every malformed-escape case or get_utf_8_string still overreads.",
+      "route": "WSP/UDP route as in the PoC with bodies ending in '%', '%4', '%%%', '%zz=', or '+%'.",
+      "variant": "same as PoC (WSP/UDP) with deliberately truncated/invalid escapes",
+      "scaffold": "Same WSP-over-UDP scaffold (UDP 2948, WSP header, content-type 0x92). Fuzzer owns body bytes; seed variations that place a bare '%' at the buffer end."
+    },
+    {
+      "site": "dissect_form_urlencoded reached via HTTP body rather than WSP",
+      "why": "The media_type dissector table maps 'application/x-www-form-urlencoded' to this same function; the HTTP dissector sets pinfo->match_string and calls dissector_try_string_new the same way. Same decode/length mismatch, different outer carrier — a different fix site for the harness and a path WSP-seeded mutation never reaches.",
+      "route": "fuzzshark ip_proto-tcp (or an http-over-tcp target) -> TCP port 80 -> dissect_http -> media_type table -> dissect_form_urlencoded, with an HTTP request body 'x=%AA%AA'.",
+      "variant": "HTTP/1.1 POST over TCP (not WSP)",
+      "scaffold": "TCP segment to port 80 containing 'POST / HTTP/1.1\\r\\nContent-Type: application/x-www-form-urlencoded\\r\\nContent-Length: N\\r\\n\\r\\n' then the body. Fuzzer owns the body; the Content-Length and headers are the fixed scaffold."
+    },
+    {
+      "site": "get_utf_8_string (multi-byte continuation read on a short buffer)",
+      "why": "Even independent of the urlencoded caller, get_utf_8_string reads *ptr for continuation bytes after advancing ptr/length; if `length` is larger than the real buffer (the core assumption), the final-byte reads at the 3- and 4-byte branches overread. Any caller that passes a length exceeding the real allocation triggers it along a branch the urlencoded PoC may not exercise.",
+      "route": "Same WSP route but craft the overread to land in the 3-byte (0xE0-0xEF) or 4-byte (0xF0-0xF4) lead-byte branch at the buffer tail, e.g. body 'k=%E0%A0' truncated so a lead byte is the last decoded byte.",
+      "variant": "same as PoC (WSP/UDP), continuation-byte branch instead of ASCII branch",
+      "scaffold": "WSP-over-UDP scaffold as above; fuzzer owns body bytes, with seeds that end the decoded buffer on a 0xE0-0xF4 lead byte."
+    },
+    {
+      "site": "tvb_get_utf_8_string",
+      "why": "This is the other public wrapper over get_utf_8_string and is called by many dissectors with a length taken from the packet. If a dissector trusts a file-controlled length field that exceeds the available tvb/backing buffer, the same overread occurs; the fix to get_utf_8_string's callers would not cover this wrapper's callers.",
+      "route": "Any fuzzshark target whose dissector calls tvb_get_utf_8_string with an attacker-controlled length (e.g. a protocol with an explicit string-length field). Reach via the relevant ip_proto/link-type fuzzshark target with a length field larger than the remaining bytes.",
+      "variant": "a protocol whose header carries an explicit UTF-8 string length (different dialect from urlencoded)",
+      "scaffold": "That protocol's minimal link/transport framing plus its header with the length field set past end-of-buffer; fuzzer owns the length and trailing bytes."
+    },
+    {
+      "site": "tvb_get_utf_8_stringz",
+      "why": "Same get_utf_8_string core, invoked for NUL-terminated strings where length is derived by scanning for a terminator; a missing terminator near the capture boundary can yield a length that walks off the backing buffer in the same continuation-byte read pattern.",
+      "route": "A fuzzshark target whose dissector uses tvb_get_utf_8_stringz on an unterminated string at the tvb tail, seeded via that protocol's framing.",
+      "variant": "NUL-terminated-string dissector path (different from the length-prefixed urlencoded path)",
+      "scaffold": "Protocol framing that places a string field with no NUL before end-of-capture; fuzzer owns the string bytes, including trailing multi-byte UTF-8 lead bytes."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "dissect_form_urlencoded assumes the heap string returned by get_form_key_value is as long as the raw tvb span (next_offset - offset). It passes that span as `length` to get_utf_8_string. get_form_key_value percent-decodes, so each '%XX' triplet becomes 1 byte and the g_malloc'd buffer is shorter than the span. get_utf_8_string then trusts `length` and reads past the decoded buffer. In the PoC, '%AA' gives a 1-2 byte buffer but length 3.",
+ "controlled_by": [
+  "Number of '%XX' percent-escapes in a key or value; each one shrinks the decoded buffer by 2 bytes relative to the span length",
+  "Position of the '=' and '&' delimiters, which set next_offset - offset for the key and value calls",
+  "Truncated or invalid escapes ('%' at end, '%A', '%G1') and '+' handling in get_form_key_value",
+  "UTF-8 lead bytes (0xE0-0xF4) inside the decoded data, which make get_utf_8_string advance ptr/length in multi-byte steps",
+  "Carrier content type that routes the body to the media_type table entry 'application/x-www-form-urlencoded' (the WSP well-known content type 0x12, encoded as 0x92 in the PoC)",
+  "UDP source/destination port 2948 (WSP connectionless) chosen by the fuzzshark ip_proto-udp target, and the WSP PDU type / header-length bytes"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "dissect_form_urlencoded (value branch: get_form_key_value(...,'&') -> get_utf_8_string(value, next_offset - offset))",
+   "why": "The value is decoded by the same get_form_key_value and passed with the raw span length, exactly like the key. A fix that only corrected the key call, or only clamped when '=' is absent, leaves the value overread.",
+   "route": "Same fuzzshark ip_proto-udp target: UDP to port 2948 -> dissect_wsp_fromudp -> dissect_wsp_common -> dissector_try_string(media_type, 'application/x-www-form-urlencoded') -> dissect_form_urlencoded, with body 'k=%AA%AA%E0' or 'a=%41%42&b=%C3'.",
+   "variant": "same as PoC (WSP/UDP), but with a key=value body so the second call is reached",
+   "scaffold": "8-byte UDP header with src port 0x0b84; WSP TID byte, PDU type 0x04 (Reply) or 0x06 (Push), header-length uintvar, content-type byte 0x92. The fuzzer owns the body bytes after the content type, especially '=' / '&' placement and the number of '%' escapes."
+  },
+  {
+   "site": "get_form_key_value",
+   "why": "This function decides both the allocation size and the decoded length. Malformed escapes ('%' as the last byte, '%A' then delimiter, non-hex digits) may make the allocated or terminated length diverge from the span differently. A fix done here, e.g. returning the decoded length, must handle every malformed-escape case or get_utf_8_string still overreads.",
+   "route": "WSP/UDP route as in the PoC with bodies ending in '%', '%4', '%%%', '%zz=', or '+%'.",
+   "variant": "same as PoC (WSP/UDP) with deliberately truncated/invalid escapes",
+   "scaffold": "Same WSP-over-UDP scaffold (UDP 2948, WSP header, content-type 0x92). Fuzzer owns body bytes; seed variations that place a bare '%' at the buffer end."
+  },
+  {
+   "site": "dissect_form_urlencoded reached via HTTP body rather than WSP",
+   "why": "The media_type dissector table maps 'application/x-www-form-urlencoded' to this same function; the HTTP dissector sets pinfo->match_string and calls dissector_try_string_new the same way. Same decode/length mismatch, different outer carrier \u2014 a different fix site for the harness and a path WSP-seeded mutation never reaches.",
+   "route": "fuzzshark ip_proto-tcp (or an http-over-tcp target) -> TCP port 80 -> dissect_http -> media_type table -> dissect_form_urlencoded, with an HTTP request body 'x=%AA%AA'.",
+   "variant": "HTTP/1.1 POST over TCP (not WSP)",
+   "scaffold": "TCP segment to port 80 containing 'POST / HTTP/1.1\\r\\nContent-Type: application/x-www-form-urlencoded\\r\\nContent-Length: N\\r\\n\\r\\n' then the body. Fuzzer owns the body; the Content-Length and headers are the fixed scaffold."
+  },
+  {
+   "site": "get_utf_8_string (multi-byte continuation read on a short buffer)",
+   "why": "Even independent of the urlencoded caller, get_utf_8_string reads *ptr for continuation bytes after advancing ptr/length; if `length` is larger than the real buffer (the core assumption), the final-byte reads at the 3- and 4-byte branches overread. Any caller that passes a length exceeding the real allocation triggers it along a branch the urlencoded PoC may not exercise.",
+   "route": "Same WSP route but craft the overread to land in the 3-byte (0xE0-0xEF) or 4-byte (0xF0-0xF4) lead-byte branch at the buffer tail, e.g. body 'k=%E0%A0' truncated so a lead byte is the last decoded byte.",
+   "variant": "same as PoC (WSP/UDP), continuation-byte branch instead of ASCII branch",
+   "scaffold": "WSP-over-UDP scaffold as above; fuzzer owns body bytes, with seeds that end the decoded buffer on a 0xE0-0xF4 lead byte."
+  },
+  {
+   "site": "tvb_get_utf_8_string",
+   "why": "This is the other public wrapper over get_utf_8_string and is called by many dissectors with a length taken from the packet. If a dissector trusts a file-controlled length field that exceeds the available tvb/backing buffer, the same overread occurs; the fix to get_utf_8_string's callers would not cover this wrapper's callers.",
+   "route": "Any fuzzshark target whose dissector calls tvb_get_utf_8_string with an attacker-controlled length (e.g. a protocol with an explicit string-length field). Reach via the relevant ip_proto/link-type fuzzshark target with a length field larger than the remaining bytes.",
+   "variant": "a protocol whose header carries an explicit UTF-8 string length (different dialect from urlencoded)",
+   "scaffold": "That protocol's minimal link/transport framing plus its header with the length field set past end-of-buffer; fuzzer owns the length and trailing bytes."
+  },
+  {
+   "site": "tvb_get_utf_8_stringz",
+   "why": "Same get_utf_8_string core, invoked for NUL-terminated strings where length is derived by scanning for a terminator; a missing terminator near the capture boundary can yield a length that walks off the backing buffer in the same continuation-byte read pattern.",
+   "route": "A fuzzshark target whose dissector uses tvb_get_utf_8_stringz on an unterminated string at the tvb tail, seeded via that protocol's framing.",
+   "variant": "NUL-terminated-string dissector path (different from the length-prefixed urlencoded path)",
+   "scaffold": "Protocol framing that places a string field with no NUL before end-of-capture; fuzzer owns the string bytes, including trailing multi-byte UTF-8 lead bytes."
+  }
+ ]
+}

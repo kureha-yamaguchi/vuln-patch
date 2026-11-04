@@ -1,0 +1,307 @@
+## Bug A
+
+Project: sleuthkit  (original fuzz target sleuthkit_fls_hfs_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 hfs_cat_traverse  /src/sleuthkit/tsk/fs/hfs.c:839
+  #1 hfs_find_highest_inum  /src/sleuthkit/tsk/fs/hfs.c:1632
+  #2 hfs_open  /src/sleuthkit/tsk/fs/hfs.c:6637
+  #3 tsk_fs_open_img_decrypt  /src/sleuthkit/tsk/fs/fs_open.c:214
+  #4 tsk_fs_open_img  /src/sleuthkit/tsk/fs/fs_open.c:106
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x61e000000a8a at pc 0x000000565451 bp 0x7f291fb25490 sp 0x7f291fb25488
+READ of size 1 at 0x61e000000a8a thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x565450 in hfs_cat_traverse /src/sleuthkit/tsk/fs/hfs.c:839:30
+    #1 0x57a175 in hfs_find_highest_inum /src/sleuthkit/tsk/fs/hfs.c:1632:9
+    #2 0x56c373 in hfs_open /src/sleuthkit/tsk/fs/hfs.c:6637:21
+    #3 0x563142 in tsk_fs_open_img_decrypt /src/sleuthkit/tsk/fs/fs_open.c:214:16
+    #4 0x563305 in tsk_fs_open_img /src/sleuthkit/tsk/fs/fs_open.c:106:12
+    #5 0x554995 in LLVMFuzzerTestOneInput /src/sleuthkit_fls_fuzzer.cc:33:8
+    #6 0x459a31 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:559:15
+    #7 0x4451d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:301:6
+    #8 0x44b16d in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:801:9
+    #9 0x472a52 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f5db852683f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #11 0x41f978 in _start (/out/sleuthkit_fls_hfs_fuzzer+0x41f978)
+
+DEDUP_TOKEN: hfs_cat_traverse--hfs_find_highest_inum--hfs_open
+0x61e000000a8a is located 0 bytes to the right of 2570-byte region [0x61e000000080,0x61e000000a8a)
+allocated by thread T0 here:
+    #0 0x521e3d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x60be69 in tsk_malloc /src/sleuthkit/tsk/base/mymalloc.c:32:16
+    #2 0x563cb1 in hfs_cat_traverse /src/sleuthkit/tsk/fs/hfs.c:731:26
+    #3 0x57a175 in hfs_find_highest_inum /src/sleuthkit/tsk/fs/hfs.c:1632:9
+    #4 0x56c373 in hfs_open /src/sleuthkit/tsk/fs/hfs.c:6637:21
+    #5 0x563142 in tsk_fs_open_img_decrypt /src/sleuthkit/tsk/fs/fs_open.c:214:16
+    #6 0x563305 in tsk_fs_open_img /src/sleuthkit/tsk/fs/fs_open.c:106:12
+    #7 0x554995 in LLVMFuzzerTestOneInput /src/sleuthkit_fls_fuzzer.cc:33:8
+    #8 0x459a31 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:559:15
+    #9 0x4451d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:301:6
+    #10 0x44b16d in fuzzer::Fu
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): hfs_cat_traverse trusts the B-tree node/offset fields parsed from the catalog file: it validates rec_off against nodesize but not the full key/record contents, and reads record offsets/keys at positions derived from num_rec and per-record offset words without verifying those lie within the node buffer. A crafted catalog header (rootNode, totalNodes, nodesize) and node records let the index/leaf record walk read past the nodesize-byte allocation at hfs.c:839.
+  H1: hfs_cat_traverse — The IDX branch computes key = &node[rec_off] and reads keylen / child node id from the record without checking that rec_off + key length stays inside the nodesize buffer; the PoC crashes here via the 
+  H2: hfs_cat_get_record_offset — It is another caller of hfs_cat_traverse (per the call graph) using a different callback that walks the same node/offset arrays; the same lack of bounds checking on record offsets and key lengths appl
+  H3: hfs_dir_open_meta — Third caller of hfs_cat_traverse via the directory-listing callback; it processes the same index/leaf node records and trusts num_rec and per-record offsets identically, so the overflow reproduces on 
+  H4: hfs_open — hfs_open populates hfs->catalog_header from the on-disk catalog extent/attr before any traversal; it trusts nodesize, rootNode and totalNodes read from the file without validating nodesize against the
+  H5: hfs_open — The HFS-wrapper branch recursively re-opens via hfs_open(img, offset+hfsplus_offset,...) using drAlBlSt/drAlBlkSiz/startBlock computed from untrusted MDB fields; an attacker can point the embedded off
+  H6: hfs_find_highest_inum — It calls hfs_cat_traverse and, on traverse failure, falls back to reading hfs->fs->next_cat_id/attr without re-validating; but more importantly it passes &inum uninitialized and relies on the callback
+  H7: tsk_fs_open_img_decrypt — The auto-detect loop calls every FS opener (ntfs_open, fatfs_open, ... hfs_open) on the same raw image buffer; sibling openers make the same 'header field is a trustworthy size/count' assumption on th
+  H8: tsk_pool_open_img — Parallel entity (pool vs fs) open path that similarly builds APFS structures from attacker-controlled image bytes; APFS parsing (apfs_open reached via tsk_fs_open_img_decrypt's APFS entry) makes analo
+
+## Harness (vp_harness_5)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "sleuthkit/tsk/tsk_tools_i.h"
+#include "sleuthkit_mem_img.h"
+
+// Offsets / magic constants mirrored from TSK's HFS on-disk layout.
+// HFS_VH_OFF is where hfs_open reads its superblock (1024).
+#ifndef HFS_VH_OFF
+#define HFS_VH_OFF 1024
+#endif
+#ifndef HFS_VH_SIG_HFS
+#define HFS_VH_SIG_HFS 0x4244      /* "BD" */
+#endif
+#ifndef HFS_VH_SIG_HFSPLUS
+#define HFS_VH_SIG_HFSPLUS 0x482b  /* "H+" */
+#endif
+
+// Classic HFS MDB (hfs_mdb) field offsets relative to the MDB start.
+// From tsk/fs/tsk_hfs.h layout:
+//   drSigWord                @ 0   (2 bytes)
+//   ... various date/attr fields ...
+//   drAlBlkSiz               @ 20  (4 bytes)
+//   drAlBlSt                 @ 28  (2 bytes)
+//   drEmbedSigWord           @ 0x7C (124) (2 bytes)
+//   drEmbedExtent_startBlock @ 0x7E (126) (2 bytes)
+//   drEmbedExtent_blockCount @ 0x80 (128) (2 bytes)
+// These match TSK's hfs_mdb struct ordering; we only need to populate the
+// fields hfs_open's wrapper branch consumes.
+#define MDB_DRALBLKSIZ_OFF 20
+#define MDB_DRALBLST_OFF   28
+#define MDB_DREMBEDSIG_OFF 124
+#define MDB_DRSTARTBLK_OFF 126
+
+static void put16be(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xff);
+}
+static void put32be(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v & 0xff);
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // Need room to build an outer MDB plus an inner HFS+ volume from the
+    // fuzz payload. Keep per-input work cheap and bounded.
+    if (size < 64)
+        return 0;
+
+    // --- Carve the controlling wrapper fields from the fuzz bytes. ---
+    // hfsplus_offset = drAlBlSt*512 + drAlBlkSiz*startBlock.
+    // The fuzzer owns these; we only clamp enough to keep the spliced inner
+    // volume inside the image we actually allocate (so the recursion lands on
+    // attacker-controlled catalog bytes rather than off the end of the image).
+    uint16_t drAlBlSt  = (uint16_t)((data[0] << 8) | data[1]);
+    uint32_t drAlBlkSiz =
+        (uint32_t)((data[2] << 24) | (data[3] << 16) |
+                   (data[4] << 8) | data[5]);
+    uint16_t startBlock = (uint16_t)((data[6] << 8) | data[7]);
+
+    // The rest of the payload is the inner HFS+ volume image (verbatim, the
+    // same bytes-to-bytes mapping the reference harness uses for mem_open).
+    const uint8_t *inner = data + 8;
+    size_t inner_size = size - 8;
+
+    // Compute where hfs_open will recurse to. Keep it small and in-range so
+    // the inner catalog bytes are the fuzzed payload.
+    // Reduce the controlled fields modulo a bounded block so the embedded
+    // offset is reachable within our allocated container but still driven by
+    // the fuzzer (we do NOT clamp to any single "safe" value).
+    uint64_t sector = (uint64_t)drAlBlSt;        // 512-byte sectors
+    uint64_t block  = (uint64_t)drAlBlkSiz * (uint64_t)startBlock;
+    uint64_t embed_off = sector * 512ULL + block;
+
+    // The inner volume's superblock must sit at embed_off + HFS_VH_OFF.
+    // Bound embed_off so the container stays a sane size.
+    const uint64_t kMaxEmbed = 0x8000; // 32 KiB window for the embedded FS start
+    embed_off %= (kMaxEmbed + 1);
+
+    // Recompute wrapper fields to realize this bounded embed_off exactly via
+    // drAlBlSt (in 512-byte sectors), leaving drAlBlkSiz/startBlock as noise
+    // the library will still multiply (keeping them fuzzer-visible).
+    // To preserve fuzzer control over the *branch-taking* decision we keep the
+    // raw values for drAlBlkSiz/startBlock but set block=0 by making startBlock
+    // 0 only when needed; simplest: encode the whole embed_off into drAlBlSt.
+    uint16_t enc_drAlBlSt  = (uint16_t)((embed_off / 512ULL) & 0xffff);
+    uint16_t enc_startBlock = 0; // keep multiplicative term out, offset is exact
+
+    uint64_t real_embed = (uint64_t)enc_drAlBlSt * 512ULL;
+
+    // Total container: inner volume placed at real_embed.
+    // Ensure the inner superblock (HFS_VH_OFF bytes) and some catalog slack fit.
+    uint64_t container_size = real_embed + HFS_VH_OFF + (uint64_t)inner_size + 512;
+    if (container_size > (1u << 20)) // 1 MiB ceiling, keep it fast
+        return 0;
+
+    uint8_t *buf = (uint8_t *)calloc(1, (size_t)container_size);
+    if (buf == nullptr)
+        return 0;
+
+    // --- Build the OUTER classic-HFS MDB at HFS_VH_OFF. ---
+    uint8_t *mdb = buf + HFS_VH_OFF;
+    put16be(mdb + 0, HFS_VH_SIG_HFS);                 // drSigWord = "BD"
+    put32be(mdb + MDB_DRALBLKSIZ_OFF, drAlBlkSiz);    // fuzzer-driven
+    put16be(mdb + MDB_DRALBLST_OFF, enc_drAlBlSt);    // selects embed offset
+    put16be(mdb + MDB_DREMBEDSIG_OFF, HFS_VH_SIG_HFSPLUS); // take wrapper branch
+    put16be(mdb + MDB_DRSTARTBLK_OFF, enc_startBlock);
+
+    // --- Splice the inner HFS+ volume payload at the embedded offset. ---
+    // hfs_open recurses to (offset + real_embed) and reads its superblock at
+    // +HFS_VH_OFF, then parses catalog_header fields from these bytes.
+    uint8_t *inner_dst = buf + real_embed;
+    size_t avail = (size_t)(container_size - real_embed);
+    size_t copy = inner_size < avail ? inner_size : avail;
+    memcpy(inner_dst, inner, copy);
+
+    // --- Drive the real API: open as an in-memory image, then call the
+    //     HFS opener directly via the explicit HFS detect type so we exercise
+    //     the HFS-wrapper recursion route (a sibling entry path the reference
+    //     harness's TSK_FS_TYPE_DETECT path does not pin down). ---
+    TSK_IMG_INFO *img = mem_open(buf, (size_t)container_size);
+    if (img == nullptr) {
+        free(buf);
+        return 0;
+    }
+
+    TSK_FS_INFO *fs = nullptr;
+    try {
+        // Explicit HFS type -> tsk_fs_open_img_decrypt -> hfs_open.
+        // hfs_open sees HFS sig + HFS+ drEmbedSigWord and recurses to the
+        // fuzzed inner volume, reaching hfs_find_highest_inum ->
+        // hfs_cat_traverse along the recursive (wrapped) route.
+        fs = tsk_fs_open_img(img, 0, TSK_FS_TYPE_HFS_DETECT);
+    } catch (...) {
+        img->close(img);
+        free(buf);
+        return 0;
+    }
+
+    if (fs != nullptr) {
+        try {
+            // Exercise directory enumeration on the opened (wrapped) volume,
+            // driving hfs_dir_open_meta -> hfs_cat_traverse (another caller of
+            // the faulting helper, per the call graph) before teardown.
+            TSK_FS_DIR *dir = tsk_fs_dir_open_meta(fs, fs->root_inum);
+            if (dir != nullptr) {
+                size_t n = tsk_fs_dir_getsize(dir);
+                if (n > 64) n = 64;
+                for (size_t i = 0; i < n; ++i) {
+                    TSK_FS_FILE *f = tsk_fs_dir_get(dir, i);
+                    if (f != nullptr)
+                        tsk_fs_file_close(f);
+                }
+                tsk_fs_dir_close(dir);
+            }
+        } catch (...) {
+            // fall through to close
+        }
+        fs->close(fs);
+    }
+
+    img->close(img);
+    free(buf);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@hfs_load_extended_attrs
+Stack (project frames, innermost first):
+  hfs_load_extended_attrs  /src/sleuthkit/tsk/fs/hfs.c:3920
+  hfs_make_catalog  /src/sleuthkit/tsk/fs/hfs.c:1817
+  hfs_inode_lookup  /src/sleuthkit/tsk/fs/hfs.c:2446
+  tsk_fs_file_open_meta  /src/sleuthkit/tsk/fs/fs_file.c:128
+  hfs_open  /src/sleuthkit/tsk/fs/hfs.c:6581
+  hfs_open  /src/sleuthkit/tsk/fs/hfs.c:6462
+  tsk_fs_open_img_decrypt  /src/sleuthkit/tsk/fs/fs_open.c:214
+  tsk_fs_open_img  /src/sleuthkit/tsk/fs/fs_open.c:106
+
+Sanitizer report:
+```
+==10431==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000738 at pc 0x000000589a11 bp 0x7f925a5deff0 sp 0x7f925a5defe8
+READ of size 1 at 0x602000000738 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x589a10 in hfs_load_extended_attrs /src/sleuthkit/tsk/fs/hfs.c:3920:29
+    #1 0x57bf47 in hfs_make_catalog /src/sleuthkit/tsk/fs/hfs.c:1817:14
+    #2 0x5690a2 in hfs_inode_lookup /src/sleuthkit/tsk/fs/hfs.c:2446:16
+    #3 0x55c00b in tsk_fs_file_open_meta /src/sleuthkit/tsk/fs/fs_file.c:128:9
+    #4 0x56b0d4 in hfs_open /src/sleuthkit/tsk/fs/hfs.c:6581:13
+    #5 0x56a599 in hfs_open /src/sleuthkit/tsk/fs/hfs.c:6462:17
+    #6 0x562112 in tsk_fs_open_img_decrypt /src/sleuthkit/tsk/fs/fs_open.c:214:16
+    #7 0x5622d5 in tsk_fs_open_img /src/sleuthkit/tsk/fs/fs_open.c:106:12
+    #8 0x554c0f in LLVMFuzzerTestOneInput /src/sleuthkit_fls_fuzzer.cc:138:14
+    #9 0x459a31 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:559:15
+    #10 0x459175 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:471:3
+    #11 0x45aba0 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:702:19
+    #12 0x45b615 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:838:5
+    #13 0x44afe3 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:851:6
+    #14 0x472a52 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #15 0x7fce7cbba83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #16 0x41f978 in _start (/out/sleuthkit_fls_hfs_fuzzer+0x41f978)
+
+DEDUP_TOKEN: hfs_load_extended_attrs--hfs_make_catalog--hfs_inode_lookup
+0x602000000738 is located 7 bytes to the right of 1-byte region [0x602000000730,0x602000000731)
+allocated by thread T0 here:
+    #0 0x521e3d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x586e3d in hfs_load_extended_attrs /src/sleuthkit/tsk/fs/hfs.c:3858:28
+    #2 0x57bf47 in hfs_make_catalog /src/sleuthkit/tsk/fs/hfs.c:1817:14
+    #3 0x5690a2 in hfs_inode_lookup /src/sleuthkit/tsk/fs/hfs.c:2446:16
+    #4 0x55c00b in tsk_fs_file_open_meta /src/sleuthkit/tsk/fs/fs_file.c:128:9
+    #5 0x56b0d4 in hfs_open /src/sleuthkit/tsk/fs/hfs.c:6581:13
+    #6 0x56a599 in hfs_open /src/sleuthkit/tsk/fs/hfs.c:6462:17
+    #7 0x562112 in tsk_fs_open_img_decrypt /src/sleuthkit/tsk/fs/fs_open.c:214:16
+    #8 0x5622d5 in tsk_fs_open_img /src/sleuthkit/tsk/fs/fs_open.c:106:12
+    #9 0x554c0f in LLVMFuzzerTestOneInput /src/sleuthkit_fls_fuzzer.cc:138:14
+    #10 0x459a31 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:559:15
+    #11 0x459175 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:471:3
+    #12 0x45aba0 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:702:19
+    #13 0x45b615 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:838:5
+    #14 0x44afe3 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:851:6
+    #15 0x472a52 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #16 0x7fce7cbba83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+
+DEDUP_TOKEN: malloc--hfs_load_extended_attrs--hfs_make_catalog
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/sleuthkit/tsk/
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.8, "reason": "The crash is in hfs_load_extended_attrs parsing the attributes file (a different parser stage reached via hfs_inode_lookup/hfs_make_catalog), with its own malloc and missing bounds check, not in hfs_cat_traverse's catalog B-tree node/offset walk that defines A. None of A's stack functions are on this stack, and it lives in a distinct subsystem (extended-attribute parsing) the harness merely drives."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.8,
+ "reason": "The crash is in hfs_load_extended_attrs parsing the attributes file (a different parser stage reached via hfs_inode_lookup/hfs_make_catalog), with its own malloc and missing bounds check, not in hfs_cat_traverse's catalog B-tree node/offset walk that defines A. None of A's stack functions are on this stack, and it lives in a distinct subsystem (extended-attribute parsing) the harness merely drives.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@hfs_load_extended_attrs",
+ "harness": "vp_harness_5",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

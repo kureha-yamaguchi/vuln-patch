@@ -1,0 +1,1550 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x6020000fe252 thread T0
+  crash stack (innermost first):
+    #0 get_utf_8_string  [epan/charsets.c:118]
+    #1 dissect_form_urlencoded  [epan/dissectors/packet-http-urlencoded.c:159]
+    #2 call_dissector_through_handle  [epan/packet.c:821]
+    #3 call_dissector_work  [epan/packet.c:912]
+    #4 dissector_try_string_new  [epan/packet.c:1832]
+    #5 dissector_try_string  [epan/packet.c:1857]
+    #6 dissect_wsp_common  [epan/dissectors/packet-wsp.c:5007]
+    #7 dissect_wsp_fromudp  [epan/dissectors/packet-wsp.c:5051]
+    #8 call_dissector_through_handle  [epan/packet.c:821]
+    #9 call_dissector_work  [epan/packet.c:912]
+    #10 dissector_try_uint_new  [epan/packet.c:1515]
+    #11 dissector_try_uint  [epan/packet.c:1539]
+  the memory involved was allocated/freed at:
+    #0 g_malloc
+    #1 get_form_key_value  [epan/dissectors/packet-http-urlencoded.c:64]
+    #2 dissect_form_urlencoded  [epan/dissectors/packet-http-urlencoded.c:149]
+    #3 call_dissector_through_handle  [epan/packet.c:821]
+    #4 call_dissector_work  [epan/packet.c:912]
+    #5 dissector_try_string_new  [epan/packet.c:1832]
+  the recorded PoC is 15 bytes
+  its first bytes: 0b 84 20 20 20 20 20 ff 20 06 01 92 25 41 41  |..     . ...%AA|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `get_utf_8_string` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `get_utf_8_string` in epan/charsets.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+guint8 *
+get_utf_8_string(wmem_allocator_t *scope, const guint8 *ptr, gint length)
+{
+    wmem_strbuf_t *str;
+    guint8 ch;
+    const guint8 *prev;
+
+    str = wmem_strbuf_sized_new(scope, length+1, 0);
+
+    /* See the Unicode Standard conformance chapter at
+     * https://www.unicode.org/versions/Unicode13.0.0/ch03.pdf especially
+     * Table 3-7 "Well-Formed UTF-8 Byte Sequences" and
+     * U+FFFD Substitution of Maximal Subparts. */
+    while (length > 0) {
+        gsize unichar_len;
+        ch = *ptr;
+
+        if (ch < 0x80) {
+            wmem_strbuf_append_c(str, ch);
+        } else if (ch < 0xc2 || ch > 0xf4) {
+            wmem_strbuf_append_unichar(str, UNREPL);
+        } else {
+            prev = ptr;
+            if (ch < 0xe0) { /* 110xxxxx, 2 byte char */
+                unichar_len = 2;
+            } else if (ch < 0xf0) { /* 1110xxxx, 3 byte char */
+                unichar_len = 3;
+                ptr++;
+                length--;
+                if (length < 1) {
+                    wmem_strbuf_append_unichar(str, UNREPL);
+                    continue;
+                }
+                switch (ch) {
+                    case 0xe0:
+                        if (*ptr < 0xa0 || *ptr > 0xbf) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                        break;
+                    case 0xed:
+                        if (*ptr < 0x80 || *ptr > 0x9f) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                        break;
+                    default:
+                        if (*ptr < 0x80 || *ptr > 0xbf) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                }
+            } else { /* 11110xxx, 4 byte char - > 0xf4 excluded above */
+                unichar_len = 4;
+                ptr++;
+                length--;
+                if (length < 1) {
+                    wmem_strbuf_append_unichar(str, UNREPL);
+                    continue;
+                }
+                switch (ch) {
+                    case 0xf0:
+                        if (*ptr < 0x90 || *ptr > 0xbf) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                        break;
+                    case 0xf4:
+                        if (*ptr < 0x80 || *ptr > 0x8f) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                        break;
+                    default:
+                        if (*ptr < 0x80 || *ptr > 0xbf) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                }
+                ptr++;
+                length--;
+                if (length < 1) {
+                    wmem_strbuf_append_unichar(str, UNREPL);
+                    continue;
+                }
+                if (*ptr < 0x80 || *ptr > 0xbf) {
+                    wmem_strbuf_append_unichar(str, UNREPL);
+                    continue;
+                }
+            }
+
+            ptr++;
+            length--;
+            if (length < 1) {
+                wmem_strbuf_append_unichar(str, UNREPL);
+                continue;
+            }
+            if (*ptr < 0x80 || *ptr > 0xbf) {
+                wmem_strbuf_append_unichar(str, UNREPL);
+                continue;
+            } else {
+                wmem_strbuf_append_len(str, prev, unichar_len);
+            }
+        }
+
+        ptr++;
+        length--;
+    }
+
+    return (guint8 *) wmem_strbuf_finalize(str);
+}
+```
+
+Function `dissect_form_urlencoded` in epan/dissectors/packet-http-urlencoded.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+dissect_form_urlencoded(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
+{
+	proto_tree	*url_tree;
+	proto_tree	*sub;
+	proto_item	*ti;
+	gint		offset = 0, next_offset;
+	const char	*data_name;
+	http_message_info_t *message_info;
+
+	data_name = pinfo->match_string;
+	if (! (data_name && data_name[0])) {
+		/*
+		 * No information from "match_string"
+		 */
+		message_info = (http_message_info_t *)data;
+		if (message_info == NULL) {
+			/*
+			 * No information from dissector data
+			 */
+			data_name = NULL;
+		} else {
+			data_name = message_info->media_str;
+			if (! (data_name && data_name[0])) {
+				/*
+				 * No information from dissector data
+				 */
+				data_name = NULL;
+			}
+		}
+	}
+
+	if (data_name)
+		col_append_sep_fstr(pinfo->cinfo, COL_INFO, " ", "(%s)", data_name);
+
+	ti = proto_tree_add_item(tree, proto_urlencoded, tvb, 0, -1, ENC_NA);
+	if (data_name)
+		proto_item_append_text(ti, ": %s", data_name);
+	url_tree = proto_item_add_subtree(ti, ett_form_urlencoded);
+
+	while (tvb_reported_length_remaining(tvb, offset) > 0) {
+		const int start_offset = offset;
+		char *key, *value;
+		char *key_decoded, *value_decoded;
+
+		sub = proto_tree_add_subtree(url_tree, tvb, offset, 0, ett_form_keyvalue, &ti, "Form item");
+
+		next_offset = get_form_key_value(tvb, &key, offset, '=');
+		if (next_offset == -1)
+			break;
+		/* XXX: Only UTF-8 is conforming according to WHATWG, though we
+		 * ought to look for a "charset" parameter in media_str
+		 * to handle other encodings.
+		 * Our charset functions should probably return a boolean
+		 * indicating that replacement characters had to be used,
+		 * and that the string was not the expected encoding.
+		 */
+		key_decoded = get_utf_8_string(pinfo->pool, key, next_offset - offset);
+		proto_tree_add_string(sub, hf_form_key, tvb, offset, next_offset - offset, key_decoded);
+		proto_item_append_text(sub, ": \"%s\"", format_text(pinfo->pool, key, strlen(key)));
+
+		offset = next_offset+1;
+
+		next_offset = get_form_key_value(tvb, &value, offset, '&');
+		if (next_offset == -1)
+			break;
+		value_decoded = get_utf_8_string(pinfo->pool, value, next_offset - offset);
+		proto_tree_add_string(sub, hf_form_value, tvb, offset, next_offset - offset, value_decoded);
+		proto_item_append_text(sub, " = \"%s\"", format_text(pinfo->pool, value, strlen(value)));
+
+		offset = next_offset+1;
+
+		proto_item_set_len(ti, offset - start_offset);
+	}
+
+	return tvb_captured_length(tvb);
+}
+```
+
+Function `call_dissector_through_handle` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+call_dissector_through_handle(dissector_handle_t handle, tvbuff_t *tvb,
+			      packet_info *pinfo, proto_tree *tree, void *data)
+{
+	const char *saved_proto;
+	int         len;
+
+	saved_proto = pinfo->current_proto;
+
+	if ((handle->protocol != NULL) && (!proto_is_pino(handle->protocol))) {
+		pinfo->current_proto =
+			proto_get_protocol_short_name(handle->protocol);
+	}
+
+	if (handle->dissector_type == DISSECTOR_TYPE_SIMPLE) {
+		len = ((dissector_t)handle->dissector_func)(tvb, pinfo, tree, data);
+	}
+	else if (handle->dissector_type == DISSECTOR_TYPE_CALLBACK) {
+		len = ((dissector_cb_t)handle->dissector_func)(tvb, pinfo, tree, data, handle->dissector_data);
+	}
+	else {
+		ws_assert_not_reached();
+	}
+	pinfo->current_proto = saved_proto;
+
+	return len;
+}
+```
+
+Function `call_dissector_work` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo,
+		    proto_tree *tree, gboolean add_proto_name, void *data)
+{
+	const char  *saved_proto;
+	guint16      saved_can_desegment;
+	int          len;
+	guint        saved_layers_len = 0;
+	guint        saved_tree_count = tree ? tree->tree_data->count : 0;
+
+	if (handle->protocol != NULL &&
+	    !proto_is_protocol_enabled(handle->protocol)) {
+		/*
+		 * The protocol isn't enabled.
+		 */
+		return 0;
+	}
+
+	saved_proto = pinfo->current_proto;
+	saved_can_desegment = pinfo->can_desegment;
+	saved_layers_len = wmem_list_count(pinfo->layers);
+	DISSECTOR_ASSERT(saved_layers_len < PINFO_LAYER_MAX_RECURSION_DEPTH);
+
+	/*
+	 * can_desegment is set to 2 by anyone which offers the
+	 * desegmentation api/service.
+	 * Then everytime a subdissector is called it is decremented
+	 * by one.
+	 * Thus only the subdissector immediately on top of whoever
+	 * offers this service can use it.
+	 * We save the current value of "can_desegment" for the
+	 * benefit of TCP proxying dissectors such as SOCKS, so they
+	 * can restore it and allow the dissectors they call to use
+	 * the desegmentation service.
+	 */
+	pinfo->saved_can_desegment = saved_can_desegment;
+	pinfo->can_desegment = saved_can_desegment-(saved_can_desegment>0);
+	if ((handle->protocol != NULL) && (!proto_is_pino(handle->protocol))) {
+		pinfo->current_proto =
+			proto_get_protocol_short_name(handle->protocol);
+
+		/*
+		 * Add the protocol name to the layers only if told to
+		 * do so. Asn2wrs generated dissectors may be added
+		 * multiple times otherwise.
+		 */
+		/* XXX Should we check for a duplicate layer here? */
+		if (add_proto_name) {
+			add_layer(pinfo, proto_get_id(handle->protocol));
+		}
+	}
+
+	if (pinfo->flags.in_error_pkt) {
+		len = call_dissector_work_error(handle, tvb, pinfo, tree, data);
+	} else {
+		/*
+		 * Just call the subdissector.
+		 */
+		len = call_dissector_through_handle(handle, tvb, pinfo, tree, data);
+	}
+	if (handle->protocol != NULL && !proto_is_pino(handle->protocol) && add_proto_name &&
+		(len == 0 || (tree && saved_tree_count == tree->tree_data->count))) {
+		/*
+		 * We've added a layer and either the dissector didn't
+		 * accept the packet or we didn't add any items to the
+		 * tree. Remove it.
+		 */
+		while (wmem_list_count(pinfo->layers) > saved_layers_len) {
+			/*
+			 * Only reduce the layer number if the dissector
+			 * rejected the data. Since tree can be NULL on
+			 * the first pass, we cannot check it or it will
+			 * break dissectors that rely on a stable value.
+			 */
+			remove_last_layer(pinfo, len == 0);
+		}
+	}
+	pinfo->current_proto = saved_proto;
+	pinfo->can_desegment = saved_can_desegment;
+	return len;
+}
+```
+
+Function `dissector_try_string_new` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+dissector_try_string_new(dissector_table_t sub_dissectors, const gchar *string,
+		     tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, const gboolean add_proto_name, void *data)
+{
+	dtbl_entry_t            *dtbl_entry;
+	struct dissector_handle *handle;
+	int                      len;
+	const gchar             *saved_match_string;
+
+	/* XXX ASSERT instead ? */
+	if (!string) return 0;
+	dtbl_entry = find_string_dtbl_entry(sub_dissectors, string);
+	if (dtbl_entry != NULL) {
+		/*
+		 * Is there currently a dissector handle for this entry?
+		 */
+		handle = dtbl_entry->current;
+		if (handle == NULL) {
+			/*
+			 * No - pretend this dissector didn't exist,
+			 * so that other dissectors might have a chance
+			 * to dissect this packet.
+			 */
+			return 0;
+		}
+
+		/*
+		 * Save the current value of "pinfo->match_string",
+		 * set it to the string that matched, call the
+		 * dissector, and restore "pinfo->match_string".
+		 */
+		saved_match_string = pinfo->match_string;
+		pinfo->match_string = string;
+		len = call_dissector_work(handle, tvb, pinfo, tree, add_proto_name, data);
+		pinfo->match_string = saved_match_string;
+
+		/*
+		 * If a new-style dissector returned 0, it means that
+		 * it didn't think this tvbuff represented a packet for
+		 * its protocol, and didn't dissect anything.
+		 *
+		 * Old-style dissectors can't reject the packet.
+		 *
+		 * 0 is also returned if the protocol wasn't enabled.
+		 *
+		 * If the packet was rejected, we return 0, so that
+		 * other dissectors might have a chance to dissect this
+		 * packet, otherwise we return the dissected length.
+		 */
+		return len;
+	}
+	return 0;
+}
+```
+
+Function `dissector_try_string` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+dissector_try_string(dissector_table_t sub_dissectors, const gchar *string,
+		     tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
+{
+	return dissector_try_string_new(sub_dissectors, string, tvb, pinfo, tree, TRUE, data);
+}
+```
+
+Function `dissector_try_uint_new` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+dissector_try_uint_new(dissector_table_t sub_dissectors, const guint32 uint_val,
+		       tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+		       const gboolean add_proto_name, void *data)
+{
+	dtbl_entry_t            *dtbl_entry;
+	struct dissector_handle *handle;
+	guint32                  saved_match_uint;
+	int len;
+
+	dtbl_entry = find_uint_dtbl_entry(sub_dissectors, uint_val);
+	if (dtbl_entry == NULL) {
+		/*
+		 * There's no entry in the table for our value.
+		 */
+		return 0;
+	}
+
+	/*
+	 * Is there currently a dissector handle for this entry?
+	 */
+	handle = dtbl_entry->current;
+	if (handle == NULL) {
+		/*
+		 * No - pretend this dissector didn't exist,
+		 * so that other dissectors might have a chance
+		 * to dissect this packet.
+		 */
+		return 0;
+	}
+
+	/*
+	 * Save the current value of "pinfo->match_uint",
+	 * set it to the uint_val that matched, call the
+	 * dissector, and restore "pinfo->match_uint".
+	 */
+	saved_match_uint  = pinfo->match_uint;
+	pinfo->match_uint = uint_val;
+	len = call_dissector_work(handle, tvb, pinfo, tree, add_proto_name, data);
+	pinfo->match_uint = saved_match_uint;
+
+	/*
+	 * If a new-style dissector returned 0, it means that
+	 * it didn't think this tvbuff represented a packet for
+	 * its protocol, and didn't dissect anything.
+	 *
+	 * Old-style dissectors can't reject the packet.
+	 *
+	 * 0 is also returned if the protocol wasn't enabled.
+	 *
+	 * If the packet was rejected, we return 0, so that
+	 * other dissectors might have a chance to dissect this
+	 * packet, otherwise we return the dissected length.
+	 */
+	return len;
+}
+```
+
+Function `dissector_try_uint` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+dissector_try_uint(dissector_table_t sub_dissectors, const guint32 uint_val,
+		   tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+{
+
+	return dissector_try_uint_new(sub_dissectors, uint_val, tvb, pinfo, tree, TRUE, NULL);
+}
+```
+
+Function `call_dissector_only` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+call_dissector_only(dissector_handle_t handle, tvbuff_t *tvb,
+		    packet_info *pinfo, proto_tree *tree, void *data)
+{
+	int ret;
+
+	DISSECTOR_ASSERT(handle != NULL);
+	ret = call_dissector_work(handle, tvb, pinfo, tree, TRUE, data);
+	return ret;
+}
+```
+
+Function `call_all_postdissectors` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void
+call_all_postdissectors(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+{
+	guint i;
+
+	for (i = 0; i < postdissectors->len; i++) {
+		call_dissector_only(POSTDISSECTORS(i).handle,
+				    tvb, pinfo, tree, NULL);
+	}
+}
+```
+
+Function `dissect_frame` in epan/dissectors/packet-frame.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+dissect_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* data)
+{
+	proto_item  *volatile ti = NULL;
+	guint	     cap_len = 0, frame_len = 0;
+	guint32      pack_flags;
+	guint32      interface_queue;
+	guint64      drop_count;
+	guint64      packetid;
+	proto_tree  *volatile tree;
+	proto_tree  *comments_tree;
+	proto_tree  *volatile fh_tree = NULL;
+	proto_item  *item;
+	const gchar *cap_plurality, *frame_plurality;
+	frame_data_t *fr_data = (frame_data_t*)data;
+	const color_filter_t *color_filter;
+	dissector_handle_t dissector_handle;
+	fr_foreach_t fr_user_data;
+	struct nflx_tcpinfo tcpinfo;
+	gboolean tcpinfo_filled = false;
+
+	tree=parent_tree;
+
+	DISSECTOR_ASSERT(fr_data);
+
+	switch (pinfo->rec->rec_type) {
+
+	case REC_TYPE_PACKET:
+		pinfo->current_proto = "Frame";
+		if (WTAP_OPTTYPE_SUCCESS == wtap_block_get_uint32_option_value(fr_data->pkt_block, OPT_PKT_FLAGS, &pack_flags)) {
+			switch (PACK_FLAGS_DIRECTION(pack_flags)) {
+
+			case PACK_FLAGS_DIRECTION_UNKNOWN:
+			default:
+				pinfo->p2p_dir = P2P_DIR_UNKNOWN;
+				break;
+
+			case PACK_FLAGS_DIRECTION_INBOUND:
+				pinfo->p2p_dir = P2P_DIR_RECV;
+				break;
+
+			case PACK_FLAGS_DIRECTION_OUTBOUND:
+				pinfo->p2p_dir = P2P_DIR_SENT;
+				break;
+			}
+		}
+
+		/*
+		 * If the pseudo-header *and* the packet record both
+		 * have direction information, the pseudo-header
+		 * overrides the packet record.
+		 */
+		if (pinfo->pseudo_header != NULL) {
+			switch (pinfo->rec->rec_header.packet_header.pkt_encap) {
+
+			case WTAP_ENCAP_WFLEET_HDLC:
+			case WTAP_ENCAP_CHDLC_WITH_PHDR:
+			case WTAP_ENCAP_PPP_WITH_PHDR:
+			case WTAP_ENCAP_SDLC:
+			case WTAP_ENCAP_BLUETOOTH_H4_WITH_PHDR:
+				pinfo->p2p_dir = pinfo->pseudo_header->p2p.sent ?
+				    P2P_DIR_SENT : P2P_DIR_RECV;
+				break;
+
+			case WTAP_ENCAP_BLUETOOTH_HCI:
+				pinfo->p2p_dir = pinfo->pseudo_header->bthci.sent ?
+					P2P_DIR_SENT : P2P_DIR_RECV;
+				break;
+
+			case WTAP_ENCAP_LAPB:
+			case WTAP_ENCAP_FRELAY_WITH_PHDR:
+				pinfo->p2p_dir =
+				    (pinfo->pseudo_header->dte_dce.flags & FROM_DCE) ?
+				    P2P_DIR_RECV : P2P_DIR_SENT;
+				break;
+
+			case WTAP_ENCAP_ISDN:
+			case WTAP_ENCAP_V5_EF:
+			case WTAP_ENCAP_DPNSS:
+			case WTAP_ENCAP_BACNET_MS_TP_WITH_PHDR:
+				pinfo->p2p_dir = pinfo->pseudo_header->isdn.uton ?
+				    P2P_DIR_SENT : P2P_DIR_RECV;
+				break;
+
+			case WTAP_ENCAP_LINUX_LAPD:
+				pinfo->p2p_dir = (pinfo->pseudo_header->lapd.pkttype == 3 ||
+					pinfo->pseudo_header->lapd.pkttype == 4) ?
+					P2P_DIR_SENT : P2P_DIR_RECV;
+				break;
+
+			case WTAP_ENCAP_MTP2_WITH_PHDR:
+				pinfo->p2p_dir = pinfo->pseudo_header->mtp2.sent ?
+				    P2P_DIR_SENT : P2P_DIR_RECV;
+				pinfo->link_number  = pinfo->pseudo_header->mtp2.link_number;
+				break;
+
+			case WTAP_ENCAP_GSM_UM:
+				pinfo->p2p_dir = pinfo->pseudo_header->gsm_um.uplink ?
+				    P2P_DIR_SENT : P2P_DIR_RECV;
+				break;
+			}
+		}
+
+		if (WTAP_OPTTYPE_SUCCESS == wtap_block_get_nflx_custom_option(fr_data->pkt_block,
+									      NFLX_OPT_TYPE_TCPINFO,
+									      (char *)&tcpinfo,
+									      sizeof(struct nflx_tcpinfo))) {
+			tcpinfo_filled = true;
+			if ((tcpinfo.tlb_flags & NFLX_TLB_TF_REQ_SCALE) &&
+			    (tcpinfo.tlb_flags & NFLX_TLB_TF_RCVD_SCALE)) {
+				/* TCP WS option has been sent and received. */
+				switch (pinfo->p2p_dir) {
+				case P2P_DIR_RECV:
+					pinfo->src_win_scale = tcpinfo.tlb_snd_scale;
+					pinfo->dst_win_scale = tcpinfo.tlb_rcv_scale;
+					break;
+				case P2P_DIR_SENT:
+					pinfo->src_win_scale = tcpinfo.tlb_rcv_scale;
+					pinfo->dst_win_scale = tcpinfo.tlb_snd_scale;
+					break;
+				case P2P_DIR_UNKNOWN:
+					pinfo->src_win_scale = -1; /* unknown */
+					pinfo->dst_win_scale = -1; /* unknown */
+					break;
+				default:
+					DISSECTOR_ASSERT_NOT_REACHED();
+				}
+			} else if (NFLX_TLB_IS_SYNCHRONIZED(tcpinfo.tlb_state)) {
+				/* TCP connection is in a synchronized state. */
+				pinfo->src_win_scale = -2; /* window scaling disabled */
+				pinfo->dst_win_scale = -2; /* window scaling disabled */
+			} else {
+				pinfo->src_wi
+/*...*/
+```
+
+Function `call_dissector_with_data` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+call_dissector_with_data(dissector_handle_t handle, tvbuff_t *tvb,
+	                 packet_info *pinfo, proto_tree *tree, void *data)
+{
+	int ret;
+
+	ret = call_dissector_only(handle, tvb, pinfo, tree, data);
+	if (ret == 0) {
+		/*
+		 * The protocol was disabled, or the dissector rejected
+		 * it.  Just dissect this packet as data.
+		 */
+		DISSECTOR_ASSERT(data_handle->protocol != NULL);
+		call_dissector_work(data_handle, tvb, pinfo, tree, TRUE, NULL);
+		return tvb_captured_length(tvb);
+	}
+	return ret;
+}
+```
+
+Function `dissect_record` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void
+dissect_record(epan_dissect_t *edt, int file_type_subtype,
+    wtap_rec *rec, tvbuff_t *tvb, frame_data *fd, column_info *cinfo)
+{
+	const char *volatile record_type;
+	frame_data_t frame_dissector_data;
+
+	switch (rec->rec_type) {
+
+	case REC_TYPE_PACKET:
+		record_type = "Frame";
+		break;
+
+	case REC_TYPE_FT_SPECIFIC_EVENT:
+		record_type = "Event";
+		break;
+
+	case REC_TYPE_FT_SPECIFIC_REPORT:
+		record_type = "Report";
+		break;
+
+	case REC_TYPE_SYSCALL:
+		record_type = "System Call";
+		break;
+
+	case REC_TYPE_SYSTEMD_JOURNAL_EXPORT:
+		record_type = "Systemd Journal Entry";
+		break;
+
+	case REC_TYPE_CUSTOM_BLOCK:
+		switch (rec->rec_header.custom_block_header.pen) {
+		case PEN_NFLX:
+			record_type = "Black Box Log Block";
+			break;
+		default:
+			record_type = "PCAPNG Custom Block";
+			break;
+		}
+		break;
+
+	default:
+		/*
+		 * XXX - if we add record types that shouldn't be
+		 * dissected and displayed, but that need to at
+		 * least be processed somewhere, we need to somehow
+		 * indicate that to our caller.
+		 */
+		ws_assert_not_reached();
+		break;
+	}
+
+	if (cinfo != NULL)
+		col_init(cinfo, edt->session);
+	edt->pi.epan = edt->session;
+	/* edt->pi.pool created in epan_dissect_init() */
+	edt->pi.current_proto = "<Missing Protocol Name>";
+	edt->pi.cinfo = cinfo;
+	edt->pi.presence_flags = 0;
+	edt->pi.num = fd->num;
+	/*
+	 * XXX - this doesn't check the wtap_rec because, for
+	 * some capture files, time stamps are supplied only
+	 * when reading sequentially, so we keep the time stamp
+	 * in the frame_data structure.
+	 */
+	if (fd->has_ts) {
+		edt->pi.presence_flags |= PINFO_HAS_TS;
+		edt->pi.abs_ts = fd->abs_ts;
+	}
+	switch (rec->rec_type) {
+
+	case REC_TYPE_PACKET:
+		edt->pi.pseudo_header = &rec->rec_header.packet_header.pseudo_header;
+		break;
+
+	case REC_TYPE_FT_SPECIFIC_EVENT:
+	case REC_TYPE_FT_SPECIFIC_REPORT:
+		edt->pi.pseudo_header = NULL;
+		break;
+
+	case REC_TYPE_SYSCALL:
+		edt->pi.pseudo_header = NULL;
+		break;
+
+	case REC_TYPE_SYSTEMD_JOURNAL_EXPORT:
+		edt->pi.pseudo_header = NULL;
+		break;
+
+	case REC_TYPE_CUSTOM_BLOCK:
+		switch (rec->rec_header.custom_block_header.pen) {
+		case PEN_NFLX:
+			edt->pi.pseudo_header = NULL;
+			break;
+		default:
+			edt->pi.pseudo_header = NULL;
+			break;
+		}
+		break;
+
+	}
+
+	edt->pi.fd            = fd;
+	edt->pi.rec           = rec;
+	clear_address(&edt->pi.dl_src);
+	clear_address(&edt->pi.dl_dst);
+	clear_address(&edt->pi.net_src);
+	clear_address(&edt->pi.net_dst);
+	clear_address(&edt->pi.src);
+	clear_address(&edt->pi.dst);
+	edt->pi.noreassembly_reason = "";
+	edt->pi.ptype = PT_NONE;
+	edt->pi.use_conv_addr_port_endpoints = FALSE;
+	edt->pi.conv_addr_port_endpoints = NULL;
+	edt->pi.conv_elements = NULL;
+	edt->pi.p2p_dir = P2P_DIR_UNKNOWN;
+	edt->pi.link_dir = LINK_DIR_UNKNOWN;
+	edt->pi.src_win_scale = -1; /* unknown Rcv.Wind.Shift */
+	edt->pi.dst_win_scale = -1; /* unknown Rcv.Wind.Shift */
+	edt->pi.layers = wmem_list_new(edt->pi.pool);
+	edt->tvb = tvb;
+
+	frame_delta_abs_time(edt->session, fd, fd->frame_ref_num, &edt->pi.rel_ts);
+
+	/*
+	 * If the block has been modified, use the modified block,
+	 * otherwise use the block from the file.
+	 */
+	if (fd->has_modified_block) {
+		frame_dissector_data.pkt_block = epan_get_modified_block(edt->session, fd);
+	}
+	else {
+		frame_dissector_data.pkt_block = rec->block;
+	}
+	frame_dissector_data.file_type_subtype = file_type_subtype;
+	frame_dissector_data.color_edt = edt; /* Used strictly for "coloring rules" */
+
+	TRY {
+		/* Add this tvbuffer into the data_src list */
+		add_new_data_source(&edt->pi, edt->tvb, record_type);
+
+		/* Even though dissect_frame() catches all the exceptions a
+		 * sub-dissector can throw, dissect_frame() itself may throw
+		 * a ReportedBoundsError in bizarre cases. Thus, we catch the exception
+		 * in this function. */
+		call_dissector_with_data(frame_handle, edt->tvb, &edt->pi, edt->tree, &frame_dissector_data);
+	}
+```
+
+Function `epan_dissect_run` in epan/epan.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void
+epan_dissect_run(epan_dissect_t *edt, int file_type_subtype,
+	wtap_rec *rec, tvbuff_t *tvb, frame_data *fd,
+	column_info *cinfo)
+{
+#ifdef HAVE_LUA
+	wslua_prime_dfilter(edt); /* done before entering wmem scope */
+#endif
+	wmem_enter_packet_scope();
+	dissect_record(edt, file_type_subtype, rec, tvb, fd, cinfo);
+
+	/* free all memory allocated */
+	wmem_leave_packet_scope();
+	wtap_block_unref(rec->block);
+	rec->block = NULL;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- call_dissector_only:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run -> dissect_record -> call_dissector_with_data -> call_dissector_only
+    called by: try_conversation_call_dissector_helper, try_conversation_dissector_by_id, call_dissector_with_data, call_all_postdissectors, acdr_payload_handler, dissect_cmgl_data_part
+- call_dissector_with_data:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run -> dissect_record -> call_dissector_with_data
+    called by: dissect_record, dissect_file, call_dissector, dissect_pcap, dissect_pb_data, dissect_spb_data
+- dissect_record:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run -> dissect_record
+    called by: epan_dissect_run, epan_dissect_run_with_taps
+- epan_dissect_run:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run
+    called by: read_record, print_packet, write_pdml_packet, write_psml_packet, write_csv_packet, carrays_write_packet
+- call_dissector_through_handle:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run -> dissect_record -> call_dissector_with_data -> call_dissector_work -> call_dissector_through_handle
+    called by: call_dissector_work, call_dissector_work_error
+- call_dissector_work:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run -> dissect_record -> call_dissector_with_data -> call_dissector_work
+    called by: dissector_try_uint_new, dissector_try_string_new, dissector_try_guid_new, call_dissector_only, call_dissector_with_data, call_data_dissector
+- get_utf_8_string:
+    called by: tvb_get_utf_8_string, tvb_get_utf_8_stringz, dissect_form_urlencoded
+- dissector_try_string_new:
+    called by: dissector_try_string, dissect_ldap_AttributeValue, dissect_qsig_T_extensionArgument
+- dissector_try_string:
+    called by: next_tvb_call, dissect_rfc7468, dissect_amqp_0_9_frame, dissect_attribute_value, dissect_btavctp, dissect_b_frame
+- dissect_wsp_common:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- dissect_wsp_fromudp:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- dissector_try_uint_new:
+    called by: dissector_try_uint, dissector_try_payload_new, acdr_payload_handler, dissect_amqp, dissect_reassembled_pdu, dissect_atm_cell_payload
+No existing target reaches get_utf_8_string, dissector_try_string_new, dissector_try_string, dissect_wsp_common, dissect_wsp_fromudp, dissector_try_uint_new. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+REGION INDEX — every function the static index places within reach of the fix and the crash (names only; the excerpts above cover only the nearest ones). A missed sibling most often sits among the OTHER callees of the function that calls the faulting one — the other fields, records or sections the same parser handles — or among the other callers of the same helper. Name one of these as a hypothesis site when the evidence points there.
+  callees of call_dissector_with_data (which calls call_dissector_only, call_dissector_work): tvb_captured_length
+  elsewhere in the region: acdr_payload_handler, add_layer, add_new_data_source, address_to_str, address_with_resolution_to_str, call_data_dissector, call_dissector, call_dissector_work_error, carrays_write_packet, check_offset_length, clear_address, col_add_fstr, col_add_str, col_append_fstr, col_append_sep_fstr, col_append_str, col_do_append_fstr, col_do_append_str, col_get_writable, col_init, col_set_str, col_set_writable, compute_offset, copy_address_shallow, decode_bitfield_value, dissect_3com_xns, dissect_acdr_tls, dissect_amqp, dissect_amqp_0_9_frame, dissect_atm_cell_payload, dissect_attribute_value, dissect_b_frame, dissect_btavctp, dissect_cmgl_data_part, dissect_file, dissect_file_record, dissect_ldap_AttributeValue, dissect_pb_data, dissect_pcap, dissect_qsig_T_extensionArgument, dissect_reassembled_pdu, dissect_rfc7468, dissect_spb_data, dissector_get_uint_handle, dissector_try_guid_new, dissector_try_payload, dissector_try_payload_new, ensure_contiguous, ensure_contiguous_no_exception, ensure_tree_item, enterprises_lookup, epan_dissect_run_with_taps, epan_get_frame_ts, epan_get_modified_block, eui64_to_display, eui64_to_str, expert_add_info, expert_add_info_format, expert_add_info_internal, expert_create_tree, expert_set_info_vformat, expert_set_item_flags, fast_ensure_contiguous, fill_label_bitfield, fill_label_bitfield64, fill_label_bitfield_char, fill_label_boolean, fill_label_char, fill_label_float, fill_label_number, fill_label_number64, find_protocol_by_id, find_string_dtbl_entry, find_uint_dtbl_entry, finfo_set_len, format_text, format_text_internal, frame_delta_abs_time, get_form_key_value, get_hfi_length, get_ipxnet_name, get_uint_value, guid_to_str, have_tap_listener, hf_try_val64_to_str, hf_try_val64_to_str_const, hf_try_val_to_str, hf_try_val_to_str_const, hfinfo_bitoffset, hfinfo_bitshift, hfinfo_char_value_format, hfinfo_container_bitwidth, hfinfo_format_bytes, hfinfo_format_text, hfinfo_mask_bitwidth, hfinfo_number_value_format, hfinfo_number_value_format64, label_fill, label_fill_descr, log_write_dispatch, new_field_info, next_tvb_call, nstime_delta, nstime_set_zero, oid_encoded2string, oid_resolved_from_encoded, prefs_find_module, prefs_find_preference, prefs_find_preference_with_submodule, prefs_get_bool_value, print_packet, print_system_id, proto_field_is_referenced, proto_get_id, proto_get_protocol_short_name, proto_is_pino, proto_is_protocol_enabled, proto_item_add_bitmask_tree, proto_item_add_subtree, proto_item_append_text, proto_item_fill_label, proto_item_is_hidden, proto_item_set_generated, proto_item_set_hidden, proto_item_set_len, proto_tree_add_bitmask_list_value, proto_tree_add_boolean, proto_tree_add_boolean64, proto_tree_add_boolean_format, proto_tree_add_int, proto_tree_add_int64, proto_tree_add_int64_format_value, proto_tree_add_item, proto_tree_add_item_new, proto_tree_add_item_ret_uint, proto_tree_add_node, proto_tree_add_none_format, proto_tree_add_pi, proto_tree_add_protocol_format, proto_tree_add_string ...
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `dissect_FORM_REL` in epan/dissectors/packet-dcerpc-spoolss.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+static int
+dissect_FORM_REL(tvbuff_t *tvb, int offset, packet_info *pinfo,
+			    proto_tree *tree, dcerpc_info *di, guint8 *drep, int struct_start)
+{
+	proto_item *item;
+	proto_tree *subtree;
+	guint32 flags;
+	int item_start = offset;
+	char *name = NULL;
+
+	subtree = proto_tree_add_subtree(tree, tvb, offset, 0, ett_FORM_REL, &item, "Form");
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep, hf_form_flags, &flags);
+
+	offset = dissect_spoolss_relstr(
+		tvb, offset, pinfo, subtree, di, drep, hf_form_name,
+		struct_start, &name);
+
+	if (name) {
+		proto_item_append_text(item, ": %s", name);
+	}
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_width, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_height, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_left_margin, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_top_margin, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_horiz_len, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_vert_len, NULL);
+
+	proto_item_set_len(item, offset - item_start);
+
+	return offset;
+}
+```
+
+Function `ros_try_string` in epan/dissectors/packet-ros.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+static int
+ros_try_string(const char *oid, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, struct SESSION_DATA_STRUCTURE* session)
+{
+	ros_info_t *rinfo;
+	gint32     opcode_lcl = 0;
+	const gchar *opname = NULL;
+	const gchar *suffix = NULL;
+	dissector_t opdissector = NULL;
+	const value_string *lookup;
+	proto_item *item=NULL;
+	proto_tree *ros_tree=NULL;
+
+	if((session != NULL) && (oid != NULL) && ((rinfo = (ros_info_t*)wmem_map_lookup(protocol_table, oid)) != NULL)) {
+
+		if(tree){
+			item = proto_tree_add_item(tree, *(rinfo->proto), tvb, 0, -1, ENC_NA);
+			ros_tree = proto_item_add_subtree(item, *(rinfo->ett_proto));
+		}
+
+		col_set_str(pinfo->cinfo, COL_PROTOCOL, rinfo->name);
+
+		/* if this is a bind operation */
+		if((session->ros_op & ROS_OP_TYPE_MASK) == ROS_OP_BIND) {
+			/* use the in-built operation codes */
+			if((session->ros_op & ROS_OP_PDU_MASK) ==  ROS_OP_ERROR)
+				opcode_lcl = err_ros_bind;
+			else
+				opcode_lcl = op_ros_bind;
+		} else
+			/* otherwise just take the opcode */
+			opcode_lcl = session->ros_op & ROS_OP_OPCODE_MASK;
+
+		/* default lookup in the operations */
+		lookup = rinfo->opr_code_strings;
+
+		switch(session->ros_op & ROS_OP_PDU_MASK) {
+		case ROS_OP_ARGUMENT:
+			opdissector = ros_lookup_opr_dissector(opcode_lcl, rinfo->opr_code_dissectors, TRUE);
+			suffix = "_argument";
+			break;
+		case ROS_OP_RESULT:
+			opdissector = ros_lookup_opr_dissector(opcode_lcl, rinfo->opr_code_dissectors, FALSE);
+			suffix = "_result";
+			break;
+		case ROS_OP_ERROR:
+			opdissector = ros_lookup_err_dissector(opcode_lcl, rinfo->err_code_dissectors);
+			lookup = rinfo->err_code_strings;
+			break;
+		default:
+			break;
+		}
+
+		if(opdissector) {
+
+			opname = val_to_str(opcode_lcl, lookup, "Unknown opcode (%d)");
+
+			col_set_str(pinfo->cinfo, COL_INFO, opname);
+			if(suffix)
+				col_append_str(pinfo->cinfo, COL_INFO, suffix);
+
+			return (*opdissector)(tvb, pinfo, ros_tree, NULL);
+```
+
+Function `dissect_FORM_1` in epan/dissectors/packet-dcerpc-spoolss.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+static int
+dissect_FORM_1(tvbuff_t *tvb, int offset, packet_info *pinfo,
+			  proto_tree *tree, dcerpc_info *di, guint8 *drep)
+{
+	proto_tree *subtree;
+	guint32 flags;
+
+	subtree = proto_tree_add_subtree(tree, tvb, offset, 0, ett_FORM_1, NULL, "Form level 1");
+
+	offset = dissect_ndr_str_pointer_item(
+		tvb, offset, pinfo, subtree, di, drep, NDR_POINTER_UNIQUE,
+		"Name", hf_form_name, 0);
+
+	/* Eek - we need to know whether this pointer was NULL or not.
+	   Currently there is not any way to do this. */
+
+	if (tvb_reported_length_remaining(tvb, offset) <= 0)
+		goto done;
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep, hf_form_flags, &flags);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_unknown, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_width, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_height, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_left_margin, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_top_margin, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_horiz_len, NULL);
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep,
+		hf_form_vert_len, NULL);
+
+ done:
+	return offset;
+}
+```
+
+Function `dissect_FORM_CTR` in epan/dissectors/packet-dcerpc-spoolss.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+int
+dissect_FORM_CTR(tvbuff_t *tvb, int offset,
+			    packet_info *pinfo, proto_tree *tree,
+			    dcerpc_info *di, guint8 *drep)
+{
+	proto_tree *subtree;
+	proto_item *item;
+	guint32 level;
+
+	subtree = proto_tree_add_subtree(tree, tvb, offset, 0, ett_FORM_CTR, &item, "Form container");
+
+	offset = dissect_ndr_uint32(
+		tvb, offset, pinfo, subtree, di, drep, hf_form_level, &level);
+
+	switch(level) {
+	case 1:
+		offset = dissect_FORM_1(tvb, offset, pinfo, subtree, di, drep);
+		break;
+
+	default:
+		expert_add_info_format(pinfo, item, &ei_form_level, "Unknown form info level %d", level);
+		break;
+	}
+
+	return offset;
+}
+```
+
+Function `call_heur_dissector_direct` in epan/packet.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void call_heur_dissector_direct(heur_dtbl_entry_t *heur_dtbl_entry, tvbuff_t *tvb,
+	packet_info *pinfo, proto_tree *tree, void *data)
+{
+	const char        *saved_curr_proto;
+	const char        *saved_heur_list_name;
+	guint16            saved_can_desegment;
+	guint              saved_layers_len = 0;
+
+	DISSECTOR_ASSERT(heur_dtbl_entry);
+
+	/* can_desegment is set to 2 by anyone which offers this api/service.
+	   then everytime a subdissector is called it is decremented by one.
+	   thus only the subdissector immediately ontop of whoever offers this
+	   service can use it.
+	   We save the current value of "can_desegment" for the
+	   benefit of TCP proxying dissectors such as SOCKS, so they
+	   can restore it and allow the dissectors they call to use
+	   the desegmentation service.
+	*/
+	saved_can_desegment        = pinfo->can_desegment;
+	pinfo->saved_can_desegment = saved_can_desegment;
+	pinfo->can_desegment       = saved_can_desegment-(saved_can_desegment>0);
+
+	saved_curr_proto = pinfo->current_proto;
+	saved_heur_list_name = pinfo->heur_list_name;
+
+	saved_layers_len = wmem_list_count(pinfo->layers);
+
+	if (!heur_dtbl_entry->enabled ||
+		(heur_dtbl_entry->protocol != NULL && !proto_is_protocol_enabled(heur_dtbl_entry->protocol))) {
+		DISSECTOR_ASSERT(data_handle->protocol != NULL);
+		call_dissector_work(data_handle, tvb, pinfo, tree, TRUE, NULL);
+		return;
+	}
+
+	if (heur_dtbl_entry->protocol != NULL) {
+		/* do NOT change this behavior - wslua uses the protocol short name set here in order
+			to determine which Lua-based heuristic dissector to call */
+		pinfo->current_proto = proto_get_protocol_short_name(heur_dtbl_entry->protocol);
+		add_layer(pinfo, proto_get_id(heur_dtbl_entry->protocol));
+	}
+
+	pinfo->heur_list_name = heur_dtbl_entry->list_name;
+
+	/* call the dissector, in case of failure call data handle (might happen with exported PDUs) */
+	if (!(*heur_dtbl_entry->dissector)(tvb, pinfo, tree, data)) {
+		call_dissector_work(data_handle, tvb, pinfo, tree, TRUE, NULL);
+
+		/*
+		 * We added a protocol layer above. The dissector
+		 * didn't accept the packet or it didn't add any
+		 * items to the tree so remove it from the list.
+		 */
+		while (wmem_list_count(pinfo->layers) > saved_layers_len) {
+			remove_last_layer(pinfo, TRUE);
+		}
+	}
+
+	/* Restore info from caller */
+	pinfo->can_desegment = saved_can_desegment;
+	pinfo->current_proto = saved_curr_proto;
+```
+
+Function `dissect_le_frame` in epan/dissectors/packet-btl2cap.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static int
+dissect_le_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+    proto_tree *btl2cap_tree, guint16 cid, guint16 psm, gboolean is_local_psm,
+    guint16 length, int offset, config_data_t *config_data, btl2cap_data_t *l2cap_data,
+    gboolean is_retransmit)
+{
+
+    tvbuff_t *new_tvb = NULL;
+    bluetooth_uuid_t   uuid;
+    btl2cap_frame_data_t *btl2cap_frame_data = NULL;
+    fragment_head *frag_btl2cap_le_sdu = NULL;
+
+    if ((!pinfo->fd->visited) && (config_data) && !is_retransmit) {
+        btl2cap_frame_data = wmem_new0(wmem_file_scope(), btl2cap_frame_data_t);
+        if (config_data->segmentation_started == 1) {
+            config_data->segment_len_rem = config_data->segment_len_rem - length;
+            if (config_data->segment_len_rem > 0) {
+                btl2cap_frame_data->more_fragments = 1;
+            } else {
+                btl2cap_frame_data->more_fragments = 0;
+                config_data->segmentation_started = 0;
+                config_data->segment_len_rem = 0;
+            }
+        } else {
+            /* First Frame in this SDU, SDU length is present */
+            guint16 sdu_length;
+
+            sdu_length = tvb_get_letohs(tvb, offset);
+            btl2cap_frame_data->first_fragment = 1;
+            if (sdu_length == length - 2) {
+                /* Complete SDU no segmentation */
+                btl2cap_frame_data->more_fragments = 0;
+                config_data->segmentation_started = 0;
+                config_data->segment_len_rem = 0;
+            } else {
+                btl2cap_frame_data->more_fragments = 1;
+                config_data->segmentation_started = 1;
+                config_data->segment_len_rem = sdu_length - (length - 2);
+            }
+        }
+        p_add_proto_data(wmem_file_scope(), pinfo, proto_btl2cap, pinfo->curr_layer_num, btl2cap_frame_data);
+    } else {
+        /* Not the first pass */
+        btl2cap_frame_data = (btl2cap_frame_data_t *)p_get_proto_data(wmem_file_scope(), pinfo, proto_btl2cap, pinfo->curr_layer_num);
+    }
+
+    col_append_str(pinfo->cinfo, COL_INFO, "Connection oriented channel, LE Information frame");
+
+    if (!btl2cap_frame_data) {
+        /* Without frame data we do not have enough information to dissect the packet */
+        proto_tree_add_item(btl2cap_tree, hf_btl2cap_payload, tvb, offset, length, ENC_NA);
+        return tvb_captured_length(tvb);
+    }
+
+
+    if (psm) {
+        proto_item        *psm_item;
+        guint16            bt_uuid;
+
+        if (p_get_proto_data(pinfo->pool, pinfo, proto_btl2cap, PROTO_DATA_BTL2CAP_PSM) == NULL) {
+            guint16 *value_data;
+```
+
+Function `dissect_btrfcomm` in epan/dissectors/packet-btrfcomm.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static gint
+dissect_btrfcomm(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
+{
+    proto_item          *ti;
+    proto_tree          *rfcomm_tree;
+    gint                 offset     = 0;
+    gint                 fcs_offset;
+    guint8               dlci, cr_flag, ea_flag;
+    guint8               frame_type, pf_flag;
+    guint16              frame_len;
+    btl2cap_data_t      *l2cap_data;
+    service_info_t      *service_info = NULL;
+
+    /* Reject the packet if data is NULL */
+    if (data == NULL)
+        return 0;
+    l2cap_data = (btl2cap_data_t *) data;
+
+    ti = proto_tree_add_item(tree, proto_btrfcomm, tvb, offset, tvb_captured_length(tvb), ENC_NA);
+    rfcomm_tree = proto_item_add_subtree(ti, ett_btrfcomm);
+
+    col_set_str(pinfo->cinfo, COL_PROTOCOL, "RFCOMM");
+
+    switch (pinfo->p2p_dir) {
+        case P2P_DIR_SENT:
+            col_set_str(pinfo->cinfo, COL_INFO, "Sent ");
+            break;
+        case P2P_DIR_RECV:
+            col_set_str(pinfo->cinfo, COL_INFO, "Rcvd ");
+            break;
+        default:
+            col_set_str(pinfo->cinfo, COL_INFO, "UnknownDirection ");
+            break;
+    }
+
+    /* flags and dlci */
+    offset = dissect_btrfcomm_address(tvb, pinfo, offset, rfcomm_tree, &ea_flag, &cr_flag, &dlci);
+    /* pf and frame type */
+    offset = dissect_btrfcomm_control(tvb, offset, rfcomm_tree, &pf_flag, &frame_type);
+    /* payload length */
+    offset = dissect_btrfcomm_payload_length(tvb, offset, rfcomm_tree, &frame_len);
+
+    if (dlci && (frame_len || (frame_type == FRAME_TYPE_UIH) || (frame_type == FRAME_TYPE_SABM))) {
+        wmem_tree_key_t       key[10];
+        guint32               k_interface_id;
+        guint32               k_adapter_id;
+        guint32               k_psm;
+        guint32               k_direction;
+        guint32               k_bd_addr_oui;
+        guint32               k_bd_addr_id;
+        guint32               k_service_type;
+        guint32               k_frame_number;
+        guint32               k_chandle;
+        guint32               k_channel;
+        guint32               k_dlci;
+        service_direction_t  *service_direction;
+        wmem_tree_t          *subtree;
+
+        k_interface_id    = l2cap_data->interface_id;
+        k_adapter_id      = l2cap_data->adapter_id;
+        k_chandle         = l2cap_data->chandle;
+```
+
+Function `dissect_coap_payload` in epan/dissectors/packet-coap.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void
+dissect_coap_payload(tvbuff_t *tvb, packet_info *pinfo, proto_tree *coap_tree, proto_tree *parent_tree, gint offset, gint offset_end, guint8 code_class, coap_info *coinfo, coap_common_dissect_t *dissect_hf, gboolean oscore)
+{
+	proto_tree *payload_tree;
+	proto_item *payload_item, *length_item;
+	tvbuff_t   *payload_tvb;
+	guint	    payload_length = offset_end - offset;
+	const char *coap_ctype_str_dis;
+	http_message_info_t message_info;
+	char	    str_payload[80];
+
+	/* coinfo->ctype_value == DEFAULT_COAP_CTYPE_VALUE: No Content-Format option present */
+	if (coinfo->ctype_value == DEFAULT_COAP_CTYPE_VALUE) {
+		/*
+		* 5.5.2.  Diagnostic Payload
+		*
+		* If no Content-Format option is given, the payload of responses
+		* indicating a client or server error is a brief human-readable
+		* diagnostic message, explaining the error situation. This diagnostic
+		* message MUST be encoded using UTF-8 [RFC3629], more specifically
+		* using Net-Unicode form [RFC5198].
+		*/
+		if ((code_class >= 4) && (code_class <= 5)) {
+			coinfo->ctype_str = "text/plain; charset=utf-8";
+			coap_ctype_str_dis = "text/plain";
+		} else {
+			/* Assume no Content-Format is opaque octet stream */
+			coinfo->ctype_str = "application/octet-stream";
+			coap_ctype_str_dis = coinfo->ctype_str;
+		}
+	}
+	/* coinfo->ctype_value == 0: Content-Format option present with length 0 */
+	else if (coinfo->ctype_value == 0) {
+		/* coinfo->ctype_str is already set by option parsing routine */
+		coap_ctype_str_dis = "text/plain";
+	} else {
+		coap_ctype_str_dis = coinfo->ctype_str;
+	}
+
+	snprintf(str_payload, sizeof(str_payload),
+			"Payload Content-Format: %s%s, Length: %u",
+			coinfo->ctype_str, coinfo->ctype_value == DEFAULT_COAP_CTYPE_VALUE ?
+			" (no Content-Format)" : "", payload_length);
+
+	payload_item = proto_tree_add_string(coap_tree, dissect_hf->hf.payload,
+					     tvb, offset, payload_length,
+					     str_payload);
+	payload_tree = proto_item_add_subtree(payload_item, dissect_hf->ett.payload);
+
+	proto_tree_add_string(payload_tree, dissect_hf->hf.payload_desc, tvb, offset, 0, coinfo->ctype_str);
+	length_item = proto_tree_add_uint(payload_tree, dissect_hf->hf.payload_length, tvb, offset, 0, payload_length);
+	proto_item_set_generated(length_item);
+	payload_tvb = tvb_new_subset_length(tvb, offset, payload_length);
+
+	message_info.type = HTTP_OTHERS;
+	message_info.media_str = wmem_strbuf_get_str(coinfo->uri_str_strbuf);
+	dissector_try_string(media_type_dissector_table, coap_ctype_str_dis,
+			     payload_tvb, pinfo, parent_tree, &message_info);
+
+	if (coinfo->object_security && !oscore) {
+		proto_item_set_text(payload_item, "Encrypted OSCORE Data");
+```
+
+Function `dissect_i_frame` in epan/dissectors/packet-btl2cap.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static int
+dissect_i_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+        proto_tree *btl2cap_tree, psm_data_t *psm_data, guint16 length,
+        gint offset, config_data_t *config_data, btl2cap_data_t *l2cap_data)
+{
+    tvbuff_t         *next_tvb = NULL;
+    guint16           control, segment;
+    guint16           sdulen;
+    proto_item*       ti_control;
+    proto_tree*       ti_control_subtree;
+    sdu_reassembly_t *mfp      = NULL;
+    guint16           psm      = (psm_data ? psm_data->psm : 0);
+
+    control = tvb_get_letohs(tvb, offset);
+    segment = (control & 0xC000) >> 14;
+    switch (segment) {
+    case 0:
+        col_append_str(pinfo->cinfo, COL_INFO, "[I] Unsegmented SDU");
+        break;
+    case 1:
+        col_append_str(pinfo->cinfo, COL_INFO, "[I] Start SDU");
+        break;
+    case 2:
+        col_append_str(pinfo->cinfo, COL_INFO, "[I] End SDU");
+        break;
+    case 3:
+        col_append_str(pinfo->cinfo, COL_INFO, "[I] Continuation SDU");
+        break;
+    }
+    ti_control = proto_tree_add_none_format(btl2cap_tree, hf_btl2cap_control, tvb,
+                                            offset, 2, "Control: %s reqseq:%d r:%d txseq:%d",
+                                            val_to_str_const((control & 0xC000) >> 14, control_sar_vals, "unknown"),
+                                            (control & 0x3F00) >> 8,
+                                            (control & 0x0080) >> 7,
+                                            (control & 0x007E) >> 1);
+    ti_control_subtree = proto_item_add_subtree(ti_control, ett_btl2cap_control);
+    proto_tree_add_item(ti_control_subtree, hf_btl2cap_control_sar, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item(ti_control_subtree, hf_btl2cap_control_reqseq, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item(ti_control_subtree, hf_btl2cap_control_retransmissiondisable, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item(ti_control_subtree, hf_btl2cap_control_txseq, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+    proto_tree_add_item(ti_control_subtree, hf_btl2cap_control_type, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+    offset  +=  2;
+
+    /*Segmented frames with SAR = start have an extra SDU length header field*/
+    if (segment == 0x01) {
+        proto_item *pi;
+
+        sdulen = tvb_get_letohs(tvb, offset);
+        pi = proto_tree_add_item(btl2cap_tree, hf_btl2cap_sdulength, tvb, offset, 2, ENC_LITTLE_ENDIAN);
+        offset += 2;
+
+
+        /* Detect malformed data */
+
+        if (length <= 6) {
+            expert_add_info_format(pinfo, pi, &ei_btl2cap_sdulength_bad,
+                    "SDU length too short: %u", length);
+            THROW(ReportedBoundsError);
+        }
+
+        length -= 6; /*Control, SDUlength, FCS*/
+```
+
+Function `dissect_value_x5cert` in epan/dissectors/packet-cose.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static void dissect_value_x5cert(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, gint *offset) {
+    wscbor_chunk_t *chunk_item = wscbor_chunk_read(wmem_packet_scope(), tvb, offset);
+    tvbuff_t *tvb_item = wscbor_require_bstr(wmem_packet_scope(), chunk_item);
+
+    if (tvb_item) {
+        // disallow column text rewrite
+        gchar *info_text = wmem_strdup(wmem_packet_scope(), col_get_text(pinfo->cinfo, COL_INFO));
+
+        TRY {
+            dissector_try_string(
+                table_media,
+                "application/pkix-cert",
+                tvb_item,
+                pinfo,
+                tree,
+                NULL
+            );
+        }
+        CATCH_ALL {}
+        ENDTRY;
+
+        col_add_str(pinfo->cinfo, COL_INFO, info_text);
+    }
+```
+
+Function `dissect_dcp_etsi` in epan/dissectors/packet-dcp-etsi.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static int
+dissect_dcp_etsi(tvbuff_t * tvb, packet_info * pinfo, proto_tree * tree, void * data _U_)
+{
+  guint8 *sync;
+  proto_tree *dcp_tree;
+  proto_item *ti;
+
+  if(tvb_captured_length(tvb) < 11)
+    return FALSE;
+
+  /* Clear out stuff in the info column */
+  col_clear(pinfo->cinfo, COL_INFO);
+  col_set_str (pinfo->cinfo, COL_PROTOCOL, "DCP (ETSI)");
+    /*col_append_fstr (pinfo->cinfo, COL_INFO, " tvb %d", tvb_length(tvb));*/
+
+  ti = proto_tree_add_item (tree, proto_dcp_etsi, tvb, 0, -1, ENC_NA);
+  dcp_tree = proto_item_add_subtree (ti, ett_edcp);
+
+  sync = tvb_get_string_enc(pinfo->pool, tvb, 0, 2, ENC_ASCII);
+  dissector_try_string(dcp_dissector_table, (char*)sync, tvb, pinfo, dcp_tree, NULL);
+
+  return tvb_captured_length(tvb);
+}
+```
+
+Function `dissect_dns_answer` in epan/dissectors/packet-dns.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static int
+dissect_dns_answer(tvbuff_t *tvb, int offsetx, int dns_data_offset,
+  proto_tree *dns_tree, packet_info *pinfo,
+  gboolean is_mdns)
+{
+  const gchar  *name;
+  gchar        *name_out;
+  int           name_len;
+  guint16       dns_type;
+  guint16       dns_class;
+  int           flush;
+  const char   *class_name;
+  const char   *type_name;
+  int           data_offset;
+  int           cur_offset;
+  int           data_start;
+  gushort       data_len;
+  proto_tree   *rr_tree = NULL;
+  proto_item   *trr     = NULL;
+  guint         used_bytes;
+
+  data_start = data_offset = offsetx;
+  cur_offset = offsetx;
+
+  used_bytes = get_dns_name_type_class(tvb, offsetx, dns_data_offset, &name, &name_len,
+                                &dns_type, &dns_class);
+
+  /* The offset if the total used bytes minus 2 bytes for qtype and 2 bytes for qclass */
+  data_offset += used_bytes;
+  cur_offset += used_bytes;
+  if (is_mdns) {
+    /* Split the FLUSH flag and the class */
+    flush = dns_class & C_FLUSH;
+    dns_class &= ~C_FLUSH;
+  } else {
+    flush = 0;
+  }
+  type_name = val_to_str_ext(dns_type, &dns_types_vals_ext, "Unknown (%d)");
+  class_name = val_to_str_const(dns_class, dns_classes, "Unknown");
+
+  data_offset += 4;
+  cur_offset += 4;
+
+  data_len = tvb_get_ntohs(tvb, data_offset);
+
+  data_offset += 2;
+  cur_offset  += 2;
+
+  col_append_fstr(pinfo->cinfo, COL_INFO, " %s", type_name);
+  if (is_mdns && flush) {
+    col_append_str(pinfo->cinfo, COL_INFO, ", cache flush");
+  }
+
+  if (dns_tree != NULL) {
+    /*
+     * The name might contain octets that aren't printable characters,
+     * format it for display.
+     */
+    name_out = format_text(wmem_packet_scope(), (const guchar*)name, name_len);
+    if (dns_type != T_OPT) {
+      rr_tree = proto_tree_add_subtree_format(dns_tree, tvb, offsetx,
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

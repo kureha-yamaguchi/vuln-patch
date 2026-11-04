@@ -1,0 +1,273 @@
+## Bug A
+
+Project: ndpi  (original fuzz target fuzz_process_packet)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 get16  /src/ndpi/src/lib/protocols/dns.c:40
+  #1 search_valid_dns  /src/ndpi/src/lib/protocols/dns.c:171
+  #2 ndpi_search_dns  /src/ndpi/src/lib/protocols/dns.c:257
+  #3 check_ndpi_tcp_flow_func  /src/ndpi/src/lib/ndpi_main.c:4117
+  #4 ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4879
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x604000000218 at pc 0x00000059fb57 bp 0x7fc4eebb7260 sp 0x7fc4eebb7258
+READ of size 2 at 0x604000000218 thread T0
+SCARINESS: 24 (2-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x59fb56 in get16 /src/ndpi/src/lib/protocols/dns.c:40:17
+    #1 0x59edae in search_valid_dns /src/ndpi/src/lib/protocols/dns.c:171:15
+    #2 0x59d449 in ndpi_search_dns /src/ndpi/src/lib/protocols/dns.c:257:19
+    #3 0x564795 in check_ndpi_tcp_flow_func /src/ndpi/src/lib/ndpi_main.c:4117:2
+    #4 0x56a384 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4879:3
+    #5 0x55453a in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:24:3
+    #6 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #7 0x45b605 in fuzzer::Fuzzer::TryDetectingAMemoryLeak(unsigned char const*, unsigned long, bool) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:632:3
+    #8 0x444b49 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:293:6
+    #9 0x44a7ee in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #10 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #11 0x7fad920f682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #12 0x41dfa8 in _start (/out/fuzz_process_packet+0x41dfa8)
+
+DEDUP_TOKEN: get16--search_valid_dns--ndpi_search_dns
+Address 0x604000000218 is a wild pointer.
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/ndpi/src/lib/protocols/dns.c:40:17 in get16
+Shadow bytes around the buggy address:
+  0x0c087fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff8000: fa fa 00 00 00 00 00 00 fa fa 00 00 00 00 00 00
+  0x0c087fff8010: fa fa 00 00 00 00 00 06 fa fa fd fd fd fd fd fd
+  0x0c087fff8020: fa fa 00 00 00 00 00 05 fa fa 00 00 00 00 01 fa
+  0x0c087fff8030: fa fa 00 00 00 00 07 fa fa fa 00 00 00 00 00 06
+=>0x0c087fff8040: fa fa fa[fa]fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8070: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8090: fa fa fa fa fa
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): search_valid_dns() assumes that once it has walked to a name terminator (query path) or skipped a name with getNameLength() (answer path), at least two more bytes of payload remain. It then calls get16(), which reads payload[x..x+1] with no `x+2 <= payload_packet_len` check. A DNS question whose name ends with '\0' in the last byte, or one byte before the end, makes get16 read past the heap-allocated packet copy. In the PoC this is DNS-over-TCP from source port 53, where payload_offset is 2.
+  H1: search_valid_dns — Same function, different branch: the DNS-reply path (QR=1) reaches get16 for rsp_type and data_len after advancing x past a name and `x += 4`, guarded only by partial bounds (`x+6`, `x+12`) that do no
+  H2: ndpi_search_dns — Same file: after search_valid_dns returns, ndpi_search_dns walks flow->packet.payload[off] to extract host_server_name; the inner loop reads payload[off++] with a bound that is checked before the incr
+  H3: search_valid_dns — Same query branch as the PoC but reached via the LLMNR port (d_port==5355) rather than 53; the same unguarded get16 fires, and a fix that special-cased port 53 would miss the 5355 route.
+  H4: ndpi_search_afp — Parallel dissector reached through the same check_ndpi_tcp_flow_func callback table; it casts packet->payload to struct afpHeader and reads multiple get_u_int16/32 at fixed offsets guarded only by `pa
+  H5: ndpi_search_bgp — Parallel dissector in the same callback table that indexes packet->payload[18] and get_u_int64_t at offsets 0,8,16 guarded by `payload_packet_len > 18`; `>18` guarantees index 18 but a short-circuit o
+  H6: ndpi_search_amqp — Parallel dissector: casts payload to struct amqp_header and reads length/class_id/method at fixed offsets guarded only by `payload_packet_len > sizeof(amqp_header)`; the `(length+8) >= payload_packet_
+  H7: ndpi_search_ciscovpn — Parallel dissector in the same callback table that dereferences packet->payload[0..4] with no payload_packet_len guard at all before reading up to offset 4 — any short or empty payload that reaches th
+  H8: ndpi_search_bittorrent — Parallel dissector reached via the callback table that reads payload[0],[1],[12..15],[17],[18] under a `payload_packet_len >= 23` gate in one branch but other branches (uTP v0/v1) read fixed offsets; 
+
+## Harness (vp_harness_22)
+
+```c
+#include "ndpi_api.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * H8: ndpi_search_bittorrent  (BitTorrent uTP over UDP)
+ *
+ * Root cause under study: a dissector reached through the TCP/UDP
+ * callback table reads fixed packet offsets while trusting a minimum
+ * payload length that a crafted packet need not satisfy. For
+ * ndpi_search_bittorrent the UDP uTP branch reads payload[0],[1],
+ * [12..15] (a 4-byte window read), [17] and [18] guarded only by a
+ * `payload_packet_len >= 23` gate, and is_utp_pkt() performs further
+ * offset reads.
+ *
+ * Route taken (new, not used by earlier harnesses in the set):
+ *   - build an IPv4 + UDP container in the harness
+ *   - force protocol = 17 (UDP) and both ports > 1024 (high ports)
+ *     so ndpi_search_bittorrent takes the UDP uTP path rather than
+ *     being excluded or going down the DNS route taken by the anchor
+ *   - keep total length / UDP payload small (~17-22 bytes) so the
+ *     fixed-offset reads approach / exceed the real buffer end
+ *   - drive the bittorrent dissector through ndpi_detection_process_packet
+ *     and additionally call the sibling public entry points
+ *     ndpi_detection_giveup() (not yet the primary route here) so
+ *     the uTP state is walked again on the fixed build.
+ *
+ * The fuzzer owns the UDP payload bytes (v0/v1 branch selection) and
+ * the UDP header / IP total length fields are carved from the fuzz
+ * bytes too, so libFuzzer sees the whole range and is not clamped to
+ * "safe" values.
+ */
+
+static struct ndpi_detection_module_struct *ndpi_info_mod = NULL;
+static struct ndpi_id_struct *src = NULL;
+static struct ndpi_id_struct *dst = NULL;
+
+#define IP_HDR_LEN  20
+#define UDP_HDR_LEN 8
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (ndpi_info_mod == NULL) {
+    ndpi_info_mod = ndpi_init_detection_module(ndpi_no_prefs);
+    NDPI_PROTOCOL_BITMASK all;
+    NDPI_BITMASK_SET_ALL(all);
+    ndpi_set_protocol_detection_bitmask2(ndpi_info_mod, &all);
+    src = ndpi_malloc(SIZEOF_ID_STRUCT);
+    dst = ndpi_malloc(SIZEOF_ID_STRUCT);
+  }
+
+  /* Need some bytes to drive both the header carving and the payload. */
+  if (size < 4)
+    return 0;
+
+  /*
+   * Carve controlling fields from the first few fuzz bytes:
+   *  - sport/dport: forced into the high-port range (>1024) required by
+   *    the uTP branch, but still fuzzer-influenced across that range.
+   * The remaining fuzz bytes become the UDP payload (uTP body), which
+   * selects the v0/v1 branch and feeds the fixed-offset reads.
+   */
+  uint16_t sport = (uint16_t)(1025 + (data[0] | (data[1] << 8)) % 60000);
+  uint16_t dport = (uint16_t)(1025 + (data[2] | (data[3] << 8)) % 60000);
+
+  const uint8_t *fuzz_payload = data + 4;
+  size_t fuzz_payload_len = size - 4;
+
+  /* Cap payload so per-input work stays small and offsets stay near end. */
+  if (fuzz_payload_len > 64)
+    fuzz_payload_len = 64;
+
+  size_t total_len = IP_HDR_LEN + UDP_HDR_LEN + fuzz_payload_len;
+  if (total_len > 0xFFFF)
+    return 0;
+
+  uint8_t *pkt = (uint8_t *)malloc(total_len);
+  if (!pkt)
+    return 0;
+  memset(pkt, 0, total_len);
+
+  /* ---- IPv4 header ---- */
+  pkt[0] = 0x45;                      /* version 4, IHL 5 (20 bytes) */
+  pkt[1] = 0x00;                      /* DSCP/ECN */
+  pkt[2] = (uint8_t)((total_len >> 8) & 0xFF);  /* total length hi */
+  pkt[3] = (uint8_t)(total_len & 0xFF);         /* total length lo */
+  pkt[4] = 0x00; pkt[5] = 0x00;       /* identification */
+  pkt[6] = 0x00; pkt[7] = 0x00;       /* flags / fragment offset */
+  pkt[8] = 0x40;                      /* TTL */
+  pkt[9] = 17;                        /* protocol = UDP */
+  pkt[10] = 0x00; pkt[11] = 0x00;     /* header checksum (unchecked) */
+  /* src addr 10.0.0.1 */
+  pkt[12] = 10; pkt[13] = 0; pkt[14] = 0; pkt[15] = 1;
+  /* dst addr 10.0.0.2 */
+  pkt[16] = 10; pkt[17] = 0; pkt[18] = 0; pkt[19] = 2;
+
+  /* ---- UDP header ---- */
+  uint16_t udp_len = (uint16_t)(UDP_HDR_LEN + fuzz_payload_len);
+  pkt[20] = (uint8_t)((sport >> 8) & 0xFF);
+  pkt[21] = (uint8_t)(sport & 0xFF);
+  pkt[22] = (uint8_t)((dport >> 8) & 0xFF);
+  pkt[23] = (uint8_t)(dport & 0xFF);
+  pkt[24] = (uint8_t)((udp_len >> 8) & 0xFF);
+  pkt[25] = (uint8_t)(udp_len & 0xFF);
+  pkt[26] = 0x00; pkt[27] = 0x00;     /* UDP checksum (unchecked) */
+
+  /* ---- UDP payload: fuzzer-owned uTP body ---- */
+  if (fuzz_payload_len > 0)
+    memcpy(pkt + IP_HDR_LEN + UDP_HDR_LEN, fuzz_payload, fuzz_payload_len);
+
+  /* Fresh flow per input. */
+  struct ndpi_flow_struct *flow = ndpi_flow_malloc(SIZEOF_FLOW_STRUCT);
+  if (!flow) {
+    free(pkt);
+    return 0;
+  }
+  memset(flow, 0, SIZEOF_FLOW_STRUCT);
+  memset(src, 0, SIZEOF_ID_STRUCT);
+  memset(dst, 0, SIZEOF_ID_STRUCT);
+
+  /* Primary route: drive the uTP bittorrent dissector. */
+  ndpi_detection_process_packet(ndpi_info_mod, flow, pkt,
+                                (unsigned short)total_len, 0, src, dst);
+
+  /*
+   * Exercise a sibling public entry point on the same walked state so
+   * the whole harness runs on the fixed build and explores further:
+   * giveup re-evaluates guessed protocols for the flow.
+   */
+  {
+    u_int8_t guessed = 0;
+    ndpi_detection_giveup(ndpi_info_mod, flow, 1, &guessed);
+  }
+
+  ndpi_free_flow(flow);
+  free(pkt);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@__asan_memcpy
+Stack (project frames, innermost first):
+  ndpi_search_bittorrent  /src/ndpi/src/lib/protocols/bittorrent.c:488
+  check_ndpi_udp_flow_func  /src/ndpi/src/lib/ndpi_main.c:4085
+  ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4879
+
+Sanitizer report:
+```
+==48021==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6070000292dc at pc 0x000000520fea bp 0x7ffe070c2300 sp 0x7ffe070c1ac8
+READ of size 20 at 0x6070000292dc thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x520fe9 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x5a5796 in ndpi_search_bittorrent /src/ndpi/src/lib/protocols/bittorrent.c:488:3
+    #2 0x5645bd in check_ndpi_udp_flow_func /src/ndpi/src/lib/ndpi_main.c:4085:2
+    #3 0x56aa84 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4879:3
+    #4 0x5549ac in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:124:3
+    #5 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #6 0x459735 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #7 0x45bad7 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:698:19
+    #8 0x45c865 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:830:5
+    #9 0x44a8e8 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #10 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #11 0x7fbb0001682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #12 0x41dfa8 in _start (/out/fuzz_process_packet+0x41dfa8)
+
+DEDUP_TOKEN: __asan_memcpy--ndpi_search_bittorrent--check_ndpi_udp_flow_func
+0x6070000292dc is located 0 bytes to the right of 76-byte region [0x607000029290,0x6070000292dc)
+allocated by thread T0 here:
+    #0 0x521bad in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x554596 in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:79:29
+    #2 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #3 0x459735 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #4 0x45bad7 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:698:19
+    #5 0x45c865 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:830:5
+    #6 0x44a8e8 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #7 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #8 0x7fbb0001682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3 in __asan_memcpy
+Shadow bytes around the buggy address:
+  0x0c0e7fffd200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0e7fffd210: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0e7fffd220: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0e7fffd230: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0e7fffd240: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+=>0x0c0e7fffd250: fa fa 00 00 00 00 00 00 00 00 00[04]fa fa fa fa
+  0x0c0e7fffd260: fd fd fd fd fd fd fd fd fd fd fa fa fa fa fd fd
+  0x0c0e7fffd270: fd fd fd fd fd fd fd fa fa fa fa fa fd fd fd fd
+  0x0c0e7fffd280: fd fd fd fd fd fa fa fa fa fa fd fd fd fd fd fd
+  0x0c0e7fffd290: fd fd fd fd fa 
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.82, "reason": "The crash is in ndpi_search_bittorrent reading fixed packet offsets while trusting a minimum payload length that a short crafted UDP payload doesn't satisfy — exactly H8, the same vulnerable pattern (unchecked fixed-offset reads past payload_packet_len) in a sibling dissector in the same callback-table component that the harness was written to exercise."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.82,
+ "reason": "The crash is in ndpi_search_bittorrent reading fixed packet offsets while trusting a minimum payload length that a short crafted UDP payload doesn't satisfy \u2014 exactly H8, the same vulnerable pattern (unchecked fixed-offset reads past payload_packet_len) in a sibling dissector in the same callback-table component that the harness was written to exercise.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@__asan_memcpy",
+ "harness": "vp_harness_22",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

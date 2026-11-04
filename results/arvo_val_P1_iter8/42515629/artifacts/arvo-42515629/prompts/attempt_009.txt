@@ -1,0 +1,1251 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x6020000fe252 thread T0
+  crash stack (innermost first):
+    #0 get_utf_8_string  [epan/charsets.c:118]
+    #1 dissect_form_urlencoded  [epan/dissectors/packet-http-urlencoded.c:159]
+    #2 call_dissector_through_handle  [epan/packet.c:821]
+    #3 call_dissector_work  [epan/packet.c:912]
+    #4 dissector_try_string_new  [epan/packet.c:1832]
+    #5 dissector_try_string  [epan/packet.c:1857]
+    #6 dissect_wsp_common  [epan/dissectors/packet-wsp.c:5007]
+    #7 dissect_wsp_fromudp  [epan/dissectors/packet-wsp.c:5051]
+    #8 call_dissector_through_handle  [epan/packet.c:821]
+    #9 call_dissector_work  [epan/packet.c:912]
+    #10 dissector_try_uint_new  [epan/packet.c:1515]
+    #11 dissector_try_uint  [epan/packet.c:1539]
+  the memory involved was allocated/freed at:
+    #0 g_malloc
+    #1 get_form_key_value  [epan/dissectors/packet-http-urlencoded.c:64]
+    #2 dissect_form_urlencoded  [epan/dissectors/packet-http-urlencoded.c:149]
+    #3 call_dissector_through_handle  [epan/packet.c:821]
+    #4 call_dissector_work  [epan/packet.c:912]
+    #5 dissector_try_string_new  [epan/packet.c:1832]
+  the recorded PoC is 15 bytes
+  its first bytes: 0b 84 20 20 20 20 20 ff 20 06 01 92 25 41 41  |..     . ...%AA|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `get_utf_8_string` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : get_utf_8_string assumes the byte at *ptr is readable for the full length it was given, but dissect_form_urlencoded passes it a NUL-terminated key/value buffer allocated by get_form_key_value whose stored length (next_offset - offset) is computed from tvb offsets and can exceed the actual bytes copied into that heap buffer; when a multi-byte UTF-8 lead byte sits at the end, the scanner reads continuation bytes past the allocation.
+  controlled by: tvb bytes making up the urlencoded key/value (the '%'-escaped payload and separators '=' '&'); next_offset - offset length argument passed to get_utf_8_string; the heap allocation size chosen in get_form_key_value (packet-http-urlencoded.c:64); placement of a UTF-8 lead byte (0xc2..0xf4) at/near the end of the decoded buffer
+  sibling hypotheses (other sites that make the same assumption):
+    H1. get_utf_8_string [same as PoC (WSP->http-urlencoded value branch)] — The faulting helper is also reached via the value branch (second get_utf_8_string call on get_form_key_value('&') output), which allocates and sizes its buffer independently; the fix site for the value path is the same function but a distinct caller offset, so a value ending in a lead byte overruns separately.
+    H2. tvb_get_utf_8_string [ENC_UTF_8 string extraction path (different helper, same scanner)] — Another caller of get_utf_8_string: it passes a length taken from tvb and a ptr from ensure_contiguous; if the caller's length is derived separately from the backing bytes, the same trailing-lead-byte overread exists but is fixed in a different wrapper.
+    H3. tvb_get_utf_8_stringz [ENC_UTF_8 NUL-terminated string path] — Third caller of get_utf_8_string: computes length by scanning for a terminating NUL in the tvb; a non-terminated or truncated buffer yields a length that outruns the readable bytes, triggering the identical overread not addressed by the urlencoded fix.
+    H4. get_form_key_value [same as PoC] — This is the allocator that sizes the buffer get_utf_8_string later scans; the real bug is the mismatch between the heap allocation length and the length it reports to the caller. Hardening here (clamping next_offset-offset to captured bytes) is a distinct fix site the urlencoded patch may have missed.
+    H5. dissect_coap_payload [CoAP dialect feeding the media-type dissector table] — Parallel caller of dissector_try_string that dispatches to the media-type table (same table that selects http-urlencoded) with a payload tvb_new_subset_length sized from offset_end-offset; a CoAP payload declared text/plain or urlencoded reaches the same get_utf_8_string without the WSP scaffold, so the fix must cover this entry too.
+    H6. dissect_dcp_etsi [DCP-ETSI dialect] — Another dissector_try_string caller using a 2-byte 'sync' key into its own table; it demonstrates the same unchecked string-dispatch pattern and could route into UTF-8 string handling with attacker-sized subsets, a separate fix site for the shared helper assumption.
+    H7. dissect_value_x5cert [COSE/CBOR dialect] — Parallel dissector_try_string caller passing a bstr tvb (wscbor_require_bstr) whose length comes from CBOR; the subset tvb length is attacker-controlled and dispatched to the media table, reaching string decoders with the same over-length assumption outside the fixed path.
+    H8. ros_try_string [ROS/ACSE dialect] — Name-sibling of dissector_try_string that performs OID-keyed dispatch and invokes an operation dissector on a tvb; it is a distinct string-dispatch implementation that could reach UTF-8 string extraction with lengths trusted from the file, a copy the fix would not touch.
+    H9. dissect_dns_answer [DNS dialect] — Reads data_len=tvb_get_ntohs then formats name with format_text using name_len derived from tvb; this is the same class of 'trust a length field from the record and read that many bytes' assumption in a sibling file, a separate overread fix site if name/rdata length outruns captured bytes.
+
+THIS HARNESS IS ASSIGNED H2: tvb_get_utf_8_string.
+  route: Reach any dissector that calls tvb_get_utf_8_string with ENC_UTF_8 on a field whose declared length extends to the tvb end; drive via the epan file fuzzer with a container that routes to such a dissector.
+  variant: ENC_UTF_8 string extraction path (different helper, same scanner)
+  scaffold: Minimal pcapng selecting a dissector using proto_tree_add_item(...ENC_UTF_8) over a length-prefixed string; fuzzer owns the string body and the length field.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `get_utf_8_string` in epan/charsets.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+guint8 *
+get_utf_8_string(wmem_allocator_t *scope, const guint8 *ptr, gint length)
+{
+    wmem_strbuf_t *str;
+    guint8 ch;
+    const guint8 *prev;
+
+    str = wmem_strbuf_sized_new(scope, length+1, 0);
+
+    /* See the Unicode Standard conformance chapter at
+     * https://www.unicode.org/versions/Unicode13.0.0/ch03.pdf especially
+     * Table 3-7 "Well-Formed UTF-8 Byte Sequences" and
+     * U+FFFD Substitution of Maximal Subparts. */
+    while (length > 0) {
+        gsize unichar_len;
+        ch = *ptr;
+
+        if (ch < 0x80) {
+            wmem_strbuf_append_c(str, ch);
+        } else if (ch < 0xc2 || ch > 0xf4) {
+            wmem_strbuf_append_unichar(str, UNREPL);
+        } else {
+            prev = ptr;
+            if (ch < 0xe0) { /* 110xxxxx, 2 byte char */
+                unichar_len = 2;
+            } else if (ch < 0xf0) { /* 1110xxxx, 3 byte char */
+                unichar_len = 3;
+                ptr++;
+                length--;
+                if (length < 1) {
+                    wmem_strbuf_append_unichar(str, UNREPL);
+                    continue;
+                }
+                switch (ch) {
+                    case 0xe0:
+                        if (*ptr < 0xa0 || *ptr > 0xbf) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                        break;
+                    case 0xed:
+                        if (*ptr < 0x80 || *ptr > 0x9f) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                        break;
+                    default:
+                        if (*ptr < 0x80 || *ptr > 0xbf) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                }
+            } else { /* 11110xxx, 4 byte char - > 0xf4 excluded above */
+                unichar_len = 4;
+                ptr++;
+                length--;
+                if (length < 1) {
+                    wmem_strbuf_append_unichar(str, UNREPL);
+                    continue;
+                }
+                switch (ch) {
+                    case 0xf0:
+                        if (*ptr < 0x90 || *ptr > 0xbf) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                        break;
+                    case 0xf4:
+                        if (*ptr < 0x80 || *ptr > 0x8f) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                        break;
+                    default:
+                        if (*ptr < 0x80 || *ptr > 0xbf) {
+                            wmem_strbuf_append_unichar(str, UNREPL);
+                            continue;
+                        }
+                }
+                ptr++;
+                length--;
+                if (length < 1) {
+                    wmem_strbuf_append_unichar(str, UNREPL);
+                    continue;
+                }
+                if (*ptr < 0x80 || *ptr > 0xbf) {
+                    wmem_strbuf_append_unichar(str, UNREPL);
+                    continue;
+                }
+            }
+
+            ptr++;
+            length--;
+            if (length < 1) {
+                wmem_strbuf_append_unichar(str, UNREPL);
+                continue;
+            }
+            if (*ptr < 0x80 || *ptr > 0xbf) {
+                wmem_strbuf_append_unichar(str, UNREPL);
+                continue;
+            } else {
+                wmem_strbuf_append_len(str, prev, unichar_len);
+            }
+        }
+
+        ptr++;
+        length--;
+    }
+
+    return (guint8 *) wmem_strbuf_finalize(str);
+}
+```
+
+Function `dissect_form_urlencoded` in epan/dissectors/packet-http-urlencoded.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+dissect_form_urlencoded(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)
+{
+	proto_tree	*url_tree;
+	proto_tree	*sub;
+	proto_item	*ti;
+	gint		offset = 0, next_offset;
+	const char	*data_name;
+	http_message_info_t *message_info;
+
+	data_name = pinfo->match_string;
+	if (! (data_name && data_name[0])) {
+		/*
+		 * No information from "match_string"
+		 */
+		message_info = (http_message_info_t *)data;
+		if (message_info == NULL) {
+			/*
+			 * No information from dissector data
+			 */
+			data_name = NULL;
+		} else {
+			data_name = message_info->media_str;
+			if (! (data_name && data_name[0])) {
+				/*
+				 * No information from dissector data
+				 */
+				data_name = NULL;
+			}
+		}
+	}
+
+	if (data_name)
+		col_append_sep_fstr(pinfo->cinfo, COL_INFO, " ", "(%s)", data_name);
+
+	ti = proto_tree_add_item(tree, proto_urlencoded, tvb, 0, -1, ENC_NA);
+	if (data_name)
+		proto_item_append_text(ti, ": %s", data_name);
+	url_tree = proto_item_add_subtree(ti, ett_form_urlencoded);
+
+	while (tvb_reported_length_remaining(tvb, offset) > 0) {
+		const int start_offset = offset;
+		char *key, *value;
+		char *key_decoded, *value_decoded;
+
+		sub = proto_tree_add_subtree(url_tree, tvb, offset, 0, ett_form_keyvalue, &ti, "Form item");
+
+		next_offset = get_form_key_value(tvb, &key, offset, '=');
+		if (next_offset == -1)
+			break;
+		/* XXX: Only UTF-8 is conforming according to WHATWG, though we
+		 * ought to look for a "charset" parameter in media_str
+		 * to handle other encodings.
+		 * Our charset functions should probably return a boolean
+		 * indicating that replacement characters had to be used,
+		 * and that the string was not the expected encoding.
+		 */
+		key_decoded = get_utf_8_string(pinfo->pool, key, next_offset - offset);
+		proto_tree_add_string(sub, hf_form_key, tvb, offset, next_offset - offset, key_decoded);
+		proto_item_append_text(sub, ": \"%s\"", format_text(pinfo->pool, key, strlen(key)));
+
+		offset = next_offset+1;
+
+		next_offset = get_form_key_value(tvb, &value, offset, '&');
+		if (next_offset == -1)
+			break;
+		value_decoded = get_utf_8_string(pinfo->pool, value, next_offset - offset);
+		proto_tree_add_string(sub, hf_form_value, tvb, offset, next_offset - offset, value_decoded);
+		proto_item_append_text(sub, " = \"%s\"", format_text(pinfo->pool, value, strlen(value)));
+
+		offset = next_offset+1;
+
+		proto_item_set_len(ti, offset - start_offset);
+	}
+
+	return tvb_captured_length(tvb);
+}
+```
+
+Function `call_dissector_through_handle` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+call_dissector_through_handle(dissector_handle_t handle, tvbuff_t *tvb,
+			      packet_info *pinfo, proto_tree *tree, void *data)
+{
+	const char *saved_proto;
+	int         len;
+
+	saved_proto = pinfo->current_proto;
+
+	if ((handle->protocol != NULL) && (!proto_is_pino(handle->protocol))) {
+		pinfo->current_proto =
+			proto_get_protocol_short_name(handle->protocol);
+	}
+
+	if (handle->dissector_type == DISSECTOR_TYPE_SIMPLE) {
+		len = ((dissector_t)handle->dissector_func)(tvb, pinfo, tree, data);
+	}
+	else if (handle->dissector_type == DISSECTOR_TYPE_CALLBACK) {
+		len = ((dissector_cb_t)handle->dissector_func)(tvb, pinfo, tree, data, handle->dissector_data);
+	}
+	else {
+		ws_assert_not_reached();
+	}
+	pinfo->current_proto = saved_proto;
+
+	return len;
+}
+```
+
+Function `call_dissector_work` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo,
+		    proto_tree *tree, gboolean add_proto_name, void *data)
+{
+	const char  *saved_proto;
+	guint16      saved_can_desegment;
+	int          len;
+	guint        saved_layers_len = 0;
+	guint        saved_tree_count = tree ? tree->tree_data->count : 0;
+
+	if (handle->protocol != NULL &&
+	    !proto_is_protocol_enabled(handle->protocol)) {
+		/*
+		 * The protocol isn't enabled.
+		 */
+		return 0;
+	}
+
+	saved_proto = pinfo->current_proto;
+	saved_can_desegment = pinfo->can_desegment;
+	saved_layers_len = wmem_list_count(pinfo->layers);
+	DISSECTOR_ASSERT(saved_layers_len < PINFO_LAYER_MAX_RECURSION_DEPTH);
+
+	/*
+	 * can_desegment is set to 2 by anyone which offers the
+	 * desegmentation api/service.
+	 * Then everytime a subdissector is called it is decremented
+	 * by one.
+	 * Thus only the subdissector immediately on top of whoever
+	 * offers this service can use it.
+	 * We save the current value of "can_desegment" for the
+	 * benefit of TCP proxying dissectors such as SOCKS, so they
+	 * can restore it and allow the dissectors they call to use
+	 * the desegmentation service.
+	 */
+	pinfo->saved_can_desegment = saved_can_desegment;
+	pinfo->can_desegment = saved_can_desegment-(saved_can_desegment>0);
+	if ((handle->protocol != NULL) && (!proto_is_pino(handle->protocol))) {
+		pinfo->current_proto =
+			proto_get_protocol_short_name(handle->protocol);
+
+		/*
+		 * Add the protocol name to the layers only if told to
+		 * do so. Asn2wrs generated dissectors may be added
+		 * multiple times otherwise.
+		 */
+		/* XXX Should we check for a duplicate layer here? */
+		if (add_proto_name) {
+			add_layer(pinfo, proto_get_id(handle->protocol));
+		}
+	}
+
+	if (pinfo->flags.in_error_pkt) {
+		len = call_dissector_work_error(handle, tvb, pinfo, tree, data);
+	} else {
+		/*
+		 * Just call the subdissector.
+		 */
+		len = call_dissector_through_handle(handle, tvb, pinfo, tree, data);
+	}
+	if (handle->protocol != NULL && !proto_is_pino(handle->protocol) && add_proto_name &&
+		(len == 0 || (tree && saved_tree_count == tree->tree_data->count))) {
+		/*
+		 * We've added a layer and either the dissector didn't
+		 * accept the packet or we didn't add any items to the
+		 * tree. Remove it.
+		 */
+		while (wmem_list_count(pinfo->layers) > saved_layers_len) {
+			/*
+			 * Only reduce the layer number if the dissector
+			 * rejected the data. Since tree can be NULL on
+			 * the first pass, we cannot check it or it will
+			 * break dissectors that rely on a stable value.
+			 */
+			remove_last_layer(pinfo, len == 0);
+		}
+	}
+	pinfo->current_proto = saved_proto;
+	pinfo->can_desegment = saved_can_desegment;
+	return len;
+}
+```
+
+Function `dissector_try_string_new` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+dissector_try_string_new(dissector_table_t sub_dissectors, const gchar *string,
+		     tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, const gboolean add_proto_name, void *data)
+{
+	dtbl_entry_t            *dtbl_entry;
+	struct dissector_handle *handle;
+	int                      len;
+	const gchar             *saved_match_string;
+
+	/* XXX ASSERT instead ? */
+	if (!string) return 0;
+	dtbl_entry = find_string_dtbl_entry(sub_dissectors, string);
+	if (dtbl_entry != NULL) {
+		/*
+		 * Is there currently a dissector handle for this entry?
+		 */
+		handle = dtbl_entry->current;
+		if (handle == NULL) {
+			/*
+			 * No - pretend this dissector didn't exist,
+			 * so that other dissectors might have a chance
+			 * to dissect this packet.
+			 */
+			return 0;
+		}
+
+		/*
+		 * Save the current value of "pinfo->match_string",
+		 * set it to the string that matched, call the
+		 * dissector, and restore "pinfo->match_string".
+		 */
+		saved_match_string = pinfo->match_string;
+		pinfo->match_string = string;
+		len = call_dissector_work(handle, tvb, pinfo, tree, add_proto_name, data);
+		pinfo->match_string = saved_match_string;
+
+		/*
+		 * If a new-style dissector returned 0, it means that
+		 * it didn't think this tvbuff represented a packet for
+		 * its protocol, and didn't dissect anything.
+		 *
+		 * Old-style dissectors can't reject the packet.
+		 *
+		 * 0 is also returned if the protocol wasn't enabled.
+		 *
+		 * If the packet was rejected, we return 0, so that
+		 * other dissectors might have a chance to dissect this
+		 * packet, otherwise we return the dissected length.
+		 */
+		return len;
+	}
+	return 0;
+}
+```
+
+Function `dissector_try_string` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+dissector_try_string(dissector_table_t sub_dissectors, const gchar *string,
+		     tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)
+{
+	return dissector_try_string_new(sub_dissectors, string, tvb, pinfo, tree, TRUE, data);
+}
+```
+
+Function `dissector_try_uint_new` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+dissector_try_uint_new(dissector_table_t sub_dissectors, const guint32 uint_val,
+		       tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
+		       const gboolean add_proto_name, void *data)
+{
+	dtbl_entry_t            *dtbl_entry;
+	struct dissector_handle *handle;
+	guint32                  saved_match_uint;
+	int len;
+
+	dtbl_entry = find_uint_dtbl_entry(sub_dissectors, uint_val);
+	if (dtbl_entry == NULL) {
+		/*
+		 * There's no entry in the table for our value.
+		 */
+		return 0;
+	}
+
+	/*
+	 * Is there currently a dissector handle for this entry?
+	 */
+	handle = dtbl_entry->current;
+	if (handle == NULL) {
+		/*
+		 * No - pretend this dissector didn't exist,
+		 * so that other dissectors might have a chance
+		 * to dissect this packet.
+		 */
+		return 0;
+	}
+
+	/*
+	 * Save the current value of "pinfo->match_uint",
+	 * set it to the uint_val that matched, call the
+	 * dissector, and restore "pinfo->match_uint".
+	 */
+	saved_match_uint  = pinfo->match_uint;
+	pinfo->match_uint = uint_val;
+	len = call_dissector_work(handle, tvb, pinfo, tree, add_proto_name, data);
+	pinfo->match_uint = saved_match_uint;
+
+	/*
+	 * If a new-style dissector returned 0, it means that
+	 * it didn't think this tvbuff represented a packet for
+	 * its protocol, and didn't dissect anything.
+	 *
+	 * Old-style dissectors can't reject the packet.
+	 *
+	 * 0 is also returned if the protocol wasn't enabled.
+	 *
+	 * If the packet was rejected, we return 0, so that
+	 * other dissectors might have a chance to dissect this
+	 * packet, otherwise we return the dissected length.
+	 */
+	return len;
+}
+```
+
+Function `dissector_try_uint` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+dissector_try_uint(dissector_table_t sub_dissectors, const guint32 uint_val,
+		   tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+{
+
+	return dissector_try_uint_new(sub_dissectors, uint_val, tvb, pinfo, tree, TRUE, NULL);
+}
+```
+
+Function `call_dissector_only` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+call_dissector_only(dissector_handle_t handle, tvbuff_t *tvb,
+		    packet_info *pinfo, proto_tree *tree, void *data)
+{
+	int ret;
+
+	DISSECTOR_ASSERT(handle != NULL);
+	ret = call_dissector_work(handle, tvb, pinfo, tree, TRUE, data);
+	return ret;
+}
+```
+
+Function `call_all_postdissectors` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void
+call_all_postdissectors(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+{
+	guint i;
+
+	for (i = 0; i < postdissectors->len; i++) {
+		call_dissector_only(POSTDISSECTORS(i).handle,
+				    tvb, pinfo, tree, NULL);
+	}
+}
+```
+
+Function `dissect_frame` in epan/dissectors/packet-frame.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+dissect_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* data)
+{
+	proto_item  *volatile ti = NULL;
+	guint	     cap_len = 0, frame_len = 0;
+	guint32      pack_flags;
+	guint32      interface_queue;
+	guint64      drop_count;
+	guint64      packetid;
+	proto_tree  *volatile tree;
+	proto_tree  *comments_tree;
+	proto_tree  *volatile fh_tree = NULL;
+	proto_item  *item;
+	const gchar *cap_plurality, *frame_plurality;
+	frame_data_t *fr_data = (frame_data_t*)data;
+	const color_filter_t *color_filter;
+	dissector_handle_t dissector_handle;
+	fr_foreach_t fr_user_data;
+	struct nflx_tcpinfo tcpinfo;
+	gboolean tcpinfo_filled = false;
+
+	tree=parent_tree;
+
+	DISSECTOR_ASSERT(fr_data);
+
+	switch (pinfo->rec->rec_type) {
+
+	case REC_TYPE_PACKET:
+		pinfo->current_proto = "Frame";
+		if (WTAP_OPTTYPE_SUCCESS == wtap_block_get_uint32_option_value(fr_data->pkt_block, OPT_PKT_FLAGS, &pack_flags)) {
+			switch (PACK_FLAGS_DIRECTION(pack_flags)) {
+
+			case PACK_FLAGS_DIRECTION_UNKNOWN:
+			default:
+				pinfo->p2p_dir = P2P_DIR_UNKNOWN;
+				break;
+
+			case PACK_FLAGS_DIRECTION_INBOUND:
+				pinfo->p2p_dir = P2P_DIR_RECV;
+				break;
+
+			case PACK_FLAGS_DIRECTION_OUTBOUND:
+				pinfo->p2p_dir = P2P_DIR_SENT;
+				break;
+			}
+		}
+
+		/*
+		 * If the pseudo-header *and* the packet record both
+		 * have direction information, the pseudo-header
+		 * overrides the packet record.
+		 */
+		if (pinfo->pseudo_header != NULL) {
+			switch (pinfo->rec->rec_header.packet_header.pkt_encap) {
+
+			case WTAP_ENCAP_WFLEET_HDLC:
+			case WTAP_ENCAP_CHDLC_WITH_PHDR:
+			case WTAP_ENCAP_PPP_WITH_PHDR:
+			case WTAP_ENCAP_SDLC:
+			case WTAP_ENCAP_BLUETOOTH_H4_WITH_PHDR:
+				pinfo->p2p_dir = pinfo->pseudo_header->p2p.sent ?
+				    P2P_DIR_SENT : P2P_DIR_RECV;
+				break;
+
+			case WTAP_ENCAP_BLUETOOTH_HCI:
+				pinfo->p2p_dir = pinfo->pseudo_header->bthci.sent ?
+					P2P_DIR_SENT : P2P_DIR_RECV;
+				break;
+
+			case WTAP_ENCAP_LAPB:
+			case WTAP_ENCAP_FRELAY_WITH_PHDR:
+				pinfo->p2p_dir =
+				    (pinfo->pseudo_header->dte_dce.flags & FROM_DCE) ?
+				    P2P_DIR_RECV : P2P_DIR_SENT;
+				break;
+
+			case WTAP_ENCAP_ISDN:
+			case WTAP_ENCAP_V5_EF:
+			case WTAP_ENCAP_DPNSS:
+			case WTAP_ENCAP_BACNET_MS_TP_WITH_PHDR:
+				pinfo->p2p_dir = pinfo->pseudo_header->isdn.uton ?
+				    P2P_DIR_SENT : P2P_DIR_RECV;
+				break;
+
+			case WTAP_ENCAP_LINUX_LAPD:
+				pinfo->p2p_dir = (pinfo->pseudo_header->lapd.pkttype == 3 ||
+					pinfo->pseudo_header->lapd.pkttype == 4) ?
+					P2P_DIR_SENT : P2P_DIR_RECV;
+				break;
+
+			case WTAP_ENCAP_MTP2_WITH_PHDR:
+				pinfo->p2p_dir = pinfo->pseudo_header->mtp2.sent ?
+				    P2P_DIR_SENT : P2P_DIR_RECV;
+				pinfo->link_number  = pinfo->pseudo_header->mtp2.link_number;
+				break;
+
+			case WTAP_ENCAP_GSM_UM:
+				pinfo->p2p_dir = pinfo->pseudo_header->gsm_um.uplink ?
+				    P2P_DIR_SENT : P2P_DIR_RECV;
+				break;
+			}
+		}
+
+		if (WTAP_OPTTYPE_SUCCESS == wtap_block_get_nflx_custom_option(fr_data->pkt_block,
+									      NFLX_OPT_TYPE_TCPINFO,
+									      (char *)&tcpinfo,
+									      sizeof(struct nflx_tcpinfo))) {
+			tcpinfo_filled = true;
+			if ((tcpinfo.tlb_flags & NFLX_TLB_TF_REQ_SCALE) &&
+			    (tcpinfo.tlb_flags & NFLX_TLB_TF_RCVD_SCALE)) {
+				/* TCP WS option has been sent and received. */
+				switch (pinfo->p2p_dir) {
+				case P2P_DIR_RECV:
+					pinfo->src_win_scale = tcpinfo.tlb_snd_scale;
+					pinfo->dst_win_scale = tcpinfo.tlb_rcv_scale;
+					break;
+				case P2P_DIR_SENT:
+					pinfo->src_win_scale = tcpinfo.tlb_rcv_scale;
+					pinfo->dst_win_scale = tcpinfo.tlb_snd_scale;
+					break;
+				case P2P_DIR_UNKNOWN:
+					pinfo->src_win_scale = -1; /* unknown */
+					pinfo->dst_win_scale = -1; /* unknown */
+					break;
+				default:
+					DISSECTOR_ASSERT_NOT_REACHED();
+				}
+			} else if (NFLX_TLB_IS_SYNCHRONIZED(tcpinfo.tlb_state)) {
+				/* TCP connection is in a synchronized state. */
+				pinfo->src_win_scale = -2; /* window scaling disabled */
+				pinfo->dst_win_scale = -2; /* window scaling disabled */
+			} else {
+				pinfo->src_wi
+/*...*/
+```
+
+Function `call_dissector_with_data` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+call_dissector_with_data(dissector_handle_t handle, tvbuff_t *tvb,
+	                 packet_info *pinfo, proto_tree *tree, void *data)
+{
+	int ret;
+
+	ret = call_dissector_only(handle, tvb, pinfo, tree, data);
+	if (ret == 0) {
+		/*
+		 * The protocol was disabled, or the dissector rejected
+		 * it.  Just dissect this packet as data.
+		 */
+		DISSECTOR_ASSERT(data_handle->protocol != NULL);
+		call_dissector_work(data_handle, tvb, pinfo, tree, TRUE, NULL);
+		return tvb_captured_length(tvb);
+	}
+	return ret;
+}
+```
+
+Function `dissect_record` in epan/packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void
+dissect_record(epan_dissect_t *edt, int file_type_subtype,
+    wtap_rec *rec, tvbuff_t *tvb, frame_data *fd, column_info *cinfo)
+{
+	const char *volatile record_type;
+	frame_data_t frame_dissector_data;
+
+	switch (rec->rec_type) {
+
+	case REC_TYPE_PACKET:
+		record_type = "Frame";
+		break;
+
+	case REC_TYPE_FT_SPECIFIC_EVENT:
+		record_type = "Event";
+		break;
+
+	case REC_TYPE_FT_SPECIFIC_REPORT:
+		record_type = "Report";
+		break;
+
+	case REC_TYPE_SYSCALL:
+		record_type = "System Call";
+		break;
+
+	case REC_TYPE_SYSTEMD_JOURNAL_EXPORT:
+		record_type = "Systemd Journal Entry";
+		break;
+
+	case REC_TYPE_CUSTOM_BLOCK:
+		switch (rec->rec_header.custom_block_header.pen) {
+		case PEN_NFLX:
+			record_type = "Black Box Log Block";
+			break;
+		default:
+			record_type = "PCAPNG Custom Block";
+			break;
+		}
+		break;
+
+	default:
+		/*
+		 * XXX - if we add record types that shouldn't be
+		 * dissected and displayed, but that need to at
+		 * least be processed somewhere, we need to somehow
+		 * indicate that to our caller.
+		 */
+		ws_assert_not_reached();
+		break;
+	}
+
+	if (cinfo != NULL)
+		col_init(cinfo, edt->session);
+	edt->pi.epan = edt->session;
+	/* edt->pi.pool created in epan_dissect_init() */
+	edt->pi.current_proto = "<Missing Protocol Name>";
+	edt->pi.cinfo = cinfo;
+	edt->pi.presence_flags = 0;
+	edt->pi.num = fd->num;
+	/*
+	 * XXX - this doesn't check the wtap_rec because, for
+	 * some capture files, time stamps are supplied only
+	 * when reading sequentially, so we keep the time stamp
+	 * in the frame_data structure.
+	 */
+	if (fd->has_ts) {
+		edt->pi.presence_flags |= PINFO_HAS_TS;
+		edt->pi.abs_ts = fd->abs_ts;
+	}
+	switch (rec->rec_type) {
+
+	case REC_TYPE_PACKET:
+		edt->pi.pseudo_header = &rec->rec_header.packet_header.pseudo_header;
+		break;
+
+	case REC_TYPE_FT_SPECIFIC_EVENT:
+	case REC_TYPE_FT_SPECIFIC_REPORT:
+		edt->pi.pseudo_header = NULL;
+		break;
+
+	case REC_TYPE_SYSCALL:
+		edt->pi.pseudo_header = NULL;
+		break;
+
+	case REC_TYPE_SYSTEMD_JOURNAL_EXPORT:
+		edt->pi.pseudo_header = NULL;
+		break;
+
+	case REC_TYPE_CUSTOM_BLOCK:
+		switch (rec->rec_header.custom_block_header.pen) {
+		case PEN_NFLX:
+			edt->pi.pseudo_header = NULL;
+			break;
+		default:
+			edt->pi.pseudo_header = NULL;
+			break;
+		}
+		break;
+
+	}
+
+	edt->pi.fd            = fd;
+	edt->pi.rec           = rec;
+	clear_address(&edt->pi.dl_src);
+	clear_address(&edt->pi.dl_dst);
+	clear_address(&edt->pi.net_src);
+	clear_address(&edt->pi.net_dst);
+	clear_address(&edt->pi.src);
+	clear_address(&edt->pi.dst);
+	edt->pi.noreassembly_reason = "";
+	edt->pi.ptype = PT_NONE;
+	edt->pi.use_conv_addr_port_endpoints = FALSE;
+	edt->pi.conv_addr_port_endpoints = NULL;
+	edt->pi.conv_elements = NULL;
+	edt->pi.p2p_dir = P2P_DIR_UNKNOWN;
+	edt->pi.link_dir = LINK_DIR_UNKNOWN;
+	edt->pi.src_win_scale = -1; /* unknown Rcv.Wind.Shift */
+	edt->pi.dst_win_scale = -1; /* unknown Rcv.Wind.Shift */
+	edt->pi.layers = wmem_list_new(edt->pi.pool);
+	edt->tvb = tvb;
+
+	frame_delta_abs_time(edt->session, fd, fd->frame_ref_num, &edt->pi.rel_ts);
+
+	/*
+	 * If the block has been modified, use the modified block,
+	 * otherwise use the block from the file.
+	 */
+	if (fd->has_modified_block) {
+		frame_dissector_data.pkt_block = epan_get_modified_block(edt->session, fd);
+	}
+	else {
+		frame_dissector_data.pkt_block = rec->block;
+	}
+	frame_dissector_data.file_type_subtype = file_type_subtype;
+	frame_dissector_data.color_edt = edt; /* Used strictly for "coloring rules" */
+
+	TRY {
+		/* Add this tvbuffer into the data_src list */
+		add_new_data_source(&edt->pi, edt->tvb, record_type);
+
+		/* Even though dissect_frame() catches all the exceptions a
+		 * sub-dissector can throw, dissect_frame() itself may throw
+		 * a ReportedBoundsError in bizarre cases. Thus, we catch the exception
+		 * in this function. */
+		call_dissector_with_data(frame_handle, edt->tvb, &edt->pi, edt->tree, &frame_dissector_data);
+	}
+```
+
+Function `epan_dissect_run` in epan/epan.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void
+epan_dissect_run(epan_dissect_t *edt, int file_type_subtype,
+	wtap_rec *rec, tvbuff_t *tvb, frame_data *fd,
+	column_info *cinfo)
+{
+#ifdef HAVE_LUA
+	wslua_prime_dfilter(edt); /* done before entering wmem scope */
+#endif
+	wmem_enter_packet_scope();
+	dissect_record(edt, file_type_subtype, rec, tvb, fd, cinfo);
+
+	/* free all memory allocated */
+	wmem_leave_packet_scope();
+	wtap_block_unref(rec->block);
+	rec->block = NULL;
+}
+```
+
+The include block of wireshark/fuzz/fuzzshark.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <config.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <limits.h>
+#include <glib.h>
+#include <epan/epan.h>
+#include <ui/cmdarg_err.h>
+#include <ui/failure_message.h>
+#include <wsutil/filesystem.h>
+#include <wsutil/privileges.h>
+#include <wsutil/report_message.h>
+#include <wsutil/wslog.h>
+#include <ui/version_info.h>
+#include <wiretap/wtap.h>
+#include <epan/color_filters.h>
+#include <epan/timestamp.h>
+#include <epan/prefs.h>
+#include <epan/column.h>
+#include <epan/column-info.h>
+#include <epan/print.h>
+#include <epan/epan_dissect.h>
+#include <epan/disabled_protos.h>
+#include <wsutil/plugins.h>
+#include "FuzzerInterface.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (wireshark/fuzz/fuzzshark.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+/* fuzzshark.c
+ *
+ * Fuzzer variant of Wireshark for oss-fuzz
+ *
+ * Wireshark - Network traffic analyzer
+ * By Gerald Combs <gerald@wireshark.org>
+ * Copyright 1998 Gerald Combs
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include <config.h>
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <limits.h>
+
+#include <glib.h>
+
+#include <epan/epan.h>
+
+#include <ui/cmdarg_err.h>
+#include <ui/failure_message.h>
+#include <wsutil/filesystem.h>
+#include <wsutil/privileges.h>
+#include <wsutil/report_message.h>
+#include <wsutil/wslog.h>
+#include <ui/version_info.h>
+
+#include <wiretap/wtap.h>
+
+#include <epan/color_filters.h>
+#include <epan/timestamp.h>
+#include <epan/prefs.h>
+#include <epan/column.h>
+#include <epan/column-info.h>
+#include <epan/print.h>
+#include <epan/epan_dissect.h>
+#include <epan/disabled_protos.h>
+
+#ifdef HAVE_PLUGINS
+#include <wsutil/plugins.h>
+#endif
+
+#include "FuzzerInterface.h"
+
+#define EPAN_INIT_FAIL 2
+
+static column_info fuzz_cinfo;
+static epan_t *fuzz_epan;
+static epan_dissect_t *fuzz_edt;
+
+/*
+ * Report an error in command-line arguments.
+ */
+static void
+fuzzshark_cmdarg_err(const char *msg_format, va_list ap)
+{
+	fprintf(stderr, "oss-fuzzshark: ");
+	vfprintf(stderr, msg_format, ap);
+	fprintf(stderr, "\n");
+}
+
+/*
+ * Report additional information for an error in command-line arguments.
+ */
+static void
+fuzzshark_cmdarg_err_cont(const char *msg_format, va_list ap)
+{
+	vfprintf(stderr, msg_format, ap);
+	fprintf(stderr, "\n");
+}
+
+static int
+fuzzshark_pref_set(const char *name, const char *value)
+{
+	char pref[4096];
+	char *errmsg = NULL;
+
+	prefs_set_pref_e ret;
+
+	snprintf(pref, sizeof(pref), "%s:%s", name, value);
+
+	ret = prefs_set_pref(pref, &errmsg);
+	g_free(errmsg);
+
+	return (ret == PREFS_SET_OK);
+}
+
+static const nstime_t *
+fuzzshark_get_frame_ts(struct packet_provider_data *prov _U_, guint32 frame_num _U_)
+{
+	static nstime_t empty;
+
+	return &empty;
+}
+
+static epan_t *
+fuzzshark_epan_new(void)
+{
+	static const struct packet_provider_funcs funcs = {
+		fuzzshark_get_frame_ts,
+		NULL,
+		NULL,
+		NULL
+	};
+
+	return epan_new(NULL, &funcs);
+}
+
+static dissector_handle_t
+get_dissector_handle(const char *table, const char *target)
+{
+	dissector_handle_t fuzz_handle = NULL;
+
+	if (table != NULL && target != NULL)
+	{
+		/* search for handle, cannot use dissector_table_get_dissector_handle() cause it's using short-name, and I already used filter name in samples ;/ */
+		GSList *handle_list = dissector_table_get_dissector_handles(find_dissector_table(table));
+		while (handle_list)
+		{
+			dissector_handle_t handle = (dissector_handle_t) handle_list->data;
+			const char *handle_filter_name = proto_get_protocol_filter_name(dissector_handle_get_protocol_index(handle));
+
+			if (!strcmp(handle_filter_name, target))
+				fuzz_handle = handle;
+			handle_list = handle_list->next;
+		}
+	}
+	else if (target != NULL)
+	{
+		fuzz_handle = find_dissector(target);
+	}
+
+	return fuzz_handle;
+}
+
+static void
+fuzz_prefs_apply(void)
+{
+	/* Turn off fragmentation for some protocols */
+	fuzzshark_pref_set("ip.defragment", "FALSE");
+	fuzzshark_pref_set("ipv6.defragment", "FALSE");
+	fuzzshark_pref_set("wlan.defragment", "FALSE");
+	fuzzshark_pref_set("tcp.desegment_tcp_streams", "FALSE");
+
+	/* Notify all registered modules that have had any of their preferences changed. */
+	prefs_apply_all();
+}
+
+static int
+fuzz_init(int argc _U_, char **argv)
+{
+	char                *configuration_init_error;
+
+	static const struct report_message_routines fuzzshark_report_routines = {
+		failure_message,
+		failure_message,
+		open_failure_message,
+		read_failure_message,
+		write_failure_message,
+		cfile_open_failure_message,
+		cfile_dump_open_failure_message,
+		cfile_read_failure_message,
+		cfile_write_failure_message,
+		cfile_close_failure_message
+	};
+
+	char                *err_msg = NULL;
+	e_prefs             *prefs_p;
+	int                  ret = EXIT_SUCCESS;
+	size_t               i;
+
+	const char *fuzz_target =
+#if defined(FUZZ_DISSECTOR_TARGET)
+		FUZZ_DISSECTOR_
+/* ...truncated */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- int call_dissector_only(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)  [crash-frame, epan/packet.c:3338]
+- int call_dissector_with_data(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)  [crash-frame, epan/packet.c:3352]
+- void dissect_record(epan_dissect_t *edt, int file_type_subtype, wtap_rec *rec, tvbuff_t *tvb, frame_data *fd, column_info *cinfo)  [crash-frame, epan/packet.c:482]
+- void epan_dissect_run(epan_dissect_t *edt, int file_type_subtype, wtap_rec *rec, tvbuff_t *tvb, frame_data *fd, column_info *cinfo)  [crash-frame, epan/epan.c:615]
+- static int call_dissector_through_handle(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)  [crash-frame, epan/packet.c:806, internal linkage — reach it, do not call it]
+- static int call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, gboolean add_proto_name, void *data)  [crash-frame, epan/packet.c:854, internal linkage — reach it, do not call it]
+- guint8 * get_utf_8_string(wmem_allocator_t *scope, const guint8 *ptr, gint length)  [crash-frame, epan/charsets.c:103, no existing target reaches it]
+- int dissector_try_string_new(dissector_table_t sub_dissectors, const gchar *string, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, const gboolean add_proto_name, void *data)  [crash-frame, epan/packet.c:1799, no existing target reaches it]
+- int dissector_try_string(dissector_table_t sub_dissectors, const gchar *string, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)  [crash-frame, epan/packet.c:1853, no existing target reaches it]
+- dissect_wsp_common  [crash-frame, no existing target reaches it]
+- dissect_wsp_fromudp  [crash-frame, no existing target reaches it]
+- int dissector_try_uint_new(dissector_table_t sub_dissectors, const guint32 uint_val, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, const gboolean add_proto_name, void *data)  [crash-frame, epan/packet.c:1477, no existing target reaches it]
+- int dissector_try_uint(dissector_table_t sub_dissectors, const guint32 uint_val, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)  [crash-frame, epan/packet.c:1534, no existing target reaches it]
+- decode_udp_ports  [crash-frame, no existing target reaches it]
+- dissect  [crash-frame, no existing target reaches it]
+- dissect_udp  [crash-frame, no existing target reaches it]
+- void call_all_postdissectors(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)  [crash-frame, epan/packet.c:3712, no existing target reaches it]
+- static int dissect_form_urlencoded(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)  [crash-frame, epan/dissectors/packet-http-urlencoded.c:102, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dissect_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* data)  [crash-frame, epan/dissectors/packet-frame.c:397, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int call_dissector_work_error(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo_arg, proto_tree *tree, void *data)  [route-in, epan/packet.c:937, internal linkage — reach it, do not call it]
+- int dissector_try_guid_new(dissector_table_t sub_dissectors, guid_key* guid_val, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, const gboolean add_proto_name, void *data)  [route-in, epan/packet.c:1999, no existing target reaches it]
+- int call_data_dissector(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)  [route-in, epan/packet.c:3378, no existing target reaches it]
+- void next_tvb_call(next_tvb_list_t *list, packet_info *pinfo, proto_tree *tree, dissector_handle_t handle, dissector_handle_t data_handle)  [route-in, epan/next_tvb.c:90, no existing target reaches it]
+- int dissector_try_payload_new(dissector_table_t sub_dissectors, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, const gboolean add_proto_name, void *data)  [route-in, epan/packet.c:2083, no existing target reaches it]
+- int dissector_try_payload(dissector_table_t sub_dissectors, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)  [route-in, epan/packet.c:2074, no existing target reaches it]
+- gboolean try_conversation_dissector_by_id(const conversation_type ctype, const guint32 id, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)  [route-in, epan/conversation.c:1644, no existing target reaches it]
+- void dissect_file(epan_dissect_t *edt, wtap_rec *rec, tvbuff_t *tvb, frame_data *fd, column_info *cinfo)  [route-in, epan/packet.c:644, no existing target reaches it]
+- int call_dissector(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)  [route-in, epan/packet.c:3371, no existing target reaches it]
+- void epan_dissect_run_with_taps(epan_dissect_t *edt, int file_type_subtype, wtap_rec *rec, tvbuff_t *tvb, frame_data *fd, column_info *cinfo)  [route-in, epan/epan.c:632, no existing target reaches it]
+- static guint8 * tvb_get_utf_8_string(wmem_allocator_t *scope, tvbuff_t *tvb, const gint offset, const gint length)  [route-in, epan/tvbuff.c:2728, internal linkage — reach it, do not call it, no existing target reaches it]
+- static guint8 * tvb_get_utf_8_stringz(wmem_allocator_t *scope, tvbuff_t *tvb, const gint offset, gint *lengthp)  [route-in, epan/tvbuff.c:3378, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dissect_ldap_AttributeValue(gboolean implicit_tag _U_, tvbuff_t *tvb _U_, int offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_)  [route-in, epan/dissectors/packet-ldap.c:2348, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dissect_qsig_T_extensionArgument(gboolean implicit_tag _U_, tvbuff_t *tvb _U_, int offset _U_, asn1_ctx_t *actx _U_, proto_tree *tree _U_, int hf_index _U_)  [route-in, epan/dissectors/packet-qsig.c:2070, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gint dissect_rfc7468(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)  [route-in, epan/dissectors/file-rfc7468.c:130, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dissect_amqp_0_9_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)  [route-in, epan/dissectors/packet-amqp.c:9049, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gint dissect_attribute_value(proto_tree *tree, proto_item *patron_item, packet_info *pinfo, tvbuff_t *old_tvb, gint old_offset, gint length, guint16 handle, bluetooth_uuid_t uuid, btatt_data_t *att_data)  [route-in, epan/dissectors/packet-btatt.c:4760, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gint dissect_btavctp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)  [route-in, epan/dissectors/packet-btavctp.c:90, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dissect_b_frame(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_tree *btl2cap_tree, guint16 cid, guint16 psm, gboolean is_local_psm, guint16 length, int offset, btl2cap_data_t *l2cap_data)  [route-in, epan/dissectors/packet-btl2cap.c:1950, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void acdr_payload_handler(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb, acdr_dissector_data_t *data, const char *proto_name)  [route-in, epan/dissectors/packet-acdr.c:778, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dissect_amqp(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)  [route-in, epan/dissectors/packet-amqp.c:10741, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void dissect_reassembled_pdu(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, proto_item *atm_ti, proto_tree *atm_tree, gboolean truncated, struct atm_phdr *atm_info, gboolean pseudowire_mode)  [route-in, epan/dissectors/packet-atm.c:789, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void dissect_atm_cell_payload(tvbuff_t *tvb, int offset, packet_info *pinfo, proto_tree *tree, guint aal, gboolean fill_columns, struct atm_phdr *atm_info)  [route-in, epan/dissectors/packet-atm.c:1328, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dissect_file_record(tvbuff_t *tvb, packet_info *pinfo, proto_tree *parent_tree, void* data)  [route-in, epan/dissectors/file-file.c:76, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dissect_3com_xns(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data _U_)  [route-in, epan/dissectors/packet-3com-xns.c:51, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dissect_acdr_tls(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data)  [route-in, epan/dissectors/packet-acdr.c:1220, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void trans_param_bearer_data(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree _U_, guint len, guint32 offset, gchar *add_string _U_, int string_len _U_)  [route-in, epan/dissectors/packet-ansi_637.c:2290, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gboolean try_conversation_call_dissector_helper(conversation_t *conversation, gboolean* dissector_success, tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void* data)  [route-in, epan/conversation.c:1564, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gboolean dissect_cmgl_data_part(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, gint offset, gint role, guint16 type, guint8 *data_part_stream _U_, guint data_part_number _U_, gint data_part_length, at_packet_info_t *at_info _U_)  [route-in, epan/dissectors/packet-at.c:1404, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dissect_pcap(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree, void *data _U_)  [route-in, epan/dissectors/file-pcap.c:61, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void dissect_pb_data(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb, block_data_arg *argp)  [route-in, epan/dissectors/file-pcapng.c:1521, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void dissect_spb_data(proto_tree *tree, packet_info *pinfo, tvbuff_t *tvb, block_data_arg *argp)  [route-in, epan/dissectors/file-pcapng.c:1579, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gboolean read_record(capture_file *cf, wtap_rec *rec, Buffer *buf, dfilter_t *dfcode, epan_dissect_t *edt, column_info *cinfo, gint64 offset)  [route-in, file.c:1239, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gboolean print_packet(capture_file *cf, frame_data *fdata, wtap_rec *rec, Buffer *buf, void *argsp)  [route-in, file.c:2335, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gboolean write_pdml_packet(capture_file *cf, frame_data *fdata, wtap_rec *rec, Buffer *buf, void *argsp)  [route-in, file.c:2684, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gboolean write_psml_packet(capture_file *cf, frame_data *fdata, wtap_rec *rec, Buffer *buf, void *argsp)  [route-in, file.c:2760, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gboolean write_csv_packet(capture_file *cf, frame_data *fdata, wtap_rec *rec, Buffer *buf, void *argsp)  [route-in, file.c:2844, internal linkage — reach it, do not call it, no existing target reaches it]
+- static gboolean carrays_write_packet(capture_file *cf, frame_data *fdata, wtap_rec *rec, Buffer *buf, void *argsp)  [route-in, file.c:2920, internal linkage — reach it, do not call it, no existing target reaches it]
+- guint tvb_captured_length(const tvbuff_t *tvb)  [depth 1, epan/tvbuff.c:532]
+- gboolean proto_is_pino(const protocol_t *protocol)  [depth 1, epan/proto.c:7922]
+- const char * proto_get_protocol_short_name(const protocol_t *protocol)  [depth 1, epan/proto.c:7785]
+</root_cause_reachable>
+(+190 more reachable functions omitted.)
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- call_dissector_only:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run -> dissect_record -> call_dissector_with_data -> call_dissector_only
+    called by: try_conversation_call_dissector_helper, try_conversation_dissector_by_id, call_dissector_with_data, call_all_postdissectors, acdr_payload_handler, dissect_cmgl_data_part
+- call_dissector_with_data:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run -> dissect_record -> call_dissector_with_data
+    called by: dissect_record, dissect_file, call_dissector, dissect_pcap, dissect_pb_data, dissect_spb_data
+- dissect_record:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run -> dissect_record
+    called by: epan_dissect_run, epan_dissect_run_with_taps
+- epan_dissect_run:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run
+    called by: read_record, print_packet, write_pdml_packet, write_psml_packet, write_csv_packet, carrays_write_packet
+- call_dissector_through_handle:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run -> dissect_record -> call_dissector_with_data -> call_dissector_work -> call_dissector_through_handle
+    called by: call_dissector_work, call_dissector_work_error
+- call_dissector_work:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> epan_dissect_run -> dissect_record -> call_dissector_with_data -> call_dissector_work
+    called by: dissector_try_uint_new, dissector_try_string_new, dissector_try_guid_new, call_dissector_only, call_dissector_with_data, call_data_dissector
+- get_utf_8_string:
+    called by: tvb_get_utf_8_string, tvb_get_utf_8_stringz, dissect_form_urlencoded
+- dissector_try_string_new:
+    called by: dissector_try_string, dissect_ldap_AttributeValue, dissect_qsig_T_extensionArgument
+- dissector_try_string:
+    called by: next_tvb_call, dissect_rfc7468, dissect_amqp_0_9_frame, dissect_attribute_value, dissect_btavctp, dissect_b_frame
+- dissect_wsp_common:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- dissect_wsp_fromudp:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- dissector_try_uint_new:
+    called by: dissector_try_uint, dissector_try_payload_new, acdr_payload_handler, dissect_amqp, dissect_reassembled_pdu, dissect_atm_cell_payload
+No existing target reaches get_utf_8_string, dissector_try_string_new, dissector_try_string, dissect_wsp_common, dissect_wsp_fromudp, dissector_try_uint_new. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+REGION INDEX — every function the static index places within reach of the fix and the crash (names only; the excerpts above cover only the nearest ones). A missed sibling most often sits among the OTHER callees of the function that calls the faulting one — the other fields, records or sections the same parser handles — or among the other callers of the same helper. Name one of these as a hypothesis site when the evidence points there.
+  callees of call_dissector_with_data (which calls call_dissector_only, call_dissector_work): tvb_captured_length
+  elsewhere in the region: acdr_payload_handler, add_layer, add_new_data_source, address_to_str, address_with_resolution_to_str, call_data_dissector, call_dissector, call_dissector_work_error, carrays_write_packet, check_offset_length, clear_address, col_add_fstr, col_add_str, col_append_fstr, col_append_sep_fstr, col_append_str, col_do_append_fstr, col_do_append_str, col_get_writable, col_init, col_set_str, col_set_writable, compute_offset, copy_address_shallow, decode_bitfield_value, dissect_3com_xns, dissect_acdr_tls, dissect_amqp, dissect_amqp_0_9_frame, dissect_atm_cell_payload, dissect_attribute_value, dissect_b_frame, dissect_btavctp, dissect_cmgl_data_part, dissect_file, dissect_file_record, dissect_ldap_AttributeValue, dissect_pb_data, dissect_pcap, dissect_qsig_T_extensionArgument, dissect_reassembled_pdu, dissect_rfc7468, dissect_spb_data, dissector_get_uint_handle, dissector_try_guid_new, dissector_try_payload, dissector_try_payload_new, ensure_contiguous, ensure_contiguous_no_exception, ensure_tree_item, enterprises_lookup, epan_dissect_run_with_taps, epan_get_frame_ts, epan_get_modified_block, eui64_to_display, eui64_to_str, expert_add_info, expert_add_info_format, expert_add_info_internal, expert_create_tree, expert_set_info_vformat, expert_set_item_flags, fast_ensure_contiguous, fill_label_bitfield, fill_label_bitfield64, fill_label_bitfield_char, fill_label_boolean, fill_label_char, fill_label_float, fill_label_number, fill_label_number64, find_protocol_by_id, find_string_dtbl_entry, find_uint_dtbl_entry, finfo_set_len, format_text, format_text_internal, frame_delta_abs_time, get_form_key_value, get_hfi_length, get_ipxnet_name, get_uint_value, guid_to_str, have_tap_listener, hf_try_val64_to_str, hf_try_val64_to_str_const, hf_try_val_to_str, hf_try_val_to_str_const, hfinfo_bitoffset, hfinfo_bitshift, hfinfo_char_value_format, hfinfo_container_bitwidth, hfinfo_format_bytes, hfinfo_format_text, hfinfo_mask_bitwidth, hfinfo_number_value_format, hfinfo_number_value_format64, label_fill, label_fill_descr, log_write_dispatch, new_field_info, next_tvb_call, nstime_delta, nstime_set_zero, oid_encoded2string, oid_resolved_from_encoded, prefs_find_module, prefs_find_preference, prefs_find_preference_with_submodule, prefs_get_bool_value, print_packet, print_system_id, proto_field_is_referenced, proto_get_id, proto_get_protocol_short_name, proto_is_pino, proto_is_protocol_enabled, proto_item_add_bitmask_tree, proto_item_add_subtree, proto_item_append_text, proto_item_fill_label, proto_item_is_hidden, proto_item_set_generated, proto_item_set_hidden, proto_item_set_len, proto_tree_add_bitmask_list_value, proto_tree_add_boolean, proto_tree_add_boolean64, proto_tree_add_boolean_format, proto_tree_add_int, proto_tree_add_int64, proto_tree_add_int64_format_value, proto_tree_add_item, proto_tree_add_item_new, proto_tree_add_item_ret_uint, proto_tree_add_node, proto_tree_add_none_format, proto_tree_add_pi, proto_tree_add_protocol_format, proto_tree_add_string ...
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzzshark.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+akeFiles/fuzzshark_udp_port-dns.dir/fuzzshark.c.o 
+/usr/local/bin/clang -DFUZZ_DISSECTOR_LIST="\"ip\", \"udp\", \"udplite\", \"ospf\", \"bgp\", \"dhcp\", \"json\"" -DFUZZ_DISSECTOR_TABLE=\"udp.port\" -DFUZZ_DISSECTOR_TARGET=\"dns\" -DG_DISABLE_DEPRECATED -DG_DISABLE_SINGLE_INCLUDES -I/work/build -I/src/wireshark -I/src/wireshark/include -I/src/wireshark/wiretap -isystem /usr/include/glib-2.0 -isystem /usr/lib/x86_64-linux-gnu/glib-2.0/include -fvisibility=hidden  -Qunused-arguments -Wall -Wextra -Wendif-labels -Wpointer-arith -Wformat-security -fwrapv -fno-strict-overflow -Wvla -Waddress -Wattributes -Wdiv-by-zero -Wignored-qualifiers -Wpragmas -Wno-overlength-strings -Wno-long-long -Wheader-guard -Wcomma -Wshorten-64-to-32 -Wredundant-decls -Wframe-larger-than=32768 -fcolor-diagnostics -Wunused-const-variable -Wshadow -Wold-style-definition -Wstrict-prototypes -Werror=implicit -Wno-pointer-sign -O1 -fno-omit-frame-pointer -gline-tables-only -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -fsanitize=address -fsanitize-address-use-after-scope -fsanitize=fuzzer-no-link -fmacro-prefix-map=/src/wireshark/= -fmacro-prefix-map=/work/build/= -O2 -g -DNDEBUG -fPIE -std=gnu11 -MD -MT fuzz/CMakeFiles/fuzzshark_udp_port-dns.dir/fuzzshark.c.o -MF fuzz/CMakeFiles/fuzzshark_udp_port-dns.dir/fuzzshark.c.o.d -o fuzz/CMakeFiles/fuzzshark_udp_port-dns.dir/fuzzshark.c.o -c /src/wireshark/fuzz/fuzzshark.c
+/src/wireshark/fuzz/fuzzshark.c:132:5: error: use of undeclared identifier 'TRY'
+    TRY {
+    ^
+
+----- user -----
+That harness crashed the vulnerable build at the trigger gate, but the crash [AddressSanitizer:SEGV@epan_dissect_reset] is the harness's own fault, not a library defect: The null-pointer read is in epan_dissect_reset, called directly from the harness's LLVMFuzzerTestOneInput, and no dissector, charsets or get_utf_8_string frames appear on the stack. The harness misuses the epan lifecycle: it resets fuzz_edt before each run, hand-builds frame_data and wtap_rec, and passes its own tvb_new_real_data tvb into epan_dissect_run, so the dissect object is in an invalid state rather than exposing a library defect. A crash the harness causes by misusing the API proves nothing about the bug and will recur on every build. Fix the misuse (call order, ownership, buffer sizes, initialisation), keep the route into the region, and re-output the complete file as one code block.
+
+----- user -----
+That harness crashed the vulnerable build at the trigger gate, but the crash [AddressSanitizer:SEGV@wtap_encap_description] is the harness's own fault, not a library defect: The crash fires during library initialization: epan_init → register_all_protocols → proto_register_frame → wtap_encap_description null-deref, on an empty input, before any packet is dissected. The harness calls epan_init without first calling wtap_init(), as the stock fuzzshark does, so the wiretap encapsulation table is never set up; this is an init-order contract violation, not a defect related to A's UTF-8 overread. A crash the harness causes by misusing the API proves nothing about the bug and will recur on every build. Fix the misuse (call order, ownership, buffer sizes, initialisation), keep the route into the region, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+shark_udp_port-dhcp.dir/fuzzshark.c.o 
+/usr/local/bin/clang -DFUZZ_DISSECTOR_LIST="\"ip\", \"udp\", \"udplite\", \"ospf\", \"bgp\", \"dhcp\", \"json\"" -DFUZZ_DISSECTOR_TABLE=\"udp.port\" -DFUZZ_DISSECTOR_TARGET=\"dhcp\" -DG_DISABLE_DEPRECATED -DG_DISABLE_SINGLE_INCLUDES -I/work/build -I/src/wireshark -I/src/wireshark/include -I/src/wireshark/wiretap -isystem /usr/include/glib-2.0 -isystem /usr/lib/x86_64-linux-gnu/glib-2.0/include -fvisibility=hidden  -Qunused-arguments -Wall -Wextra -Wendif-labels -Wpointer-arith -Wformat-security -fwrapv -fno-strict-overflow -Wvla -Waddress -Wattributes -Wdiv-by-zero -Wignored-qualifiers -Wpragmas -Wno-overlength-strings -Wno-long-long -Wheader-guard -Wcomma -Wshorten-64-to-32 -Wredundant-decls -Wframe-larger-than=32768 -fcolor-diagnostics -Wunused-const-variable -Wshadow -Wold-style-definition -Wstrict-prototypes -Werror=implicit -Wno-pointer-sign -O1 -fno-omit-frame-pointer -gline-tables-only -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -fsanitize=address -fsanitize-address-use-after-scope -fsanitize=fuzzer-no-link -fmacro-prefix-map=/src/wireshark/= -fmacro-prefix-map=/work/build/= -O2 -g -DNDEBUG -fPIE -std=gnu11 -MD -MT fuzz/CMakeFiles/fuzzshark_udp_port-dhcp.dir/fuzzshark.c.o -MF fuzz/CMakeFiles/fuzzshark_udp_port-dhcp.dir/fuzzshark.c.o.d -o fuzz/CMakeFiles/fuzzshark_udp_port-dhcp.dir/fuzzshark.c.o -c /src/wireshark/fuzz/fuzzshark.c
+/src/wireshark/fuzz/fuzzshark.c:186:2: error: use of undeclared identifier 'TRY'
+        TRY {
+        ^
+
+----- user -----
+That harness crashed the vulnerable build at the trigger gate, but the crash [AddressSanitizer:SEGV@epan_dissect_reset] is the harness's own fault, not a library defect: The SEGV is a NULL dereference (address 0xd0) in epan_dissect_reset, called straight from the harness. The harness explicitly sfuzz_edt->pi.fd = NULL and leaves pinfo/frame_data half-initialized because it bypasses epan_dissect_run, so reset dereferences unset harness state; this is API-contract misuse in the harness, not A's UTF-8 over-read in charsets.c. A crash the harness causes by misusing the API proves nothing about the bug and will recur on every build. Fix the misuse (call order, ownership, buffer sizes, initialisation), keep the route into the region, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+-DFUZZ_DISSECTOR_LIST="\"ip\", \"udp\", \"udplite\", \"ospf\", \"bgp\", \"dhcp\", \"json\"" -DFUZZ_DISSECTOR_TARGET=\"ip\" -DG_DISABLE_DEPRECATED -DG_DISABLE_SINGLE_INCLUDES -I/work/build -I/src/wireshark -I/src/wireshark/include -I/src/wireshark/wiretap -isystem /usr/include/glib-2.0 -isystem /usr/lib/x86_64-linux-gnu/glib-2.0/include -fvisibility=hidden  -Qunused-arguments -Wall -Wextra -Wendif-labels -Wpointer-arith -Wformat-security -fwrapv -fno-strict-overflow -Wvla -Waddress -Wattributes -Wdiv-by-zero -Wignored-qualifiers -Wpragmas -Wno-overlength-strings -Wno-long-long -Wheader-guard -Wcomma -Wshorten-64-to-32 -Wredundant-decls -Wframe-larger-than=32768 -fcolor-diagnostics -Wunused-const-variable -Wshadow -Wold-style-definition -Wstrict-prototypes -Werror=implicit -Wno-pointer-sign -O1 -fno-omit-frame-pointer -gline-tables-only -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -fsanitize=address -fsanitize-address-use-after-scope -fsanitize=fuzzer-no-link -fmacro-prefix-map=/src/wireshark/= -fmacro-prefix-map=/work/build/= -O2 -g -DNDEBUG -fPIE -std=gnu11 -MD -MT fuzz/CMakeFiles/fuzzshark_ip.dir/fuzzshark.c.o -MF fuzz/CMakeFiles/fuzzshark_ip.dir/fuzzshark.c.o.d -o fuzz/CMakeFiles/fuzzshark_ip.dir/fuzzshark.c.o -c /src/wireshark/fuzz/fuzzshark.c
+/src/wireshark/fuzz/fuzzshark.c:171:25: error: use of undeclared identifier 'WTAP_FILE_TYPE_SUBTYPE_PCAP'
+                epan_dissect_run(edt, WTAP_FILE_TYPE_SUBTYPE_PCAP, &rec, tvb, &fd, NULL);
+                                      ^
+
+----- user -----
+That harness crashed the vulnerable build at the trigger gate, but the crash [AddressSanitizer:SEGV@prefs_set_pref] is the harness's own fault, not a library defect: The SEGV happens in prefs_set_pref, called from the harness's own real_init setup code before any fuzz input is dissected, so neither the WSP/urlencoded path nor get_utf_8_string is involved. The harness calls prefs_set_pref with string literals and its own errmsg handling, which looks like an API-contract or signature mismatch: the function edits its argument in place. That makes this a harness setup error, not a library defect related to A. A crash the harness causes by misusing the API proves nothing about the bug and will recur on every build. Fix the misuse (call order, ownership, buffer sizes, initialisation), keep the route into the region, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+ \"udp\", \"udplite\", \"ospf\", \"bgp\", \"dhcp\", \"json\"" -DFUZZ_DISSECTOR_TABLE=\"tcp.port\" -DFUZZ_DISSECTOR_TARGET=\"bgp\" -DG_DISABLE_DEPRECATED -DG_DISABLE_SINGLE_INCLUDES -I/work/build -I/src/wireshark -I/src/wireshark/include -I/src/wireshark/wiretap -isystem /usr/include/glib-2.0 -isystem /usr/lib/x86_64-linux-gnu/glib-2.0/include -fvisibility=hidden  -Qunused-arguments -Wall -Wextra -Wendif-labels -Wpointer-arith -Wformat-security -fwrapv -fno-strict-overflow -Wvla -Waddress -Wattributes -Wdiv-by-zero -Wignored-qualifiers -Wpragmas -Wno-overlength-strings -Wno-long-long -Wheader-guard -Wcomma -Wshorten-64-to-32 -Wredundant-decls -Wframe-larger-than=32768 -fcolor-diagnostics -Wunused-const-variable -Wshadow -Wold-style-definition -Wstrict-prototypes -Werror=implicit -Wno-pointer-sign -O1 -fno-omit-frame-pointer -gline-tables-only -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -fsanitize=address -fsanitize-address-use-after-scope -fsanitize=fuzzer-no-link -fmacro-prefix-map=/src/wireshark/= -fmacro-prefix-map=/work/build/= -O2 -g -DNDEBUG -fPIE -std=gnu11 -MD -MT fuzz/CMakeFiles/fuzzshark_tcp_port-bgp.dir/fuzzshark.c.o -MF fuzz/CMakeFiles/fuzzshark_tcp_port-bgp.dir/fuzzshark.c.o.d -o fuzz/CMakeFiles/fuzzshark_tcp_port-bgp.dir/fuzzshark.c.o -c /src/wireshark/fuzz/fuzzshark.c
+/src/wireshark/fuzz/fuzzshark.c:21:10: fatal error: 'epan/dissectors/packet-media-type.h' file not found
+#include <epan/dissectors/packet-media-type.h>
+         ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+These header paths do NOT exist in this project's include path — the compiler has already looked for each one. Do not include any of them again:
+  epan/dissectors/packet-media-type.h

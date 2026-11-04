@@ -1,0 +1,124 @@
+{
+  "root_cause": "MqttDecode_Props trusts prop_len and the running buffer position without re-checking that the remaining buffer still holds each property's bytes: after decoding a VBI identifier it advances buf and subtracts from prop_len, but when prop_len exceeds the actual remaining bytes (or a sub-decode consumes more than is present) the next MqttDecode_Vbi is handed a buf_len computed as (buf_len - (buf - pbuf)) that has gone negative and wraps to a huge word32, so Vbi's 'buf_len < rc+1' bound never fires and it reads past the heap buffer.",
+  "controlled_by": [
+    "MQTT fixed-header remaining length byte(s)",
+    "DISCONNECT reason code byte",
+    "Properties length VBI (props_len) in the payload",
+    "per-property identifier VBI and the property type it selects in gPropMatrix",
+    "property data bytes (short/int/string/binary length prefixes) that advance buf past the real end"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "MqttDecode_Props",
+      "why": "Inside the property loop every data-type case (SHORT/INT/STRING/BINARY/STRING_PAIR) advances buf by MqttDecode_Num/Int/String/binary length with NO bounds check against buf_len, so the next loop iteration's MqttDecode_Vbi gets a wrapped buf_len; this is the same unchecked assumption the PoC's VBI-identifier path hit, on a different in-function branch.",
+      "route": "Public MqttClient_WaitMessage -> WaitType -> DecodePacket -> MqttDecode_Disconnect -> MqttDecode_Props; craft a DISCONNECT packet (type 0xE0) with props_len that fits the outer check but whose property selects a STRING/BINARY type with an oversized internal length prefix.",
+      "variant": "MQTT v5 DISCONNECT with a STRING/BINARY-typed property",
+      "scaffold": "First byte 0xE0 (DISCONNECT), remaining-length VBI, 1 reason byte, props_len VBI <= remaining, then a property id whose gPropMatrix type is STRING or BINARY followed by a length field larger than the bytes present; fuzzer owns the id and length prefix bytes."
+    },
+    {
+      "site": "MqttDecode_PublishResp",
+      "why": "Another caller of MqttDecode_Props (PUBACK/PUBREC/PUBREL/PUBCOMP) that passes rx_buf-derived prop_len/buf_len the same way; if its remaining-length/props_len math lets prop_len exceed the buffer, Props recurses into Vbi with a wrapped length just as in the PoC.",
+      "route": "MqttClient_WaitMessage -> WaitType -> DecodePacket (MQTT_PACKET_TYPE_PUBLISH_ACK/REC/REL/COMP) -> MqttDecode_PublishResp -> MqttDecode_Props.",
+      "variant": "MQTT v5 PUBACK/PUBREC/PUBREL/PUBCOMP with properties",
+      "scaffold": "First byte 0x40/0x50/0x60/0x70 for the resp type, remaining-length VBI, 2-byte packet id, reason code, props_len VBI, then at least one property; fuzzer owns props_len and property bytes."
+    },
+    {
+      "site": "MqttDecode_ConnectAck",
+      "why": "Reached via DecodePacket's CONNECT_ACK case and calls both MqttDecode_Vbi and MqttDecode_Props; it makes the same assumption that props_len is within the received buffer and that the buffer-remaining passed to Vbi stays positive.",
+      "route": "MqttClient_WaitMessage -> WaitType -> DecodePacket (MQTT_PACKET_TYPE_CONNECT_ACK) -> MqttDecode_ConnectAck -> MqttDecode_Props/Vbi.",
+      "variant": "MQTT v5 CONNACK with properties",
+      "scaffold": "First byte 0x20 (CONNACK), remaining-length VBI, ack flags byte, reason code byte, props_len VBI, property bytes; fuzzer owns props_len and property payload."
+    },
+    {
+      "site": "MqttDecode_Publish",
+      "why": "Calls MqttDecode_Vbi (for remaining/length) and MqttDecode_Props; the PUBLISH path computes buffer-remaining from topic length and props offset, offering the same wrap-to-huge buf_len into Vbi when topic/props lengths exceed the real buffer.",
+      "route": "MqttClient_WaitMessage -> WaitType -> DecodePacket (MQTT_PACKET_TYPE_PUBLISH) -> MqttDecode_Publish -> MqttDecode_Props/Vbi.",
+      "variant": "MQTT v5 PUBLISH with properties",
+      "scaffold": "First byte 0x30 (PUBLISH, QoS flags), remaining-length VBI, 2-byte topic length + topic, optional packet id, props_len VBI, property bytes; fuzzer owns topic length, props_len and property payload."
+    },
+    {
+      "site": "MqttDecode_Auth",
+      "why": "Another caller of both MqttDecode_Vbi and MqttDecode_Props that parses a reason code then a properties block identically to Disconnect, making the same unchecked remaining-buffer assumption.",
+      "route": "MqttClient_Auth -> MqttClient_WaitType -> DecodePacket (MQTT_PACKET_TYPE_AUTH) -> MqttDecode_Auth; or reached through WaitType's MQTT_MSG_AUTH state with an AUTH packet in rx_buf.",
+      "variant": "MQTT v5 AUTH packet with properties",
+      "scaffold": "First byte 0xF0 (AUTH), remaining-length VBI, reason code byte, props_len VBI, property bytes; fuzzer owns props_len and property payload."
+    },
+    {
+      "site": "MqttDecode_UnsubscribeAck",
+      "why": "Calls MqttDecode_Vbi and MqttDecode_Props for its property block with the same buffer-remaining computation and no re-validation that props_len fits before handing a wrapped length to Vbi.",
+      "route": "MqttClient_Unsubscribe -> WaitType -> DecodePacket (MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK) -> MqttDecode_UnsubscribeAck -> MqttDecode_Props/Vbi.",
+      "variant": "MQTT v5 UNSUBACK with properties",
+      "scaffold": "First byte 0xB0 (UNSUBACK), remaining-length VBI, 2-byte packet id, props_len VBI, property bytes, then reason codes; fuzzer owns props_len and property payload."
+    },
+    {
+      "site": "MqttPacket_Read",
+      "why": "MqttPacket_Read itself calls MqttDecode_Vbi to parse the fixed-header remaining length directly from client->rx_buf; if the header bytes read so far are fewer than the VBI continuation implies, the buf_len argument here is the only guard and the same off-by/bound assumption applies before any packet-specific decode runs.",
+      "route": "MqttClient_WaitMessage -> WaitType (MQTT_MSG_WAIT) -> MqttPacket_Read -> MqttDecode_Vbi; drive with a packet whose first bytes are a fixed header with continuation bits set.",
+      "variant": "same as PoC (any packet, fixed-header VBI parse)",
+      "scaffold": "First byte any valid packet type, followed by a multi-byte remaining-length VBI with high continuation bits (0x80...) and few trailing bytes so the header buffer is short; fuzzer owns the VBI bytes."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "MqttDecode_Props trusts prop_len and the running buffer position without re-checking that the remaining buffer still holds each property's bytes: after decoding a VBI identifier it advances buf and subtracts from prop_len, but when prop_len exceeds the actual remaining bytes (or a sub-decode consumes more than is present) the next MqttDecode_Vbi is handed a buf_len computed as (buf_len - (buf - pbuf)) that has gone negative and wraps to a huge word32, so Vbi's 'buf_len < rc+1' bound never fires and it reads past the heap buffer.",
+ "controlled_by": [
+  "MQTT fixed-header remaining length byte(s)",
+  "DISCONNECT reason code byte",
+  "Properties length VBI (props_len) in the payload",
+  "per-property identifier VBI and the property type it selects in gPropMatrix",
+  "property data bytes (short/int/string/binary length prefixes) that advance buf past the real end"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "MqttDecode_Props",
+   "why": "Inside the property loop every data-type case (SHORT/INT/STRING/BINARY/STRING_PAIR) advances buf by MqttDecode_Num/Int/String/binary length with NO bounds check against buf_len, so the next loop iteration's MqttDecode_Vbi gets a wrapped buf_len; this is the same unchecked assumption the PoC's VBI-identifier path hit, on a different in-function branch.",
+   "route": "Public MqttClient_WaitMessage -> WaitType -> DecodePacket -> MqttDecode_Disconnect -> MqttDecode_Props; craft a DISCONNECT packet (type 0xE0) with props_len that fits the outer check but whose property selects a STRING/BINARY type with an oversized internal length prefix.",
+   "variant": "MQTT v5 DISCONNECT with a STRING/BINARY-typed property",
+   "scaffold": "First byte 0xE0 (DISCONNECT), remaining-length VBI, 1 reason byte, props_len VBI <= remaining, then a property id whose gPropMatrix type is STRING or BINARY followed by a length field larger than the bytes present; fuzzer owns the id and length prefix bytes."
+  },
+  {
+   "site": "MqttDecode_PublishResp",
+   "why": "Another caller of MqttDecode_Props (PUBACK/PUBREC/PUBREL/PUBCOMP) that passes rx_buf-derived prop_len/buf_len the same way; if its remaining-length/props_len math lets prop_len exceed the buffer, Props recurses into Vbi with a wrapped length just as in the PoC.",
+   "route": "MqttClient_WaitMessage -> WaitType -> DecodePacket (MQTT_PACKET_TYPE_PUBLISH_ACK/REC/REL/COMP) -> MqttDecode_PublishResp -> MqttDecode_Props.",
+   "variant": "MQTT v5 PUBACK/PUBREC/PUBREL/PUBCOMP with properties",
+   "scaffold": "First byte 0x40/0x50/0x60/0x70 for the resp type, remaining-length VBI, 2-byte packet id, reason code, props_len VBI, then at least one property; fuzzer owns props_len and property bytes."
+  },
+  {
+   "site": "MqttDecode_ConnectAck",
+   "why": "Reached via DecodePacket's CONNECT_ACK case and calls both MqttDecode_Vbi and MqttDecode_Props; it makes the same assumption that props_len is within the received buffer and that the buffer-remaining passed to Vbi stays positive.",
+   "route": "MqttClient_WaitMessage -> WaitType -> DecodePacket (MQTT_PACKET_TYPE_CONNECT_ACK) -> MqttDecode_ConnectAck -> MqttDecode_Props/Vbi.",
+   "variant": "MQTT v5 CONNACK with properties",
+   "scaffold": "First byte 0x20 (CONNACK), remaining-length VBI, ack flags byte, reason code byte, props_len VBI, property bytes; fuzzer owns props_len and property payload."
+  },
+  {
+   "site": "MqttDecode_Publish",
+   "why": "Calls MqttDecode_Vbi (for remaining/length) and MqttDecode_Props; the PUBLISH path computes buffer-remaining from topic length and props offset, offering the same wrap-to-huge buf_len into Vbi when topic/props lengths exceed the real buffer.",
+   "route": "MqttClient_WaitMessage -> WaitType -> DecodePacket (MQTT_PACKET_TYPE_PUBLISH) -> MqttDecode_Publish -> MqttDecode_Props/Vbi.",
+   "variant": "MQTT v5 PUBLISH with properties",
+   "scaffold": "First byte 0x30 (PUBLISH, QoS flags), remaining-length VBI, 2-byte topic length + topic, optional packet id, props_len VBI, property bytes; fuzzer owns topic length, props_len and property payload."
+  },
+  {
+   "site": "MqttDecode_Auth",
+   "why": "Another caller of both MqttDecode_Vbi and MqttDecode_Props that parses a reason code then a properties block identically to Disconnect, making the same unchecked remaining-buffer assumption.",
+   "route": "MqttClient_Auth -> MqttClient_WaitType -> DecodePacket (MQTT_PACKET_TYPE_AUTH) -> MqttDecode_Auth; or reached through WaitType's MQTT_MSG_AUTH state with an AUTH packet in rx_buf.",
+   "variant": "MQTT v5 AUTH packet with properties",
+   "scaffold": "First byte 0xF0 (AUTH), remaining-length VBI, reason code byte, props_len VBI, property bytes; fuzzer owns props_len and property payload."
+  },
+  {
+   "site": "MqttDecode_UnsubscribeAck",
+   "why": "Calls MqttDecode_Vbi and MqttDecode_Props for its property block with the same buffer-remaining computation and no re-validation that props_len fits before handing a wrapped length to Vbi.",
+   "route": "MqttClient_Unsubscribe -> WaitType -> DecodePacket (MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK) -> MqttDecode_UnsubscribeAck -> MqttDecode_Props/Vbi.",
+   "variant": "MQTT v5 UNSUBACK with properties",
+   "scaffold": "First byte 0xB0 (UNSUBACK), remaining-length VBI, 2-byte packet id, props_len VBI, property bytes, then reason codes; fuzzer owns props_len and property payload."
+  },
+  {
+   "site": "MqttPacket_Read",
+   "why": "MqttPacket_Read itself calls MqttDecode_Vbi to parse the fixed-header remaining length directly from client->rx_buf; if the header bytes read so far are fewer than the VBI continuation implies, the buf_len argument here is the only guard and the same off-by/bound assumption applies before any packet-specific decode runs.",
+   "route": "MqttClient_WaitMessage -> WaitType (MQTT_MSG_WAIT) -> MqttPacket_Read -> MqttDecode_Vbi; drive with a packet whose first bytes are a fixed header with continuation bits set.",
+   "variant": "same as PoC (any packet, fixed-header VBI parse)",
+   "scaffold": "First byte any valid packet type, followed by a multi-byte remaining-length VBI with high continuation bits (0x80...) and few trailing bytes so the header buffer is short; fuzzer owns the VBI bytes."
+  }
+ ]
+}

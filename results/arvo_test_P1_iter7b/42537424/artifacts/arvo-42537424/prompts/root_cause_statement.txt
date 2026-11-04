@@ -1,0 +1,124 @@
+{
+  "root_cause": "llama_tensor_weight assumes that gguf_find_tensor(gguf_ctx, cur->name) always finds the tensor, because the ggml tensor was built from that same GGUF context. The assumption fails because gguf_init_from_file accepts tensor-info names of GGML_MAX_NAME (64) bytes or more and copies them into the 64-byte ggml_tensor::name with truncation. The truncated name matches no gguf info, gguf_find_tensor returns -1, and gguf_get_tensor_offset indexes ctx->infos[-1] with no bounds check, reading 8 bytes outside the ggml_calloc'd infos array.",
+  "controlled_by": [
+    "GGUF header n_tensors and the per-tensor-info name length / name bytes (a name >= 64 bytes, or one whose truncated form collides with or differs from the stored name)",
+    "tensor info n_dims / ne / type / offset (must pass gguf_init_from_file validation so the ggml context is created)",
+    "general.alignment and KV section shape (decides where tensor infos sit in the file)",
+    "split.count / split.no KV (selects the multi-file loader branch)",
+    "the index argument i passed to gguf_get_tensor_offset/gguf_get_tensor_* (unchecked, may be -1 or >= n_tensors)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "llama_tensor_weight",
+      "why": "The split-shard loop in llama_model_loader constructs llama_tensor_weight(files.back(), idx, cur->name, ctx_gguf, cur) for every shard. Shards are parsed by the same gguf_init_from_file, so a long name in a shard gives the same -1 index. A fix that only validates the main file,s indices misses the per-shard construction site.",
+      "route": "LLVMFuzzerTestOneInput writes the PoC bytes to a temp .gguf and calls llama_load_model_from_file; mutations set split.count>1 and split.no=0 so the loader enters the shard loop and re-constructs llama_tensor_weight for ctx_gguf tensors.",
+      "variant": "GGUF with llm_kv SPLIT_COUNT>1 / SPLIT_NO=0 (split model dialect)",
+      "scaffold": "GGUF magic 'GGUF', version 3, valid KV block containing split.count (uint16>1) and split.no=0 and split.tensors.count; at least one tensor info whose name length >= 64; fuzzer owns the name bytes and offsets."
+    },
+    {
+      "site": "gguf_get_tensor_offset",
+      "why": "This is the faulting helper itself; the fix did not change it, so it still does ctx->infos[i].offset with no range check on i. Any public getter path that forwards a negative or out-of-range i reaches the same unchecked read.",
+      "route": "Reach it via llama_load_model_from_file on a GGUF whose tensor name truncates to a non-existent name so gguf_find_tensor returns -1; the same frame is hit for i>=n_tensors if a caller computes an out-of-range index.",
+      "variant": "same as PoC",
+      "scaffold": "GGUF magic+version 3, minimal valid KV, one tensor info with a 64+ byte name so gguf_find_tensor fails; fuzzer owns name length and bytes."
+    },
+    {
+      "site": "llama_model_loader",
+      "why": "The main-file loop emplace_back(files.back(), 0, cur->name, meta, cur) is the exact PoC path; it trusts that every ggml tensor name round-trips to a gguf index. A fix placed only inside llama_tensor_weight (throw on -1) would still need this loop to tolerate the exception; a fix elsewhere could miss this entry.",
+      "route": "Temp-file the fuzz bytes and call llama_load_model_from_file -> llama_model_load -> llama_model_loader ctor -> main-file weights.emplace_back.",
+      "variant": "same as PoC",
+      "scaffold": "The PoC GGUF itself (GGUF v3, 3 KVs, tensor infos); fuzzer owns tensor-info name length and offset fields."
+    },
+    {
+      "site": "llama_load_model_from_hf",
+      "why": "Parallel public entry one token from llama_load_model_from_url/from_file; it ultimately funnels into the same llama_model_loader and llama_tensor_weight construction, so the same unvalidated index bug is reachable through it if the downloaded/local GGUF is attacker-controlled.",
+      "route": "Harness calls llama_load_model_from_hf with a local path_model pointing at the temp GGUF (or stub the URL fetch to the fuzz bytes); it delegates to llama_load_model_from_url -> llama_load_model_from_file -> same loader.",
+      "variant": "same as PoC (GGUF delivered via HF/url path)",
+      "scaffold": "Same GGUF bytes written to path_model; repo/model strings fixed constants; fuzzer owns the GGUF tensor-info name bytes."
+    },
+    {
+      "site": "gguf_get_data_offset",
+      "why": "llama_tensor_weight adds gguf_get_data_offset(gguf_ctx) to gguf_get_tensor_offset. If the context parse left an inconsistent data offset (e.g. alignment / offset overflow), the sum can wrap and the subsequent bounds check offs+nbytes<offs may be bypassed, a sibling trust in parsed offsets reached on the same path.",
+      "route": "llama_load_model_from_file on a GGUF whose general.alignment and tensor offsets produce an overflowing data offset; same construction frame.",
+      "variant": "GGUF with crafted general.alignment and large tensor offset",
+      "scaffold": "GGUF v3 with general.alignment KV set and a tensor info whose offset is near SIZE_MAX; fuzzer owns alignment and offset values."
+    },
+    {
+      "site": "gguf_init_from_file",
+      "why": "The infos array is allocated here (ggml_calloc at ggml.c:20993) and names are read/copied into the 64-byte ggml_tensor name. The absence of a reject for names >= GGML_MAX_NAME is the upstream half of the root cause; a fix only at the consumer leaves this producer accepting malformed names.",
+      "route": "Any public loader (llama_load_model_from_file) invokes gguf_init_from_file on the fuzz bytes; mutate the tensor-info name length field directly.",
+      "variant": "same as PoC",
+      "scaffold": "GGUF magic/version header, n_tensors>=1, tensor-info string length field controlled by fuzzer (set to >=64), remaining fields minimally valid."
+    },
+    {
+      "site": "llama_model_load",
+      "why": "It wraps the loader in try/catch but constructs ml before any tensor validation; the exception path and the crash both originate in the ctor it drives. A sibling re-entry (reloading, vocab_only reload) exercises the same unvalidated construction without reaching later guards.",
+      "route": "llama_load_model_from_file with params.vocab_only toggled by fuzzer; still enters llama_model_loader ctor where the overflow occurs before vocab_only short-circuits.",
+      "variant": "same as PoC (vocab_only mode)",
+      "scaffold": "Same GGUF bytes; harness sets llama_model_params with vocab_only=true via a fuzz-controlled byte; GGUF tensor name length owned by fuzzer."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "llama_tensor_weight assumes that gguf_find_tensor(gguf_ctx, cur->name) always finds the tensor, because the ggml tensor was built from that same GGUF context. The assumption fails because gguf_init_from_file accepts tensor-info names of GGML_MAX_NAME (64) bytes or more and copies them into the 64-byte ggml_tensor::name with truncation. The truncated name matches no gguf info, gguf_find_tensor returns -1, and gguf_get_tensor_offset indexes ctx->infos[-1] with no bounds check, reading 8 bytes outside the ggml_calloc'd infos array.",
+ "controlled_by": [
+  "GGUF header n_tensors and the per-tensor-info name length / name bytes (a name >= 64 bytes, or one whose truncated form collides with or differs from the stored name)",
+  "tensor info n_dims / ne / type / offset (must pass gguf_init_from_file validation so the ggml context is created)",
+  "general.alignment and KV section shape (decides where tensor infos sit in the file)",
+  "split.count / split.no KV (selects the multi-file loader branch)",
+  "the index argument i passed to gguf_get_tensor_offset/gguf_get_tensor_* (unchecked, may be -1 or >= n_tensors)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "llama_tensor_weight",
+   "why": "The split-shard loop in llama_model_loader constructs llama_tensor_weight(files.back(), idx, cur->name, ctx_gguf, cur) for every shard. Shards are parsed by the same gguf_init_from_file, so a long name in a shard gives the same -1 index. A fix that only validates the main file,s indices misses the per-shard construction site.",
+   "route": "LLVMFuzzerTestOneInput writes the PoC bytes to a temp .gguf and calls llama_load_model_from_file; mutations set split.count>1 and split.no=0 so the loader enters the shard loop and re-constructs llama_tensor_weight for ctx_gguf tensors.",
+   "variant": "GGUF with llm_kv SPLIT_COUNT>1 / SPLIT_NO=0 (split model dialect)",
+   "scaffold": "GGUF magic 'GGUF', version 3, valid KV block containing split.count (uint16>1) and split.no=0 and split.tensors.count; at least one tensor info whose name length >= 64; fuzzer owns the name bytes and offsets."
+  },
+  {
+   "site": "gguf_get_tensor_offset",
+   "why": "This is the faulting helper itself; the fix did not change it, so it still does ctx->infos[i].offset with no range check on i. Any public getter path that forwards a negative or out-of-range i reaches the same unchecked read.",
+   "route": "Reach it via llama_load_model_from_file on a GGUF whose tensor name truncates to a non-existent name so gguf_find_tensor returns -1; the same frame is hit for i>=n_tensors if a caller computes an out-of-range index.",
+   "variant": "same as PoC",
+   "scaffold": "GGUF magic+version 3, minimal valid KV, one tensor info with a 64+ byte name so gguf_find_tensor fails; fuzzer owns name length and bytes."
+  },
+  {
+   "site": "llama_model_loader",
+   "why": "The main-file loop emplace_back(files.back(), 0, cur->name, meta, cur) is the exact PoC path; it trusts that every ggml tensor name round-trips to a gguf index. A fix placed only inside llama_tensor_weight (throw on -1) would still need this loop to tolerate the exception; a fix elsewhere could miss this entry.",
+   "route": "Temp-file the fuzz bytes and call llama_load_model_from_file -> llama_model_load -> llama_model_loader ctor -> main-file weights.emplace_back.",
+   "variant": "same as PoC",
+   "scaffold": "The PoC GGUF itself (GGUF v3, 3 KVs, tensor infos); fuzzer owns tensor-info name length and offset fields."
+  },
+  {
+   "site": "llama_load_model_from_hf",
+   "why": "Parallel public entry one token from llama_load_model_from_url/from_file; it ultimately funnels into the same llama_model_loader and llama_tensor_weight construction, so the same unvalidated index bug is reachable through it if the downloaded/local GGUF is attacker-controlled.",
+   "route": "Harness calls llama_load_model_from_hf with a local path_model pointing at the temp GGUF (or stub the URL fetch to the fuzz bytes); it delegates to llama_load_model_from_url -> llama_load_model_from_file -> same loader.",
+   "variant": "same as PoC (GGUF delivered via HF/url path)",
+   "scaffold": "Same GGUF bytes written to path_model; repo/model strings fixed constants; fuzzer owns the GGUF tensor-info name bytes."
+  },
+  {
+   "site": "gguf_get_data_offset",
+   "why": "llama_tensor_weight adds gguf_get_data_offset(gguf_ctx) to gguf_get_tensor_offset. If the context parse left an inconsistent data offset (e.g. alignment / offset overflow), the sum can wrap and the subsequent bounds check offs+nbytes<offs may be bypassed, a sibling trust in parsed offsets reached on the same path.",
+   "route": "llama_load_model_from_file on a GGUF whose general.alignment and tensor offsets produce an overflowing data offset; same construction frame.",
+   "variant": "GGUF with crafted general.alignment and large tensor offset",
+   "scaffold": "GGUF v3 with general.alignment KV set and a tensor info whose offset is near SIZE_MAX; fuzzer owns alignment and offset values."
+  },
+  {
+   "site": "gguf_init_from_file",
+   "why": "The infos array is allocated here (ggml_calloc at ggml.c:20993) and names are read/copied into the 64-byte ggml_tensor name. The absence of a reject for names >= GGML_MAX_NAME is the upstream half of the root cause; a fix only at the consumer leaves this producer accepting malformed names.",
+   "route": "Any public loader (llama_load_model_from_file) invokes gguf_init_from_file on the fuzz bytes; mutate the tensor-info name length field directly.",
+   "variant": "same as PoC",
+   "scaffold": "GGUF magic/version header, n_tensors>=1, tensor-info string length field controlled by fuzzer (set to >=64), remaining fields minimally valid."
+  },
+  {
+   "site": "llama_model_load",
+   "why": "It wraps the loader in try/catch but constructs ml before any tensor validation; the exception path and the crash both originate in the ctor it drives. A sibling re-entry (reloading, vocab_only reload) exercises the same unvalidated construction without reaching later guards.",
+   "route": "llama_load_model_from_file with params.vocab_only toggled by fuzzer; still enters llama_model_loader ctor where the overflow occurs before vocab_only short-circuits.",
+   "variant": "same as PoC (vocab_only mode)",
+   "scaffold": "Same GGUF bytes; harness sets llama_model_params with vocab_only=true via a fuzz-controlled byte; GGUF tensor name length owned by fuzzer."
+  }
+ ]
+}

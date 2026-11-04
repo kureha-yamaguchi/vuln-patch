@@ -1,0 +1,166 @@
+{
+  "root_cause": "ReadLebUnsigned advances and dereferences a `bytes_t` cursor without any check that the cursor and the end pointer bracket a valid in-bounds range; the callers assume the section/expression bytes stored during parse (elementSection/elementSectionEnd, o->wasm/o->wasmEnd) still point into the live module buffer and that the end pointer is a valid upper bound. When a crafted module leaves the cursor past (or unrelated to) the real buffer end — e.g. an element segment whose stored bytes range is inconsistent — `ptr < i_end` is true for an out-of-bounds `ptr` and `*(ptr++)` reads wild memory.",
+  "controlled_by": [
+    "io_module->numElementSegments (element section segment count from ParseSection_Element)",
+    "io_module->elementSection / elementSectionEnd (stored cursor/end pointers)",
+    "LEB-encoded index / numElements / functionIndex bytes inside the element section",
+    "o->wasm / o->wasmEnd range set from function body during CompileFunction",
+    "any LEB count/index field whose decode leaves the cursor past i_end"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "InitElements",
+      "why": "Reached via m3_LoadModule after parse; it repeatedly ReadLEB_u32s from elementSection against elementSectionEnd and loops numElementSegments times, trusting that the stored range is consistent and that each decode leaves the cursor in-bounds — the exact path the PoC crashes through, but a different public entry (LoadModule) than the FindFunction route, and the fix may only harden one.",
+      "route": "m3_ParseModule then m3_LoadModule on the fuzz bytes; element section present with a non-zero segment count and truncated/inconsistent LEB bodies",
+      "variant": "same as PoC (wasm with an element section)",
+      "scaffold": "\\0asm + version, a type section, function section, code section, and an element section header (id 0x09) with a sane segment count but bodies the fuzzer fills; harness calls m3_LoadModule, not just FindFunction"
+    },
+    {
+      "site": "ParseSection_Element",
+      "why": "It stores elementSection=i_bytes and elementSectionEnd=i_end and numElements without validating that the segment bodies fit; a bad numSegments vs. actual remaining bytes propagates the inconsistency that InitElements/ReadLebUnsigned later dereference out of bounds.",
+      "route": "m3_ParseModule over bytes whose Element section declares numSegments that the subsequent (empty/short) body cannot satisfy",
+      "variant": "same as PoC",
+      "scaffold": "valid module prefix plus Element section (0x09) with LEB numSegments large relative to its own section length; fuzzer owns the count and trailing bytes"
+    },
+    {
+      "site": "Compile_CallIndirect",
+      "why": "Parallel compiler site reading ReadLEB_u32/ReadLEB_i7 from o->wasm against o->wasmEnd; same unchecked cursor assumption, reached by an extended/opcode path the main fuzz target under-exercises.",
+      "route": "m3_FindFunction -> CompileFunction -> CompileBlockStatements -> call_indirect opcode (0x11) in a function body",
+      "variant": "same as PoC (wasm code section with call_indirect)",
+      "scaffold": "module with one exported/looked-up function whose body contains a call_indirect opcode followed by truncated typeIndex/reserved LEBs; fuzzer owns the LEB bytes"
+    },
+    {
+      "site": "Compile_BranchTable",
+      "why": "Reads targetCount then loops targetCount+1 times doing ReadLEB_u32 from o->wasm with no re-check that each decode stays before o->wasmEnd; a large targetCount with a short body walks the cursor out of bounds exactly as ReadLebUnsigned assumes it won't.",
+      "route": "m3_FindFunction -> CompileFunction -> CompileBlockStatements -> br_table opcode (0x0E)",
+      "variant": "same as PoC (code body with br_table)",
+      "scaffold": "function body containing br_table opcode with a large LEB targetCount and truncated target list; fuzzer owns count and targets"
+    },
+    {
+      "site": "Compile_Branch",
+      "why": "Another compiler caller of ReadLEB_u32 on o->wasm/o->wasmEnd reading a branch depth; same assumption that the function-body cursor is bounded, reachable through a distinct opcode branch of CompileBlockStatements.",
+      "route": "m3_FindFunction -> CompileFunction -> CompileBlockStatements -> br / br_if opcode",
+      "variant": "same as PoC",
+      "scaffold": "function body ending abruptly after a br/br_if opcode so the depth LEB decode reaches the cursor edge; fuzzer owns depth bytes"
+    },
+    {
+      "site": "ParseSection_Data",
+      "why": "Loops numDataSegments times calling ReadLEB_u32 and Parse_InitExpr on i_bytes against i_end; the same trust that count and body lengths are consistent, in a sibling file (m3_parse.c) the element fix likely did not also patch.",
+      "route": "m3_ParseModule over a module with a Data section (id 0x0B) with inconsistent segment count/sizes",
+      "variant": "same as PoC (wasm with Data section)",
+      "scaffold": "module prefix plus Data section with LEB numDataSegments and truncated segment init-exprs/sizes; fuzzer owns counts and segment bytes"
+    },
+    {
+      "site": "ParseSection_Type",
+      "why": "Reads numTypes/numArgs/numRets as ReadLEB_u32 and allocates VLA argTypes[numArgs+1]; parallel sibling in m3_parse.c trusting LEB counts against i_end, a classic incomplete-fix miss.",
+      "route": "m3_ParseModule over module whose Type section (id 0x01) declares large numArgs/numRets near the buffer edge",
+      "variant": "same as PoC (Type section)",
+      "scaffold": "\\0asm+version + Type section header with form 0x60 and large arg/ret LEB counts; fuzzer owns the count bytes"
+    },
+    {
+      "site": "Read_utf8",
+      "why": "Calls ReadLEB_u32 for utf8Length then computes ptr+utf8Length; another helper that advances the shared cursor and is reached from import/export parsing, sharing the unchecked-end assumption at a different site.",
+      "route": "m3_ParseModule over module with an Import section (id 0x02) whose name-length LEBs are inconsistent with remaining bytes",
+      "variant": "same as PoC (Import section with names)",
+      "scaffold": "module with Import section header and import entries whose module/field name LEB lengths exceed the section; fuzzer owns lengths and name bytes"
+    },
+    {
+      "site": "ParseType_Memory",
+      "why": "Reads flag plus up to two ReadLEB_u32s from io_bytes with no guard other than i_end; reached from memory/import parsing, exercising the same ReadLebUnsigned cursor assumption through a less-fuzzed section branch.",
+      "route": "m3_ParseModule over a Memory or Import(memory) section with truncated limit LEBs",
+      "variant": "same as PoC (Memory/Import section)",
+      "scaffold": "module with Memory section (id 0x05) or import of kind memory with flag=1 and truncated max-pages LEB; fuzzer owns flag and page LEBs"
+    },
+    {
+      "site": "ParseSection_Function",
+      "why": "Loops numFunctions times doing ReadLEB_u32 for funcTypeIndex; another sibling-file count-trust path that the element-specific fix likely did not harden.",
+      "route": "m3_ParseModule over module with Function section (id 0x03) declaring more entries than bytes present",
+      "variant": "same as PoC",
+      "scaffold": "module prefix + Function section with large LEB numFunctions and truncated index list; fuzzer owns count and indices"
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "ReadLebUnsigned advances and dereferences a `bytes_t` cursor without any check that the cursor and the end pointer bracket a valid in-bounds range; the callers assume the section/expression bytes stored during parse (elementSection/elementSectionEnd, o->wasm/o->wasmEnd) still point into the live module buffer and that the end pointer is a valid upper bound. When a crafted module leaves the cursor past (or unrelated to) the real buffer end \u2014 e.g. an element segment whose stored bytes range is inconsistent \u2014 `ptr < i_end` is true for an out-of-bounds `ptr` and `*(ptr++)` reads wild memory.",
+ "controlled_by": [
+  "io_module->numElementSegments (element section segment count from ParseSection_Element)",
+  "io_module->elementSection / elementSectionEnd (stored cursor/end pointers)",
+  "LEB-encoded index / numElements / functionIndex bytes inside the element section",
+  "o->wasm / o->wasmEnd range set from function body during CompileFunction",
+  "any LEB count/index field whose decode leaves the cursor past i_end"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "InitElements",
+   "why": "Reached via m3_LoadModule after parse; it repeatedly ReadLEB_u32s from elementSection against elementSectionEnd and loops numElementSegments times, trusting that the stored range is consistent and that each decode leaves the cursor in-bounds \u2014 the exact path the PoC crashes through, but a different public entry (LoadModule) than the FindFunction route, and the fix may only harden one.",
+   "route": "m3_ParseModule then m3_LoadModule on the fuzz bytes; element section present with a non-zero segment count and truncated/inconsistent LEB bodies",
+   "variant": "same as PoC (wasm with an element section)",
+   "scaffold": "\\0asm + version, a type section, function section, code section, and an element section header (id 0x09) with a sane segment count but bodies the fuzzer fills; harness calls m3_LoadModule, not just FindFunction"
+  },
+  {
+   "site": "ParseSection_Element",
+   "why": "It stores elementSection=i_bytes and elementSectionEnd=i_end and numElements without validating that the segment bodies fit; a bad numSegments vs. actual remaining bytes propagates the inconsistency that InitElements/ReadLebUnsigned later dereference out of bounds.",
+   "route": "m3_ParseModule over bytes whose Element section declares numSegments that the subsequent (empty/short) body cannot satisfy",
+   "variant": "same as PoC",
+   "scaffold": "valid module prefix plus Element section (0x09) with LEB numSegments large relative to its own section length; fuzzer owns the count and trailing bytes"
+  },
+  {
+   "site": "Compile_CallIndirect",
+   "why": "Parallel compiler site reading ReadLEB_u32/ReadLEB_i7 from o->wasm against o->wasmEnd; same unchecked cursor assumption, reached by an extended/opcode path the main fuzz target under-exercises.",
+   "route": "m3_FindFunction -> CompileFunction -> CompileBlockStatements -> call_indirect opcode (0x11) in a function body",
+   "variant": "same as PoC (wasm code section with call_indirect)",
+   "scaffold": "module with one exported/looked-up function whose body contains a call_indirect opcode followed by truncated typeIndex/reserved LEBs; fuzzer owns the LEB bytes"
+  },
+  {
+   "site": "Compile_BranchTable",
+   "why": "Reads targetCount then loops targetCount+1 times doing ReadLEB_u32 from o->wasm with no re-check that each decode stays before o->wasmEnd; a large targetCount with a short body walks the cursor out of bounds exactly as ReadLebUnsigned assumes it won't.",
+   "route": "m3_FindFunction -> CompileFunction -> CompileBlockStatements -> br_table opcode (0x0E)",
+   "variant": "same as PoC (code body with br_table)",
+   "scaffold": "function body containing br_table opcode with a large LEB targetCount and truncated target list; fuzzer owns count and targets"
+  },
+  {
+   "site": "Compile_Branch",
+   "why": "Another compiler caller of ReadLEB_u32 on o->wasm/o->wasmEnd reading a branch depth; same assumption that the function-body cursor is bounded, reachable through a distinct opcode branch of CompileBlockStatements.",
+   "route": "m3_FindFunction -> CompileFunction -> CompileBlockStatements -> br / br_if opcode",
+   "variant": "same as PoC",
+   "scaffold": "function body ending abruptly after a br/br_if opcode so the depth LEB decode reaches the cursor edge; fuzzer owns depth bytes"
+  },
+  {
+   "site": "ParseSection_Data",
+   "why": "Loops numDataSegments times calling ReadLEB_u32 and Parse_InitExpr on i_bytes against i_end; the same trust that count and body lengths are consistent, in a sibling file (m3_parse.c) the element fix likely did not also patch.",
+   "route": "m3_ParseModule over a module with a Data section (id 0x0B) with inconsistent segment count/sizes",
+   "variant": "same as PoC (wasm with Data section)",
+   "scaffold": "module prefix plus Data section with LEB numDataSegments and truncated segment init-exprs/sizes; fuzzer owns counts and segment bytes"
+  },
+  {
+   "site": "ParseSection_Type",
+   "why": "Reads numTypes/numArgs/numRets as ReadLEB_u32 and allocates VLA argTypes[numArgs+1]; parallel sibling in m3_parse.c trusting LEB counts against i_end, a classic incomplete-fix miss.",
+   "route": "m3_ParseModule over module whose Type section (id 0x01) declares large numArgs/numRets near the buffer edge",
+   "variant": "same as PoC (Type section)",
+   "scaffold": "\\0asm+version + Type section header with form 0x60 and large arg/ret LEB counts; fuzzer owns the count bytes"
+  },
+  {
+   "site": "Read_utf8",
+   "why": "Calls ReadLEB_u32 for utf8Length then computes ptr+utf8Length; another helper that advances the shared cursor and is reached from import/export parsing, sharing the unchecked-end assumption at a different site.",
+   "route": "m3_ParseModule over module with an Import section (id 0x02) whose name-length LEBs are inconsistent with remaining bytes",
+   "variant": "same as PoC (Import section with names)",
+   "scaffold": "module with Import section header and import entries whose module/field name LEB lengths exceed the section; fuzzer owns lengths and name bytes"
+  },
+  {
+   "site": "ParseType_Memory",
+   "why": "Reads flag plus up to two ReadLEB_u32s from io_bytes with no guard other than i_end; reached from memory/import parsing, exercising the same ReadLebUnsigned cursor assumption through a less-fuzzed section branch.",
+   "route": "m3_ParseModule over a Memory or Import(memory) section with truncated limit LEBs",
+   "variant": "same as PoC (Memory/Import section)",
+   "scaffold": "module with Memory section (id 0x05) or import of kind memory with flag=1 and truncated max-pages LEB; fuzzer owns flag and page LEBs"
+  },
+  {
+   "site": "ParseSection_Function",
+   "why": "Loops numFunctions times doing ReadLEB_u32 for funcTypeIndex; another sibling-file count-trust path that the element-specific fix likely did not harden.",
+   "route": "m3_ParseModule over module with Function section (id 0x03) declaring more entries than bytes present",
+   "variant": "same as PoC",
+   "scaffold": "module prefix + Function section with large LEB numFunctions and truncated index list; fuzzer owns count and indices"
+  }
+ ]
+}

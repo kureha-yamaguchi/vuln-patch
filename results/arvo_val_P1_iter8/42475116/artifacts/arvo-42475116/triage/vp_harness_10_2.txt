@@ -1,0 +1,316 @@
+## Bug A
+
+Project: open62541  (original fuzz target fuzz_json_decode_encode)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 searchObjectForKeyRec  /src/open62541/src/ua_types_encoding_json.c:2296
+  #1 searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c
+  #2 lookAheadForKey  /src/open62541/src/ua_types_encoding_json.c:2317
+  #3 Variant_decodeJson  /src/open62541/src/ua_types_encoding_json.c:2628
+  #4 UA_decodeJson /src/open62541/src/ua_types_encoding_json.c
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x628000003f80 at pc 0x00000069686e bp 0x7fb0bf791590 sp 0x7fb0bf791588
+READ of size 4 at 0x628000003f80 thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x69686d in searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c:2296:54
+    #1 0x6965e2 in searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c
+    #2 0x69636f in searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c
+    #3 0x6a3cbe in lookAheadForKey /src/open62541/src/ua_types_encoding_json.c:2317:26
+    #4 0x6a3cbe in Variant_decodeJson /src/open62541/src/ua_types_encoding_json.c:2628
+    #5 0x6a5fda in UA_decodeJson /src/open62541/src/ua_types_encoding_json.c
+    #6 0x563877 in LLVMFuzzerTestOneInput /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:23:28
+    #7 0x46ba24 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #8 0x4565a1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:286:6
+    #9 0x45bc4a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:717:9
+    #10 0x486e32 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #11 0x7f2393d1e82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #12 0x41e6d8 in _start (/out/fuzz_json_decode_encode+0x41e6d8)
+
+DEDUP_TOKEN: searchObjectForKeyRec--searchObjectForKeyRec--searchObjectForKeyRec
+0x628000003f80 is located 0 bytes to the right of 16000-byte region [0x628000000100,0x628000003f80)
+allocated by thread T0 here:
+    #0 0x5320ad in malloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:145:3
+    #1 0x6b7abc in UA_memoryManager_malloc /src/open62541/tests/fuzz/custom_memory_manager.c:132:18
+    #2 0x6a5bbb in UA_decodeJson /src/open62541/src/ua_types_encoding_json.c:3303:39
+    #3 0x563877 in LLVMFuzzerTestOneInput /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:23:28
+    #4 0x46ba24 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #5 0x4565a1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:286:6
+    #6 0x45bc4a in fuzzer::FuzzerDriver(int*, char***, int (*
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): searchObjectForKeyRec trusts the jsmn token `.size` of each OBJECT/ARRAY token as the number of children that really follow in tokenArray. In the ARRAY branch it reads tokenArray[index].type on every iteration with no CHECK_TOKEN_BOUNDS. In the OBJECT branch only the entry of each iteration is checked, not the reads after recursion returns. Malformed JSON that jsmn tokenizes in non-strict mode (objects used as keys, e.g. `{{}""""}`, unbalanced arrays) produces children counts larger than the tokens left in the buffer, so index walks past tokenCount and the scan reads beyond the heap token array allocated in UA_decodeJson.
+  H1: prepareDecodeNodeIdJson — It calls lookAheadForKey("IdType"/"Namespace") on the NodeId object token. That runs the same unchecked searchObjectForKeyRec walk over attacker-sized children, but from a different caller and token p
+  H2: Variant_decodeJsonUnwrapExtensionObject — When the Variant Type is 22 (ExtensionObject), it does a second lookAheadForKey("TypeId"/"Encoding") inside the Body object. This reruns the recursive scan on an inner token range whose sizes are equa
+  H3: NetworkMessage_decodeJsonInternal — This PubSub JSON decoder in a different file uses lookAheadForKey for "MessageId"/"MessageType"/"Messages" on the top-level object. It is a parallel caller of the same scan helper that the Variant-pat
+  H4: DataSetPayload_decodeJsonInternal — This parallel site in the PubSub JSON file uses lookAheadForKey for "DataSetWriterId"/"Payload" inside each Messages array element. Here the scan starts inside an array of attacker-sized objects, whic
+  H5: searchObjectForKeyRec — Its ARRAY branch reads tokenArray[index].type each iteration without CHECK_TOKEN_BOUNDS. An array whose size exceeds the remaining tokens, nested inside a DataValue's Value object, reaches this from V
+  H6: lookAheadForKey — It saves and restores the index as UA_UInt16 while parseCtx->index and tokenCount may be wider. A large token count (more than 65535 tokens, or an index near the limit) truncates oldIndex, so a later 
+  H7: Variant_decodeJson — It calls lookAheadForKey for "Type" and then for "Body"/"Dimension". The second lookahead starts from a state left by the first, and the Body may be an array of Variants (Type with array body) that re
+  H8: prepareDecodeNodeIdJson — An ExtensionObject decoded directly (not via a Variant) does lookAheadForKey on its TypeId NodeId object. This combines the ExtensionObject entry with the NodeId lookahead on a malformed inner object.
+
+## Harness (vp_harness_10)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <open62541/types.h>
+#include <open62541/types_generated_handling.h>
+#include "ua_types_encoding_json.h"
+
+/* Route H5 and siblings: drive the same raw JSON bytes into the
+ * searchObjectForKeyRec/lookAheadForKey region through DIFFERENT public
+ * entry points than the Variant target the set already walked:
+ *   - UA_TYPES_NODEID        -> prepareDecodeNodeIdJson -> lookAheadForKey("IdType"/"Namespace")
+ *   - UA_TYPES_EXPANDEDNODEID -> prepareDecodeNodeIdJson (ExpandedNodeId path)
+ *   - UA_TYPES_EXTENSIONOBJECT -> ExtensionObject TypeId NodeId lookahead
+ *   - UA_TYPES_DATAVALUE     -> DataValue wrapping a Variant (H5 container route)
+ * The fuzzer owns all bytes; the type selector is carved from byte 0. */
+
+extern "C" int
+LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if(size < 2)
+        return 0;
+
+    /* Carve a type selector from the first byte; give the fuzzer the
+     * whole range of these region-reaching decode types. */
+    uint8_t sel = data[0] % 5;
+
+    /* The payload is the remaining bytes, passed verbatim (no re-encoding),
+     * so the recorded PoC maps straight through as a valid seed. */
+    UA_ByteString buf;
+    buf.data = const_cast<UA_Byte *>(data + 1);
+    buf.length = size - 1;
+
+    const UA_DataType *decodeType = NULL;
+    switch(sel) {
+        case 0: decodeType = &UA_TYPES[UA_TYPES_NODEID];          break;
+        case 1: decodeType = &UA_TYPES[UA_TYPES_EXPANDEDNODEID];  break;
+        case 2: decodeType = &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]; break;
+        case 3: decodeType = &UA_TYPES[UA_TYPES_DATAVALUE];       break;
+        default:decodeType = &UA_TYPES[UA_TYPES_DATAVALUE];       break;
+    }
+
+    /* Allocate a target of the chosen type via the public allocator so
+     * teardown is type-correct. */
+    void *value = UA_new(decodeType);
+    if(!value)
+        return 0;
+
+    UA_StatusCode retval;
+    try {
+        retval = UA_decodeJson(&buf, value, decodeType);
+    } catch(...) {
+        UA_delete(value, decodeType);
+        return 0;
+    }
+
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_delete(value, decodeType);
+        return 0;
+    }
+
+    /* Metamorphic round-trip oracle: encode the decoded value, decode it
+     * again, and compare the two re-encodings byte-for-byte. Any correct
+     * implementation must produce a stable canonical form across a
+     * decode->encode->decode->encode cycle. A divergence that is not a
+     * crash is reported explicitly. */
+    size_t jsonSize = 0;
+    try {
+        jsonSize = UA_calcSizeJson(value, decodeType, NULL, 0, NULL, 0, true);
+    } catch(...) {
+        UA_delete(value, decodeType);
+        return 0;
+    }
+    if(jsonSize == 0) {
+        UA_delete(value, decodeType);
+        return 0;
+    }
+
+    UA_ByteString enc1 = UA_BYTESTRING_NULL;
+    if(UA_ByteString_allocBuffer(&enc1, jsonSize) != UA_STATUSCODE_GOOD) {
+        UA_delete(value, decodeType);
+        return 0;
+    }
+
+    {
+        uint8_t *pos = enc1.data;
+        const uint8_t *end = &enc1.data[enc1.length];
+        UA_StatusCode er;
+        try {
+            er = UA_encodeJson(value, decodeType, &pos, &end, NULL, 0, NULL, 0, true);
+        } catch(...) {
+            UA_ByteString_deleteMembers(&enc1);
+            UA_delete(value, decodeType);
+            return 0;
+        }
+        if(er != UA_STATUSCODE_GOOD) {
+            UA_ByteString_deleteMembers(&enc1);
+            UA_delete(value, decodeType);
+            return 0;
+        }
+        enc1.length = (size_t)(pos - enc1.data);
+    }
+
+    /* Second decode of our own output: this re-enters the region
+     * (lookAheadForKey/searchObjectForKeyRec) on well-formed token
+     * streams, a different traversal state than the raw fuzz input. */
+    void *value2 = UA_new(decodeType);
+    if(!value2) {
+        UA_ByteString_deleteMembers(&enc1);
+        UA_delete(value, decodeType);
+        return 0;
+    }
+
+    UA_StatusCode r2;
+    try {
+        r2 = UA_decodeJson(&enc1, value2, decodeType);
+    } catch(...) {
+        UA_delete(value2, decodeType);
+        UA_ByteString_deleteMembers(&enc1);
+        UA_delete(value, decodeType);
+        return 0;
+    }
+
+    if(r2 != UA_STATUSCODE_GOOD) {
+        /* Our own encoding failed to decode: a genuine round-trip
+         * violation for a value the library itself just produced. */
+        fprintf(stderr, "[oracle:roundtrip] re-decode of own encoding failed\n");
+        std::abort();
+    }
+
+    size_t jsonSize2 = 0;
+    try {
+        jsonSize2 = UA_calcSizeJson(value2, decodeType, NULL, 0, NULL, 0, true);
+    } catch(...) {
+        UA_delete(value2, decodeType);
+        UA_ByteString_deleteMembers(&enc1);
+        UA_delete(value, decodeType);
+        return 0;
+    }
+
+    UA_ByteString enc2 = UA_BYTESTRING_NULL;
+    if(jsonSize2 == 0 ||
+       UA_ByteString_allocBuffer(&enc2, jsonSize2) != UA_STATUSCODE_GOOD) {
+        UA_delete(value2, decodeType);
+        UA_ByteString_deleteMembers(&enc1);
+        UA_delete(value, decodeType);
+        return 0;
+    }
+
+    {
+        uint8_t *pos = enc2.data;
+        const uint8_t *end = &enc2.data[enc2.length];
+        UA_StatusCode er;
+        try {
+            er = UA_encodeJson(value2, decodeType, &pos, &end, NULL, 0, NULL, 0, true);
+        } catch(...) {
+            UA_ByteString_deleteMembers(&enc2);
+            UA_delete(value2, decodeType);
+            UA_ByteString_deleteMembers(&enc1);
+            UA_delete(value, decodeType);
+            return 0;
+        }
+        if(er != UA_STATUSCODE_GOOD) {
+            UA_ByteString_deleteMembers(&enc2);
+            UA_delete(value2, decodeType);
+            UA_ByteString_deleteMembers(&enc1);
+            UA_delete(value, decodeType);
+            return 0;
+        }
+        enc2.length = (size_t)(pos - enc2.data);
+    }
+
+    /* The two encodings of a value that already survived one round trip
+     * must be bit-identical for any correct canonical encoder. */
+    if(enc1.length != enc2.length ||
+       (enc1.length > 0 && memcmp(enc1.data, enc2.data, enc1.length) != 0)) {
+        fprintf(stderr, "[oracle:roundtrip] re-encoding not idempotent\n");
+        std::abort();
+    }
+
+    UA_ByteString_deleteMembers(&enc2);
+    UA_delete(value2, decodeType);
+    UA_ByteString_deleteMembers(&enc1);
+    UA_delete(value, decodeType);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==2461==ERROR: AddressSanitizer: ABRT on unknown address 0x00000000099d (pc 0x7fc914b24428 bp 0x7f5411fe28a0 sp 0x7f5411fe2688 T0)
+SCARINESS: 10 (signal)
+    #0 0x7fc914b24427 in raise (/lib/x86_64-linux-gnu/libc.so.6+0x35427)
+    #1 0x7fc914b26029 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x37029)
+    #2 0x5641b5 in LLVMFuzzerTestOneInput /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc
+    #3 0x46bc24 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #4 0x46b485 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:471:3
+    #5 0x46d5f7 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:695:19
+    #6 0x46e415 in fuzzer::Fuzzer::Loop(std::Fuzzer::vector<std::Fuzzer::basic_string<char, std::Fuzzer::char_traits<char>, std::Fuzzer::allocator<char> >, fuzzer::fuzzer_allocator<std::Fuzzer::basic_string<char, std::Fuzzer::char_traits<char>, std::Fuzzer::allocator<char> > > > const&, std::Fuzzer::vector<std::Fuzzer::basic_string<char, std::Fuzzer::char_traits<char>, std::Fuzzer::allocator<char> >, fuzzer::fuzzer_allocator<std::Fuzzer::basic_string<char, std::Fuzzer::char_traits<char>, std::Fuzzer::allocator<char> > > > const&) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:840:5
+    #7 0x45c21a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:787:6
+    #8 0x487032 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #9 0x7fc914b0f82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #10 0x41e8d8 in _start (/out/fuzz_json_decode_encode+0x41e8d8)
+
+DEDUP_TOKEN: raise--abort--LLVMFuzzerTestOneInput
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x35427) in raise
+==2461==ABORTING
+MS: 1 CMP- DE: "\x00\x00\x00\x00"-; base unit: 310ee4fc7e54d940b7b3a90ec63f7f62512fa7f0
+0x7b,0x7b,0x7d,0x22,0x22,0x0,0x0,0x0,0x0,0x33,0x22,0x22,0x22,
+{{}\"\"\x00\x00\x00\x003\"\"\"
+artifact_prefix='/tmp/vp-art-m5p14zd9/'; Test unit written to /tmp/vp-art-m5p14zd9/crash-2a098c96e48449b220b36786feacd05bb00aa9fd
+Base64: e3t9IiIAAAAAMyIiIg==
+COVERAGE:
+COVERED_FUNC: hits: 59 edges: 4/45 LLVMFuzzerTestOneInput /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:21
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:22
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:47
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:56
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:0
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:56
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:74
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:0
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:74
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:76
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:82
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:94
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:96
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:0
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:187
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:80
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:80
+  UNCOVERED_PC: /work/open62541/src_generated/open62541/types_generated_handling.h:482
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:121
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:123
+  UNCOVERED_PC: /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:0
+  UNCOVERED_PC: /src/open62541/tests/
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.8, "reason": "The abort is raised by the harness's own round-trip oracle (`std::abort()` in LLVMFuzzerTestOneInput, with no library frames on the stack) after the DataValue decode (selector byte '{' % 5 = 3) returned GOOD. Nothing in the report shows an out-of-bounds token read in searchObjectForKeyRec/lookAheadForKey; the harness's strict decode→encode→decode idempotence assumption fired, not A's memory-safety defect or a sibling."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.8,
+ "reason": "The abort is raised by the harness's own round-trip oracle (`std::abort()` in LLVMFuzzerTestOneInput, with no library frames on the stack) after the DataValue decode (selector byte '{' % 5 = 3) returned GOOD. Nothing in the report shows an out-of-bounds token read in searchObjectForKeyRec/lookAheadForKey; the harness's strict decode\u2192encode\u2192decode idempotence assumption fired, not A's memory-safety defect or a sibling.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_10",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

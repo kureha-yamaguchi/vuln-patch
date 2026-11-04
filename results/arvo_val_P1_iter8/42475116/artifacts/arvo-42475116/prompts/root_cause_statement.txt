@@ -1,0 +1,140 @@
+```json
+{
+  "root_cause": "searchObjectForKeyRec trusts the jsmn token `.size` of each OBJECT/ARRAY token as the number of children that really follow in tokenArray. In the ARRAY branch it reads tokenArray[index].type on every iteration with no CHECK_TOKEN_BOUNDS. In the OBJECT branch only the entry of each iteration is checked, not the reads after recursion returns. Malformed JSON that jsmn tokenizes in non-strict mode (objects used as keys, e.g. `{{}\"\"\"\"}`, unbalanced arrays) produces children counts larger than the tokens left in the buffer, so index walks past tokenCount and the scan reads beyond the heap token array allocated in UA_decodeJson.",
+  "controlled_by": [
+    "jsmn token .size of OBJECT/ARRAY tokens, derived from malformed nesting in the JSON input (object-as-key, missing values, unterminated arrays)",
+    "total token count (parseCtx->tokenCount) versus the sum of the declared children counts",
+    "position of the lookahead: the Variant value token at which lookAheadForKey(\"Type\"/\"Body\") starts the scan",
+    "nesting depth of objects/arrays inside the scanned object",
+    "decode type passed to UA_decodeJson, which selects the lookAheadForKey caller"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "prepareDecodeNodeIdJson",
+      "why": "It calls lookAheadForKey(\"IdType\"/\"Namespace\") on the NodeId object token. That runs the same unchecked searchObjectForKeyRec walk over attacker-sized children, but from a different caller and token position than the Variant path the fix may have hardened.",
+      "route": "UA_decodeJson(&buf, &nodeId, &UA_TYPES[UA_TYPES_NODEID]) or UA_TYPES_EXPANDEDNODEID, using the same raw buffer. Also reachable inside a Variant whose Type is 17 or 18 (NodeId / ExpandedNodeId), using the same raw buffer.",
+      "variant": "NodeId / ExpandedNodeId JSON decoding",
+      "scaffold": "Raw fuzz bytes as a UA_ByteString passed to UA_decodeJson with the NodeId type selected. Use one fuzz byte to choose among the NODEID, EXPANDEDNODEID, VARIANT, DATAVALUE and EXTENSIONOBJECT types, but keep the full buffer unmodified."
+    },
+    {
+      "site": "Variant_decodeJsonUnwrapExtensionObject",
+      "why": "When the Variant Type is 22 (ExtensionObject), it does a second lookAheadForKey(\"TypeId\"/\"Encoding\") inside the Body object. This reruns the recursive scan on an inner token range whose sizes are equally untrusted.",
+      "route": "UA_decodeJson with UA_TYPES_VARIANT and input like {\"Type\":22,\"Body\":{<malformed nested objects/arrays>}}",
+      "variant": "Variant carrying an ExtensionObject body",
+      "scaffold": "Same raw buffer passed to UA_decodeJson(UA_TYPES_VARIANT). Seeding a dictionary entry with `\"Type\":22,\"Body\":{\"TypeId\":` is optional; the fuzzer owns the body nesting."
+    },
+    {
+      "site": "NetworkMessage_decodeJsonInternal",
+      "why": "This PubSub JSON decoder in a different file uses lookAheadForKey for \"MessageId\"/\"MessageType\"/\"Messages\" on the top-level object. It is a parallel caller of the same scan helper that the Variant-path fix would not cover.",
+      "route": "UA_NetworkMessage_decodeJson(&nm, &buf) on the raw fuzz bytes (built with UA_ENABLE_PUBSUB and UA_ENABLE_JSON_ENCODING)",
+      "variant": "PubSub JSON NetworkMessage",
+      "scaffold": "Raw bytes passed as the UA_ByteString; no prefix. Optionally select this entry point with the first byte, leaving the rest unchanged so the PoC's malformed object nesting still applies."
+    },
+    {
+      "site": "DataSetPayload_decodeJsonInternal",
+      "why": "This parallel site in the PubSub JSON file uses lookAheadForKey for \"DataSetWriterId\"/\"Payload\" inside each Messages array element. Here the scan starts inside an array of attacker-sized objects, which is exactly the ARRAY-branch read that has no check.",
+      "route": "UA_NetworkMessage_decodeJson with input {\"MessageId\":\"x\",\"MessageType\":\"ua-data\",\"Messages\":[{<malformed nested>}]}",
+      "variant": "PubSub JSON NetworkMessage with a Messages array (DataSetMessages)",
+      "scaffold": "Raw buffer to UA_NetworkMessage_decodeJson. The fuzzer owns the Messages contents; dictionary tokens can be \"Messages\", \"Payload\", \"DataSetWriterId\"."
+    },
+    {
+      "site": "searchObjectForKeyRec",
+      "why": "Its ARRAY branch reads tokenArray[index].type each iteration without CHECK_TOKEN_BOUNDS. An array whose size exceeds the remaining tokens, nested inside a DataValue's Value object, reaches this from Variant decoding via a DataValue container rather than a top-level Variant.",
+      "route": "UA_decodeJson(&buf, &dv, &UA_TYPES[UA_TYPES_DATAVALUE]) with {\"Value\":{\"Type\":..,\"Body\":[[[ ... unbalanced]}",
+      "variant": "DataValue wrapping a Variant (and Variant inside an array of Variants)",
+      "scaffold": "Same raw buffer; only the type selector differs. The fuzzer owns all bytes."
+    },
+    {
+      "site": "lookAheadForKey",
+      "why": "It saves and restores the index as UA_UInt16 while parseCtx->index and tokenCount may be wider. A large token count (more than 65535 tokens, or an index near the limit) truncates oldIndex, so a later lookahead resumes at a wrong index and the size-trusting scan desynchronises from the real token bounds.",
+      "route": "UA_decodeJson(UA_TYPES_VARIANT) on a large input with many tokens before the Variant object, e.g. a Variant with a large ArrayDimensions/Body array",
+      "variant": "large token-count JSON (long arrays)",
+      "scaffold": "Raw buffer. The harness must not cap input size below about 64k tokens; the fuzzer owns the content."
+    },
+    {
+      "site": "Variant_decodeJson",
+      "why": "It calls lookAheadForKey for \"Type\" and then for \"Body\"/\"Dimension\". The second lookahead starts from a state left by the first, and the Body may be an array of Variants (Type with array body) that recursively re-enter Variant_decodeJson and rescan.",
+      "route": "UA_decodeJson(UA_TYPES_VARIANT) with {\"Type\":24,\"Body\":[{\"Type\":..,\"Body\":{{}\"\"}}, ...]} (array of nested Variants)",
+      "variant": "Variant of Variant array (Type 24 / BaseDataType)",
+      "scaffold": "Same raw-buffer mapping as the reference harness. The fuzzer owns nesting; add a dictionary entry for `\"Type\":24`."
+    },
+    {
+      "site": "prepareDecodeNodeIdJson",
+      "why": "An ExtensionObject decoded directly (not via a Variant) does lookAheadForKey on its TypeId NodeId object. This combines the ExtensionObject entry with the NodeId lookahead on a malformed inner object.",
+      "route": "UA_decodeJson(&buf, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]) with {\"TypeId\":{{}\"\"\"\"},\"Body\":..}",
+      "variant": "standalone ExtensionObject JSON",
+      "scaffold": "Raw buffer with the EXTENSIONOBJECT type selected by a side byte. The fuzzer owns the TypeId/Body content."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "searchObjectForKeyRec trusts the jsmn token `.size` of each OBJECT/ARRAY token as the number of children that really follow in tokenArray. In the ARRAY branch it reads tokenArray[index].type on every iteration with no CHECK_TOKEN_BOUNDS. In the OBJECT branch only the entry of each iteration is checked, not the reads after recursion returns. Malformed JSON that jsmn tokenizes in non-strict mode (objects used as keys, e.g. `{{}\"\"\"\"}`, unbalanced arrays) produces children counts larger than the tokens left in the buffer, so index walks past tokenCount and the scan reads beyond the heap token array allocated in UA_decodeJson.",
+ "controlled_by": [
+  "jsmn token .size of OBJECT/ARRAY tokens, derived from malformed nesting in the JSON input (object-as-key, missing values, unterminated arrays)",
+  "total token count (parseCtx->tokenCount) versus the sum of the declared children counts",
+  "position of the lookahead: the Variant value token at which lookAheadForKey(\"Type\"/\"Body\") starts the scan",
+  "nesting depth of objects/arrays inside the scanned object",
+  "decode type passed to UA_decodeJson, which selects the lookAheadForKey caller"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "prepareDecodeNodeIdJson",
+   "why": "It calls lookAheadForKey(\"IdType\"/\"Namespace\") on the NodeId object token. That runs the same unchecked searchObjectForKeyRec walk over attacker-sized children, but from a different caller and token position than the Variant path the fix may have hardened.",
+   "route": "UA_decodeJson(&buf, &nodeId, &UA_TYPES[UA_TYPES_NODEID]) or UA_TYPES_EXPANDEDNODEID, using the same raw buffer. Also reachable inside a Variant whose Type is 17 or 18 (NodeId / ExpandedNodeId), using the same raw buffer.",
+   "variant": "NodeId / ExpandedNodeId JSON decoding",
+   "scaffold": "Raw fuzz bytes as a UA_ByteString passed to UA_decodeJson with the NodeId type selected. Use one fuzz byte to choose among the NODEID, EXPANDEDNODEID, VARIANT, DATAVALUE and EXTENSIONOBJECT types, but keep the full buffer unmodified."
+  },
+  {
+   "site": "Variant_decodeJsonUnwrapExtensionObject",
+   "why": "When the Variant Type is 22 (ExtensionObject), it does a second lookAheadForKey(\"TypeId\"/\"Encoding\") inside the Body object. This reruns the recursive scan on an inner token range whose sizes are equally untrusted.",
+   "route": "UA_decodeJson with UA_TYPES_VARIANT and input like {\"Type\":22,\"Body\":{<malformed nested objects/arrays>}}",
+   "variant": "Variant carrying an ExtensionObject body",
+   "scaffold": "Same raw buffer passed to UA_decodeJson(UA_TYPES_VARIANT). Seeding a dictionary entry with `\"Type\":22,\"Body\":{\"TypeId\":` is optional; the fuzzer owns the body nesting."
+  },
+  {
+   "site": "NetworkMessage_decodeJsonInternal",
+   "why": "This PubSub JSON decoder in a different file uses lookAheadForKey for \"MessageId\"/\"MessageType\"/\"Messages\" on the top-level object. It is a parallel caller of the same scan helper that the Variant-path fix would not cover.",
+   "route": "UA_NetworkMessage_decodeJson(&nm, &buf) on the raw fuzz bytes (built with UA_ENABLE_PUBSUB and UA_ENABLE_JSON_ENCODING)",
+   "variant": "PubSub JSON NetworkMessage",
+   "scaffold": "Raw bytes passed as the UA_ByteString; no prefix. Optionally select this entry point with the first byte, leaving the rest unchanged so the PoC's malformed object nesting still applies."
+  },
+  {
+   "site": "DataSetPayload_decodeJsonInternal",
+   "why": "This parallel site in the PubSub JSON file uses lookAheadForKey for \"DataSetWriterId\"/\"Payload\" inside each Messages array element. Here the scan starts inside an array of attacker-sized objects, which is exactly the ARRAY-branch read that has no check.",
+   "route": "UA_NetworkMessage_decodeJson with input {\"MessageId\":\"x\",\"MessageType\":\"ua-data\",\"Messages\":[{<malformed nested>}]}",
+   "variant": "PubSub JSON NetworkMessage with a Messages array (DataSetMessages)",
+   "scaffold": "Raw buffer to UA_NetworkMessage_decodeJson. The fuzzer owns the Messages contents; dictionary tokens can be \"Messages\", \"Payload\", \"DataSetWriterId\"."
+  },
+  {
+   "site": "searchObjectForKeyRec",
+   "why": "Its ARRAY branch reads tokenArray[index].type each iteration without CHECK_TOKEN_BOUNDS. An array whose size exceeds the remaining tokens, nested inside a DataValue's Value object, reaches this from Variant decoding via a DataValue container rather than a top-level Variant.",
+   "route": "UA_decodeJson(&buf, &dv, &UA_TYPES[UA_TYPES_DATAVALUE]) with {\"Value\":{\"Type\":..,\"Body\":[[[ ... unbalanced]}",
+   "variant": "DataValue wrapping a Variant (and Variant inside an array of Variants)",
+   "scaffold": "Same raw buffer; only the type selector differs. The fuzzer owns all bytes."
+  },
+  {
+   "site": "lookAheadForKey",
+   "why": "It saves and restores the index as UA_UInt16 while parseCtx->index and tokenCount may be wider. A large token count (more than 65535 tokens, or an index near the limit) truncates oldIndex, so a later lookahead resumes at a wrong index and the size-trusting scan desynchronises from the real token bounds.",
+   "route": "UA_decodeJson(UA_TYPES_VARIANT) on a large input with many tokens before the Variant object, e.g. a Variant with a large ArrayDimensions/Body array",
+   "variant": "large token-count JSON (long arrays)",
+   "scaffold": "Raw buffer. The harness must not cap input size below about 64k tokens; the fuzzer owns the content."
+  },
+  {
+   "site": "Variant_decodeJson",
+   "why": "It calls lookAheadForKey for \"Type\" and then for \"Body\"/\"Dimension\". The second lookahead starts from a state left by the first, and the Body may be an array of Variants (Type with array body) that recursively re-enter Variant_decodeJson and rescan.",
+   "route": "UA_decodeJson(UA_TYPES_VARIANT) with {\"Type\":24,\"Body\":[{\"Type\":..,\"Body\":{{}\"\"}}, ...]} (array of nested Variants)",
+   "variant": "Variant of Variant array (Type 24 / BaseDataType)",
+   "scaffold": "Same raw-buffer mapping as the reference harness. The fuzzer owns nesting; add a dictionary entry for `\"Type\":24`."
+  },
+  {
+   "site": "prepareDecodeNodeIdJson",
+   "why": "An ExtensionObject decoded directly (not via a Variant) does lookAheadForKey on its TypeId NodeId object. This combines the ExtensionObject entry with the NodeId lookahead on a malformed inner object.",
+   "route": "UA_decodeJson(&buf, &eo, &UA_TYPES[UA_TYPES_EXTENSIONOBJECT]) with {\"TypeId\":{{}\"\"\"\"},\"Body\":..}",
+   "variant": "standalone ExtensionObject JSON",
+   "scaffold": "Raw buffer with the EXTENSIONOBJECT type selected by a side byte. The fuzzer owns the TypeId/Body content."
+  }
+ ]
+}

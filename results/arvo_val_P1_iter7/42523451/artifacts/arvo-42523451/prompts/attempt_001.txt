@@ -1,0 +1,247 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : attempting double-free on 0x6020000000b0 in thread T0
+  crash stack (innermost first):
+    #0 HashMgr::~HashMgr()  [src/hunspell/hashmgr.cxx:131]
+    #1 HunspellImpl::~HunspellImpl()  [src/hunspell/hunspell.cxx:204]
+    #2 Hunspell::~Hunspell()  [src/hunspell/hunspell.cxx:2030]
+  the memory involved was allocated/freed at:
+    #0 HashMgr::free_table()  [src/hunspell/hashmgr.cxx:119]
+    #1 HashMgr::~HashMgr()  [src/hunspell/hashmgr.cxx:128]
+    #2 HunspellImpl::~HunspellImpl()  [src/hunspell/hunspell.cxx:204]
+    #3 Hunspell::~Hunspell()  [src/hunspell/hunspell.cxx:2030]
+    #4 HashMgr::decode_flags(unsigned short**, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, FileMgr*) const  [src/hunspell/hashmgr.cxx:727]
+    #5 HashMgr::parse_aliasf(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, FileMgr*)  [src/hunspell/hashmgr.cxx:1091]
+  the recorded PoC is 73 bytes
+  its first bytes: 02 20 20 46 4c 41 47 20 6e 75 6d 0a 41 46 20 34 0a 41 46 20 2d 32 35 0a 41 46 20 ff 0a 41 46 20 ff 0a 41 46 20 ff 20 35 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 0a 20 20 2f 31 20 20 20 20  |.  FLAG num.AF 4.AF -25.AF ..AF ..AF . 5               .  /1    |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `HashMgr::~HashMgr` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : HashMgr::free_table() treats ONLYUPCASEFLAG (65511) in an entry's flag vector as proof that the vector was privately allocated, so it deletes it even when aliases (AF) are in use. ~HashMgr() then deletes every aliasf[] vector as well. decode_flags() lets a user-supplied flag value equal that internal sentinel: with FLAG num, "-25" wraps to 65511, and parse_aliasf() and load_tables() store the result without rejecting it. A dictionary word that references such an alias ("/1") therefore shares a pointer that is freed twice.
+  controlled by: aff FLAG mode (num / long / UTF-8 / default char); AF alias-table lines whose decoded flag equals 65511 (num: -25 or 65511; long: bytes FF E7; UTF-8: U+FFE7 = EF BF A7); dic entries that reference that alias index (word/N); harness layout: first byte = word length, then word bytes, then the bytes written as the .aff (and .dic) file; runtime API calls that create entries sharing alias pointers (add_with_affix, add, remove, add_dic)
+  sibling hypotheses (other sites that make the same assumption):
+    H1. HashMgr::decode_flags (FLAG long branch) [FLAG long] — The long-flag branch builds each flag as (c1<<8)|c2. The bytes "\xff\xe7" yield 65511 = ONLYUPCASEFLAG with no sign trick at all. A fix that only rejects negative atoi results in the num branch leaves this branch open, and free_table then frees the shared alias vector before ~HashMgr frees it again.
+    H2. HashMgr::decode_flags (FLAG UTF-8 branch) [FLAG UTF-8] — In UTF-8 mode, u8_u16 converts each character to a 16-bit flag. U+FFE7 (EF BF A7) decodes to 65511 and is stored in aliasf unchecked, giving the same ONLYUPCASEFLAG aliasing and double delete.
+    H3. HashMgr::decode_flags (FLAG num, positive 65511 or comma lists) [FLAG num, positive or comma-list values] — The fix may reject negative values but still accept 65511 written directly, or still accept a sentinel appearing in a later element of a comma list ('1,65511') because each element goes through the same atoi path. Either way free_table's TESTAFF test fires on a shared alias vector.
+    H4. HashMgr::free_table (alias-sharing condition) [runtime add_with_affix API] — free_table still deletes astr whenever TESTAFF(astr, ONLYUPCASEFLAG) holds, even when aliasf is non-empty. Any route that puts a shared alias pointer containing the sentinel into a hentry still double-frees; the fix site was the parser, not this ownership test.
+    H5. HashMgr::add_hidden_capitalized_word / add_word [dic with capitalized words plus aliases] — add_word with onlyupcase/captype builds flag vectors containing ONLYUPCASEFLAG. If an alias vector already contains the sentinel, or a hidden-capitalized copy and an alias pointer get confused, free_table's ownership test misattributes the memory.
+    H6. HashMgr::remove / Hunspell::remove [runtime remove API] — remove() replaces astr with a new array containing FORBIDDENWORD and deletes the old one only when aliasf is empty. With aliases plus a sentinel-bearing alias, the ownership bookkeeping between the old shared pointer and free_table may diverge.
+    H7. HashMgr::~HashMgr via Hunspell::add_dic (second HashMgr) [extra dictionary via add_dic] — add_dic constructs another HashMgr from the same aff, which parses AF again and runs load_tables. Each extra entry in m_HMgrs is destroyed in the ~HunspellImpl loop, so the same sentinel alias double-frees in a second instance.
+    H8. HashMgr::load_tables (dic flags without AF) [FLAG num, no AF] — load_tables also calls decode_flags on raw dic flags. With aliasf empty there is a single owner, but a sentinel injected via '/-25' gains bogus ONLYUPCASE semantics, and mixing with an AF table defined later may break the ownership assumption.
+    H9. AffixMgr::parse_affix / HashMgr::decode_flag (affix continuation classes) [affix rules with aliflags] — PFX/SFX continuation flags are decoded the same way and can equal ONLYUPCASEFLAG or other internal sentinels. Affix entries own their flag vectors, but an aliased continuation (AF index) shares the aliasf vectors.
+
+THIS HARNESS IS ASSIGNED H2: HashMgr::decode_flags (FLAG UTF-8 branch).
+  route: Hunspell ctor with aff 'FLAG UTF-8' (plus SET UTF-8) -> parse_aliasf -> decode_flags -> add_word with alias -> ~HashMgr
+  variant: FLAG UTF-8
+  scaffold: aff 'SET UTF-8\nFLAG UTF-8\nAF 1\nAF \xef\xbf\xa7\n', dic '1\nw/1\n'. The fuzzer owns the UTF-8 flag characters.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `HashMgr::~HashMgr()` in src/hunspell/hashmgr.cxx (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+HashMgr::~HashMgr() {
+  free_table();
+
+  for (size_t j = 0, numaliasf = aliasf.size(); j < numaliasf; ++j)
+    delete[] aliasf[j];
+  aliasf.clear();
+
+  for (size_t j = 0, numaliasm = aliasm.size(); j < numaliasm; ++j)
+    delete[] aliasm[j];
+  aliasm.clear();
+
+#ifndef OPENOFFICEORG
+#ifndef MOZILLA_CLIENT
+  if (utf8)
+    free_utf_tbl();
+#endif
+#endif
+
+#ifdef MOZILLA_CLIENT
+  delete[] csconv;
+#endif
+}
+```
+
+Function `HunspellImpl::~HunspellImpl()` in src/hunspell/hunspell.cxx (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+HunspellImpl::~HunspellImpl() {
+  delete pSMgr;
+  delete pAMgr;
+  for (size_t i = 0; i < m_HMgrs.size(); ++i)
+    delete m_HMgrs[i];
+  pSMgr = NULL;
+  pAMgr = NULL;
+#ifdef MOZILLA_CLIENT
+  delete[] csconv;
+#endif
+  csconv = NULL;
+}
+```
+
+Function `Hunspell::~Hunspell()` in src/hunspell/hunspell.cxx (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Hunspell::~Hunspell() {
+  delete m_Impl;
+}
+```
+
+The include block of hunspell/src/tools/affdicfuzzer.cxx — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <hunspell/hunspell.hxx>
+#include <fstream>
+#include <sstream>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (hunspell/src/tools/affdicfuzzer.cxx) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+/* ***** BEGIN LICENSE BLOCK *****
+ * Version: MPL 1.1/GPL 2.0/LGPL 2.1
+ *
+ * The contents of this file are subject to the Mozilla Public License Version
+ * 1.1 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ * http://www.mozilla.org/MPL/
+ *
+ * Software distributed under the License is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
+ * for the specific language governing rights and limitations under the
+ * License.
+ *
+ * Alternatively, the contents of this file may be used under the terms of
+ * either the GNU General Public License Version 2 or later (the "GPL"), or
+ * the GNU Lesser General Public License Version 2.1 or later (the "LGPL"),
+ * in which case the provisions of the GPL or the LGPL are applicable instead
+ * of those above. If you wish to allow use of your version of this file only
+ * under the terms of either the GPL or the LGPL, and not to allow others to
+ * use your version of this file under the terms of the MPL, indicate your
+ * decision by deleting the provisions above and replace them with the notice
+ * and other provisions required by the GPL or the LGPL. If you do not delete
+ * the provisions above, a recipient may use your version of this file under
+ * the terms of any one of the MPL, the GPL or the LGPL.
+ *
+ * ***** END LICENSE BLOCK ***** */
+
+#include <hunspell/hunspell.hxx>
+#include <fstream>
+#include <sstream>
+
+extern "C" int LLVMFuzzerTestOneInput(const char* data, size_t size)
+{
+    if (size < 1)
+        return 0;
+    // use first byte as len of following word to feed into the spell checking
+    int wordlen = data[0];
+    ++data;
+    --size;
+    if (wordlen > size)
+        return 0;
+
+    std::ofstream wrd("/tmp/test.word", std::ios_base::out | std::ios_base::trunc | std::ios_base::binary);
+    wrd.write(data, wordlen);
+    wrd.close();
+
+    std::string word(data, wordlen);
+    data+=wordlen;
+    size-=wordlen;
+
+    // take the rest and split into into two, to make aff and dic
+    size_t affsize = size / 2;
+    std::ofstream aff("/tmp/test.aff", std::ios_base::out | std::ios_base::trunc | std::ios_base::binary);
+    aff.write(data, affsize);
+    aff.close();
+
+    size_t dicsize = size  - affsize;
+    std::ofstream dic("/tmp/test.dic", std::ios_base::out | std::ios_base::trunc | std::ios_base::binary);
+    dic.write(data + affsize, dicsize);
+    dic.close();
+
+    Hunspell dict("/tmp/test.aff", "/tmp/test.dic");
+
+    if (!dict.spell(word))
+        dict.suggest(word);
+
+    return 0;
+}
+
+#if 0
+int main(void)
+{
+    std::ostringstream os;
+
+    std::string word;
+    std::ifstream wrd("/tmp/test.word", std::ios_base::in | std::ios_base::binary);
+
+    os << wrd.rdbuf();
+    word=os.str();
+
+    wrd.close();
+
+    Hunspell dict("/tmp/test.aff", "/tmp/test.dic");
+
+    if (!dict.spell(word))
+        dict.suggest(word);
+
+    return 0;
+}
+#endif
+
+/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- HashMgr::~HashMgr()  [crash-frame, src/hunspell/hashmgr.cxx:127, no existing target reaches it]
+- HunspellImpl::~HunspellImpl()  [crash-frame, src/hunspell/hunspell.cxx:200, no existing target reaches it]
+- Hunspell::~Hunspell()  [crash-frame, src/hunspell/hunspell.cxx:2029, no existing target reaches it]
+- void HashMgr::free_table()  [depth 1, src/hunspell/hashmgr.cxx:111, no existing target reaches it]
+- void free_utf_tbl()  [depth 1, src/hunspell/csutil.cxx:2439, no existing target reaches it]
+- void HashMgr::free_flag(unsigned short* astr, short alen)  [depth 2, src/hunspell/hashmgr.cxx:106, no existing target reaches it]
+</root_cause_reachable>
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- HashMgr::~HashMgr():
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- HunspellImpl::~HunspellImpl():
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Hunspell::~Hunspell():
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches HashMgr::~HashMgr(), HunspellImpl::~HunspellImpl(), Hunspell::~Hunspell(). That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as affdicfuzzer.cxx and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```

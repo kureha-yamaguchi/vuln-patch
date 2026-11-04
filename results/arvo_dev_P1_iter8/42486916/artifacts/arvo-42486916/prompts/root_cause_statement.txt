@@ -1,0 +1,164 @@
+{
+  "root_cause": "The MTL parser advances m_DataIt past a one-char match (e.g. after 'd', 'N'/'n') and then dereferences or copies from it without re-checking against m_DataItEnd; getFloatValue (via CopyNextWord) and the preceding ++m_DataIt/ *m_DataIt steps assume the buffer still has bytes, but a truncated/degenerate material line can leave the iterator at or past the end.",
+  "controlled_by": [
+    "contents of the .mtl buffer produced for the mtllib (the material file bytes)",
+    "the directive character and its tail length (e.g. 'd' with no value, 'Ns'/'Ni' at end of buffer)",
+    "presence/absence of line terminator before buffer end",
+    "the mtllib filename token in the OBJ file that selects which material buffer is parsed"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "Assimp::ObjFileMtlImporter::getColorRGBA",
+      "why": "Reached from load()'s 'k'/'K'/'T' branches after the same ++m_DataIt without an end check; it calls getFloatValue three times on the same unguarded iterator, so a truncated 'Ka'/'Kd'/'Tf' line walks off the end identically.",
+      "route": "Importer::ReadFileFromMemory(data,size,0,\"obj\"); OBJ body contains 'mtllib <name>' whose resolved buffer contains a color directive (e.g. 'Ka') at/near end of buffer with no values.",
+      "variant": "same as PoC (OBJ triggering MTL load) but color branch instead of float branch",
+      "scaffold": "OBJ bytes with 'mtllib X' line; the MemoryIOSystem fallback path parses the same OBJ buffer as the mtl, so emit an OBJ that is both a valid obj line and ends in a 'Ka'/'Kd' token; fuzzer owns the trailing bytes."
+    },
+    {
+      "site": "Assimp::ObjFileMtlImporter::load",
+      "why": "The 'd' branch does *(m_DataIt+1), *(m_DataIt+2), *(m_DataIt+3) to test 'disp' without checking those offsets are < m_DataItEnd; a 1-3 byte tail reads past the buffer before getFloatValue is even reached.",
+      "route": "Importer::ReadFileFromMemory with an mtllib material buffer whose last byte is 'd' or 'd'+short tail.",
+      "variant": "same as PoC, displacement-map detection path",
+      "scaffold": "material buffer ending in the single character 'd' (or 'di'/'dis'); fuzzer owns everything up to and including that terminal token."
+    },
+    {
+      "site": "Assimp::ObjFileMtlImporter::getTexture",
+      "why": "Invoked from load()'s 'm'/'b'/'r' and 'd'+'disp' branches; like getFloatValue it reads from m_DataIt via CopyNextWord/getNextToken assuming data remains after the directive char, with no end guard on the truncated case.",
+      "route": "Importer::ReadFileFromMemory; mtl buffer line beginning with 'map_'/'bump'/'refl' but truncated right after the keyword.",
+      "variant": "same as PoC, texture-directive path",
+      "scaffold": "material buffer with a line like 'map_Kd' and no trailing filename/newline; fuzzer owns the keyword bytes and the truncation point."
+    },
+    {
+      "site": "Assimp::ObjFileMtlImporter::getIlluminationModel",
+      "why": "Called from load()'s 'i' branch after getNextToken; it reads an integer/float from the same iterator assuming a token follows 'illum', unchecked when the buffer ends immediately after the directive.",
+      "route": "Importer::ReadFileFromMemory; mtl buffer containing 'illum' at end of buffer with no model number.",
+      "variant": "same as PoC, illumination-model path",
+      "scaffold": "material buffer ending in 'illum'; fuzzer owns the trailing bytes after the keyword."
+    },
+    {
+      "site": "Assimp::ObjFileMtlImporter::getColorRGBA",
+      "why": "Separate callable copy of the color-reading logic that also calls getFloatValue repeatedly; the harness can drive its 'specular'/'emissive' sub-branches where only partial RGBA components exist before buffer end.",
+      "route": "Importer::ReadFileFromMemory; mtl buffer with 'Ks' or 'Ke' line giving one component then ending.",
+      "variant": "same as PoC, partial-RGBA (missing g/b) path",
+      "scaffold": "material line 'Ks 1' with no following components/newline before end; fuzzer owns the component values and truncation."
+    },
+    {
+      "site": "Assimp::ObjFileParser::getMaterialDesc",
+      "why": "A parallel OBJ-level token reader reached from parseFile's 'u'/'usemtl' branch that scans m_DataIt forward assuming tokens exist; same unguarded-iterator assumption as the mtl parser, but in ObjFileParser.cpp — a different fix site.",
+      "route": "Importer::ReadFileFromMemory(data,size,0,\"obj\"); OBJ body with 'usemtl' at end of a truncated line.",
+      "variant": "same as PoC container (OBJ), material-desc path in main parser",
+      "scaffold": "OBJ text ending in 'usemtl' with no name; fuzzer owns the bytes after the keyword."
+    },
+    {
+      "site": "Assimp::ObjFileParser::getMaterialLib",
+      "why": "This is the direct caller that builds the mtl buffer; it constructs strMatName from &(*m_DataIt) and relies on the mtl buffer being non-degenerate, but passes an ALLOW_EMPTY buffer straight to ObjFileMtlImporter without validating minimum content — a plausible fix site for bounding before the mtl parse.",
+      "route": "Importer::ReadFileFromMemory(obj); 'mtllib' with a name that resolves (via MemoryIOSystem fallback) to a tiny/empty buffer.",
+      "variant": "same as PoC (OBJ->mtl), empty/degenerate material buffer",
+      "scaffold": "OBJ with 'mtllib $$$___magic___$$$' style name so the memory IO fallback feeds a near-empty buffer to the mtl importer; fuzzer owns the name token and any trailing OBJ bytes."
+    },
+    {
+      "site": "Assimp::ObjFileParser::getVector3",
+      "why": "parseFile's 'v' branch calls getVector3/getHomogeneousVector3/getTwoVectors3 which read floats from m_DataIt after getNumComponentsInDataDefinition; same assumption that enough tokens follow the directive, unchecked on a truncated 'v ' line.",
+      "route": "Importer::ReadFileFromMemory(obj); OBJ line 'v ' with fewer numbers than numComponents implies, at buffer end.",
+      "variant": "same as PoC container (OBJ), vertex-parsing path",
+      "scaffold": "OBJ ending in 'v 1' (or 'vn'/'vt') with no further components/newline; fuzzer owns the numeric tokens and truncation."
+    },
+    {
+      "site": "AcGetString",
+      "why": "Parallel sibling loader (AC3D) that scans a buffer forward looking for terminators and dereferences *buffer in a loop; it guards with IsLineEnd but the initial ++buffer and EOF handling make the same 'data remains after token' assumption that can be violated by truncation.",
+      "route": "Importer::ReadFileFromMemory(data,size,0,\"ac\"); AC3D file containing an unterminated quoted string at buffer end.",
+      "variant": "AC3D (.ac) dialect",
+      "scaffold": "Minimal AC3D header 'AC3Db' then a line with an opening '\"' and no closing quote or newline; fuzzer owns the string bytes."
+    },
+    {
+      "site": "Discreet3DSImporter::ReadChunk",
+      "why": "Parallel sibling (3DS) that trusts a size field: 'pcOut->Size - sizeof(Chunk)' with unsigned arithmetic underflows when Size < sizeof(Chunk), and the comparison against GetRemainingSize can be bypassed — same 'trusted length from file' class of assumption.",
+      "route": "Importer::ReadFileFromMemory(data,size,0,\"3ds\"); 3DS file with a chunk whose Size field is smaller than the chunk header.",
+      "variant": "3DS (.3ds) binary dialect",
+      "scaffold": "3DS primary chunk magic 0x4D4D with a nested chunk whose Flag/Size bytes are fuzzer-controlled, Size set below sizeof(Chunk)."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The MTL parser advances m_DataIt past a one-char match (e.g. after 'd', 'N'/'n') and then dereferences or copies from it without re-checking against m_DataItEnd; getFloatValue (via CopyNextWord) and the preceding ++m_DataIt/ *m_DataIt steps assume the buffer still has bytes, but a truncated/degenerate material line can leave the iterator at or past the end.",
+ "controlled_by": [
+  "contents of the .mtl buffer produced for the mtllib (the material file bytes)",
+  "the directive character and its tail length (e.g. 'd' with no value, 'Ns'/'Ni' at end of buffer)",
+  "presence/absence of line terminator before buffer end",
+  "the mtllib filename token in the OBJ file that selects which material buffer is parsed"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "Assimp::ObjFileMtlImporter::getColorRGBA",
+   "why": "Reached from load()'s 'k'/'K'/'T' branches after the same ++m_DataIt without an end check; it calls getFloatValue three times on the same unguarded iterator, so a truncated 'Ka'/'Kd'/'Tf' line walks off the end identically.",
+   "route": "Importer::ReadFileFromMemory(data,size,0,\"obj\"); OBJ body contains 'mtllib <name>' whose resolved buffer contains a color directive (e.g. 'Ka') at/near end of buffer with no values.",
+   "variant": "same as PoC (OBJ triggering MTL load) but color branch instead of float branch",
+   "scaffold": "OBJ bytes with 'mtllib X' line; the MemoryIOSystem fallback path parses the same OBJ buffer as the mtl, so emit an OBJ that is both a valid obj line and ends in a 'Ka'/'Kd' token; fuzzer owns the trailing bytes."
+  },
+  {
+   "site": "Assimp::ObjFileMtlImporter::load",
+   "why": "The 'd' branch does *(m_DataIt+1), *(m_DataIt+2), *(m_DataIt+3) to test 'disp' without checking those offsets are < m_DataItEnd; a 1-3 byte tail reads past the buffer before getFloatValue is even reached.",
+   "route": "Importer::ReadFileFromMemory with an mtllib material buffer whose last byte is 'd' or 'd'+short tail.",
+   "variant": "same as PoC, displacement-map detection path",
+   "scaffold": "material buffer ending in the single character 'd' (or 'di'/'dis'); fuzzer owns everything up to and including that terminal token."
+  },
+  {
+   "site": "Assimp::ObjFileMtlImporter::getTexture",
+   "why": "Invoked from load()'s 'm'/'b'/'r' and 'd'+'disp' branches; like getFloatValue it reads from m_DataIt via CopyNextWord/getNextToken assuming data remains after the directive char, with no end guard on the truncated case.",
+   "route": "Importer::ReadFileFromMemory; mtl buffer line beginning with 'map_'/'bump'/'refl' but truncated right after the keyword.",
+   "variant": "same as PoC, texture-directive path",
+   "scaffold": "material buffer with a line like 'map_Kd' and no trailing filename/newline; fuzzer owns the keyword bytes and the truncation point."
+  },
+  {
+   "site": "Assimp::ObjFileMtlImporter::getIlluminationModel",
+   "why": "Called from load()'s 'i' branch after getNextToken; it reads an integer/float from the same iterator assuming a token follows 'illum', unchecked when the buffer ends immediately after the directive.",
+   "route": "Importer::ReadFileFromMemory; mtl buffer containing 'illum' at end of buffer with no model number.",
+   "variant": "same as PoC, illumination-model path",
+   "scaffold": "material buffer ending in 'illum'; fuzzer owns the trailing bytes after the keyword."
+  },
+  {
+   "site": "Assimp::ObjFileMtlImporter::getColorRGBA",
+   "why": "Separate callable copy of the color-reading logic that also calls getFloatValue repeatedly; the harness can drive its 'specular'/'emissive' sub-branches where only partial RGBA components exist before buffer end.",
+   "route": "Importer::ReadFileFromMemory; mtl buffer with 'Ks' or 'Ke' line giving one component then ending.",
+   "variant": "same as PoC, partial-RGBA (missing g/b) path",
+   "scaffold": "material line 'Ks 1' with no following components/newline before end; fuzzer owns the component values and truncation."
+  },
+  {
+   "site": "Assimp::ObjFileParser::getMaterialDesc",
+   "why": "A parallel OBJ-level token reader reached from parseFile's 'u'/'usemtl' branch that scans m_DataIt forward assuming tokens exist; same unguarded-iterator assumption as the mtl parser, but in ObjFileParser.cpp \u2014 a different fix site.",
+   "route": "Importer::ReadFileFromMemory(data,size,0,\"obj\"); OBJ body with 'usemtl' at end of a truncated line.",
+   "variant": "same as PoC container (OBJ), material-desc path in main parser",
+   "scaffold": "OBJ text ending in 'usemtl' with no name; fuzzer owns the bytes after the keyword."
+  },
+  {
+   "site": "Assimp::ObjFileParser::getMaterialLib",
+   "why": "This is the direct caller that builds the mtl buffer; it constructs strMatName from &(*m_DataIt) and relies on the mtl buffer being non-degenerate, but passes an ALLOW_EMPTY buffer straight to ObjFileMtlImporter without validating minimum content \u2014 a plausible fix site for bounding before the mtl parse.",
+   "route": "Importer::ReadFileFromMemory(obj); 'mtllib' with a name that resolves (via MemoryIOSystem fallback) to a tiny/empty buffer.",
+   "variant": "same as PoC (OBJ->mtl), empty/degenerate material buffer",
+   "scaffold": "OBJ with 'mtllib $$$___magic___$$$' style name so the memory IO fallback feeds a near-empty buffer to the mtl importer; fuzzer owns the name token and any trailing OBJ bytes."
+  },
+  {
+   "site": "Assimp::ObjFileParser::getVector3",
+   "why": "parseFile's 'v' branch calls getVector3/getHomogeneousVector3/getTwoVectors3 which read floats from m_DataIt after getNumComponentsInDataDefinition; same assumption that enough tokens follow the directive, unchecked on a truncated 'v ' line.",
+   "route": "Importer::ReadFileFromMemory(obj); OBJ line 'v ' with fewer numbers than numComponents implies, at buffer end.",
+   "variant": "same as PoC container (OBJ), vertex-parsing path",
+   "scaffold": "OBJ ending in 'v 1' (or 'vn'/'vt') with no further components/newline; fuzzer owns the numeric tokens and truncation."
+  },
+  {
+   "site": "AcGetString",
+   "why": "Parallel sibling loader (AC3D) that scans a buffer forward looking for terminators and dereferences *buffer in a loop; it guards with IsLineEnd but the initial ++buffer and EOF handling make the same 'data remains after token' assumption that can be violated by truncation.",
+   "route": "Importer::ReadFileFromMemory(data,size,0,\"ac\"); AC3D file containing an unterminated quoted string at buffer end.",
+   "variant": "AC3D (.ac) dialect",
+   "scaffold": "Minimal AC3D header 'AC3Db' then a line with an opening '\"' and no closing quote or newline; fuzzer owns the string bytes."
+  },
+  {
+   "site": "Discreet3DSImporter::ReadChunk",
+   "why": "Parallel sibling (3DS) that trusts a size field: 'pcOut->Size - sizeof(Chunk)' with unsigned arithmetic underflows when Size < sizeof(Chunk), and the comparison against GetRemainingSize can be bypassed \u2014 same 'trusted length from file' class of assumption.",
+   "route": "Importer::ReadFileFromMemory(data,size,0,\"3ds\"); 3DS file with a chunk whose Size field is smaller than the chunk header.",
+   "variant": "3DS (.3ds) binary dialect",
+   "scaffold": "3DS primary chunk magic 0x4D4D with a nested chunk whose Flag/Size bytes are fuzzer-controlled, Size set below sizeof(Chunk)."
+  }
+ ]
+}

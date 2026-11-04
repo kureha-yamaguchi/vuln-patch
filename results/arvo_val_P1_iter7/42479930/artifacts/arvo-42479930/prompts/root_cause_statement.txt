@@ -1,0 +1,168 @@
+```json
+{
+  "root_cause": "post_process_template trusts the chunk array built by the parser to be well formed. It assumes every ACTION_IF_VARIABLE_NOT_EMPTY / ACTION_START_ITER chunk has a matching end chunk, and that an ACTION_LAST sentinel always sits inside the allocation. On that basis its inner `for (;; chunk++)` walks, and the `chunk = prev_chunk + 1` skip followed by the FOREACH increment, have no bound against the array's element count. A template whose opener and closer disagree, such as `{{rel_path?}}` closed by a plain `{{/rel_path}}`, still passes parser_shutdown's sanity checks but leaves no matching end chunk with equal data and no reachable terminator. The walk then reads chunk->action past the heap block that emit_chunk / lwan_array_append_heap allocated.",
+  "controlled_by": [
+    "template text passed to lwan_tpl_compile_string_full (the fuzz bytes, NUL-terminated copy)",
+    "section opener modifiers: '?' (if-not-empty), '#' (iteration), '^' (negation), '{' (quote) on the opening identifier",
+    "closing tag form `{{/name}}`, with or without the matching modifier, and its position relative to EOF",
+    "identifier names resolved against the descriptor table (rel_path, file_list, file_list.* in the reference harness)",
+    "nesting depth / ordering of sections, which determines chunk data pointers and indices compared in the matching loops"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "post_process_template",
+      "why": "The ACTION_START_ITER branch runs the same unbounded `for (;; chunk++)` walk. It looks for ACTION_END_ITER whose stored start index equals prev_index. A closer recorded with the wrong index, or a missing closer combined with a missing ACTION_LAST, walks past the array the same way. The fix may only have touched the not-empty pairing.",
+      "route": "Same harness: NUL-terminated copy -> lwan_tpl_compile_string_full(copy, file_list_desc, LWAN_TPL_FLAG_CONST_TEMPLATE). Input like `{{#file_list}}{{/file_list?}}`, `{{#file_list}}{{/rel_path}}` or nested `{{#file_list}}{{#file_list}}{{/file_list}}`.",
+      "variant": "iteration sections ('#') instead of if-not-empty ('?')",
+      "scaffold": "No binary scaffold. The harness must expose a descriptor table with a sequence variable (file_list with generator) so '#' sections resolve. The fuzzer owns all template text."
+    },
+    {
+      "site": "post_process_template",
+      "why": "The negated not-empty form `{{^rel_path?}}` sets FLAGS_NEGATE on the IF_VARIABLE_NOT_EMPTY chunk and goes through the same pairing loop. The data comparison `chunk->data == prev_chunk->data` may fail when the closer is parsed without the negation or '?' modifier, sending the walk past the end.",
+      "route": "lwan_tpl_compile_string_full with `{{^rel_path?}}x{{/rel_path}}`, `{{^rel_path?}}{{/rel_path?}}`, or a truncated `{{^rel_path?}}{{/`.",
+      "variant": "negated if-not-empty section",
+      "scaffold": "Same descriptor table as the reference harness. The fuzzer owns modifiers and closer forms."
+    },
+    {
+      "site": "post_process_template",
+      "why": "After handling a section, `chunk = prev_chunk + 1` is followed by the FOREACH increment, so one chunk is skipped. With adjacent or empty sections the skipped chunk can be ACTION_LAST or the last valid element, so iteration continues beyond the array. This holds even when every opener has a correct closer.",
+      "route": "lwan_tpl_compile_string_full with back-to-back empty sections: `{{rel_path?}}{{/rel_path?}}`, `{{#file_list}}{{/file_list}}` at end of input, or interleaved `{{rel_path?}}{{#file_list}}{{/file_list}}{{/rel_path?}}`.",
+      "variant": "well-formed but empty / adjacent sections at EOF",
+      "scaffold": "Reference descriptor table. The fuzzer owns text; no prefix bytes."
+    },
+    {
+      "site": "post_process_template",
+      "why": "The ACTION_VARIABLE branch dereferences chunk->data as a lwan_var_descriptor. A section-close chunk whose data is an index or NULL (from mismatched pairing) could be reinterpreted as a VARIABLE. Mismatched sections leave chunks whose data type does not match their action.",
+      "route": "lwan_tpl_compile_string_full with mixed variable and section tags: `{{rel_path}}{{rel_path?}}{{{rel_path}}}{{/rel_path}}`, `{{file_list.name}}` outside its iteration.",
+      "variant": "quoted / plain variable chunks mixed with mismatched sections",
+      "scaffold": "Reference descriptor table including the string variable rel_path and nested file_list.* entries."
+    },
+    {
+      "site": "parser_shutdown",
+      "why": "parser_shutdown is the only gate before post_process_template. It checks the stack, symtab, negate and quote flags, but never checks that the last emitted chunk is ACTION_LAST or that the open/close kinds agree. Error-exit paths, where state returns NULL mid-tag, still reach post_process_template with success==true if no LEXEME_ERROR value is set.",
+      "route": "lwan_tpl_compile_string_full with inputs ending inside a tag or after a stray closer: `{{rel_path?}}{{/rel_path}}{{`, `{{/rel_path}}`, `{{rel_path?}}}}`.",
+      "variant": "truncated / malformed tag at EOF",
+      "scaffold": "Plain NUL-terminated copy of fuzz bytes."
+    },
+    {
+      "site": "lwan_tpl_compile_string_full",
+      "why": "The same parser is used with different template flags. Without LWAN_TPL_FLAG_CONST_TEMPLATE, text chunks are copied and freed differently, which changes chunk layout and FLAGS_NO_FREE handling around the post_process_template rewrite of chunk->data.",
+      "route": "Harness calls lwan_tpl_compile_string_full(copy, desc, 0) and lwan_tpl_compile_string(copy, desc) on the same bytes after the anchored CONST_TEMPLATE call. Each result is freed with lwan_tpl_free.",
+      "variant": "non-const template mode / public lwan_tpl_compile_string entry point",
+      "scaffold": "Same bytes, two additional compile calls. A fuzz-derived flag bit is optional, taken from data[size-1] only as an extra call."
+    },
+    {
+      "site": "lwan_tpl_apply",
+      "why": "When post_process_template succeeds on an oddly paired template, cd->chunk may point at ACTION_LAST or one past it (`chunk + 1`). The interpreter then jumps through these chunk_descriptor pointers, trusting the same pairing assumption at render time.",
+      "route": "If lwan_tpl_compile_string_full returns non-NULL, call lwan_tpl_apply(tpl, &file_list_struct) with a populated struct (non-empty rel_path, a generator yielding 0..N entries), then lwan_tpl_free.",
+      "variant": "render path after successful compile",
+      "scaffold": "Harness builds a file_list struct and a coroutine generator, as in the reference harness. The fuzzer owns the template text only."
+    },
+    {
+      "site": "parse_config",
+      "why": "This is the parallel parser in lwan-config.c, with the same lexer/state-machine design (lex_next loop, state functions returning the next state). It trusts lexeme ring-buffer contents and section bracket pairing, e.g. LEXEME_CLOSE_BRACKET emitting SECTION_END without checking that a section is open. That is the same 'opener/closer agree' assumption the template parser violated.",
+      "route": "config_open_for_fuzzing(data, size) then a loop of config_read_line until NULL, then config_close. Input like `a {\\n}\\n}\\n}` or an unbalanced `section name {`.",
+      "variant": "lwan configuration file syntax",
+      "scaffold": "Raw fuzz bytes passed to config_open_for_fuzzing. A minimal valid seed is `key = value\\n` plus `s {\\n}`. The fuzzer owns everything."
+    },
+    {
+      "site": "parse_key_value",
+      "why": "It drains the lexeme ring buffer and joins keys, then processes LEXEME_VARIABLE_DEFAULT by calling lex_next again and trusting the next lexeme to exist and be a string. Like the template parser, it assumes the lexer sequence is complete and well paired at EOF.",
+      "route": "config_open_for_fuzzing + config_read_line loop with inputs such as `a b c = ${X:`, `k = ${VAR:default} ${`, or a truncated `k = $`.",
+      "variant": "config key=value with environment-variable default syntax",
+      "scaffold": "Raw bytes to config_open_for_fuzzing. Seed with `k = ${HOME:x}\\n`. The fuzzer owns all bytes."
+    },
+    {
+      "site": "cache_pruner_job",
+      "why": "It walks a list (list_for_each_safe) and trusts entry state such as refs and time_to_die, the same list helpers used by parser_shutdown's stack teardown. This is low likelihood but shares the teardown pattern.",
+      "route": "Not directly fuzzable through template input. It would require cache_create + cache_get_and_ref_entry + cache_destroy with fuzz-chosen keys. Only include as an auxiliary call sequence.",
+      "variant": "cache teardown path (shutting_down flag)",
+      "scaffold": "Harness creates a cache with trivial create/destroy callbacks, inserts keys sliced from the fuzz input, then destroys it. The fuzzer owns the keys."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "post_process_template trusts the chunk array built by the parser to be well formed. It assumes every ACTION_IF_VARIABLE_NOT_EMPTY / ACTION_START_ITER chunk has a matching end chunk, and that an ACTION_LAST sentinel always sits inside the allocation. On that basis its inner `for (;; chunk++)` walks, and the `chunk = prev_chunk + 1` skip followed by the FOREACH increment, have no bound against the array's element count. A template whose opener and closer disagree, such as `{{rel_path?}}` closed by a plain `{{/rel_path}}`, still passes parser_shutdown's sanity checks but leaves no matching end chunk with equal data and no reachable terminator. The walk then reads chunk->action past the heap block that emit_chunk / lwan_array_append_heap allocated.",
+ "controlled_by": [
+  "template text passed to lwan_tpl_compile_string_full (the fuzz bytes, NUL-terminated copy)",
+  "section opener modifiers: '?' (if-not-empty), '#' (iteration), '^' (negation), '{' (quote) on the opening identifier",
+  "closing tag form `{{/name}}`, with or without the matching modifier, and its position relative to EOF",
+  "identifier names resolved against the descriptor table (rel_path, file_list, file_list.* in the reference harness)",
+  "nesting depth / ordering of sections, which determines chunk data pointers and indices compared in the matching loops"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "post_process_template",
+   "why": "The ACTION_START_ITER branch runs the same unbounded `for (;; chunk++)` walk. It looks for ACTION_END_ITER whose stored start index equals prev_index. A closer recorded with the wrong index, or a missing closer combined with a missing ACTION_LAST, walks past the array the same way. The fix may only have touched the not-empty pairing.",
+   "route": "Same harness: NUL-terminated copy -> lwan_tpl_compile_string_full(copy, file_list_desc, LWAN_TPL_FLAG_CONST_TEMPLATE). Input like `{{#file_list}}{{/file_list?}}`, `{{#file_list}}{{/rel_path}}` or nested `{{#file_list}}{{#file_list}}{{/file_list}}`.",
+   "variant": "iteration sections ('#') instead of if-not-empty ('?')",
+   "scaffold": "No binary scaffold. The harness must expose a descriptor table with a sequence variable (file_list with generator) so '#' sections resolve. The fuzzer owns all template text."
+  },
+  {
+   "site": "post_process_template",
+   "why": "The negated not-empty form `{{^rel_path?}}` sets FLAGS_NEGATE on the IF_VARIABLE_NOT_EMPTY chunk and goes through the same pairing loop. The data comparison `chunk->data == prev_chunk->data` may fail when the closer is parsed without the negation or '?' modifier, sending the walk past the end.",
+   "route": "lwan_tpl_compile_string_full with `{{^rel_path?}}x{{/rel_path}}`, `{{^rel_path?}}{{/rel_path?}}`, or a truncated `{{^rel_path?}}{{/`.",
+   "variant": "negated if-not-empty section",
+   "scaffold": "Same descriptor table as the reference harness. The fuzzer owns modifiers and closer forms."
+  },
+  {
+   "site": "post_process_template",
+   "why": "After handling a section, `chunk = prev_chunk + 1` is followed by the FOREACH increment, so one chunk is skipped. With adjacent or empty sections the skipped chunk can be ACTION_LAST or the last valid element, so iteration continues beyond the array. This holds even when every opener has a correct closer.",
+   "route": "lwan_tpl_compile_string_full with back-to-back empty sections: `{{rel_path?}}{{/rel_path?}}`, `{{#file_list}}{{/file_list}}` at end of input, or interleaved `{{rel_path?}}{{#file_list}}{{/file_list}}{{/rel_path?}}`.",
+   "variant": "well-formed but empty / adjacent sections at EOF",
+   "scaffold": "Reference descriptor table. The fuzzer owns text; no prefix bytes."
+  },
+  {
+   "site": "post_process_template",
+   "why": "The ACTION_VARIABLE branch dereferences chunk->data as a lwan_var_descriptor. A section-close chunk whose data is an index or NULL (from mismatched pairing) could be reinterpreted as a VARIABLE. Mismatched sections leave chunks whose data type does not match their action.",
+   "route": "lwan_tpl_compile_string_full with mixed variable and section tags: `{{rel_path}}{{rel_path?}}{{{rel_path}}}{{/rel_path}}`, `{{file_list.name}}` outside its iteration.",
+   "variant": "quoted / plain variable chunks mixed with mismatched sections",
+   "scaffold": "Reference descriptor table including the string variable rel_path and nested file_list.* entries."
+  },
+  {
+   "site": "parser_shutdown",
+   "why": "parser_shutdown is the only gate before post_process_template. It checks the stack, symtab, negate and quote flags, but never checks that the last emitted chunk is ACTION_LAST or that the open/close kinds agree. Error-exit paths, where state returns NULL mid-tag, still reach post_process_template with success==true if no LEXEME_ERROR value is set.",
+   "route": "lwan_tpl_compile_string_full with inputs ending inside a tag or after a stray closer: `{{rel_path?}}{{/rel_path}}{{`, `{{/rel_path}}`, `{{rel_path?}}}}`.",
+   "variant": "truncated / malformed tag at EOF",
+   "scaffold": "Plain NUL-terminated copy of fuzz bytes."
+  },
+  {
+   "site": "lwan_tpl_compile_string_full",
+   "why": "The same parser is used with different template flags. Without LWAN_TPL_FLAG_CONST_TEMPLATE, text chunks are copied and freed differently, which changes chunk layout and FLAGS_NO_FREE handling around the post_process_template rewrite of chunk->data.",
+   "route": "Harness calls lwan_tpl_compile_string_full(copy, desc, 0) and lwan_tpl_compile_string(copy, desc) on the same bytes after the anchored CONST_TEMPLATE call. Each result is freed with lwan_tpl_free.",
+   "variant": "non-const template mode / public lwan_tpl_compile_string entry point",
+   "scaffold": "Same bytes, two additional compile calls. A fuzz-derived flag bit is optional, taken from data[size-1] only as an extra call."
+  },
+  {
+   "site": "lwan_tpl_apply",
+   "why": "When post_process_template succeeds on an oddly paired template, cd->chunk may point at ACTION_LAST or one past it (`chunk + 1`). The interpreter then jumps through these chunk_descriptor pointers, trusting the same pairing assumption at render time.",
+   "route": "If lwan_tpl_compile_string_full returns non-NULL, call lwan_tpl_apply(tpl, &file_list_struct) with a populated struct (non-empty rel_path, a generator yielding 0..N entries), then lwan_tpl_free.",
+   "variant": "render path after successful compile",
+   "scaffold": "Harness builds a file_list struct and a coroutine generator, as in the reference harness. The fuzzer owns the template text only."
+  },
+  {
+   "site": "parse_config",
+   "why": "This is the parallel parser in lwan-config.c, with the same lexer/state-machine design (lex_next loop, state functions returning the next state). It trusts lexeme ring-buffer contents and section bracket pairing, e.g. LEXEME_CLOSE_BRACKET emitting SECTION_END without checking that a section is open. That is the same 'opener/closer agree' assumption the template parser violated.",
+   "route": "config_open_for_fuzzing(data, size) then a loop of config_read_line until NULL, then config_close. Input like `a {\\n}\\n}\\n}` or an unbalanced `section name {`.",
+   "variant": "lwan configuration file syntax",
+   "scaffold": "Raw fuzz bytes passed to config_open_for_fuzzing. A minimal valid seed is `key = value\\n` plus `s {\\n}`. The fuzzer owns everything."
+  },
+  {
+   "site": "parse_key_value",
+   "why": "It drains the lexeme ring buffer and joins keys, then processes LEXEME_VARIABLE_DEFAULT by calling lex_next again and trusting the next lexeme to exist and be a string. Like the template parser, it assumes the lexer sequence is complete and well paired at EOF.",
+   "route": "config_open_for_fuzzing + config_read_line loop with inputs such as `a b c = ${X:`, `k = ${VAR:default} ${`, or a truncated `k = $`.",
+   "variant": "config key=value with environment-variable default syntax",
+   "scaffold": "Raw bytes to config_open_for_fuzzing. Seed with `k = ${HOME:x}\\n`. The fuzzer owns all bytes."
+  },
+  {
+   "site": "cache_pruner_job",
+   "why": "It walks a list (list_for_each_safe) and trusts entry state such as refs and time_to_die, the same list helpers used by parser_shutdown's stack teardown. This is low likelihood but shares the teardown pattern.",
+   "route": "Not directly fuzzable through template input. It would require cache_create + cache_get_and_ref_entry + cache_destroy with fuzz-chosen keys. Only include as an auxiliary call sequence.",
+   "variant": "cache teardown path (shutting_down flag)",
+   "scaffold": "Harness creates a cache with trivial create/destroy callbacks, inserts keys sliced from the fuzz input, then destroys it. The fuzzer owns the keys."
+  }
+ ]
+}

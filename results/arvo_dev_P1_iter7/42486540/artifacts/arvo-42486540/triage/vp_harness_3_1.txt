@@ -1,0 +1,306 @@
+## Bug A
+
+Project: sleuthkit  (original fuzz target sleuthkit_fls_hfs_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 hfs_cat_traverse  /src/sleuthkit/tsk/fs/hfs.c:839
+  #1 hfs_find_highest_inum  /src/sleuthkit/tsk/fs/hfs.c:1632
+  #2 hfs_open  /src/sleuthkit/tsk/fs/hfs.c:6637
+  #3 tsk_fs_open_img_decrypt  /src/sleuthkit/tsk/fs/fs_open.c:214
+  #4 tsk_fs_open_img  /src/sleuthkit/tsk/fs/fs_open.c:106
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x61e000000a8a at pc 0x000000565451 bp 0x7f3289a2e490 sp 0x7f3289a2e488
+READ of size 1 at 0x61e000000a8a thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x565450 in hfs_cat_traverse /src/sleuthkit/tsk/fs/hfs.c:839:30
+    #1 0x57a175 in hfs_find_highest_inum /src/sleuthkit/tsk/fs/hfs.c:1632:9
+    #2 0x56c373 in hfs_open /src/sleuthkit/tsk/fs/hfs.c:6637:21
+    #3 0x563142 in tsk_fs_open_img_decrypt /src/sleuthkit/tsk/fs/fs_open.c:214:16
+    #4 0x563305 in tsk_fs_open_img /src/sleuthkit/tsk/fs/fs_open.c:106:12
+    #5 0x554995 in LLVMFuzzerTestOneInput /src/sleuthkit_fls_fuzzer.cc:33:8
+    #6 0x459a31 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:559:15
+    #7 0x4451d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:301:6
+    #8 0x44b16d in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:801:9
+    #9 0x472a52 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7fcdad92e83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #11 0x41f978 in _start (/out/sleuthkit_fls_hfs_fuzzer+0x41f978)
+
+DEDUP_TOKEN: hfs_cat_traverse--hfs_find_highest_inum--hfs_open
+0x61e000000a8a is located 0 bytes to the right of 2570-byte region [0x61e000000080,0x61e000000a8a)
+allocated by thread T0 here:
+    #0 0x521e3d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x60be69 in tsk_malloc /src/sleuthkit/tsk/base/mymalloc.c:32:16
+    #2 0x563cb1 in hfs_cat_traverse /src/sleuthkit/tsk/fs/hfs.c:731:26
+    #3 0x57a175 in hfs_find_highest_inum /src/sleuthkit/tsk/fs/hfs.c:1632:9
+    #4 0x56c373 in hfs_open /src/sleuthkit/tsk/fs/hfs.c:6637:21
+    #5 0x563142 in tsk_fs_open_img_decrypt /src/sleuthkit/tsk/fs/fs_open.c:214:16
+    #6 0x563305 in tsk_fs_open_img /src/sleuthkit/tsk/fs/fs_open.c:106:12
+    #7 0x554995 in LLVMFuzzerTestOneInput /src/sleuthkit_fls_fuzzer.cc:33:8
+    #8 0x459a31 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:559:15
+    #9 0x4451d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:301:6
+    #10 0x44b16d in fuzzer::Fu
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): hfs_cat_traverse assumes the catalog B-tree node index (cur_node) and per-record offsets it reads from the on-disk catalog header/node are internally consistent with the allocated node buffer, so when reading record offsets (node[nodesize - (rec+1)*2]) and following index records it trusts num_rec, rec_off and the key length fields without verifying they stay within the node buffer sized by catalog_header.nodesize. A crafted catalog node makes these indices point one or more bytes past the tsk_malloc(nodesize) buffer.
+  H1: hfs_cat_get_record_offset — Another caller of hfs_cat_traverse that walks the same catalog nodes and reads the same num_rec/rec_off/key fields with the same unchecked bounds; the fix at the traversal callback does not harden thi
+  H2: hfs_dir_open_meta — Direct caller of hfs_cat_traverse reached via the public directory-open API; it iterates leaf-node records and trusts the same node-internal offsets, so an incomplete fix on the inum path leaves this 
+  H3: hfs_open — The HFS-wrapped-HFS+ branch recomputes an embedded offset (drAlBlSt*512 + drAlBlkSiz*startBlock) from untrusted wrapper fields and re-opens recursively; a wrapper header can drive hfs_find_highest_inu
+  H4: hfs_find_highest_inum — This is the direct caller that passes hfs_find_highest_inum_cb into the traversal; the callback writes into *inum without the caller validating node bounds, so the same trusted-node assumption is made
+  H5: tsk_fs_open_img_decrypt — Auto-detect mode calls every FS opener in turn; a malformed image can be routed into hfs_open even without explicit type, and the same attacker-controlled bytes reach the catalog traversal through thi
+  H6: tsk_fs_open_img — Thin public entry point that forwards to tsk_fs_open_img_decrypt with an empty password; it is the intended harness entry and makes no validation of the image before the vulnerable traversal runs.
+  H7: tsk_pool_open_img — Name-sibling opener in pool_open.cpp that builds a vector over imgs/offsets and constructs APFSPoolCompat from untrusted container bytes; it shares the pattern of trusting on-disk structure sizes/coun
+  H8: idxonly_name — Sibling parser that reads a '|'-delimited name from a file buffer and advances a pointer (bufptr++) then indexes bufptr[i] with an i < strlen(bufptr) check evaluated after the dereference, a classic o
+  H9: encase_get_entry — Fixed-size buf[19] filled by fread(18) then formatted/compared as a hash; it trusts the 18-byte record layout and loops advancing offset without re-validating the database bounds, the same 'trusted on
+  H10: get_format_ver — Reads fixed character positions (str[9], str[20], str[45] ...) of a header line without verifying the line is long enough, trusting the on-file header length exactly like the catalog code trusts node 
+
+## Harness (vp_harness_3)
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+
+#include "sleuthkit/tsk/tsk_tools_i.h"
+#include "sleuthkit_mem_img.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+// HFS wrapper / HFS+ on-disk signatures (big-endian on disk).
+// These constants are internal to tsk/fs/hfs.h which is not on the public
+// include path, so we spell out the ASCII values directly:
+//   HFS_VH_SIG_HFS      = 0x4244  ("BD")
+//   HFS_VH_SIG_HFSPLUS  = 0x482B  ("H+")
+static const uint16_t SIG_HFS = 0x4244;
+static const uint16_t SIG_HFSPLUS = 0x482B;
+
+static inline void put_u16_be(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xff);
+}
+
+static inline void put_u32_be(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v & 0xff);
+}
+
+static inline uint16_t get_u16(const uint8_t *p) {
+    return (uint16_t)((p[0] << 8) | p[1]);
+}
+
+static inline uint32_t get_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+// hfs_mdb (wrapper superblock) lives at byte offset 1024 (HFS_VH_OFF) from the
+// start of the volume.  hfs_open reads the first sizeof(hfs_plus_vh) bytes from
+// HFS_VH_OFF and interprets them as either an HFS+ volume header or, when the
+// signature is "BD", as an hfs_mdb wrapper.  Field offsets within hfs_mdb used
+// below follow the TN1150 MDB layout:
+//   +0x000  drSigWord              (u16)
+//   +0x014  drAlBlkSiz            (u32)  size of allocation block
+//   +0x01C  drAlBlSt             (u16)  offset in 512-byte blocks to block 0
+//   +0x07C  drEmbedSigWord        (u16)
+//   +0x07E  drEmbedExtent_startBlock (u16)
+#define HFS_VH_OFF 1024
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // We need enough fuzz bytes to carve wrapper fields plus an inner volume.
+    if (size < 32)
+        return 0;
+
+    // --- Carve the controlling wrapper fields from the fuzz input. ---
+    // Give libFuzzer the full range of these; they decide where the embedded
+    // HFS+ volume (and thus the vulnerable catalog traversal) is anchored.
+    uint16_t drAlBlSt = get_u16(data + 0);         // sectors (x512)
+    uint32_t drAlBlkSiz = get_u32(data + 2);       // allocation block size
+    uint16_t startBlock = get_u16(data + 6);       // embedded extent start block
+
+    const uint8_t *inner = data + 8;
+    size_t inner_len = size - 8;
+
+    // hfsplus_offset = drAlBlSt*512 + drAlBlkSiz*startBlock. hfs_open re-opens
+    // recursively at offset + hfsplus_offset. Keep it bounded so that the
+    // inner HFS+ volume we splice lands at a known, small offset: force the
+    // wrapper fields to place the inner volume right after the wrapper region.
+    // We still let the fuzzer control them, but we choose the actual placement
+    // of our crafted inner volume to match a fixed, reachable offset so the
+    // recursion lands on real bytes most of the time.
+    //
+    // Chosen embedded offset: EMB_OFF bytes into the image.
+    const TSK_OFF_T EMB_OFF = 4096;
+
+    // Build the composite image:
+    //   [0, 1024)        : zero padding (boot blocks area)
+    //   [1024, ...)      : wrapper hfs_mdb (we only need the first ~512 bytes)
+    //   [EMB_OFF, ...)   : embedded HFS+ volume header at EMB_OFF + 1024
+    //
+    // The inner HFS+ volume header is read at (offset + hfsplus_offset) +
+    // HFS_VH_OFF, i.e. EMB_OFF + 1024. We splice fuzz-controlled inner bytes
+    // there so the fuzzer controls catalog_header.nodesize / rootNode /
+    // totalNodes and the catalog node contents that drive hfs_cat_traverse.
+
+    // Decide image size.
+    size_t img_size = (size_t)EMB_OFF + 1024 + 2048;
+    if (inner_len + img_size > (1u << 22))
+        inner_len = (1u << 22) - img_size; // cap total growth
+    img_size += inner_len;
+
+    std::vector<uint8_t> img(img_size, 0);
+
+    // --- Wrapper MDB at HFS_VH_OFF ---
+    uint8_t *mdb = img.data() + HFS_VH_OFF;
+
+    // drSigWord = "BD" (HFS wrapper)
+    put_u16_be(mdb + 0x000, SIG_HFS);
+
+    // drAlBlkSiz (allocation block size) — fuzz controlled
+    put_u32_be(mdb + 0x014, drAlBlkSiz);
+
+    // drAlBlSt (offset in 512-byte blocks) — fuzz controlled
+    put_u16_be(mdb + 0x01C, drAlBlSt);
+
+    // drEmbedSigWord = "H+" so the wrapper branch recurses into HFS+.
+    put_u16_be(mdb + 0x07C, SIG_HFSPLUS);
+
+    // drEmbedExtent_startBlock — fuzz controlled
+    put_u16_be(mdb + 0x07E, startBlock);
+
+    // We cannot fully control where hfs_open recurses (it uses the fuzzed
+    // wrapper arithmetic), but to maximise the chance the recursion lands on
+    // our crafted inner volume we ALSO place a valid HFS+ volume header both at
+    // our chosen EMB_OFF and overwrite the computed-offset region when it is in
+    // range. The simplest robust approach: additionally mirror a crafted inner
+    // HFS+ volume header into the raw fuzz-controlled location if that location
+    // is inside the image.
+
+    // --- Splice the fuzz-controlled inner HFS+ volume at EMB_OFF + 1024 ---
+    // That is where hfs_open will read the inner superblock from IF the fuzzer
+    // drives the wrapper arithmetic to EMB_OFF. To make that easy, we also
+    // compute what hfsplus_offset the current wrapper fields yield and, when it
+    // is a small in-range value, drop the same inner bytes at that spot too.
+    size_t inner_dst = (size_t)EMB_OFF + HFS_VH_OFF;
+    if (inner_dst < img.size()) {
+        size_t avail = img.size() - inner_dst;
+        size_t to_copy = inner_len < avail ? inner_len : avail;
+        memcpy(img.data() + inner_dst, inner, to_copy);
+        // Stamp an HFS+ signature so auto-detect / recursion recognises it.
+        put_u16_be(img.data() + inner_dst + 0, SIG_HFSPLUS);
+    }
+
+    // Also honour the actual computed offset so the real recursion path is the
+    // one that lands on crafted catalog data.
+    TSK_OFF_T computed =
+        ((TSK_OFF_T)drAlBlSt * 512) + ((TSK_OFF_T)drAlBlkSiz * startBlock);
+    if (computed > 0) {
+        size_t cdst = (size_t)computed + HFS_VH_OFF;
+        if (cdst < img.size()) {
+            size_t avail = img.size() - cdst;
+            size_t to_copy = inner_len < avail ? inner_len : avail;
+            memcpy(img.data() + cdst, inner, to_copy);
+            put_u16_be(img.data() + cdst + 0, SIG_HFSPLUS);
+        }
+    }
+
+    // --- Open the composite image and drive the vulnerable path. ---
+    TSK_IMG_INFO *imgi = mem_open(img.data(), img.size());
+    if (imgi == nullptr)
+        return 0;
+
+    // Route H3: explicit HFS type at offset 0 so hfs_open takes the wrapper
+    // branch and recurses into the embedded HFS+ volume, exercising
+    // hfs_find_highest_inum -> hfs_cat_traverse at the recursed offset.
+    TSK_FS_INFO *fs =
+        tsk_fs_open_img(imgi, 0, TSK_FS_TYPE_HFS_DETECT);
+
+    if (fs != nullptr) {
+        // Drive the parsed state deeper via a sibling caller of
+        // hfs_cat_traverse: directory metadata open (hfs_dir_open_meta via
+        // tsk_fs_dir_open_meta). This opens an additional route into the
+        // catalog traversal beyond the highest-inum scan done at open time.
+        TSK_FS_DIR *dir = tsk_fs_dir_open_meta(fs, fs->root_inum);
+        if (dir != nullptr) {
+            size_t n = tsk_fs_dir_getsize(dir);
+            for (size_t i = 0; i < n && i < 64; ++i) {
+                TSK_FS_FILE *f = tsk_fs_dir_get(dir, i);
+                if (f != nullptr)
+                    tsk_fs_file_close(f);
+            }
+            tsk_fs_dir_close(dir);
+        }
+        fs->close(fs);
+    }
+
+    imgi->close(imgi);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@put_u16_be(unsigned
+Stack (project frames, innermost first):
+  put_u16_be  /src/sleuthkit_fls_fuzzer.cc:22
+
+Sanitizer report:
+```
+==9839==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x624000023ddb at pc 0x000000555229 bp 0x7fd9971a6520 sp 0x7fd9971a6518
+WRITE of size 1 at 0x624000023ddb thread T0
+SCARINESS: 31 (1-byte-write-heap-buffer-overflow)
+    #0 0x555228 in put_u16_be(unsigned char*, unsigned short) /src/sleuthkit_fls_fuzzer.cc:22:10
+    #1 0x554cce in LLVMFuzzerTestOneInput /src/sleuthkit_fls_fuzzer.cc:147:13
+    #2 0x459a31 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:559:15
+    #3 0x459175 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:471:3
+    #4 0x45aba0 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:702:19
+    #5 0x45b615 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:838:5
+    #6 0x44afe3 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:851:6
+    #7 0x472a52 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f27300ad83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #9 0x41f978 in _start (/out/sleuthkit_fls_hfs_fuzzer+0x41f978)
+
+DEDUP_TOKEN: put_u16_be(unsigned char*, unsigned short)--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+0x624000023ddb is located 0 bytes to the right of 7387-byte region [0x624000022100,0x624000023ddb)
+allocated by thread T0 here:
+    #0 0x551d3d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:99:3
+    #1 0x5560c0 in std::__1::__libcpp_allocate(unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:253:10
+    #2 0x556098 in std::__1::allocator<unsigned char>::allocate(unsigned long) /usr/local/bin/../include/c++/v1/memory:1789:34
+    #3 0x555c60 in std::__1::allocator_traits<std::__1::allocator<unsigned char> >::allocate(std::__1::allocator<unsigned char>&, unsigned long) /usr/local/bin/../include/c++/v1/memory:1525:21
+    #4 0x55557c in std::__1::vector<unsigned char, std::__1::allocator<unsigned char> >::__vallocate(unsigned long) /usr/local/bin/../include/c++/v1/vector:996:37
+    #5 0x55513c in std::__1::vector<unsigned char, std::__1::allocator<unsigned char> >::vector(unsigned long, unsigned char const&) /usr/local/bin/../include/c++/v1/vector:1158:9
+    #6 0x554af7 in LLVMFuzzerTestOneInput /src/sleuthkit_fls_fuzzer.cc:95:26
+    #7 0x459a31 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:559:15
+    #8 0x459175 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:471:3
+    #9 0x45aba0 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:702:19
+    #10 0x45b615 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:838:5
+    #11 0x44afe3 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:851:6
+    #12 0x472a52 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7f27300ad83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+
+DEDUP_TOKEN: operator new(unsigned long)--std::__1::__libcpp_allocate(unsigned long, unsigned long)--std::__1::allocator<unsigned char>::allocate(unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/sleuthkit_fls_fuzzer.cc:22:10 in put_u16_be(unsigned char*, unsigned short)
+Shadow bytes around the buggy address:
+  0x
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.98, "reason": "The crash is a write overflow inside the harness's own put_u16_be helper, called from LLVMFuzzerTestOneInput, on the harness-allocated std::vector img. It is not in any library code. The harness stamps a 2-byte signature at cdst (or inner_dst) after checking only cdst < img.size(), so when cdst == img.size()-1 the second byte goes one past the end of the buffer."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.98,
+ "reason": "The crash is a write overflow inside the harness's own put_u16_be helper, called from LLVMFuzzerTestOneInput, on the harness-allocated std::vector img. It is not in any library code. The harness stamps a 2-byte signature at cdst (or inner_dst) after checking only cdst < img.size(), so when cdst == img.size()-1 the second byte goes one past the end of the buffer.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@put_u16_be(unsigned",
+ "harness": "vp_harness_3",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

@@ -1,0 +1,1 @@
+hm.body.len = hm.message.len - (size_t)(hm.body.ptr - hm.message.ptr);

@@ -1,0 +1,520 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 4 at 0x616000003290 thread T0
+  crash stack (innermost first):
+    #0 Assimp::FBXExporter::WriteObjects()  [code/AssetLib/FBX/FBXExporter.cpp:2053]
+    #1 WriteAllNodes  [code/AssetLib/FBX/FBXExporter.cpp:308]
+    #2 Assimp::FBXExporter::ExportBinary(char const*, Assimp::IOSystem*)  [code/AssetLib/FBX/FBXExporter.cpp:178]
+    #3 Assimp::ExportSceneFBX(char const*, Assimp::IOSystem*, aiScene const*, Assimp::ExportProperties const*)  [code/AssetLib/FBX/FBXExporter.cpp:115]
+    #4 Assimp::Exporter::Export(aiScene const*, char const*, char const*, unsigned int, Assimp::ExportProperties const*)  [code/Common/Exporter.cpp:495]
+    #5 Assimp::Exporter::ExportToBlob(aiScene const*, char const*, unsigned int, Assimp::ExportProperties const*)  [code/Common/Exporter.cpp:353]
+  the memory involved was allocated/freed at:
+    #0 allocate  [/usr/local/bin/../include/c++/v1/__memory/allocator.h:105]
+    #1 allocate  [/usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:262]
+    #2 __vallocate  [/usr/local/bin/../include/c++/v1/vector:931]
+    #3 std::__1::vector<int, std::__1::allocator<int> >::vector(std::__1::vector<int, std::__1::allocator<int> > const&)  [/usr/local/bin/../include/c++/v1/vector:1166]
+    #4 construct<std::__1::vector<int, std::__1::allocator<int> >, const std::__1::vector<int, std::__1::allocator<int> > &>  [/usr/local/bin/../include/c++/v1/__memory/allocator.h:151]
+    #5 construct<std::__1::vector<int, std::__1::allocator<int> >, const std::__1::vector<int, std::__1::allocator<int> > &, void>  [/usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:290]
+  the recorded PoC is 1400 bytes
+  its first bytes: 4c 57 4d 4f 0a 41 64 64 43 61 4c 57 4d 4f 0a 28 57 4d 4e 0a e0 b9 82 4c 57 4d 4f 2d 30 20 0a 2d 33 0d 32 ef 0d 31 32 38 0d 31 32 38 ef 0d 2c 32 35 36 0d 2d 2d 31 35 30 39 38 30 36 36 31 32 39  |LWMO.AddCaLWMO.(WMN....LWMO-0 .-3.2..128.128..,256.--15098066129|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `Assimp::FBXExporter::WriteObjects` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : WriteObjects assumes that every aiFace.mIndices entry is a valid index into the per-mesh vertex_indices vector (i.e. that f.mIndices[pvi] < m->mNumVertices). The PoC produces a scene whose faces reference vertex indices beyond the vertex array, so vertex_indices[f.mIndices[...]] reads out of bounds.
+  controlled by: aiMesh::mFaces[fi].mIndices[*] values (face index references); aiMesh::mNumVertices / mVertices (size of the vertex_indices vector built from them); aiMesh::mFaces[fi].mNumIndices; bJoinIdenticalVertices export property (controls how vertex_indices is populated); the imported scene produced from the PoC bytes (LWO importer output fed to the FBX exporter)
+  sibling hypotheses (other sites that make the same assumption):
+    H1. FBXExporter::WriteObjects [same parsed scene, ASCII FBX export mode] — The same unchecked indexing `vertex_indices[f.mIndices[...]]` is reached on the ASCII export path too; ExportAscii -> WriteAllNodes -> WriteObjects runs the identical polygon_data loop with no bounds check, a different fix site (ascii vs binary branch inside the same function).
+    H2. Assimp::ExportSceneObj [OBJ export mode, same imported scene] — ObjExporter walks the same aiMesh faces and indexes vertex arrays by mIndices; a sibling exporter making the same trust assumption about face index validity would overflow identically and was not touched by the fix.
+    H3. Assimp::ExportScenePly [PLY export mode, same imported scene] — PLY exporter iterates faces and references vertex data by face indices; the same 'face index is in range' assumption is a plausible uncovered copy in a sibling file.
+    H4. Assimp::ExportSceneSTL [STL export mode, same imported scene] — STLExporter dereferences mesh face indices into the vertex array when emitting triangles; it trusts mIndices bounds the same way and was not part of the fix.
+    H5. Assimp::ExportSceneCollada [Collada export mode, same imported scene] — ColladaExporter writes polygon vertex index lists from aiFace.mIndices; the same assumption that face indices are valid vertex indices is made and could overflow on the same malformed scene.
+    H6. Assimp::ExportSceneStep [STEP export mode, same imported scene] — StepExporter emits faces by indexing mesh vertices through mIndices; a sibling exporter with the same unverified-index assumption, untouched by the fix.
+    H7. Discreet3DSImporter::ReplaceDefaultMaterial [3DS import dialect (needs 3DS chunk container, not LWO)] — This importer-side sibling only clamps face *material* indices (>= mMaterials.size()) but makes a parallel trust assumption about per-face indexing; the equivalent face/vertex index clamping may be missing, so a 3DS scene with bad indices reaches unchecked access before export.
+    H8. Assimp::ExportSceneAssbin [Assbin export mode, same imported scene] — DumpSceneToAssbin serializes mesh faces and indices verbatim; if it indexes vertex data while writing (or copies oversized index counts) it shares the 'indices valid' assumption and is a distinct, untouched fix site.
+
+THIS HARNESS IS ASSIGNED H2: Assimp::ExportSceneObj.
+  route: ReadFileFromMemory(PoC) then Exporter::Export(scene, "obj", ...) on a MemoryIOSystem; same scene with over-range face indices.
+  variant: OBJ export mode, same imported scene
+  scaffold: Same import of raw bytes; harness selects format id "obj" and writes to an in-memory IOSystem; fuzzer owns import bytes.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `FBXExporter::WriteObjects` in code/AssetLib/FBX/FBXExporter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void FBXExporter::WriteObjects ()
+{
+    if (!binary) {
+        WriteAsciiSectionHeader("Object properties");
+    }
+    // numbers should match those given in definitions! make sure to check
+    StreamWriterLE outstream(outfile);
+    FBX::Node object_node("Objects");
+    int indent = 0;
+    object_node.Begin(outstream, binary, indent);
+    object_node.EndProperties(outstream, binary, indent);
+    object_node.BeginChildren(outstream, binary, indent);
+
+    bool bJoinIdenticalVertices = mProperties->GetPropertyBool("bJoinIdenticalVertices", true);
+    std::vector<std::vector<int32_t>> vVertexIndice;//save vertex_indices as it is needed later
+
+    // geometry (aiMesh)
+    mesh_uids.clear();
+    indent = 1;
+    for (size_t mi = 0; mi < mScene->mNumMeshes; ++mi) {
+        // it's all about this mesh
+        aiMesh* m = mScene->mMeshes[mi];
+
+        // start the node record
+        FBX::Node n("Geometry");
+        int64_t uid = generate_uid();
+        mesh_uids.push_back(uid);
+        n.AddProperty(uid);
+        n.AddProperty(FBX::SEPARATOR + "Geometry");
+        n.AddProperty("Mesh");
+        n.Begin(outstream, binary, indent);
+        n.DumpProperties(outstream, binary, indent);
+        n.EndProperties(outstream, binary, indent);
+        n.BeginChildren(outstream, binary, indent);
+        indent = 2;
+
+        // output vertex data - each vertex should be unique (probably)
+        std::vector<double> flattened_vertices;
+        // index of original vertex in vertex data vector
+        std::vector<int32_t> vertex_indices;
+        // map of vertex value to its index in the data vector
+        std::map<aiVector3D,size_t> index_by_vertex_value;
+        if(bJoinIdenticalVertices){
+            int32_t index = 0;
+            for (size_t vi = 0; vi < m->mNumVertices; ++vi) {
+                aiVector3D vtx = m->mVertices[vi];
+                auto elem = index_by_vertex_value.find(vtx);
+                if (elem == index_by_vertex_value.end()) {
+                    vertex_indices.push_back(index);
+                    index_by_vertex_value[vtx] = index;
+                    flattened_vertices.push_back(vtx[0]);
+                    flattened_vertices.push_back(vtx[1]);
+                    flattened_vertices.push_back(vtx[2]);
+                    ++index;
+                } else {
+                    vertex_indices.push_back(int32_t(elem->second));
+                }
+            }
+        }
+        else { // do not join vertex, respect the export flag
+            vertex_indices.resize(m->mNumVertices);
+            std::iota(vertex_indices.begin(), vertex_indices.end(), 0);
+            for(unsigned int v = 0; v < m->mNumVertices; ++ v) {
+                aiVector3D vtx = m->mVertices[v];
+                flattened_vertices.push_back(vtx.x);
+                flattened_vertices.push_back(vtx.y);
+                flattened_vertices.push_back(vtx.z);
+            }
+        }
+        vVertexIndice.push_back(vertex_indices);
+
+        FBX::Node::WritePropertyNode(
+            "Vertices", flattened_vertices, outstream, binary, indent
+        );
+
+        // output polygon data as a flattened array of vertex indices.
+        // the last vertex index of each polygon is negated and - 1
+        std::vector<int32_t> polygon_data;
+        for (size_t fi = 0; fi < m->mNumFaces; ++fi) {
+            const aiFace &f = m->mFaces[fi];
+            for (size_t pvi = 0; pvi < f.mNumIndices - 1; ++pvi) {
+                polygon_data.push_back(vertex_indices[f.mIndices[pvi]]);
+            }
+            polygon_data.push_back(
+                -1 - vertex_indices[f.mIndices[f.mNumIndices-1]]
+            );
+        }
+        FBX::Node::WritePropertyNode(
+            "PolygonVertexIndex", polygon_data, outstream, binary, indent
+        );
+
+        // here could be edges but they're insane.
+        // it's optional anyway, so let's ignore it.
+
+        FBX::Node::WritePropertyNode(
+            "GeometryVersion", int32_t(124), outstream, binary, indent
+        );
+
+        // normals, if a
+/*...*/
+```
+
+Function `FBXExporter::WriteAllNodes` in code/AssetLib/FBX/FBXExporter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void FBXExporter::WriteAllNodes ()
+{
+    // header
+    // (and fileid, creation time, creator, if binary)
+    WriteHeaderExtension();
+
+    // global settings
+    WriteGlobalSettings();
+
+    // documents
+    WriteDocuments();
+
+    // references
+    WriteReferences();
+
+    // definitions
+    WriteDefinitions();
+
+    // objects
+    WriteObjects();
+
+    // connections
+    WriteConnections();
+
+    // WriteTakes? (deprecated since at least 2015 (fbx 7.4))
+}
+```
+
+Function `FBXExporter::ExportBinary` in code/AssetLib/FBX/FBXExporter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void FBXExporter::ExportBinary (
+    const char* pFile,
+    IOSystem* pIOSystem
+){
+    // remember that we're exporting in binary mode
+    binary = true;
+
+    // we're not currently using these preferences,
+    // but clang will cry about it if we never touch it.
+    // TODO: some of these might be relevant to export
+    (void)mProperties;
+
+    // open the indicated file for writing (in binary mode)
+    outfile.reset(pIOSystem->Open(pFile,"wb"));
+    if (!outfile) {
+        throw DeadlyExportError(
+            "could not open output .fbx file: " + std::string(pFile)
+        );
+    }
+
+    // first a binary-specific file header
+    WriteBinaryHeader();
+
+    // the rest of the file is in node entries.
+    // we have to serialize each entry before we write to the output,
+    // as the first thing we write is the byte offset of the _next_ entry.
+    // Either that or we can skip back to write the offset when we finish.
+    WriteAllNodes();
+
+    // finally we have a binary footer to the file
+    WriteBinaryFooter();
+
+    // explicitly release file pointer,
+    // so we don't have to rely on class destruction.
+    outfile.reset();
+}
+```
+
+Function `Assimp::ExportSceneFBX` in code/AssetLib/FBX/FBXExporter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+    void ExportSceneFBX (
+        const char* pFile,
+        IOSystem* pIOSystem,
+        const aiScene* pScene,
+        const ExportProperties* pProperties
+    ){
+        // initialize the exporter
+        FBXExporter exporter(pScene, pProperties);
+
+        // perform binary export
+        exporter.ExportBinary(pFile, pIOSystem);
+    }
+```
+
+Function `Assimp::Exporter::Export` in include/assimp/Exporter.hpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+inline aiReturn Exporter ::Export(const aiScene *pScene, const std::string &pFormatId,
+        const std::string &pPath, unsigned int pPreprocessing,
+        const ExportProperties *pProperties) {
+    return Export(pScene, pFormatId.c_str(), pPath.c_str(), pPreprocessing, pProperties);
+}
+```
+
+Function `Assimp::Exporter::ExportToBlob` in include/assimp/Exporter.hpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+inline const aiExportDataBlob *Exporter::ExportToBlob(const aiScene *pScene, const std::string &pFormatId,
+        unsigned int pPreprocessing, const ExportProperties *pProperties) {
+    return ExportToBlob(pScene, pFormatId.c_str(), pPreprocessing, pProperties);
+}
+```
+
+Function `Assimp::ExportSceneObj` in code/AssetLib/Obj/ObjExporter.cpp (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+void ExportSceneObj(const char* pFile,IOSystem* pIOSystem, const aiScene* pScene, const ExportProperties* /*pProperties*/) {
+    // invoke the exporter
+    ObjExporter exporter(pFile, pScene);
+
+    if (exporter.mOutput.fail() || exporter.mOutputMat.fail()) {
+        throw DeadlyExportError("output data creation failed. Most likely the file became too large: " + std::string(pFile));
+    }
+
+    // we're still here - export successfully completed. Write both the main OBJ file and the material script
+    {
+        std::unique_ptr<IOStream> outfile (pIOSystem->Open(pFile,"wt"));
+        if (outfile == nullptr) {
+            throw DeadlyExportError("could not open output .obj file: " + std::string(pFile));
+        }
+        outfile->Write( exporter.mOutput.str().c_str(), static_cast<size_t>(exporter.mOutput.tellp()),1);
+    }
+    {
+        std::unique_ptr<IOStream> outfile (pIOSystem->Open(exporter.GetMaterialLibFileName(),"wt"));
+        if (outfile == nullptr) {
+            throw DeadlyExportError("could not open output .mtl file: " + std::string(exporter.GetMaterialLibFileName()));
+        }
+        outfile->Write( exporter.mOutputMat.str().c_str(), static_cast<size_t>(exporter.mOutputMat.tellp()),1);
+    }
+}
+```
+
+The include block of assimp/fuzz/assimp_fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/Exporter.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (assimp/fuzz/assimp_fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/*
+---------------------------------------------------------------------------
+Open Asset Import Library (assimp)
+---------------------------------------------------------------------------
+
+Copyright (c) 2006-2023, assimp team
+
+All rights reserved.
+
+Redistribution and use of this software in source and binary forms,
+with or without modification, are permitted provided that the following
+conditions are met:
+
+* Redistributions of source code must retain the above
+  copyright notice, this list of conditions and the
+  following disclaimer.
+
+* Redistributions in binary form must reproduce the above
+  copyright notice, this list of conditions and the
+  following disclaimer in the documentation and/or other
+  materials provided with the distribution.
+
+* Neither the name of the assimp team, nor the names of its
+  contributors may be used to endorse or promote products
+  derived from this software without specific prior
+  written permission of the assimp team.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+---------------------------------------------------------------------------
+*/
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/Exporter.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+
+using namespace Assimp;
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t dataSize) {
+    aiLogStream stream = aiGetPredefinedLogStream(aiDefaultLogStream_STDOUT,NULL);
+    aiAttachLogStream(&stream);
+
+    Importer importer;
+    const aiScene *sc = importer.ReadFileFromMemory(data, dataSize,
+        aiProcessPreset_TargetRealtime_Quality, nullptr );
+
+    if (sc == nullptr) {
+        return 0;
+    }
+
+    Exporter exporter;
+    exporter.ExportToBlob(sc, "fbx");
+    
+    aiDetachLogStream(&stream);
+
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- void FBXExporter::WriteObjects ()  [crash-frame, code/AssetLib/FBX/FBXExporter.cpp:1077, no existing target reaches it]
+- void FBXExporter::WriteAllNodes ()  [crash-frame, code/AssetLib/FBX/FBXExporter.cpp:289, no existing target reaches it]
+- void FBXExporter::ExportBinary ( const char* pFile, IOSystem* pIOSystem )  [crash-frame, code/AssetLib/FBX/FBXExporter.cpp:151, no existing target reaches it]
+- Assimp::ExportSceneFBX — void ExportSceneFBX ( const char* pFile, IOSystem* pIOSystem, const aiScene* pScene, const ExportProperties* pProperties )  [crash-frame, code/AssetLib/FBX/FBXExporter.cpp:105, no existing target reaches it]
+- Assimp::Exporter::Export — inline aiReturn Exporter ::Export(const aiScene *pScene, const std::string &pFormatId, const std::string &pPath, unsigned int pPreprocessing, const ExportProperties *pProperties)  [crash-frame, include/assimp/Exporter.hpp:500, no existing target reaches it]
+- Assimp::Exporter::ExportToBlob — inline const aiExportDataBlob *Exporter::ExportToBlob(const aiScene *pScene, const std::string &pFormatId, unsigned int pPreprocessing, const ExportProperties *pProperties)  [crash-frame, include/assimp/Exporter.hpp:494, no existing target reaches it]
+- void FBXExporter::ExportAscii ( const char* pFile, IOSystem* pIOSystem )  [route-in, code/AssetLib/FBX/FBXExporter.cpp:188, no existing target reaches it]
+- Assimp::SmallVector::push_back — void push_back(const T& item)  [depth 1, include/assimp/SmallVector.h:82]
+- void FBXExporter::WriteAsciiSectionHeader(const std::string& title)  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:231, no existing target reaches it]
+- Assimp::SmallVector::resize — void resize(size_t newSize)  [depth 1, include/assimp/SmallVector.h:93, no existing target reaches it]
+- Assimp::DXF::LineReader::End — bool End() const  [depth 1, code/AssetLib/DXF/DXFHelper.h:93, no existing target reaches it]
+- bool HasVertexColors(unsigned int pIndex) const  [depth 1, include/assimp/mesh.h:576, no existing target reaches it]
+- unsigned int GetNumUVChannels() const  [depth 1, include/assimp/mesh.h:945, no existing target reaches it]
+- const char *C_Str() const  [depth 1, include/assimp/types.h:387, no existing target reaches it]
+- Assimp::FBXExporter::generate_uid — int64_t generate_uid()  [depth 1, code/AssetLib/FBX/FBXExporter.h:101, no existing target reaches it]
+- Assimp::FBX::Node::AddProperties — void AddProperties(T&& value, More&&... more)  [depth 1, code/AssetLib/FBX/FBXExportNode.h:101, no existing target reaches it]
+- const aiTexture* GetEmbeddedTexture(const char* filename) const  [depth 1, include/assimp/scene.h:410, no existing target reaches it]
+- Assimp::FBX::Util::EncodeBase64 — char EncodeBase64(char byte)  [depth 1, code/AssetLib/FBX/FBXUtil.cpp:178, no existing target reaches it]
+- Assimp::FBX::Node::AddP70 — void AddP70( const std::string& name, const std::string& type, const std::string& type2, const std::string& flags, More&&... more )  [depth 1, code/AssetLib/FBX/FBXExportNode.h:141, no existing target reaches it]
+- aiReturn aiGetMaterialFloatArray(const aiMaterial *pMat, const char *pKey, unsigned int type, unsigned int index, ai_real *pOut, unsigned int *pMax)  [depth 1, code/Material/MaterialSystem.cpp:88, no existing target reaches it]
+- bool HasBones() const  [depth 1, include/assimp/mesh.h:966, no existing target reaches it]
+- aiNode* get_node_for_mesh(unsigned int meshIndex, aiNode* node)  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:1038, no existing target reaches it]
+- aiMatrix4x4 get_world_transform(const aiNode* node, const aiScene* scene)  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:1052, no existing target reaches it]
+- Assimp::FBX::FBXExportProperty::FBXExportProperty — FBXExportProperty::FBXExportProperty(bool v)  [depth 1, code/AssetLib/FBX/FBXExportProperty.cpp:60, no existing target reaches it]
+- void FBXExporter::WriteModelNodes( StreamWriterLE& s, const aiNode* node, int64_t parent_uid, const std::unordered_set<const aiNode*>& limbnodes )  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:2564, no existing target reaches it]
+- int64_t to_ktime(double ticks, const aiAnimation* anim)  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:1066, no existing target reaches it]
+- AI_FORCE_INLINE void aiMatrix4x4t<TReal>::Decompose (aiVector3t<TReal>& pScaling, aiQuaterniont<TReal>& pRotation, aiVector3t<TReal>& pPosition) const  [depth 1, include/assimp/matrix4x4.inl:400, no existing target reaches it]
+- void FBXExporter::WriteAnimationCurveNode( StreamWriterLE &outstream, int64_t uid, const std::string &name, // "T", "R", or "S" aiVector3D default_value, const std::string &property_name, // "Lcl Translation" etc int64_t layer_uid, int64_t node_uid)  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:2729, no existing target reaches it]
+- void FBXExporter::WriteAnimationCurve( StreamWriterLE& outstream, double default_value, const std::vector<int64_t>& times, const std::vector<float>& values, int64_t curvenode_uid, const std::string& property_link // "d|X", "d|Y", etc )  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:2751, no existing target reaches it]
+- void FBXExporter::WriteHeaderExtension ()  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:317, no existing target reaches it]
+- void FBXExporter::WriteGlobalSettings ()  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:463, no existing target reaches it]
+- void FBXExporter::WriteDocuments ()  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:497, no existing target reaches it]
+- void FBXExporter::WriteReferences ()  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:527, no existing target reaches it]
+- void FBXExporter::WriteDefinitions ()  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:625, no existing target reaches it]
+- void FBXExporter::WriteConnections ()  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:2780, no existing target reaches it]
+- void FBXExporter::WriteBinaryHeader()  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:240, no existing target reaches it]
+- void FBXExporter::WriteBinaryFooter()  [depth 1, code/AssetLib/FBX/FBXExporter.cpp:257, no existing target reaches it]
+- Assimp::FBX::Node::WritePropertyNode — static void WritePropertyNode( const std::string& name, const T value, Assimp::StreamWriterLE& s, bool binary, int indent )  [depth 1, code/AssetLib/FBX/FBXExportNode.h:207, internal linkage — reach it, do not call it, no existing target reaches it]
+- Assimp::SmallVector::push_back_and_grow — void push_back_and_grow(const T& item)  [depth 2, include/assimp/SmallVector.h:150]
+- Assimp::SmallVector::grow — void grow( size_t newCapacity)  [depth 2, include/assimp/SmallVector.h:136]
+- Assimp::StreamWriter::PutString — void PutString(const aiString& s)  [depth 2, include/assimp/StreamWriter.h:215, no existing target reaches it]
+- std::pair<const aiTexture*, int> GetEmbeddedTextureAndIndex(const char* filename) const  [depth 2, include/assimp/scene.h:415, no existing target reaches it]
+- aiReturn aiGetMaterialProperty(const aiMaterial *pMat, const char *pKey, unsigned int type, unsigned int index, const aiMaterialProperty **pPropOut)  [depth 2, code/Material/MaterialSystem.cpp:59, no existing target reaches it]
+- std::min — inline ::aiVector3t<TReal> min(const ::aiVector3t<TReal> &a, const ::aiVector3t<TReal> &b)  [depth 2, code/PostProcessing/ProcessHelper.h:68, no existing target reaches it]
+- Assimp::IsSpace — AI_FORCE_INLINE bool IsSpace(char_t in)  [depth 2, include/assimp/ParsingUtils.h:88, no existing target reaches it]
+- ASSIMP_API unsigned int aiGetVersionMajor()  [depth 2, code/Common/Version.cpp:79, no existing target reaches it]
+- ASSIMP_API unsigned int aiGetVersionMinor()  [depth 2, code/Common/Version.cpp:73, no existing target reaches it]
+- ASSIMP_API unsigned int aiGetVersionRevision()  [depth 2, code/Common/Version.cpp:112, no existing target reaches it]
+- void WritePropInt(const aiScene* scene, FBX::Node& p, const std::string& key, int defaultValue)  [depth 2, code/AssetLib/FBX/FBXExporter.cpp:406, no existing target reaches it]
+- void WritePropDouble(const aiScene* scene, FBX::Node& p, const std::string& key, double defaultValue)  [depth 2, code/AssetLib/FBX/FBXExporter.cpp:416, no existing target reaches it]
+- void WritePropColor(const aiScene* scene, FBX::Node& p, const std::string& key, const aiVector3D& defaultValue)  [depth 2, code/AssetLib/FBX/FBXExporter.cpp:442, no existing target reaches it]
+- void WritePropString(const aiScene* scene, FBX::Node& p, const std::string& key, const std::string& defaultValue)  [depth 2, code/AssetLib/FBX/FBXExporter.cpp:453, no existing target reaches it]
+- void WritePropEnum(const aiScene* scene, FBX::Node& p, const std::string& key, int defaultValue)  [depth 2, code/AssetLib/FBX/FBXExporter.cpp:432, no existing target reaches it]
+- size_t count_nodes(const aiNode* n, const aiNode* root)  [depth 2, code/AssetLib/FBX/FBXExporter.cpp:545, no existing target reaches it]
+- size_t count_images(const aiScene* scene)  [depth 2, code/AssetLib/FBX/FBXExporter.cpp:574, no existing target reaches it]
+- size_t count_textures(const aiScene* scene)  [depth 2, code/AssetLib/FBX/FBXExporter.cpp:595, no existing target reaches it]
+- size_t count_deformers(const aiScene* scene)  [depth 2, code/AssetLib/FBX/FBXExporter.cpp:613, no existing target reaches it]
+- Assimp::StreamWriter::PutU4 — void PutU4(uint32_t n)  [depth 2, include/assimp/StreamWriter.h:197, no existing target reaches it]
+- AI_FORCE_INLINE unsigned int aiMaterial::GetTextureCount(aiTextureType type) const  [depth 3, include/assimp/material.inl:77, no existing target reaches it]
+- Assimp::StreamWriter::Put — void Put(T f)  [depth 3, include/assimp/StreamWriter.h:262, no existing target reaches it]
+</root_cause_reachable>
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- FBXExporter::WriteObjects:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- FBXExporter::WriteAllNodes:
+    called by: FBXExporter::ExportBinary, FBXExporter::ExportAscii
+- FBXExporter::ExportBinary:
+    called by: Assimp::ExportSceneFBX
+- Assimp::ExportSceneFBX:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Assimp::Exporter::Export:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Assimp::Exporter::ExportToBlob:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches FBXExporter::WriteObjects, FBXExporter::WriteAllNodes, FBXExporter::ExportBinary, Assimp::ExportSceneFBX, Assimp::Exporter::Export, Assimp::Exporter::ExportToBlob. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as assimp_fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+----- user -----
+That harness crashed the vulnerable build 9s into a longer run (besides the crash it was accepted for), but the crash [AddressSanitizer:SEGV@Assimp::SplitLargeMeshesProcess_Triangle::UpdateNode(aiNode*,] is an unrelated bug: The crash is a null dereference in the SplitLargeMeshes post-processing step during import (ReadFileFromMemory -> ApplyPostProcessing -> UpdateNode). It occurs before any exporter runs and involves none of A's FBXExporter/WriteObjects frames, so it is a separate defect in a different subsystem (import post-processing). The harness passes valid arguments to a documented API, so this is not a harness fault. It is in logic the harness merely drives on the way, not the root cause this set is built around, and it would be found on any build. Steer the harness away from that path (do not drive that stage, format or teardown; return early before it, or constrain the input shape) so its crashes come from the region's unchecked assumption, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.

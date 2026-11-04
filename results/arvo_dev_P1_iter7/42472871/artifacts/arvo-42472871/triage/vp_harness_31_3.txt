@@ -1,0 +1,211 @@
+## Bug A
+
+Project: imagemagick  (original fuzz target encoder_label_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 __tolower_l
+  #1 GlobExpression  /src/imagemagick/MagickCore/token.c:411
+  #2 InterpretImageProperties  /src/imagemagick/MagickCore/property.c:3940
+  #3 ReadLABELImage  /src/imagemagick/coders/label.c:127
+  #4 ReadImage  /src/imagemagick/MagickCore/constitute.c:547
+  #5 Magick::Image::read  /src/imagemagick/Magick++/lib/Image.cpp:4094
+  #6 fuzzEncoderWithStringFilename  /src/imagemagick/Magick++/fuzz/encoder_utils.cc:15
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: SEGV on unknown address 0x7fb69f5ac57c (pc 0x7fb69ed1f0b7 bp 0x7ffa44ab9600 sp 0x7ffa44ab95b8 T0)
+==13==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x7fb69ed1f0b6 in __tolower_l (/lib/x86_64-linux-gnu/libc.so.6+0x2e0b6)
+    #1 0x8f5a07 in GlobExpression /src/imagemagick/MagickCore/token.c:544:66
+    #2 0x8f58c7 in GlobExpression /src/imagemagick/MagickCore/token.c:411:18
+    #3 0x84f7fb in InterpretImageProperties /src/imagemagick/MagickCore/property.c:3940:17
+    #4 0x9c9278 in ReadLABELImage /src/imagemagick/coders/label.c:127:9
+    #5 0x6e6922 in ReadImage /src/imagemagick/MagickCore/constitute.c:547:15
+    #6 0x5c4205 in Magick::Image::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) /src/imagemagick/Magick++/lib/Image.cpp:4094:12
+    #7 0x537760 in fuzzEncoderWithStringFilename(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, unsigned char const*, unsigned long, bool (*)(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)) /src/imagemagick/Magick++/fuzz/encoder_utils.cc:15:11
+    #8 0x5374e9 in LLVMFuzzerTestOneInput /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:19:10
+    #9 0x563705 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:532:15
+    #10 0x539a06 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:284:6
+    #11 0x5452c6 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:713:9
+    #12 0x53907c in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #13 0x7fb69ed1182f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #14 0x41f408 in _start (/out/encoder_label_fuzzer+0x41f408)
+
+DEDUP_TOKEN: __tolower_l--GlobExpression--GlobExpression
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (/lib/x86_64-linux-gnu/libc.so.6+0x2e0b6) in __tolower_l
+==13==ABORTING
+
+## Harness (vp_harness_31)
+
+```c
+#include <cstdint>
+
+#include <Magick++/Blob.h>
+#include <Magick++/Image.h>
+
+#include "utils.cc"
+#include "encoder_utils.cc"
+
+// Open a NEW route into GlobExpression / the token.c glob matcher that does
+// NOT go through the LABEL coder's InterpretImageProperties path.
+//
+// Root cause: GlobExpression walks the pattern with pointer arithmetic
+// (pattern += GetUTFOctets(pattern)) driven by raw UTF octet counts, so a
+// truncated/malformed multibyte sequence inside a '[' ... ']' class lets the
+// cursor run past the terminating NUL; the dereference in __tolower_l (via the
+// case-insensitive LocaleCompare/tolower path) then reads out of bounds.
+//
+// The accepted set reaches this only through ReadLABELImage. Here we reach the
+// same matcher through the public list-query APIs (GetColorList / GetCoderList
+// etc.), whose `pattern` argument is fed straight into GlobExpression. That is
+// a genuinely different public entry point and call chain into the region.
+
+using namespace MagickCore;
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size == 0)
+    return 0;
+
+  // Keep well under MagickPathExtent so the glob pattern itself is the subject,
+  // not any upstream length guard.
+  if (size > 2048)
+    size = 2048;
+
+  // NUL-terminated copy of the fuzzed bytes to use as a glob pattern.
+  char *pattern = (char *) malloc(size + 1);
+  if (pattern == NULL)
+    return 0;
+  memcpy(pattern, data, size);
+  pattern[size] = '\0';
+
+  ExceptionInfo *exception = AcquireExceptionInfo();
+
+  size_t number = 0;
+
+  // Route 1: color list query — uses GlobExpression(pattern, name, ...).
+  {
+    char **list = GetColorList(pattern, &number, exception);
+    if (list != (char **) NULL)
+      {
+        for (size_t i = 0; i < number; i++)
+          if (list[i] != (char *) NULL)
+            list[i] = DestroyString(list[i]);
+        list = (char **) RelinquishMagickMemory(list);
+      }
+  }
+
+  // Route 2: coder list query — another GlobExpression consumer.
+  number = 0;
+  {
+    char **list = GetCoderList(pattern, &number, exception);
+    if (list != (char **) NULL)
+      {
+        for (size_t i = 0; i < number; i++)
+          if (list[i] != (char *) NULL)
+            list[i] = DestroyString(list[i]);
+        list = (char **) RelinquishMagickMemory(list);
+      }
+  }
+
+  // Route 3: direct GlobExpression invocation, both case-sensitive and
+  // case-insensitive (the case-insensitive branch is the one that reaches
+  // the tolower path). Match the fuzzed pattern against a handful of
+  // expressions so the matcher's inner pattern walk is exercised.
+  {
+    static const char *expressions[] = {
+      "",
+      "a",
+      "abcdef",
+      "image.png",
+      "img0001.pcd[2]",
+    };
+    for (unsigned e = 0; e < sizeof(expressions) / sizeof(expressions[0]); e++)
+      {
+        (void) GlobExpression(expressions[e], pattern, MagickFalse);
+        (void) GlobExpression(expressions[e], pattern, MagickTrue);
+      }
+  }
+
+  exception = DestroyExceptionInfo(exception);
+  free(pattern);
+  return 0;
+}
+
+#include "travis.cc"
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@GetNextUTFCode
+Stack (project frames, innermost first):
+  GetNextUTFCode  /src/imagemagick/./MagickCore/token-private.h:113
+  GetUTFCode  /src/imagemagick/./MagickCore/token-private.h:141
+  GlobExpression  /src/imagemagick/MagickCore/token.c:431
+  GetColorList  /src/imagemagick/MagickCore/color.c:1425
+
+Sanitizer report:
+```
+==56684==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000266f4 at pc 0x000000690143 bp 0x7fceb7a337d0 sp 0x7fceb7a337c8
+READ of size 1 at 0x6020000266f4 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x690142 in GetNextUTFCode /src/imagemagick/./MagickCore/token-private.h:113:15
+    #1 0x68ec4e in GetUTFCode /src/imagemagick/./MagickCore/token-private.h:141:10
+    #2 0x68e387 in GlobExpression /src/imagemagick/MagickCore/token.c:431:16
+    #3 0x5c7377 in GetColorList /src/imagemagick/MagickCore/color.c:1425:10
+    #4 0x5375d5 in LLVMFuzzerTestOneInput /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:47:19
+    #5 0x562345 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:532:15
+    #6 0x560912 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/libfuzzer/FuzzerLoop.cpp:454:3
+    #7 0x563df2 in fuzzer::Fuzzer::MutateAndTestOne() /src/libfuzzer/FuzzerLoop.cpp:669:19
+    #8 0x566d66 in fuzzer::Fuzzer::Loop(std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, fuzzer::fuzzer_allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > > const&) /src/libfuzzer/FuzzerLoop.cpp:800:5
+    #9 0x544987 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:764:6
+    #10 0x5379bc in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #11 0x7f399b39c82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #12 0x41f448 in _start (/out/encoder_label_fuzzer+0x41f448)
+
+DEDUP_TOKEN: GetNextUTFCode--GetUTFCode--GlobExpression
+0x6020000266f4 is located 0 bytes to the right of 4-byte region [0x6020000266f0,0x6020000266f4)
+allocated by thread T0 here:
+    #0 0x4f1c6f in __interceptor_malloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:146
+    #1 0x537552 in LLVMFuzzerTestOneInput /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:35:28
+    #2 0x562345 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:532:15
+    #3 0x560912 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/libfuzzer/FuzzerLoop.cpp:454:3
+    #4 0x563df2 in fuzzer::Fuzzer::MutateAndTestOne() /src/libfuzzer/FuzzerLoop.cpp:669:19
+    #5 0x566d66 in fuzzer::Fuzzer::Loop(std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, fuzzer::fuzzer_allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > > const&) /src/libfuzzer/FuzzerLoop.cpp:800:5
+    #6 0x544987 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:764:6
+    #7 0x5379bc in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #8 0x7f399b39c82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: __interceptor_malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/imagemagick/./MagickCore/token-private.h:113:15 in GetNextUTFCode
+Shadow bytes around the buggy address:
+  0x0c047fffcc80: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fd fa
+  0x0c047fffcc90: fa fa fa fa fa fa fa fa fa fa 04 fa fa fa fa fa
+  0x0c047fffcca0: fa fa fa fa fa fa fa fa fa fa fd fa fa fa fd fa
+  0x0c047fffccb0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c047fffccc0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+=>0x0c047fffccd0: fa fa fa fa fa fa fa fa fa fa 03 fa fa fa[04]fa
+  0x0c047fffcce0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c047fffccf0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c047fffcd00: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c047fffcd10: fa fa 02 fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c047fffcd20: fa fa fa fa fa fa fa 
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.85, "reason": "GetColorList passes the harness's properly NUL-terminated 4-byte pattern into GlobExpression, and the matcher's UTF-octet pointer walk runs one byte past the NUL. That is A's defect in the same token.c glob matcher, now seen as a heap overflow in GetNextUTFCode. Only the entry point differs: GetColorList instead of InterpretImageProperties."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.85,
+ "reason": "GetColorList passes the harness's properly NUL-terminated 4-byte pattern into GlobExpression, and the matcher's UTF-octet pointer walk runs one byte past the NUL. That is A's defect in the same token.c glob matcher, now seen as a heap overflow in GetNextUTFCode. Only the entry point differs: GetColorList instead of InterpretImageProperties.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@GetNextUTFCode",
+ "harness": "vp_harness_31",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

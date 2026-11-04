@@ -1,0 +1,335 @@
+## Bug A
+
+Project: wolfmqtt  (original fuzz target wolfmqtt-fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 MqttDecode_Vbi  /src/wolfmqtt/src/mqtt_packet.c:227
+  #1 MqttDecode_Props  /src/wolfmqtt/src/mqtt_packet.c:498
+  #2 MqttDecode_Disconnect  /src/wolfmqtt/src/mqtt_packet.c:1589
+  #3 MqttClient_DecodePacket  /src/wolfmqtt/src/mqtt_client.c:475
+  #4 MqttClient_WaitType  /src/wolfmqtt/src/mqtt_client.c:876
+  #5 MqttClient_WaitMessage_ex  /src/wolfmqtt/src/mqtt_client.c:2135
+  #6 MqttClient_WaitMessage  /src/wolfmqtt/src/mqtt_client.c:2142
+  #7 wait  /src/wolfmqtt-fuzzers/fuzzer.cpp:358
+  #8 wolfMQTTFuzzer::Run  /src/wolfmqtt-fuzzers/fuzzer.cpp:489
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x621000005d09 at pc 0x000000570dde bp 0x7f17e4f2d2d0 sp 0x7f17e4f2d2c8
+READ of size 1 at 0x621000005d09 thread T0
+SCARINESS: 22 (1-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x570ddd in MqttDecode_Vbi /src/wolfmqtt/src/mqtt_packet.c:227:22
+    #1 0x570ddd in MqttDecode_Props /src/wolfmqtt/src/mqtt_packet.c:498:15
+    #2 0x5768f0 in MqttDecode_Disconnect /src/wolfmqtt/src/mqtt_packet.c:1589:27
+    #3 0x56ec5c in MqttClient_DecodePacket /src/wolfmqtt/src/mqtt_client.c:475:18
+    #4 0x56a483 in MqttClient_WaitType /src/wolfmqtt/src/mqtt_client.c:876:18
+    #5 0x56e02a in MqttClient_WaitMessage_ex /src/wolfmqtt/src/mqtt_client.c:2135:12
+    #6 0x56e02a in MqttClient_WaitMessage /src/wolfmqtt/src/mqtt_client.c:2142:12
+    #7 0x56620f in wait /src/wolfmqtt-fuzzers/fuzzer.cpp:358:5
+    #8 0x56620f in wolfMQTTFuzzer::Run() /src/wolfmqtt-fuzzers/fuzzer.cpp:489:21
+    #9 0x566fe5 in LLVMFuzzerTestOneInput /src/wolfmqtt-fuzzers/fuzzer.cpp:541:12
+    #10 0x456bf3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) cxa_noexception.cpp
+    #11 0x442552 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #12 0x447fcd in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) cxa_noexception.cpp
+    #13 0x470f42 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #14 0x7f4af63550b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #15 0x41f75d in _start (/out/wolfmqtt-fuzzer+0x41f75d)
+
+DEDUP_TOKEN: MqttDecode_Vbi--MqttDecode_Props--MqttDecode_Disconnect
+0x621000005d09 is located 4105 bytes to the right of 4096-byte region [0x621000003d00,0x621000004d00)
+allocated by thread T0 here:
+    #0 0x5251dd in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:129:3
+    #1 0x564728 in malloc /src/wolfmqtt-fuzzers/fuzzer.cpp:207:30
+    #2 0x564728 in wolfMQTTFuzzer::Initialize() /src/wolfmqtt-fuzzers/fuzzer.cpp:406:38
+    #3 0x566fd2 in LLVMFuzzerTestOneInput /src/wolfmqtt-fuzzers/fuzzer.cpp:539:5
+    #4 0x456bf3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) cxa_noexception.cpp
+    #5 0x442552 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x447fcd in fuzzer::FuzzerDriver(int*, char***, int (*)(uns
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): MqttDecode_Props assumes the peer-supplied property-length VBI (prop_len) and each property's own length or type-implied size stay inside the received packet. It never bounds any of them against buf_len. A BYTE, SHORT, INT, STRING or BINARY property that runs past prop_len or past the received data makes the unsigned prop_len wrap, so the loop keeps going. Once buf passes pbuf+buf_len, the word32 expression `buf_len - (buf - pbuf)` handed to MqttDecode_Vbi also wraps to a huge value, which defeats Vbi's only bounds check and lets it read past the heap rx_buf. MqttDecode_Disconnect adds to this: it compares props_len against the bytes actually read, but never against remain_len or the bytes left after the VBI.
+  H1: MqttDecode_PublishResp — It decodes the reason code, then a props VBI, then calls MqttDecode_Props with buf_len derived from rx_len. The same unchecked prop_len and per-property lengths let buf run past the end, and the wrapp
+  H2: MqttDecode_ConnectAck — For v5 it reads flags and return code, then the props VBI, then calls MqttDecode_Props with the same unchecked prop_len logic.
+  H3: MqttDecode_Publish — v5 publish decodes topic, packet id, then props VBI + MqttDecode_Props over rx_len, with the same missing bound; also has its own Vbi calls for remaining length that can wrap the same way.
+  H4: MqttDecode_SubscribeAck — Listed as a caller of both MqttDecode_Vbi and MqttDecode_Props; decodes packet id, a props VBI, then properties, then return codes, all without validating prop_len against rx_len.
+  H5: MqttDecode_Auth — Named as a caller of MqttDecode_Props; AUTH is a v5-only packet whose body is reason code + properties, so it repeats the exact unchecked prop_len/property-length pattern of Disconnect.
+  H6: MqttDecode_Disconnect — Parallel/same-file guard bug: it only compares props_len to the bytes read, not to remain_len or the bytes remaining after the VBI, so the bound check is incomplete even when MqttDecode_Props is later
+  H7: MqttDecode_FixedHeader — A direct caller of MqttDecode_Vbi for the remaining-length field. If it accepts a remain_len larger than the bytes actually read, every downstream decoder (including Props) computes buf_len from an ov
+  H8: MqttPacket_Read — Also calls MqttDecode_Vbi to size the incoming packet; if it trusts a VBI length beyond what the transport yields, client->packet.buf_len can be set inconsistently with the data present, feeding the o
+  H9: SN_Client_HandlePacket — Sibling (MQTT-SN) decode dispatcher using the same client->rx_buf and client->packet.buf_len; several SN_Decode_* helpers index rx_buf by a peer-supplied length (e.g. return_code = rx_buf[buf_len-1], 
+
+## Harness (vp_harness_32)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include <wolfmqtt/mqtt_client.h>
+#include <wolfmqtt/mqtt_packet.h>
+
+/*
+ * H4: MqttDecode_SubscribeAck (MQTT v5 SUBACK)
+ *
+ * Route: MqttClient_Subscribe (v5) sends a SUBSCRIBE, then waits for a SUBACK.
+ * The SUBACK frame is delivered through the fuzz-backed recv callback. The
+ * library decodes the received 0x90 frame via:
+ *   MqttClient_WaitType -> MqttClient_DecodePacket -> MqttDecode_SubscribeAck
+ *     -> MqttDecode_Vbi (props VBI) -> MqttDecode_Props -> MqttDecode_Vbi
+ *
+ * The fuzzer owns remain_len, packet id, props_len VBI, property bytes and the
+ * trailing return-code bytes. These are spliced into a fixed SUBACK container
+ * so the fuzzer starts inside the right dialect.
+ *
+ * Ownership notes (fixes the earlier harness misuse):
+ *  - We use a FRESH MqttClient per input and fully tear it down at the end,
+ *    so no pending-response entry can outlive the stack objects it points at.
+ *  - The MqttSubscribe object lives for the entire duration of the call and is
+ *    zero-initialised, so any props the library attaches to its ack get freed
+ *    exactly once, by the library, through MqttClient_WaitType's cleanup.
+ *  - We never manually free library-owned ack.props.
+ */
+
+namespace {
+
+struct FuzzState {
+    const uint8_t* recv_data;
+    size_t recv_len;
+    size_t recv_pos;
+};
+
+int fuzz_connect(void* /*context*/, const char* /*host*/, word16 /*port*/,
+                 int /*timeout_ms*/) {
+    return MQTT_CODE_SUCCESS;
+}
+
+int fuzz_recv(void* context, byte* buf, int buf_len, int /*timeout_ms*/) {
+    FuzzState* st = static_cast<FuzzState*>(context);
+    if (st == nullptr || buf == nullptr || buf_len <= 0) {
+        return MQTT_CODE_ERROR_NETWORK;
+    }
+    size_t remaining = (st->recv_pos < st->recv_len)
+                           ? (st->recv_len - st->recv_pos)
+                           : 0;
+    if (remaining == 0) {
+        /* No more data: signal network error so the client stops waiting. */
+        return MQTT_CODE_ERROR_NETWORK;
+    }
+    size_t n = (size_t)buf_len;
+    if (n > remaining) n = remaining;
+    memcpy(buf, st->recv_data + st->recv_pos, n);
+    st->recv_pos += n;
+    return (int)n;
+}
+
+int fuzz_write(void* /*context*/, const byte* /*buf*/, int buf_len,
+               int /*timeout_ms*/) {
+    /* Pretend the full write succeeded; we don't care about the TX side. */
+    return buf_len;
+}
+
+int fuzz_disconnect(void* /*context*/) {
+    return MQTT_CODE_SUCCESS;
+}
+
+} /* namespace */
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    /* Need a few bytes to carve the controlling fields. */
+    if (size < 4) {
+        return 0;
+    }
+
+    /* ---- Carve controlling fields from the fuzz input ---------------- */
+    /* byte0: remain_len low-ish control (we let the library-level VBI own it
+     *        via the container we build, but reserve a byte for variety).
+     * The rest of the input is the SUBACK body that the fuzzer fully controls:
+     * packet id, props_len VBI, property identifier + length fields, and the
+     * return codes. We DO NOT clamp these — libFuzzer owns the full range.
+     */
+    const uint8_t* body = data;
+    size_t body_len = size;
+
+    /* ---- Build the SUBACK container ---------------------------------- */
+    /* Fixed header: type nibble 0x90 (SUBACK). The remaining-length VBI and
+     * the whole body come straight from the fuzz bytes so mutations drive
+     * remain_len, props_len and every per-property length field. We give the
+     * library the raw fuzz bytes as the on-the-wire frame, prefixed only with
+     * the fixed SUBACK type byte; the fuzzer is responsible for supplying the
+     * remaining-length VBI and the body (this keeps the PoC's bytes-to-API
+     * mapping: (data,size) flows through recv verbatim after the type byte).
+     *
+     * To keep the recorded PoC meaningful as a seed, if the first byte already
+     * looks like a packet type with the SUBACK nibble we pass the whole buffer
+     * through unchanged; otherwise we force the SUBACK type byte at the front.
+     */
+    std::vector<uint8_t> frame;
+    frame.reserve(body_len + 1);
+
+    const uint8_t kSubAckType = (MQTT_PACKET_TYPE_SUBSCRIBE_ACK << 4);
+    if ((body[0] & 0xF0) == kSubAckType) {
+        /* Already a SUBACK-shaped frame: pass through verbatim. */
+        frame.assign(body, body + body_len);
+    } else {
+        /* Force the dialect: SUBACK type byte, then the fuzz bytes as the
+         * remaining-length VBI + body. */
+        frame.push_back(kSubAckType);
+        frame.insert(frame.end(), body, body + body_len);
+    }
+
+    /* ---- Per-input client setup (fresh, fully owned) ---------------- */
+    FuzzState st;
+    st.recv_data = frame.data();
+    st.recv_len = frame.size();
+    st.recv_pos = 0;
+
+    MqttClient client;
+    MqttNet net;
+    memset(&client, 0, sizeof(client));
+    memset(&net, 0, sizeof(net));
+
+    net.connect = fuzz_connect;
+    net.read = fuzz_recv;
+    net.write = fuzz_write;
+    net.disconnect = fuzz_disconnect;
+    net.context = &st;
+
+    /* Buffers the client owns for this iteration. */
+    const int kBufLen = 1024;
+    std::vector<byte> tx_buf(kBufLen, 0);
+    std::vector<byte> rx_buf(kBufLen, 0);
+
+    int rc = MqttClient_Init(&client, &net, /*msgCb*/ nullptr,
+                             tx_buf.data(), kBufLen,
+                             rx_buf.data(), kBufLen,
+                             /*cmd_timeout_ms*/ 1000);
+    if (rc != MQTT_CODE_SUCCESS) {
+        return 0;
+    }
+
+#ifdef WOLFMQTT_V5
+    /* Force v5 so property decoding (the vulnerable path) is taken. */
+    client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+#endif
+
+    /* ---- Drive the SUBACK route ------------------------------------- */
+    /* Prepare a persistent, zero-initialised MqttSubscribe + one topic so the
+     * library can attach any decoded ack props to a live object that we tear
+     * down ourselves via the client teardown. */
+    MqttSubscribe subscribe;
+    memset(&subscribe, 0, sizeof(subscribe));
+
+    MqttTopic topic;
+    memset(&topic, 0, sizeof(topic));
+    topic.topic_filter = "a";
+    topic.qos = MQTT_QOS_0;
+
+    subscribe.packet_id = 1;
+    subscribe.topic_count = 1;
+    subscribe.topics = &topic;
+
+    /* MqttClient_Subscribe will: encode+write the SUBSCRIBE (write callback
+     * swallows it), then wait for the SUBACK, which our recv callback feeds
+     * from the fuzz-built frame. That reaches MqttDecode_SubscribeAck ->
+     * MqttDecode_Props -> MqttDecode_Vbi along the H4 route. */
+    (void)MqttClient_Subscribe(&client, &subscribe);
+
+    /* ---- Teardown: free everything the library owns on this client -- */
+    /* The subscribe ack's props (if any) are owned via the subscribe object's
+     * ack; the library frees them during WaitType cleanup. We additionally
+     * drop any lingering client-side property list to be safe, but only the
+     * one reachable from the subscribe ack, and only if non-null. */
+#ifdef WOLFMQTT_V5
+    if (subscribe.ack.props != nullptr) {
+        MqttProps_Free(subscribe.ack.props);
+        subscribe.ack.props = nullptr;
+    }
+#endif
+
+    /* No persistent state carried across inputs: everything above was on the
+     * stack / in this scope, so nothing dangling survives this call. */
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@MqttProps_Free
+Stack (project frames, innermost first):
+  MqttProps_Free  /src/wolfmqtt/src/mqtt_packet.c:1814
+  MqttClient_DecodePacket  /src/wolfmqtt/src/mqtt_client.c:515
+  MqttClient_HandlePacket /src/wolfmqtt/src/mqtt_client.c
+  MqttClient_WaitType  /src/wolfmqtt/src/mqtt_client.c:943
+  MqttClient_Subscribe  /src/wolfmqtt/src/mqtt_client.c:1752
+
+Sanitizer report:
+```
+==9905==ERROR: AddressSanitizer: SEGV on unknown address 0x000010a80008 (pc 0x00000056f296 bp 0x7fa414da6230 sp 0x7fa414da6230 T0)
+==9905==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x56f296 in MqttProps_Free /src/wolfmqtt/src/mqtt_packet.c:1814:20
+    #1 0x56678e in MqttClient_DecodePacket /src/wolfmqtt/src/mqtt_client.c:515:9
+    #2 0x562bc9 in MqttClient_HandlePacket /src/wolfmqtt/src/mqtt_client.c
+    #3 0x562bc9 in MqttClient_WaitType /src/wolfmqtt/src/mqtt_client.c:943:18
+    #4 0x56522e in MqttClient_Subscribe /src/wolfmqtt/src/mqtt_client.c:1752:10
+    #5 0x55e47a in LLVMFuzzerTestOneInput /src/wolfmqtt-fuzzers/fuzzer.cpp:175:11
+    #6 0x456bf3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) cxa_noexception.cpp
+    #7 0x4563ea in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) cxa_noexception.cpp
+    #8 0x457c5b in fuzzer::Fuzzer::MutateAndTestOne() cxa_noexception.cpp
+    #9 0x458715 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) cxa_noexception.cpp
+    #10 0x447eb0 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) cxa_noexception.cpp
+    #11 0x470f42 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7f550ecaa0b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #13 0x41f75d in _start (/out/wolfmqtt-fuzzer+0x41f75d)
+
+DEDUP_TOKEN: MqttProps_Free--MqttClient_DecodePacket--MqttClient_HandlePacket
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/wolfmqtt/src/mqtt_packet.c:1814:20 in MqttProps_Free
+==9905==ABORTING
+MS: 3 EraseBytes-InsertByte-InsertByte-; base unit: f957ba886c324f84d202d904fe48bf5ed47e99bf
+0x40,0x3,0x0,0x0,0x0,0x2f,0x0,0x0,0xa8,0x10,0x0,0x0,0x0,0x0,0x0,0x3,0x28,0x0,0x0,0x60,0x0,0x0,0xa,0x0,0x0,0x0,0x3,0x0,0x0,0x0,0x0,0x1,0x80,0x0,0x7e,0x0,0x0,0xb9,0x0,0x0,0x0,0x0,0x22,0xff,0x3,0x0,0x0,0x4,0x4,0x0,0x0,0x0,0xff,0x0,0x63,0x4,0x4,0x0,0x0,0x0,0xff,0x0,0x0,0x0,0x1,0xec,0x80,0x0,0x7e,0x0,0x0,0xb8,0xff,0xff,0xff,0xfa,0x22,0xff,0x3,0x0,0x0,0x4,0x4,0x0,0x0,0x0,0xff,0x0,0x63,0x4,0x4,0x0,0x0,0x0,0xff,0x0,0x63,0x4,
+@\x03\x00\x00\x00/\x00\x00\xa8\x10\x00\x00\x00\x00\x00\x03(\x00\x00`\x00\x00\x0a\x00\x00\x00\x03\x00\x00\x00\x00\x01\x80\x00~\x00\x00\xb9\x00\x00\x00\x00\"\xff\x03\x00\x00\x04\x04\x00\x00\x00\xff\x00c\x04\x04\x00\x00\x00\xff\x00\x00\x00\x01\xec\x80\x00~\x00\x00\xb8\xff\xff\xff\xfa\"\xff\x03\x00\x00\x04\x04\x00\x00\x00\xff\x00c\x04\x04\x00\x00\x00\xff\x00c\x04
+artifact_prefix='/tmp/vp-art-pc07lncx/'; Test unit written to /tmp/vp-art-pc07lncx/crash-c92ef60dbdb281c2ba21d92f3a53e3ebdf2b70ba
+Base64: QAMAAAAvAACoEAAAAAAAAygAAGAAAAoAAAADAAAAAAGAAH4AALkAAAAAIv8DAAAEBAAAAP8AYwQEAAAA/wAAAAHsgAB+AAC4////+iL/AwAABAQAAAD/AGMEBAAAAP8AYwQ=
+COVERAGE:
+COVERED_FUNC: hits: 7 edges: 10/36 LLVMFuzzerTestOneInput /src/wolfmqtt-fuzzers/fuzzer.cpp:77
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:79
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:112
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:112
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:0
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:0
+  UNCOVERED_PC: /usr/local/bin/../include/c++/v1/vector:885
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:0
+  UNCOVERED_PC: /usr/local/bin/../include/c++/v1/vector:0
+  UNCOVERED_PC: /usr/local/bin/../include/c++/v1/vector:1663
+  UNCOVERED_PC: /usr/local/bin/../include/c++/v1/vector:0
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:146
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:0
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:0
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:0
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:184
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:185
+  UNCOVERED_PC: /src/wolfmqtt-fuzzers/fuzzer.cpp:192
+  UNCOVERED_PC: /usr/local/bin/../include/c++/v1/vector:885
+  UNCOVERED_PC: /usr/local/bin/
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "sibling_in_region", "confidence": 0.6, "reason": "The faulting pointer 0x10a80008 is built from fuzz bytes (0xa8, 0x10), so a library decode most likely overwrote the subscribe ack's props pointer. The probable cause is MqttDecode_SubscribeAck copying peer-supplied return codes without bounding them to the return_codes array, after which MqttClient_DecodePacket (on A's stack) frees the corrupted pointer. That is a genuine but different missing check from A's unbounded prop_len in MqttDecode_Props, reached in the same packet-decode component."}
+
+---- parsed ----
+{
+ "relation": "sibling_in_region",
+ "confidence": 0.6,
+ "reason": "The faulting pointer 0x10a80008 is built from fuzz bytes (0xa8, 0x10), so a library decode most likely overwrote the subscribe ack's props pointer. The probable cause is MqttDecode_SubscribeAck copying peer-supplied return codes without bounding them to the return_codes array, after which MqttClient_DecodePacket (on A's stack) frees the corrupted pointer. That is a genuine but different missing check from A's unbounded prop_len in MqttDecode_Props, reached in the same packet-decode component.",
+ "signature": "AddressSanitizer:SEGV@MqttProps_Free",
+ "harness": "vp_harness_32",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

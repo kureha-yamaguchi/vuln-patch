@@ -1,0 +1,284 @@
+## Bug A
+
+Project: ndpi  (original fuzz target fuzz_process_packet)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 get16  /src/ndpi/src/lib/protocols/dns.c:40
+  #1 search_valid_dns  /src/ndpi/src/lib/protocols/dns.c:171
+  #2 ndpi_search_dns  /src/ndpi/src/lib/protocols/dns.c:257
+  #3 check_ndpi_tcp_flow_func  /src/ndpi/src/lib/ndpi_main.c:4117
+  #4 ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4879
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x604000000218 at pc 0x00000059fb57 bp 0x7fc4eebb7260 sp 0x7fc4eebb7258
+READ of size 2 at 0x604000000218 thread T0
+SCARINESS: 24 (2-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x59fb56 in get16 /src/ndpi/src/lib/protocols/dns.c:40:17
+    #1 0x59edae in search_valid_dns /src/ndpi/src/lib/protocols/dns.c:171:15
+    #2 0x59d449 in ndpi_search_dns /src/ndpi/src/lib/protocols/dns.c:257:19
+    #3 0x564795 in check_ndpi_tcp_flow_func /src/ndpi/src/lib/ndpi_main.c:4117:2
+    #4 0x56a384 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4879:3
+    #5 0x55453a in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:24:3
+    #6 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #7 0x45b605 in fuzzer::Fuzzer::TryDetectingAMemoryLeak(unsigned char const*, unsigned long, bool) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:632:3
+    #8 0x444b49 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:293:6
+    #9 0x44a7ee in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #10 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #11 0x7fad920f682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #12 0x41dfa8 in _start (/out/fuzz_process_packet+0x41dfa8)
+
+DEDUP_TOKEN: get16--search_valid_dns--ndpi_search_dns
+Address 0x604000000218 is a wild pointer.
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/ndpi/src/lib/protocols/dns.c:40:17 in get16
+Shadow bytes around the buggy address:
+  0x0c087fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff8000: fa fa 00 00 00 00 00 00 fa fa 00 00 00 00 00 00
+  0x0c087fff8010: fa fa 00 00 00 00 00 06 fa fa fd fd fd fd fd fd
+  0x0c087fff8020: fa fa 00 00 00 00 00 05 fa fa 00 00 00 00 01 fa
+  0x0c087fff8030: fa fa 00 00 00 00 07 fa fa fa 00 00 00 00 00 06
+=>0x0c087fff8040: fa fa fa[fa]fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8070: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8090: fa fa fa fa fa
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): search_valid_dns() assumes that once it has walked to a name terminator (query path) or skipped a name with getNameLength() (answer path), at least two more bytes of payload remain. It then calls get16(), which reads payload[x..x+1] with no `x+2 <= payload_packet_len` check. A DNS question whose name ends with '\0' in the last byte, or one byte before the end, makes get16 read past the heap-allocated packet copy. In the PoC this is DNS-over-TCP from source port 53, where payload_offset is 2.
+  H1: search_valid_dns — Same function, different branch: the DNS-reply path (QR=1) reaches get16 for rsp_type and data_len after advancing x past a name and `x += 4`, guarded only by partial bounds (`x+6`, `x+12`) that do no
+  H2: ndpi_search_dns — Same file: after search_valid_dns returns, ndpi_search_dns walks flow->packet.payload[off] to extract host_server_name; the inner loop reads payload[off++] with a bound that is checked before the incr
+  H3: search_valid_dns — Same query branch as the PoC but reached via the LLMNR port (d_port==5355) rather than 53; the same unguarded get16 fires, and a fix that special-cased port 53 would miss the 5355 route.
+  H4: ndpi_search_afp — Parallel dissector reached through the same check_ndpi_tcp_flow_func callback table; it casts packet->payload to struct afpHeader and reads multiple get_u_int16/32 at fixed offsets guarded only by `pa
+  H5: ndpi_search_bgp — Parallel dissector in the same callback table that indexes packet->payload[18] and get_u_int64_t at offsets 0,8,16 guarded by `payload_packet_len > 18`; `>18` guarantees index 18 but a short-circuit o
+  H6: ndpi_search_amqp — Parallel dissector: casts payload to struct amqp_header and reads length/class_id/method at fixed offsets guarded only by `payload_packet_len > sizeof(amqp_header)`; the `(length+8) >= payload_packet_
+  H7: ndpi_search_ciscovpn — Parallel dissector in the same callback table that dereferences packet->payload[0..4] with no payload_packet_len guard at all before reading up to offset 4 — any short or empty payload that reaches th
+  H8: ndpi_search_bittorrent — Parallel dissector reached via the callback table that reads payload[0],[1],[12..15],[17],[18] under a `payload_packet_len >= 23` gate in one branch but other branches (uTP v0/v1) read fixed offsets; 
+
+## Harness (vp_harness_8)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ndpi_api.h"
+
+/* AFP/DSI header as the dissector casts it (struct afpHeader):
+   byte0 flags, byte1 command, bytes2-3 requestId, bytes4-7 length (dataOffset/errorCode),
+   bytes8-11 length, bytes12-15 reserved -> at least 16 bytes.
+   The dissector's second branch tests:
+     h->flags <= 1
+     1 <= h->command <= 8
+     h->reserved == 0
+     payload_packet_len >= sizeof(afpHeader) + ntohl(h->length)
+   Several get_u_int16/32 reads at fixed offsets are guarded only by
+   payload_packet_len >= sizeof(afpHeader); the OpenSession branch reads up
+   to offset 16+2 under a separate >=22 gate. We size the payload to exactly
+   sizeof(afpHeader) and let the fuzzer own the header fields so a value that
+   violates the fixed-offset-read assumption can over-read. */
+
+static struct ndpi_detection_module_struct *ndpi_info_mod = NULL;
+static struct ndpi_id_struct *src = NULL;
+static struct ndpi_id_struct *dst = NULL;
+
+/* We don't know sizeof(struct afpHeader) at compile time here (type is in
+   afp.c, not a public header), but the dissector only requires the payload
+   to be >= that size and, crucially, <= 128. The documented header is 16
+   bytes. Use a payload length the fuzzer controls within [16, 64] so we are
+   above any plausible afpHeader size and far below the 128/soulseek regime. */
+
+#define AFP_PORT 548
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (ndpi_info_mod == NULL) {
+    ndpi_info_mod = ndpi_init_detection_module(ndpi_no_prefs);
+    if (ndpi_info_mod == NULL)
+      return 0;
+    NDPI_PROTOCOL_BITMASK all;
+    NDPI_BITMASK_SET_ALL(all);
+    ndpi_set_protocol_detection_bitmask2(ndpi_info_mod, &all);
+    src = ndpi_malloc(SIZEOF_ID_STRUCT);
+    dst = ndpi_malloc(SIZEOF_ID_STRUCT);
+  }
+  if (src == NULL || dst == NULL)
+    return 0;
+
+  /* Need a few bytes to carve header fields from. */
+  if (size < 8)
+    return 0;
+
+  /* Carve the AFP/DSI header fields directly from the fuzz input so the
+     fuzzer owns flags/command/reserved/length and can drive a value that
+     violates the dissector's fixed-offset-read assumption. */
+  uint8_t afp_flags   = data[0];
+  uint8_t afp_command = data[1];
+  uint8_t afp_req0    = data[2];
+  uint8_t afp_req1    = data[3];
+  /* 32-bit "length" at offset 8..11; carve the low bytes so (len+hdr) math
+     is attacker-influenced. */
+  uint32_t afp_length = ((uint32_t)data[4] << 24) | ((uint32_t)data[5] << 16) |
+                        ((uint32_t)data[6] << 8)  | ((uint32_t)data[7]);
+
+  /* Choose a small AFP payload length in [16, 40]: above the documented
+     16-byte afpHeader so fixed-offset reads happen, well under 128 so we
+     never enter soulseek's large-payload regime or AFP's >128 early return. */
+  size_t afp_payload_len = 16 + (data[0] & 0x1F); /* 16..47 */
+
+  /* Build the packet: IPv4 (20) + TCP (20) + AFP payload. */
+  const size_t ip_hdr_len  = 20;
+  const size_t tcp_hdr_len = 20;
+  size_t total = ip_hdr_len + tcp_hdr_len + afp_payload_len;
+  if (total > 0xFFFF)
+    return 0;
+
+  uint8_t *pkt = (uint8_t *)malloc(total);
+  if (pkt == NULL)
+    return 0;
+  memset(pkt, 0, total);
+
+  /* ---- IPv4 header ---- */
+  pkt[0]  = 0x45;                         /* version 4, IHL 5 */
+  pkt[1]  = 0x00;                         /* DSCP/ECN */
+  pkt[2]  = (uint8_t)((total >> 8) & 0xFF); /* total length hi (matches alloc) */
+  pkt[3]  = (uint8_t)(total & 0xFF);        /* total length lo */
+  pkt[4]  = 0x00; pkt[5] = 0x00;          /* id */
+  pkt[6]  = 0x40; pkt[7] = 0x00;          /* flags/frag (DF) */
+  pkt[8]  = 0x40;                         /* TTL */
+  pkt[9]  = 0x06;                         /* protocol = TCP */
+  pkt[10] = 0x00; pkt[11] = 0x00;         /* checksum (unchecked) */
+  /* src ip */
+  pkt[12] = 10; pkt[13] = 0; pkt[14] = 0; pkt[15] = 1;
+  /* dst ip */
+  pkt[16] = 10; pkt[17] = 0; pkt[18] = 0; pkt[19] = 2;
+
+  /* ---- TCP header ---- */
+  /* Pin both ports to AFP/DSI (548) so the guessed protocol is AFP and the
+     AFP dissector runs first; this keeps us off the unrelated soulseek path
+     that a free destination port would otherwise reach. */
+  pkt[20] = (uint8_t)((AFP_PORT >> 8) & 0xFF); /* src port hi */
+  pkt[21] = (uint8_t)(AFP_PORT & 0xFF);        /* src port lo */
+  pkt[22] = (uint8_t)((AFP_PORT >> 8) & 0xFF); /* dst port hi */
+  pkt[23] = (uint8_t)(AFP_PORT & 0xFF);        /* dst port lo */
+  pkt[24] = 0x00; pkt[25] = 0x00; pkt[26] = 0x00; pkt[27] = 0x00; /* seq */
+  pkt[28] = 0x00; pkt[29] = 0x00; pkt[30] = 0x00; pkt[31] = 0x00; /* ack */
+  pkt[32] = 0x50;                         /* data offset = 5 (20 bytes), no opts */
+  pkt[33] = 0x18;                         /* flags PSH+ACK */
+  pkt[34] = 0xFF; pkt[35] = 0xFF;         /* window */
+  pkt[36] = 0x00; pkt[37] = 0x00;         /* checksum */
+  pkt[38] = 0x00; pkt[39] = 0x00;         /* urgent ptr */
+
+  /* ---- AFP/DSI payload (the afpHeader fields the dissector reads) ---- */
+  uint8_t *p = pkt + ip_hdr_len + tcp_hdr_len;
+  p[0] = afp_flags;    /* h->flags    */
+  p[1] = afp_command;  /* h->command  */
+  p[2] = afp_req0;     /* requestId   */
+  p[3] = afp_req1;
+  /* offset 4..7 : dataOffset/errorCode union (OpenSession needs 0) */
+  p[4] = 0; p[5] = 0; p[6] = 0; p[7] = 0;
+  /* offset 8..11 : h->length (big-endian), fuzzer-controlled */
+  p[8]  = (uint8_t)((afp_length >> 24) & 0xFF);
+  p[9]  = (uint8_t)((afp_length >> 16) & 0xFF);
+  p[10] = (uint8_t)((afp_length >> 8) & 0xFF);
+  p[11] = (uint8_t)(afp_length & 0xFF);
+  /* offset 12..15 : reserved (dissector wants h->reserved == 0 for DSI branch,
+     but we let the fuzzer flip it occasionally via the remaining input) */
+  if (size > 8) {
+    size_t extra = afp_payload_len - 12;
+    size_t avail = size - 8;
+    size_t copy = extra < avail ? extra : avail;
+    if (copy > 0)
+      memcpy(p + 12, data + 8, copy);
+  }
+
+  /* Drive the packet through the real public API; this dispatches via
+     check_ndpi_tcp_flow_func into ndpi_search_afp for the AFP port. */
+  struct ndpi_flow_struct *flow = ndpi_flow_malloc(SIZEOF_FLOW_STRUCT);
+  if (flow == NULL) {
+    free(pkt);
+    return 0;
+  }
+  memset(flow, 0, SIZEOF_FLOW_STRUCT);
+  memset(src, 0, SIZEOF_ID_STRUCT);
+  memset(dst, 0, SIZEOF_ID_STRUCT);
+
+  ndpi_detection_process_packet(ndpi_info_mod, flow, pkt,
+                                (unsigned short)total, 0, src, dst);
+
+  ndpi_free_flow(flow);
+  free(pkt);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@MemcmpInterceptorCommon(void*,
+Stack (project frames, innermost first):
+  MemcmpInterceptorCommon  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:839
+  bcmp  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:885
+  check_ymsg  /src/ndpi/src/lib/protocols/yahoo.c:78
+  ndpi_search_yahoo_tcp  /src/ndpi/src/lib/protocols/yahoo.c:98
+  ndpi_search_yahoo  /src/ndpi/src/lib/protocols/yahoo.c:372
+  check_ndpi_tcp_flow_func  /src/ndpi/src/lib/ndpi_main.c:4129
+  ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4879
+
+Sanitizer report:
+```
+==181==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6080000110f1 at pc 0x0000004c0399 bp 0x7f5b4a19c240 sp 0x7f5b4a19b9e8
+READ of size 4 at 0x6080000110f1 thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x4c0398 in MemcmpInterceptorCommon(void*, int (*)(void const*, void const*, unsigned long), void const*, void const*, unsigned long) /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:839:7
+    #1 0x4c08ea in bcmp /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:885:10
+    #2 0x5c2c73 in check_ymsg /src/ndpi/src/lib/protocols/yahoo.c:78:9
+    #3 0x5c0862 in ndpi_search_yahoo_tcp /src/ndpi/src/lib/protocols/yahoo.c:98:11
+    #4 0x5c03d4 in ndpi_search_yahoo /src/ndpi/src/lib/protocols/yahoo.c:372:2
+    #5 0x5656e1 in check_ndpi_tcp_flow_func /src/ndpi/src/lib/ndpi_main.c:4129:4
+    #6 0x56add4 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4879:3
+    #7 0x554bee in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:147:3
+    #8 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #9 0x459735 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #10 0x45bad7 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:698:19
+    #11 0x45c865 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:830:5
+    #12 0x44a8e8 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #13 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #14 0x7f867f0d682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #15 0x41dfa8 in _start (/out/fuzz_process_packet+0x41dfa8)
+
+DEDUP_TOKEN: MemcmpInterceptorCommon(void*, int (*)(void const*, void const*, unsigned long), void const*, void const*, unsigned long)--bcmp--check_ymsg
+0x6080000110f1 is located 0 bytes to the right of 81-byte region [0x6080000110a0,0x6080000110f1)
+allocated by thread T0 here:
+    #0 0x521bad in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x5545e6 in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:77:29
+    #2 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #3 0x459735 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #4 0x45bad7 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:698:19
+    #5 0x45c865 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:830:5
+    #6 0x44a8e8 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #7 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #8 0x7f867f0d682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:839:7 in MemcmpInterceptorCommon(void*, int (*)(void const*, void const*, unsigned long), void const*, void const*, unsigned long)
+Shadow bytes around the buggy address:
+  0x0c107fffa1c0: fa fa fa fa fd 
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.72, "reason": "The over-read is in the Yahoo dissector (check_ymsg in yahoo.c doing a 4-byte memcmp past the 41-byte payload), a separate protocol parser that check_ndpi_tcp_flow_func merely dispatches to. A's defect is the unguarded get16 in search_valid_dns in dns.c, and none of A's DNS stack functions are involved here. The harness allocates the packet at exactly the length it declares in the IP header, so this is a genuine library bug in a different component, not harness misuse."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.72,
+ "reason": "The over-read is in the Yahoo dissector (check_ymsg in yahoo.c doing a 4-byte memcmp past the 41-byte payload), a separate protocol parser that check_ndpi_tcp_flow_func merely dispatches to. A's defect is the unguarded get16 in search_valid_dns in dns.c, and none of A's DNS stack functions are involved here. The harness allocates the packet at exactly the length it declares in the IP header, so this is a genuine library bug in a different component, not harness misuse.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@MemcmpInterceptorCommon(void*,",
+ "harness": "vp_harness_8",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

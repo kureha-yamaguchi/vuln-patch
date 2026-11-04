@@ -1,0 +1,213 @@
+## Bug A
+
+Project: wasm3  (original fuzz target fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 ReadLebUnsigned  /src/wasm3/source/m3_core.c:353
+  #1 ReadLEB_u32  /src/wasm3/source/m3_core.c:424
+  #2 InitElements  /src/wasm3/source/m3_env.c:482
+  #3 Compile_ExtendedOpcode  /src/wasm3/source/m3_compile.c:1120
+  #4 CompileBlockStatements  /src/wasm3/source/m3_compile.c:2477
+  #5 CompileFunction  /src/wasm3/source/m3_compile.c:2767
+  #6 m3_FindFunction  /src/wasm3/source/m3_env.c:686
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: SEGV on unknown address 0x000120000000 (pc 0x0000005ab82f bp 0x7f5207b97b40 sp 0x7fc02d6090f0 T0)
+==11==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x5ab82f in ReadLebUnsigned /src/wasm3/source/m3_core.c:353:20
+    #1 0x5ab82f in ReadLEB_u32 /src/wasm3/source/m3_core.c:424:23
+    #2 0x55a8d6 in InitElements /src/wasm3/source/m3_env.c:482:1
+    #3 0x572a7a in Compile_ExtendedOpcode /src/wasm3/source/m3_compile.c:1120:1
+    #4 0x5a5579 in CompileBlockStatements /src/wasm3/source/m3_compile.c:2477:1
+    #5 0x5a7aa6 in CompileFunction /src/wasm3/source/m3_compile.c:2767:1
+    #6 0x55d17c in m3_FindFunction /src/wasm3/source/m3_env.c:686:1
+    #7 0x556e36 in LLVMFuzzerTestOneInput /src/wasm3/platforms/app_fuzz/fuzzer.c:33:30
+    #8 0x459c43 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #9 0x443a52 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #10 0x44989a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #11 0x475582 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7f5206b4a83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #13 0x41e738 in _start (/out/fuzzer+0x41e738)
+
+DEDUP_TOKEN: ReadLebUnsigned--ReadLEB_u32--InitElements
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/wasm3/source/m3_core.c:353:20 in ReadLebUnsigned
+==11==ABORTING
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): ReadLebUnsigned advances and dereferences the input pointer `*io_bytes` without validating that the section's bytes pointer/end pair (io_module->elementSection / elementSectionEnd, or o->wasm / o->wasmEnd) were ever initialized to a valid, non-NULL, in-bounds range; callers trust a count/pointer taken from the file (e.g. numElementSegments, the element section span) and hand it to ReadLEB_u32 which reads past or from an unmapped region. The loop condition `ptr < i_end` is the only guard, so if the span is bogus (NULL/zero-length but numElementSegments > 0, or end mis-set) the read faults.
+  H1: InitElements — InitElements iterates numElementSegments times calling ReadLEB_u32 over elementSection..elementSectionEnd; if the element section span was not set (NULL) or the segment count exceeds the actual bytes,
+  H2: ParseSection_Type — ParseSection_Type reads numTypes, numArgs, numRets with ReadLEB_u32 over the section span; a truncated type section lets ReadLEB_u32 run to i_end but subsequent per-arg ReadLEB_i7 calls advance the sa
+  H3: Read_utf8 — Read_utf8 calls ReadLEB_u32 for utf8Length and then forms `end = ptr + utf8Length`; the sane-length check guards memcpy but ReadLEB_u32 itself still reads from the io_bytes span with only ptr<i_end. I
+  H4: CompileFunction — CompileFunction calls ReadLEB_u32(&size, &o->wasm, o->wasmEnd) on a function body span derived from parse phase; if io_function->wasm/wasmEnd point to an empty or mis-computed range the very first LEB
+  H5: Compile_Call — Compile_Call reads functionIndex via ReadLEB_u32 over o->wasm/o->wasmEnd mid-compilation; an opcode at the end of a truncated function body leaves wasm==wasmEnd so the LEB read is guarded only by ptr<
+  H6: Compile_CallIndirect — Compile_CallIndirect reads typeIndex and a reserved byte via ReadLEB_u32/ReadLEB_i7 on o->wasm/o->wasmEnd; same unvalidated code-span assumption, a different opcode dispatch path (0x11) into the same 
+  H7: Compile_BranchTable — Compile_BranchTable reads a target count and that many LEB_u32 targets off o->wasm/o->wasmEnd; a large declared count over a short body makes repeated ReadLEB_u32 calls advance past valid memory with 
+  H8: Compile_SetLocal — Compile_SetLocal reads a local index via ReadLEB_u32 on the code span; reached via set_local/tee_local dispatch, exercising the same helper on the same unvalidated o->wasm range at a different opcode.
+  H9: EvaluateExpression — InitElements calls EvaluateExpression for the i32 offset, which compiles an init expression over the same elementSection span via CompileBlockStatements/Parse_InitExpr; the restricted-opcode init expr
+
+## Harness (vp_harness_2)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+
+#include "wasm3.h"
+
+/*
+ * H2 harness: ParseSection_Type.
+ *
+ * Root cause: the LEB readers (ReadLebUnsigned/ReadLEB_u32/ReadLEB_i7)
+ * advance/dereference the section byte-span with only the loose
+ * `ptr < i_end` guard, trusting counts (numTypes/numArgs/numRets) and
+ * span bounds taken from the file. ParseSection_Type is another caller
+ * of those same helpers over an untrusted span.
+ *
+ * To keep the recorded PoC a valid seed we must feed (data, size) to
+ * m3_ParseModule EXACTLY as the reference harness does. The PoC is a full
+ * wasm module (magic 00 61 73 6d ...) that already contains a Type section,
+ * so parsing it unmodified drives ParseSection_Type directly, and the rest
+ * of the original crash chain (m3_LoadModule / m3_FindFunction) as well.
+ *
+ * Exploration: we run the full parse -> load -> find-function pipeline,
+ * then also re-parse the same bytes into a SECOND, independent module to
+ * exercise the parser (and hence ParseSection_Type's LEB reads) a second
+ * time re-entrantly. The fuzzer's mutations of the PoC vary numTypes,
+ * numArgs, numRets, the form byte and the type bytes / section length,
+ * so the Type-section span can be truncated or mis-sized relative to the
+ * declared counts.
+ */
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size < 8 || size > 256 * 1024) {
+        return 0;
+    }
+
+    /* Primary route: parse the fuzzed module bytes verbatim (same mapping
+     * as the reference harness). This drives ParseSection_Type over the
+     * Type section span carried inside the module. */
+    IM3Environment env = m3_NewEnvironment ();
+    if (env) {
+        IM3Runtime runtime = m3_NewRuntime (env, 128, NULL);
+        if (runtime) {
+            IM3Module module = NULL;
+            M3Result result = m3_ParseModule (env, &module, data, size);
+            if (module) {
+                result = m3_LoadModule (runtime, module);
+                if (result == 0) {
+                    IM3Function f = NULL;
+                    (void) m3_FindFunction (&f, runtime, "fib");
+                } else {
+                    m3_FreeModule (module);
+                }
+            }
+            m3_FreeRuntime (runtime);
+        }
+        m3_FreeEnvironment (env);
+    }
+
+    /* Exploration route: re-parse the very same bytes into a fresh,
+     * standalone module on a separate environment. This re-enters
+     * ParseSection_Type (and all the LEB readers over the Type-section
+     * span) without the state accumulated by the first run, exposing
+     * sibling faults in the parser's trust of the section bounds. */
+    IM3Environment env2 = m3_NewEnvironment ();
+    if (env2) {
+        IM3Module module2 = NULL;
+        M3Result r2 = m3_ParseModule (env2, &module2, data, size);
+        if (module2) {
+            if (r2 != 0) {
+                /* not handed to a runtime; we still own it */
+                m3_FreeModule (module2);
+            } else {
+                /* load it on its own runtime so we don't leak and so the
+                 * element/code sections also get exercised */
+                IM3Runtime runtime2 = m3_NewRuntime (env2, 128, NULL);
+                if (runtime2) {
+                    M3Result lr = m3_LoadModule (runtime2, module2);
+                    if (lr != 0) {
+                        m3_FreeModule (module2);
+                    }
+                    m3_FreeRuntime (runtime2);
+                } else {
+                    m3_FreeModule (module2);
+                }
+            }
+        }
+        m3_FreeEnvironment (env2);
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@InitDataSegments
+Stack (project frames, innermost first):
+  InitDataSegments  /src/wasm3/source/m3_env.c:466
+  CompileBlockStatements  /src/wasm3/source/m3_compile.c:2477
+  CompileFunction  /src/wasm3/source/m3_compile.c:2767
+  m3_FindFunction  /src/wasm3/source/m3_env.c:686
+
+Sanitizer report:
+```
+==288==ERROR: AddressSanitizer: SEGV on unknown address 0x62607fff8106 (pc 0x00000055a768 bp 0x7f699d90b130 sp 0x7f699d90b098 T0)
+==288==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x55a768 in InitDataSegments /src/wasm3/source/m3_env.c:466:5
+    #1 0x5a78b9 in CompileBlockStatements /src/wasm3/source/m3_compile.c:2477:1
+    #2 0x5aa00c in CompileFunction /src/wasm3/source/m3_compile.c:2767:1
+    #3 0x55d30d in m3_FindFunction /src/wasm3/source/m3_env.c:686:1
+    #4 0x556e38 in LLVMFuzzerTestOneInput /src/wasm3/platforms/app_fuzz/fuzzer.c:49:28
+    #5 0x459c43 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #6 0x45914a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:505:3
+    #7 0x45b534 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:814:7
+    #8 0x45b749 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:845:3
+    #9 0x449777 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:906:6
+    #10 0x475582 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7ff7f2bd383f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #12 0x41e738 in _start (/out/fuzzer+0x41e738)
+
+DEDUP_TOKEN: InitDataSegments--CompileBlockStatements--CompileFunction
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/wasm3/source/m3_env.c:466:5 in InitDataSegments
+==288==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+0x0,0x61,0x73,0x6d,0x1,0x0,0x0,0x0,0x1,0xa,0x2,0x60,0x0,0x0,0x60,0x2,0x7d,0x7d,0x1,0x40,0x3,0x5,0x4,0x0,0x1,0x0,0x0,0xa,0x1e,0x4,0x0,0x0,0x19,0x0,0x3f,0x20,0x41,0x20,0x45,0x41,0x20,0x43,0x20,0x20,0x20,0x20,0xfc,0xff,0xff,0xff,0xff,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x0,0x0,0x27,0x11,0x6e,0x61,0x6d,0x65,0x0,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x3,0x20,0x20,0x20,0x1,0x20,0x3,0x2,0x3,0x66,0x69,0x62,0x20,0x3,0x20,0x20,0x20,0x20,0x1,0x20,
+\x00asm\x01\x00\x00\x00\x01\x0a\x02`\x00\x00`\x02}}\x01@\x03\x05\x04\x00\x01\x00\x00\x0a\x1e\x04\x00\x00\x19\x00? A EA C    \xfc\xff\xff\xff\xff       \x00\x00'\x11name\x00             \x03   \x01 \x03\x02\x03fib \x03    \x01 
+artifact_prefix='/tmp/vp-art-1kf5bpnj/'; Test unit written to /tmp/vp-art-1kf5bpnj/crash-c342b7412af3871ac7925dbc3ffad26d67a1bd5f
+Base64: AGFzbQEAAAABCgJgAABgAn19AUADBQQAAQAACh4EAAAZAD8gQSBFQSBDICAgIPz/////ICAgICAgIAAAJxFuYW1lACAgICAgICAgICAgICADICAgASADAgNmaWIgAyAgICABIA==
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/14 LLVMFuzzerTestOneInput /src/wasm3/platforms/app_fuzz/fuzzer.c:31
+UNCOVERED_FUNC: hits: 0 edges: 0/30 m3_NewEnvironment /src/wasm3/source/m3_env.c:19
+UNCOVERED_FUNC: hits: 0 edges: 0/5 Environment_AddFuncType /src/wasm3/source/m3_env.c:85
+UNCOVERED_FUNC: hits: 0 edges: 0/5 m3_FreeEnvironment /src/wasm3/source/m3_env.c:74
+UNCOVERED_FUNC: hits: 0 edges: 0/4 Environment_Release /src/wasm3/source/m3_env.c:58
+UNCOVERED_FUNC: hits: 0 edges: 0/8 RemoveCodePageOfCapacity /src/wasm3/source/m3_env.c:111
+UNCOVERED_FUNC: hits: 0 edges: 0/6 Environment_AcquireCodePage /src/wasm3/source/m3_env.c:137
+UNCOVERED_FUNC: hits: 0 edges: 0/4 Environment_ReleaseCodePages /src/wasm3/source/m3_env.c:143
+UNCOVERED_FUNC: hits: 0 edges: 0/4 m3_NewRuntime /src/wasm3/source/m3_env.c:170
+UNCOVERED_FUNC: hits: 0 edges: 0/3 m3_ResetErrorInfo /src/wasm3/source/m3_env.c:1064
+UNCOVERED_FUNC: hits: 0 edges: 0/3 m3_GetUserData /src/wasm3/source/m3_env.c:193
+UNCOVERED_FUNC: hits: 0 edges: 0/4 ForEachModule /src/wa
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.82, "reason": "The input has an extended opcode `0xfc` followed by a huge LEB (`ff ff ff ff`). `Compile_ExtendedOpcode` indexes its opcode table without a bounds check and calls a garbage compile handler pointer. That is evidently what produced A's impossible `Compile_ExtendedOpcode`→`InitElements` call; here the same wild indirect call (tail-called, so `Compile_ExtendedOpcode` is absent from the stack) simply lands in the neighbouring env function `InitDataSegments` from `CompileBlockStatements`, so this is the same defect with a different landing site."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.82,
+ "reason": "The input has an extended opcode `0xfc` followed by a huge LEB (`ff ff ff ff`). `Compile_ExtendedOpcode` indexes its opcode table without a bounds check and calls a garbage compile handler pointer. That is evidently what produced A's impossible `Compile_ExtendedOpcode`\u2192`InitElements` call; here the same wild indirect call (tail-called, so `Compile_ExtendedOpcode` is absent from the stack) simply lands in the neighbouring env function `InitDataSegments` from `CompileBlockStatements`, so this is the same defect with a different landing site.",
+ "signature": "AddressSanitizer:SEGV@InitDataSegments",
+ "harness": "vp_harness_2",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

@@ -1,0 +1,344 @@
+## Bug A
+
+Project: wamr  (original fuzz target wasm_mutator_fuzz_loader)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 bh_leb_read  /src/wamr/core/shared/utils/bh_leb128.c:27
+  #1 read_leb  /src/wamr/core/iwasm/common/wasm_loader_common.c:141
+  #2 wasm_loader_prepare_bytecode  /src/wamr/core/iwasm/interpreter/wasm_loader.c:12722
+  #3 load_from_sections  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6026
+  #4 load  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6435
+  #5 wasm_loader_load  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6612
+  #6 wasm_runtime_load_ex  /src/wamr/core/iwasm/common/wasm_runtime_common.c:1457
+  #7 wasm_runtime_load  /src/wamr/core/iwasm/common/wasm_runtime_common.c:1510
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x50600000017c at pc 0x559c889e5a5d bp 0x7ffbc814a870 sp 0x7ffbc814a868
+READ of size 1 at 0x50600000017c thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x559c889e5a5c in bh_leb_read /src/wamr/core/shared/utils/bh_leb128.c:27:16
+    #1 0x559c88983ff1 in read_leb /src/wamr/core/iwasm/common/wasm_loader_common.c:141:9
+    #2 0x559c889b4526 in wasm_loader_prepare_bytecode /src/wamr/core/iwasm/interpreter/wasm_loader.c:12722:17
+    #3 0x559c889acacf in load_from_sections /src/wamr/core/iwasm/interpreter/wasm_loader.c:6026:14
+    #4 0x559c889b0122 in load /src/wamr/core/iwasm/interpreter/wasm_loader.c:6435:13
+    #5 0x559c889b0122 in wasm_loader_load /src/wamr/core/iwasm/interpreter/wasm_loader.c:6612:10
+    #6 0x559c88916d36 in wasm_runtime_load_ex /src/wamr/core/iwasm/common/wasm_runtime_common.c:1457:33
+    #7 0x559c889172d6 in wasm_runtime_load /src/wamr/core/iwasm/common/wasm_runtime_common.c:1510:12
+    #8 0x559c88914da3 in LLVMFuzzerTestOneInput /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:34:9
+    #9 0x559c887c7670 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #10 0x559c887b1e04 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #11 0x559c887b789a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #12 0x559c887e3c92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7fd74e36a082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 5792732f783158c66fb4f3756458ca24e46e827d)
+    #14 0x559c887a88dd in _start (/out/wasm_mutator_fuzz_loader+0xa48dd)
+
+DEDUP_TOKEN: bh_leb_read--read_leb--wasm_loader_prepare_bytecode
+0x50600000017c is located 0 bytes after 60-byte region [0x506000000140,0x50600000017c)
+allocated by thread T0 here:
+    #0 0x559c8891299d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:95:3
+    #1 0x559c8891519d in void* std::__1::__libcpp_operator_new[abi:v180000]<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:268:10
+    #2 0x559c8891519d in std::__1::__libcpp_allocate[abi:v180000](unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:294:10
+    #3 0x559c889
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): When the loader parses a function body's local declarations (load_function_section), it assumes they fit inside the declared body size. Some reads (local-decl count, run count, or value type) are bounded by the code-section end (buf_end) rather than the body end (buf_code_end). The PoC declares body size 1, so the run (count 0x20, type 0x7f) is read past that end. func->code_size = buf_code_end - p_code then wraps to a huge uint32. wasm_loader_prepare_bytecode trusts func->code + code_size as p_end, so read_leb/bh_leb_read get a buf_end far beyond the 60-byte heap buffer and read past the end of the module.
+  H1: load_function_section — The second pass of load_function_section re-walks the local declarations to fill func->local_types. If only the first (counting) pass was rebounded to buf_code_end, the second loop can still read coun
+  H2: load_function_section — In the GC/reference-types build, a local can be a ref type (0x6c/0x6b...) requiring an extra heap-type LEB; that extra read_leb is bounded by the code-section buf_end, not the per-function body end, s
+  H3: wasm_loader_prepare_bytecode — This is the frame where bh_leb_read overflowed: it sets p_end = func->code + func->code_size and trusts code_size. Any opcode-immediate read_leb (local.get/global.get index, br_table targets, memory o
+  H4: load_from_sections — The AOT loader is a parallel implementation (aot_loader.c) of the same section-dispatch pattern; load_function_section/load_init_data_section there read LEB-encoded counts bounded by section_body_size
+  H5: aot_load_from_sections — A second public caller of load_from_sections (sections supplied directly rather than created from a file buffer); it skips the file-buffer size framing, so the same count-vs-body trust bug is reachabl
+  H6: wasm_loader_load_from_sections — Sibling caller of load_from_sections for the interpreter's section-list entry point; shares the assumption that LEB reads inside a section stay within section bounds and that function code_size is tru
+  H7: wasm_module_validate — Alternate public entry that calls wasm_runtime_load; reaches the identical parse path, so a harness built around validate (instead of load+instantiate) exercises the same unchecked code_size via a dif
+  H8: wasm_module_new_ex — The C-API module constructor calls wasm_runtime_load_ex with its own LoadArgs (notably wasm_binary_freeable), which flips is_load_from_file_buf and can change which bounds pointer the parser uses; the
+
+## Harness (vp_harness_1)
+
+```c
+// Copyright (C) 2019 Intel Corporation. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// Sibling-bug harness for ARVO WAMR heap-buffer-overflow in bh_leb_read.
+// Assigned hypothesis H2: load_function_section (GC / reference-types branch).
+//
+// Root cause: the loader trusts a per-function body size LEB in the code
+// section and derives func->code_size from a pointer bounded by the code
+// section end rather than the per-function body end. When a local run is read
+// past the declared body (GC build: a ref-typed local that also needs a heap
+// type LEB), code_size wraps huge and read_leb/bh_leb_read overread the module.
+//
+// This harness builds a GC/reference-types container in-memory (fixed
+// \0asm v1 header, a func-sig type section, a function section, and a code
+// section whose body size is truncated while its local run declares a ref
+// value type with a trailing heap-type index). The fuzzer owns the body size,
+// the local count/type and the heap-type bytes, so it starts inside the right
+// dialect and only has to push the fields that matter.
+//
+// Anchor: the raw (data,size) wasm bytes are still passed to the same public
+// API the reference harness uses (wasm_runtime_load), so the recorded PoC
+// remains a valid seed. We alternate between the PoC-shaped raw path and the
+// GC-container variant based on a carved selector byte so the fuzzer explores
+// both without re-encoding the anchor into noise.
+
+#include "wasm_runtime_common.h"
+#include "wasm_export.h"
+#include "bh_read_file.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include <errno.h>
+#include <string.h>
+#include <iostream>
+#include <vector>
+
+using namespace std;
+
+extern "C" WASMModuleCommon *
+wasm_runtime_load(uint8 *buf, uint32 size, char *error_buf,
+                  uint32 error_buf_size);
+
+static void
+ensure_runtime_initialized()
+{
+    static bool inited = false;
+    if (!inited) {
+        wasm_runtime_init();
+        inited = true;
+    }
+}
+
+/* Append a single byte. */
+static inline void
+emit(std::vector<uint8_t> &v, uint8_t b)
+{
+    v.push_back(b);
+}
+
+/* Append an unsigned LEB128 of a small value (fits callers' needs). */
+static void
+emit_uleb(std::vector<uint8_t> &v, uint32_t val)
+{
+    do {
+        uint8_t byte = val & 0x7f;
+        val >>= 7;
+        if (val)
+            byte |= 0x80;
+        v.push_back(byte);
+    } while (val);
+}
+
+/*
+ * Build a GC/reference-types wasm module whose code section declares a local
+ * run using a ref value type that also pulls a trailing heap-type LEB, while
+ * the per-function body size is driven by the fuzzer (and typically truncated).
+ *
+ * Layout:
+ *   magic + version
+ *   type section (1): one func type () -> ()
+ *   function section (3): 1 function, type index 0
+ *   code section (10): 1 body
+ *     body_size   <- fuzzer-controlled (the truncated field)
+ *     local_decl_count <- fuzzer-controlled
+ *     run: local_count <- fuzzer-controlled, value_type <- fuzzer (ref type),
+ *          heap_type LEB <- fuzzer (only read in the GC ref branch)
+ *     trailing opcode bytes (local.get stream) from leftover fuzz bytes
+ */
+static std::vector<uint8_t>
+build_gc_variant(const uint8_t *data, size_t size)
+{
+    std::vector<uint8_t> m;
+
+    /* \0asm, version 1 */
+    static const uint8_t hdr[8] = { 0x00, 0x61, 0x73, 0x6d,
+                                    0x01, 0x00, 0x00, 0x00 };
+    m.insert(m.end(), hdr, hdr + 8);
+
+    /* carve controlling fields from the fuzz bytes */
+    size_t idx = 0;
+    auto take = [&](uint8_t def) -> uint8_t {
+        return (idx < size) ? data[idx++] : def;
+    };
+
+    uint8_t body_size = take(0x01);        /* truncated body size (PoC-like) */
+    uint8_t local_decl_count = take(0x01); /* number of local runs */
+    uint8_t run_count = take(0x20);        /* locals in the run (PoC uses 0x20) */
+    uint8_t value_type = take(0x6b);       /* ref value type (GC: 0x6b/0x6c...) */
+    uint8_t heap_type0 = take(0x00);       /* heap-type LEB byte(s) */
+    uint8_t heap_type1 = take(0x7f);
+
+    /* ---- type section: one func type () -> () ---- */
+    {
+        std::vector<uint8_t> sec;
+        emit_uleb(sec, 1);    /* type count */
+        emit(sec, 0x60);      /* func form */
+        emit_uleb(sec, 0);    /* param count */
+        emit_uleb(sec, 0);    /* result count */
+        emit(m, 0x01);        /* section id: type */
+        emit_uleb(m, (uint32_t)sec.size());
+        m.insert(m.end(), sec.begin(), sec.end());
+    }
+
+    /* ---- function section: one function using type 0 ---- */
+    {
+        std::vector<uint8_t> sec;
+        emit_uleb(sec, 1);    /* function count */
+        emit_uleb(sec, 0);    /* type index 0 */
+        emit(m, 0x03);        /* section id: function */
+        emit_uleb(m, (uint32_t)sec.size());
+        m.insert(m.end(), sec.begin(), sec.end());
+    }
+
+    /* ---- code section ---- */
+    {
+        /* Build the body content we would like to lay down. The declared
+           body_size is fuzzer-controlled and intentionally may not match the
+           real content length, so the local run (and heap type) can be read
+           past the declared body end. */
+        std::vector<uint8_t> body;
+        emit_uleb(body, local_decl_count); /* number of local runs */
+        emit_uleb(body, run_count);        /* locals in first run */
+        emit(body, value_type);            /* value type (ref in GC build) */
+        /* heap-type immediate: only consumed by the GC ref-type branch. */
+        emit(body, heap_type0);
+        if (heap_type1 & 0x80)
+            emit(body, heap_type1);
+
+        /* trailing opcode stream from leftover fuzz bytes (local.get etc.),
+           so wasm_loader_prepare_bytecode has something to read against the
+           (possibly wrapped) code_size. */
+        std::vector<uint8_t> tail;
+        for (; idx < size; ++idx)
+            tail.push_back(data[idx]);
+        if (tail.empty()) {
+            /* default to a local.get with truncated immediate */
+            tail.push_back(0x20);
+            tail.push_back(0x20);
+        }
+
+        std::vector<uint8_t> code_body;
+        /* func body size: fuzzer-controlled, NOT clamped to content length */
+        emit_uleb(code_body, (uint32_t)body_size);
+        code_body.insert(code_body.end(), body.begin(), body.end());
+        code_body.insert(code_body.end(), tail.begin(), tail.end());
+
+        std::vector<uint8_t> sec;
+        emit_uleb(sec, 1); /* function body count */
+        sec.insert(sec.end(), code_body.begin(), code_body.end());
+
+        emit(m, 0x0a); /* section id: code */
+        emit_uleb(m, (uint32_t)sec.size());
+        m.insert(m.end(), sec.begin(), sec.end());
+    }
+
+    return m;
+}
+
+static void
+try_load(uint8_t *buf, uint32_t len)
+{
+    char error_buf[128];
+    error_buf[0] = '\0';
+    WASMModuleCommon *module =
+        wasm_runtime_load(buf, len, error_buf, (uint32_t)sizeof(error_buf));
+    if (module) {
+        wasm_runtime_unload(module);
+    }
+}
+
+extern "C" int
+LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    ensure_runtime_initialized();
+
+    if (size == 0)
+        return 0;
+
+    /* Selector: route the input either through the raw PoC-shaped path
+       (anchor) or the GC-container variant (explore). The PoC starts with
+       0x00 0x61 ('.' 'a') so a module that already looks like wasm bytecode
+       is replayed verbatim, keeping the seed valid. */
+    bool looks_like_wasm =
+        (size >= 4 && data[0] == 0x00 && data[1] == 0x61 && data[2] == 0x73
+         && data[3] == 0x6d);
+
+    if (looks_like_wasm) {
+        /* Anchor path: pass bytes unchanged to the same public API the
+           reference harness uses. libFuzzer disallows modifying Data, so copy. */
+        std::vector<uint8_t> raw(data, data + size);
+        try_load(raw.data(), (uint32_t)raw.size());
+    }
+
+    /* Explore path: always also drive the GC/reference-types variant so the
+       fuzzer's mutations reach the ref-typed-local branch of
+       load_function_section even from non-wasm-looking seeds. */
+    {
+        std::vector<uint8_t> gc = build_gc_variant(data, size);
+        if (!gc.empty())
+            try_load(gc.data(), (uint32_t)gc.size());
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 34s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:container-overflow@wasm_loader_prepare_bytecode
+Stack (project frames, innermost first):
+  wasm_loader_prepare_bytecode  /src/wamr/core/iwasm/interpreter/wasm_loader.c:10898
+  load_from_sections  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6026
+  load  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6435
+  wasm_loader_load  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6612
+  wasm_runtime_load_ex  /src/wamr/core/iwasm/common/wasm_runtime_common.c:1457
+  wasm_runtime_load  /src/wamr/core/iwasm/common/wasm_runtime_common.c:1510
+  try_load  /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:184
+
+Sanitizer report:
+```
+==591==ERROR: AddressSanitizer: container-overflow on address 0x5060000000ae at pc 0x562d11d38927 bp 0x7ffb31c3a850 sp 0x7ffb31c3a848
+READ of size 1 at 0x5060000000ae thread T0
+SCARINESS: 12 (1-byte-read-container-overflow)
+    #0 0x562d11d38926 in wasm_loader_prepare_bytecode /src/wamr/core/iwasm/interpreter/wasm_loader.c:10898:18
+    #1 0x562d11d197cf in load_from_sections /src/wamr/core/iwasm/interpreter/wasm_loader.c:6026:14
+    #2 0x562d11d1ce22 in load /src/wamr/core/iwasm/interpreter/wasm_loader.c:6435:13
+    #3 0x562d11d1ce22 in wasm_loader_load /src/wamr/core/iwasm/interpreter/wasm_loader.c:6612:10
+    #4 0x562d11c83a36 in wasm_runtime_load_ex /src/wamr/core/iwasm/common/wasm_runtime_common.c:1457:33
+    #5 0x562d11c83fd6 in wasm_runtime_load /src/wamr/core/iwasm/common/wasm_runtime_common.c:1510:12
+    #6 0x562d11c7e807 in try_load(unsigned char*, unsigned int) /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:184:9
+    #7 0x562d11c7e807 in LLVMFuzzerTestOneInput /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:219:13
+    #8 0x562d11b2e670 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #9 0x562d11b18e04 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #10 0x562d11b1e89a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #11 0x562d11b4ac92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7fec31966082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 5792732f783158c66fb4f3756458ca24e46e827d)
+    #13 0x562d11b0f8dd in _start (/out/wasm_mutator_fuzz_loader+0xa68dd)
+
+DEDUP_TOKEN: wasm_loader_prepare_bytecode--load_from_sections--load
+0x5060000000ae is located 46 bytes inside of 64-byte region [0x506000000080,0x5060000000c0)
+allocated by thread T0 here:
+    #0 0x562d11c7999d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:95:3
+    #1 0x562d11c80c2a in void* std::__1::__libcpp_operator_new[abi:v180000]<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:268:10
+    #2 0x562d11c80c2a in std::__1::__libcpp_allocate[abi:v180000](unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:294:10
+    #3 0x562d11c80c2a in std::__1::allocator<unsigned char>::allocate[abi:v180000](unsigned long) /usr/local/bin/../include/c++/v1/__memory/allocator.h:114:38
+    #4 0x562d11c80c2a in std::__1::__allocation_result<std::__1::allocator_traits<std::__1::allocator<unsigned char>>::pointer> std::__1::__allocate_at_least[abi:v180000]<std::__1::allocator<unsigned char>>(std::__1::allocator<unsigned char>&, unsigned long) /usr/local/bin/../include/c++/v1/__memory/allocate_at_least.h:55:19
+    #5 0x562d11c80c2a in std::__1::__split_buffer<unsigned char, std::__1::allocator<unsigned char>&>::__split_buffer(unsigned long, unsigned long, std::__1::allocator<unsigned char>&) /usr/local/bin/../include/c++/v1/__split_buffer:377:29
+    #6 0x562d11c80c2a in std::__1::__wrap_iter<unsigned char*> std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::__insert_with_size[abi:v180000]<std::__1::__wrap_iter<unsigned char*>, std::__1::__wrap_iter<unsigned char*>>(std::__1::__wrap_iter<unsigned char const*>, std::__1::__wrap_iter<unsigned char*>, std::__1::__wrap_iter<unsigned char*>, long) /usr/local/bin/../include/c++/v1/vector:1966:57
+    #7 0x562d11c7e536 in std::__1::__wrap_iter<unsigned char*> std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::insert<std::__1::__wrap_iter<unsigned char*>, 0>(std::__1::__wrap_iter<unsigned char const*>, std::__1::__wrap_iter<unsigned char*>, std::__1::__wrap_iter<unsigned char*>) /usr/local/bin/../include/c++/v1/vector:1930:10
+    #8 0x562d11c7e536 in build_gc_variant(unsigned char
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.82, "reason": "The container-overflow is ASan reading past the logical end of a std::vector allocated by the harness's build_gc_variant; the library is reading bytes beyond the buffer the harness passed (the fuzzer-chosen body_size doesn't match actual content and the vector's data buffer is handed over without trailing room), so this is a harness-supplied too-small/mismatched buffer rather than a genuine out-of-bounds in the module's own encoded length fields."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.82,
+ "reason": "The container-overflow is ASan reading past the logical end of a std::vector allocated by the harness's build_gc_variant; the library is reading bytes beyond the buffer the harness passed (the fuzzer-chosen body_size doesn't match actual content and the vector's data buffer is handed over without trailing room), so this is a harness-supplied too-small/mismatched buffer rather than a genuine out-of-bounds in the module's own encoded length fields.",
+ "signature": "AddressSanitizer:container-overflow@wasm_loader_prepare_bytecode",
+ "harness": "vp_harness_1",
+ "how": "found by fuzzing, 34s into a 90s fork-mode screen run"
+}

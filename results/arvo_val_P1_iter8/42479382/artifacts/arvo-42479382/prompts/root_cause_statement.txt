@@ -1,0 +1,124 @@
+{
+  "root_cause": "The reference-picture management code assumes that SPicture pointers held in the DPB reference lists (sRefPic/pLongRefList/pShortRefList) remain valid, but when a resolution change triggers SyncPictureResolutionExt -> WelsRequestMem -> DestroyPicBuff -> FreePicture, the old picture buffers are freed while stale pointers to them are still reachable from the ref lists. SetUnRef later writes through one of these dangling pointers.",
+  "controlled_by": [
+    "SPS resolution fields (iMbWidth/iMbHeight) that cause SyncPictureResolutionExt to reallocate the pic buffer",
+    "pRefPicMarking (bAdaptiveRefPicMarkingModeFlag and sMmcoRef[] MMCO opcodes / iLongTermFrameIdx / uiLongTermPicNum) parsed from dec_ref_pic_marking",
+    "uiNalRefIdc of the last decoded NAL (drives the EC MarkECFrameAsRef path)",
+    "eEcActiveIdc error-concealment mode (ERROR_CON_DISABLE vs enabled)",
+    "iNumRefFrames from SPS and the current long/short ref list contents"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "WelsDec::WelsDelShortFromListSetUnref",
+      "why": "The MMCO_SHORT2UNUSED and MMCO_SHORT2LONG branches call this sibling of WelsDelLongFromListSetUnref, which equally hands a possibly-freed short-term ref picture to SetUnRef; the fix to one list helper often misses the other.",
+      "route": "Decoder.DecodeFrameNoDelay(data,size): feed an IDR+SPS to allocate, then a resolution-changing SPS plus a non-IDR slice carrying dec_ref_pic_marking with MMCO_SHORT2UNUSED, so WelsMarkAsRef->MMCO->MMCOProcess takes the short-term branch.",
+      "variant": "H.264 Annex-B stream with adaptive_ref_pic_marking MMCO=1 (SHORT2UNUSED), same container as PoC",
+      "scaffold": "00 00 01 start codes; one SPS NAL establishing resolution A; PPS; an IDR slice; then a second SPS changing iMbWidth/iMbHeight (forces SyncPictureResolutionExt reallocation); a P-slice NAL whose slice header sets adaptive_ref_pic_marking_mode_flag=1 and an MMCO op list ending in SHORT2UNUSED then MMCO_END. Fuzzer owns MMCO opcodes, diff_of_pic_nums, and SPS dimensions."
+    },
+    {
+      "site": "WelsDec::WelsResetRefPic",
+      "why": "MMCO_RESET calls WelsResetRefPic which iterates the whole ref list calling SetUnRef on every entry; any stale freed entry left after a buffer reallocation is written through here just like the crash site.",
+      "route": "Decoder.DecodeFrameNoDelay(data,size): allocate refs, trigger resolution change, then a non-IDR slice with MMCO_RESET (opcode 5) in dec_ref_pic_marking.",
+      "variant": "H.264 stream with MMCO=5 (RESET), same container as PoC",
+      "scaffold": "SPS/PPS/IDR to populate the DPB; a resolution-changing SPS; a P-slice with adaptive_ref_pic_marking_mode_flag=1 and sMmcoRef[0].uiMmcoType=MMCO_RESET, MMCO_END next. Fuzzer owns the MMCO list and the two SPS dimension sets."
+    },
+    {
+      "site": "WelsDec::SlidingWindow",
+      "why": "The non-adaptive marking path in WelsMarkAsRef calls SlidingWindow, which itself calls SetUnRef on the oldest short-term ref; that oldest entry can be a buffer freed by a prior SyncPictureResolutionExt, hitting the identical UAF through a different branch.",
+      "route": "Decoder.DecodeFrameNoDelay(data,size): fill DPB with iNumRefFrames short-term refs, change resolution, then decode a ref slice whose slice header leaves adaptive_ref_pic_marking_mode_flag=0 so the sliding-window eviction runs.",
+      "variant": "H.264 stream using default (sliding window) ref marking, same container as PoC",
+      "scaffold": "SPS with small num_ref_frames; PPS; IDR; several P-slices each nal_ref_idc>0 to fill the window; a resolution-changing SPS; one more ref P-slice to force eviction. Fuzzer owns num_ref_frames and the dimension change."
+    },
+    {
+      "site": "WelsDec::RemainOneBufferInDpbForEC",
+      "why": "This is another caller of WelsDelLongFromListSetUnref, invoked from WelsMarkAsRef's error-concealment fallback (iRet != ERR_NONE && eEcActiveIdc != DISABLE); it walks the long ref list and un-refs entries, so a stale freed long-ref hits SetUnRef here along the EC-recovery path the main fix may not harden.",
+      "route": "Decoder.DecodeFrameNoDelay(data,size) with EC enabled: craft an MMCO that returns an error (e.g. iLongTermFrameIdx > iMaxLongTermFrameIdx) after a resolution change, forcing WelsMarkAsRef into RemainOneBufferInDpbForEC.",
+      "variant": "H.264 stream, error-concealment active, MMCO producing an invalid-opcode/idx error, same container as PoC",
+      "scaffold": "SetDecoderOption to leave eEcActiveIdc != ERROR_CON_DISABLE (default EC); SPS/PPS/IDR with a long-term ref; resolution-changing SPS; a P-slice with adaptive marking whose MMCO_LONG has iLongTermFrameIdx>iMaxLongTermFrameIdx to trigger the EC fallback. Fuzzer owns the MMCO idx values."
+    },
+    {
+      "site": "WelsDec::MarkAsLongTerm",
+      "why": "MarkAsLongTerm is listed as a caller of WelsDelLongFromListSetUnref; the MMCO_SHORT2LONG path reuses the long-ref list and can dereference a long-ref slot pointing at a freed buffer, the same assumption of validity.",
+      "route": "Decoder.DecodeFrameNoDelay(data,size): after resolution change, a non-IDR slice with MMCO_SHORT2LONG converting a short ref to long term.",
+      "variant": "H.264 stream with MMCO=3 (SHORT2LONG), same container as PoC",
+      "scaffold": "SPS/PPS/IDR; long-term ref seeded; resolution-changing SPS; P-slice with adaptive marking carrying MMCO_SHORT2LONG then MMCO_END, with iLongTermFrameIdx and iShortFrameNum set by fuzzer."
+    },
+    {
+      "site": "WelsDec::MarkECFrameAsRef",
+      "why": "This is the exact EC entry wrapper that drove the recorded crash; reaching it through ConstructAccessUnit/DecodeCurrentAccessUnit (non-EC WelsMarkAsRef) rather than the CheckAndFinishLastPic EC path exercises the same freed-ref assumption via a different caller the fix might not cover.",
+      "route": "Decoder.DecodeFrameNoDelay(data,size): deliver a complete AU (not needing EC) that reaches DecodeCurrentAccessUnit->WelsMarkAsRef after a resolution change, so marking runs on normally-decoded frame with stale ref list.",
+      "variant": "H.264 complete-AU decode path (no error concealment triggered), same container as PoC",
+      "scaffold": "SPS/PPS/IDR; resolution-changing SPS followed by a fully valid slice AU so iTotalNumMbRec completes, then a second ref AU to run WelsMarkAsRef on the reallocated buffers. Fuzzer owns slice data completeness and dimensions."
+    },
+    {
+      "site": "WelsDec::CWelsDecoder::DecodeParser",
+      "why": "DecodeParser is the other caller of WelsDecodeBs (bParseOnly path); it reaches the same CheckAndFinishLastPic/MarkECFrameAsRef chain but under parse-only state, a distinct public entry that bypasses the DecodeFrame2 bParseOnly guard and may reach ref marking with freed buffers.",
+      "route": "DecodeParser public API (SetOption bParseOnly=true then DecodeParser(data,size,&parserInfo)) feeding the same NAL stream with a resolution change and MMCO.",
+      "variant": "H.264 parse-only mode, same byte container as PoC but routed via DecodeParser",
+      "scaffold": "Call SetOption to enable bParseOnly; build SPS/PPS/IDR + resolution-changing SPS + ref P-slice with MMCO as above; harness passes (data,size) unmodified to DecodeParser. Fuzzer owns NAL payloads and SPS dimensions."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The reference-picture management code assumes that SPicture pointers held in the DPB reference lists (sRefPic/pLongRefList/pShortRefList) remain valid, but when a resolution change triggers SyncPictureResolutionExt -> WelsRequestMem -> DestroyPicBuff -> FreePicture, the old picture buffers are freed while stale pointers to them are still reachable from the ref lists. SetUnRef later writes through one of these dangling pointers.",
+ "controlled_by": [
+  "SPS resolution fields (iMbWidth/iMbHeight) that cause SyncPictureResolutionExt to reallocate the pic buffer",
+  "pRefPicMarking (bAdaptiveRefPicMarkingModeFlag and sMmcoRef[] MMCO opcodes / iLongTermFrameIdx / uiLongTermPicNum) parsed from dec_ref_pic_marking",
+  "uiNalRefIdc of the last decoded NAL (drives the EC MarkECFrameAsRef path)",
+  "eEcActiveIdc error-concealment mode (ERROR_CON_DISABLE vs enabled)",
+  "iNumRefFrames from SPS and the current long/short ref list contents"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "WelsDec::WelsDelShortFromListSetUnref",
+   "why": "The MMCO_SHORT2UNUSED and MMCO_SHORT2LONG branches call this sibling of WelsDelLongFromListSetUnref, which equally hands a possibly-freed short-term ref picture to SetUnRef; the fix to one list helper often misses the other.",
+   "route": "Decoder.DecodeFrameNoDelay(data,size): feed an IDR+SPS to allocate, then a resolution-changing SPS plus a non-IDR slice carrying dec_ref_pic_marking with MMCO_SHORT2UNUSED, so WelsMarkAsRef->MMCO->MMCOProcess takes the short-term branch.",
+   "variant": "H.264 Annex-B stream with adaptive_ref_pic_marking MMCO=1 (SHORT2UNUSED), same container as PoC",
+   "scaffold": "00 00 01 start codes; one SPS NAL establishing resolution A; PPS; an IDR slice; then a second SPS changing iMbWidth/iMbHeight (forces SyncPictureResolutionExt reallocation); a P-slice NAL whose slice header sets adaptive_ref_pic_marking_mode_flag=1 and an MMCO op list ending in SHORT2UNUSED then MMCO_END. Fuzzer owns MMCO opcodes, diff_of_pic_nums, and SPS dimensions."
+  },
+  {
+   "site": "WelsDec::WelsResetRefPic",
+   "why": "MMCO_RESET calls WelsResetRefPic which iterates the whole ref list calling SetUnRef on every entry; any stale freed entry left after a buffer reallocation is written through here just like the crash site.",
+   "route": "Decoder.DecodeFrameNoDelay(data,size): allocate refs, trigger resolution change, then a non-IDR slice with MMCO_RESET (opcode 5) in dec_ref_pic_marking.",
+   "variant": "H.264 stream with MMCO=5 (RESET), same container as PoC",
+   "scaffold": "SPS/PPS/IDR to populate the DPB; a resolution-changing SPS; a P-slice with adaptive_ref_pic_marking_mode_flag=1 and sMmcoRef[0].uiMmcoType=MMCO_RESET, MMCO_END next. Fuzzer owns the MMCO list and the two SPS dimension sets."
+  },
+  {
+   "site": "WelsDec::SlidingWindow",
+   "why": "The non-adaptive marking path in WelsMarkAsRef calls SlidingWindow, which itself calls SetUnRef on the oldest short-term ref; that oldest entry can be a buffer freed by a prior SyncPictureResolutionExt, hitting the identical UAF through a different branch.",
+   "route": "Decoder.DecodeFrameNoDelay(data,size): fill DPB with iNumRefFrames short-term refs, change resolution, then decode a ref slice whose slice header leaves adaptive_ref_pic_marking_mode_flag=0 so the sliding-window eviction runs.",
+   "variant": "H.264 stream using default (sliding window) ref marking, same container as PoC",
+   "scaffold": "SPS with small num_ref_frames; PPS; IDR; several P-slices each nal_ref_idc>0 to fill the window; a resolution-changing SPS; one more ref P-slice to force eviction. Fuzzer owns num_ref_frames and the dimension change."
+  },
+  {
+   "site": "WelsDec::RemainOneBufferInDpbForEC",
+   "why": "This is another caller of WelsDelLongFromListSetUnref, invoked from WelsMarkAsRef's error-concealment fallback (iRet != ERR_NONE && eEcActiveIdc != DISABLE); it walks the long ref list and un-refs entries, so a stale freed long-ref hits SetUnRef here along the EC-recovery path the main fix may not harden.",
+   "route": "Decoder.DecodeFrameNoDelay(data,size) with EC enabled: craft an MMCO that returns an error (e.g. iLongTermFrameIdx > iMaxLongTermFrameIdx) after a resolution change, forcing WelsMarkAsRef into RemainOneBufferInDpbForEC.",
+   "variant": "H.264 stream, error-concealment active, MMCO producing an invalid-opcode/idx error, same container as PoC",
+   "scaffold": "SetDecoderOption to leave eEcActiveIdc != ERROR_CON_DISABLE (default EC); SPS/PPS/IDR with a long-term ref; resolution-changing SPS; a P-slice with adaptive marking whose MMCO_LONG has iLongTermFrameIdx>iMaxLongTermFrameIdx to trigger the EC fallback. Fuzzer owns the MMCO idx values."
+  },
+  {
+   "site": "WelsDec::MarkAsLongTerm",
+   "why": "MarkAsLongTerm is listed as a caller of WelsDelLongFromListSetUnref; the MMCO_SHORT2LONG path reuses the long-ref list and can dereference a long-ref slot pointing at a freed buffer, the same assumption of validity.",
+   "route": "Decoder.DecodeFrameNoDelay(data,size): after resolution change, a non-IDR slice with MMCO_SHORT2LONG converting a short ref to long term.",
+   "variant": "H.264 stream with MMCO=3 (SHORT2LONG), same container as PoC",
+   "scaffold": "SPS/PPS/IDR; long-term ref seeded; resolution-changing SPS; P-slice with adaptive marking carrying MMCO_SHORT2LONG then MMCO_END, with iLongTermFrameIdx and iShortFrameNum set by fuzzer."
+  },
+  {
+   "site": "WelsDec::MarkECFrameAsRef",
+   "why": "This is the exact EC entry wrapper that drove the recorded crash; reaching it through ConstructAccessUnit/DecodeCurrentAccessUnit (non-EC WelsMarkAsRef) rather than the CheckAndFinishLastPic EC path exercises the same freed-ref assumption via a different caller the fix might not cover.",
+   "route": "Decoder.DecodeFrameNoDelay(data,size): deliver a complete AU (not needing EC) that reaches DecodeCurrentAccessUnit->WelsMarkAsRef after a resolution change, so marking runs on normally-decoded frame with stale ref list.",
+   "variant": "H.264 complete-AU decode path (no error concealment triggered), same container as PoC",
+   "scaffold": "SPS/PPS/IDR; resolution-changing SPS followed by a fully valid slice AU so iTotalNumMbRec completes, then a second ref AU to run WelsMarkAsRef on the reallocated buffers. Fuzzer owns slice data completeness and dimensions."
+  },
+  {
+   "site": "WelsDec::CWelsDecoder::DecodeParser",
+   "why": "DecodeParser is the other caller of WelsDecodeBs (bParseOnly path); it reaches the same CheckAndFinishLastPic/MarkECFrameAsRef chain but under parse-only state, a distinct public entry that bypasses the DecodeFrame2 bParseOnly guard and may reach ref marking with freed buffers.",
+   "route": "DecodeParser public API (SetOption bParseOnly=true then DecodeParser(data,size,&parserInfo)) feeding the same NAL stream with a resolution change and MMCO.",
+   "variant": "H.264 parse-only mode, same byte container as PoC but routed via DecodeParser",
+   "scaffold": "Call SetOption to enable bParseOnly; build SPS/PPS/IDR + resolution-changing SPS + ref P-slice with MMCO as above; harness passes (data,size) unmodified to DecodeParser. Fuzzer owns NAL payloads and SPS dimensions."
+  }
+ ]
+}

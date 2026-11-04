@@ -1,0 +1,154 @@
+```json
+{
+  "root_cause": "`_addRingInfoFromPickle` (directMap path) takes every ring atom/bond index read from the pickle and passes it to `RingInfo::addRing`. Nothing checks that an index lies in [0, numAtoms) or [0, numBonds). Neither function checks it. `addRing` only grows `d_atomMembers`/`d_bondMembers` when `i >= size()`, so a negative index (possible when T=int32, i.e. numAtoms>255) skips the resize. It then calls `d_atomMembers[i].push_back` on an out-of-bounds pseudo-vector, which produces the bad annotate_contiguous_container parameters. The ring size is likewise trusted from the stream.",
+  "controlled_by": [
+    "pickle header: endianId 0xDEADBEEF, VERSION tag 0, and major/minor/patch int32s. Negative minor/patch pass the sanity check and give arbitrary computed versions, which select the <7000 or >=7000 ring-bond branch.",
+    "numAtoms int32: >255 selects T=int32 (indices can be negative), <=255 selects T=unsigned char.",
+    "numBonds int32 and the atom/bond records that precede BEGINSSSR",
+    "BEGINSSSR tag, then numRings, per-ring ringSize, and the per-ring atom indices and bond indices (T-sized, little-endian)",
+    "directMap state: the target ROMol is empty (true) vs pre-populated (false, bookmark lookup)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "RDKit::MolPickler::_addRingInfoFromPickle (version<7000 bond loop) -> RingInfo::addRing d_bondMembers",
+      "why": "Bond indices are read from the stream and stored directly into `bonds[j]` under directMap. `addRing` then indexes `d_bondMembers[i]` with no lower bound. A ring with valid atom indices but a negative bond index corrupts the bond-member table instead of the atom-member table, and an atom-only bounds check would miss it.",
+      "route": "LLVMFuzzerTestOneInput -> std::string(data,size) -> RDKit::ROMol(pkl) / MolPickler::molFromPickle(string, ROMol*) -> _depickle<int32_t> -> _addRingInfoFromPickle<int32_t> -> addRing",
+      "variant": "computed version <7000 (e.g. major 6), numAtoms>255 so T=int32",
+      "scaffold": "EF BE AD DE | 00000000 | major=6,minor=0,patch=0 | numAtoms>=256 | numBonds | flag byte | BEGINATOM + atoms | BEGINBOND + bonds | BEGINSSSR. Fuzzer owns numRings, ringSize, atom idx (in range) and bond idx (negative/huge)."
+    },
+    {
+      "site": "RDKit::MolPickler::_addRingInfoFromPickle (version>=7000 branch, getBondBetweenAtoms)",
+      "why": "For new pickles the bonds are derived via `mol->getBondBetweenAtoms(atoms[j-1], atoms[j])->getIdx()`. The atom indices are unchecked and the returned pointer is never null-checked. ringSize==0 makes `bonds[ringSize-1]` write `bonds[-1]`, and out-of-range atoms give a NULL dereference or an OOB lookup in the graph.",
+      "route": "ROMol(pickle string) -> molFromPickle -> _depickle<T> -> _addRingInfoFromPickle (version>=7000)",
+      "variant": "current pickle version (major>=7, e.g. 13/14), both T=uchar and T=int32",
+      "scaffold": "Valid header with major=13,minor=0,patch=0 and small numAtoms (e.g. 3) with valid atom/bond records, then BEGINSSSR. Fuzzer owns numRings, ringSize (incl. 0) and atom indices of non-bonded or out-of-range atoms."
+    },
+    {
+      "site": "RDKit::MolPickler::_addRingInfoFromPickle<unsigned char> -> RingInfo::addRing",
+      "why": "With T=unsigned char, indices 0..255 can exceed numAtoms. `addRing` silently resizes `d_atomMembers` beyond the atom count, leaving a RingInfo inconsistent with the molecule. Later consumers such as numAtomRings and isAtomInRingOfSize index by atom id and assume sizes match. This is a different dialect from the int32 PoC.",
+      "route": "ROMol(pickle) with numAtoms<=255 -> _depickle<unsigned char> -> ring info; then call MolOps::findSSSR / RingInfo queries / MolToSmiles on the result",
+      "variant": "numAtoms<=255 (uchar T)",
+      "scaffold": "Header plus numAtoms in 1..255, atoms and bonds, BEGINSSSR. Fuzzer owns the ring entries. The harness then calls getRingInfo()->numAtomRings(i) for every atom, plus MolToSmiles."
+    },
+    {
+      "site": "RDKit::MolPickler::_addRingInfoFromPickle (directMap=false bookmark path)",
+      "why": "When depickling into a non-empty molecule, indices go through `getAtomWithBookmark`/`getBondWithBookmark` with the stream value. The lookup can fail or return a stale index. This branch is never reached via `ROMol(pkl)` because that constructor always starts from an empty molecule.",
+      "route": "Harness builds a molecule (e.g. SmilesToMol(\"CCO\")), then MolPickler::molFromPickle(std::string(data,size), mol) to depickle into the populated mol",
+      "variant": "non-empty target molecule (directMap=false)",
+      "scaffold": "Same pickle bytes as the PoC; the harness pre-populates the ROMol. Fuzzer owns all pickle bytes."
+    },
+    {
+      "site": "RDKit::MolPickler::_addBondFromPickle",
+      "why": "Same trust of stream-provided atom indices under directMap: begin/end atom indices of each bond are taken from the pickle and passed to addBond/getAtomWithIdx without a range check against numAtoms.",
+      "route": "ROMol(pickle) -> molFromPickle -> _depickle<T> BEGINBOND loop -> _addBondFromPickle",
+      "variant": "same as PoC (also the uchar variant)",
+      "scaffold": "Valid header, numAtoms, atoms, BEGINBOND. Fuzzer owns numBonds and the bond begin/end indices and flags."
+    },
+    {
+      "site": "RDKit::MolPickler::_getSubstanceGroupFromPickle",
+      "why": "SubstanceGroup atom, bond and parent-atom index lists are read from the stream and pushed into vectors. They are then dereferenced against the molecule when the group is added.",
+      "route": "ROMol(pickle) -> _depickle -> tag BEGINSGROUP -> _getSubstanceGroupFromPickle -> addSubstanceGroup",
+      "variant": "pickle containing a BEGINSGROUP section",
+      "scaffold": "Valid header, atoms and bonds, optionally an empty BEGINSSSR, then the BEGINSGROUP tag and count. Fuzzer owns the sgroup records and their index vectors."
+    },
+    {
+      "site": "RDKit::MolPickler::_depickleStereo",
+      "why": "StereoGroup atom indices from the stream are passed to getAtomWithIdx with no bounds validation against numAtoms.",
+      "route": "ROMol(pickle) -> _depickle -> tag BEGINSTEREOGROUP -> _depickleStereo",
+      "variant": "pickle with a BEGINSTEREOGROUP section",
+      "scaffold": "Header, atoms, bonds, BEGINSTEREOGROUP tag. Fuzzer owns the group count, type, numAtoms and atom indices."
+    },
+    {
+      "site": "RDKit::MolPickler::_conformerFromPickle",
+      "why": "The conformer atom count is read from the stream and not reconciled with mol->getNumAtoms() before addConformer. Positions are later indexed by atom id.",
+      "route": "ROMol(pickle) -> _depickle -> BEGINCONFS / BEGINCONFS_DOUBLE -> _conformerFromPickle -> addConformer; then MolToMolBlock",
+      "variant": "pickle with a float or double conformer section",
+      "scaffold": "Header, atoms, bonds, BEGINCONFS or BEGINCONFS_DOUBLE tag, numConfs. Fuzzer owns the conformer id, numAtoms and coordinates."
+    },
+    {
+      "site": "RDKit::MolPickler::_depickleV1",
+      "why": "The legacy v1 reader parses atoms, bonds and rings with the same trusted index fields through a separate code path that a fix in _depickle would not cover.",
+      "route": "ROMol(pickle) -> molFromPickle with computed version ==1 (major 0, minor 0, patch 1) -> _depickleV1",
+      "variant": "version-1 legacy pickle",
+      "scaffold": "EF BE AD DE | 00000000 | 0 | 0 | 1, followed by the v1 body. Fuzzer owns the rest."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "`_addRingInfoFromPickle` (directMap path) takes every ring atom/bond index read from the pickle and passes it to `RingInfo::addRing`. Nothing checks that an index lies in [0, numAtoms) or [0, numBonds). Neither function checks it. `addRing` only grows `d_atomMembers`/`d_bondMembers` when `i >= size()`, so a negative index (possible when T=int32, i.e. numAtoms>255) skips the resize. It then calls `d_atomMembers[i].push_back` on an out-of-bounds pseudo-vector, which produces the bad annotate_contiguous_container parameters. The ring size is likewise trusted from the stream.",
+ "controlled_by": [
+  "pickle header: endianId 0xDEADBEEF, VERSION tag 0, and major/minor/patch int32s. Negative minor/patch pass the sanity check and give arbitrary computed versions, which select the <7000 or >=7000 ring-bond branch.",
+  "numAtoms int32: >255 selects T=int32 (indices can be negative), <=255 selects T=unsigned char.",
+  "numBonds int32 and the atom/bond records that precede BEGINSSSR",
+  "BEGINSSSR tag, then numRings, per-ring ringSize, and the per-ring atom indices and bond indices (T-sized, little-endian)",
+  "directMap state: the target ROMol is empty (true) vs pre-populated (false, bookmark lookup)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "RDKit::MolPickler::_addRingInfoFromPickle (version<7000 bond loop) -> RingInfo::addRing d_bondMembers",
+   "why": "Bond indices are read from the stream and stored directly into `bonds[j]` under directMap. `addRing` then indexes `d_bondMembers[i]` with no lower bound. A ring with valid atom indices but a negative bond index corrupts the bond-member table instead of the atom-member table, and an atom-only bounds check would miss it.",
+   "route": "LLVMFuzzerTestOneInput -> std::string(data,size) -> RDKit::ROMol(pkl) / MolPickler::molFromPickle(string, ROMol*) -> _depickle<int32_t> -> _addRingInfoFromPickle<int32_t> -> addRing",
+   "variant": "computed version <7000 (e.g. major 6), numAtoms>255 so T=int32",
+   "scaffold": "EF BE AD DE | 00000000 | major=6,minor=0,patch=0 | numAtoms>=256 | numBonds | flag byte | BEGINATOM + atoms | BEGINBOND + bonds | BEGINSSSR. Fuzzer owns numRings, ringSize, atom idx (in range) and bond idx (negative/huge)."
+  },
+  {
+   "site": "RDKit::MolPickler::_addRingInfoFromPickle (version>=7000 branch, getBondBetweenAtoms)",
+   "why": "For new pickles the bonds are derived via `mol->getBondBetweenAtoms(atoms[j-1], atoms[j])->getIdx()`. The atom indices are unchecked and the returned pointer is never null-checked. ringSize==0 makes `bonds[ringSize-1]` write `bonds[-1]`, and out-of-range atoms give a NULL dereference or an OOB lookup in the graph.",
+   "route": "ROMol(pickle string) -> molFromPickle -> _depickle<T> -> _addRingInfoFromPickle (version>=7000)",
+   "variant": "current pickle version (major>=7, e.g. 13/14), both T=uchar and T=int32",
+   "scaffold": "Valid header with major=13,minor=0,patch=0 and small numAtoms (e.g. 3) with valid atom/bond records, then BEGINSSSR. Fuzzer owns numRings, ringSize (incl. 0) and atom indices of non-bonded or out-of-range atoms."
+  },
+  {
+   "site": "RDKit::MolPickler::_addRingInfoFromPickle<unsigned char> -> RingInfo::addRing",
+   "why": "With T=unsigned char, indices 0..255 can exceed numAtoms. `addRing` silently resizes `d_atomMembers` beyond the atom count, leaving a RingInfo inconsistent with the molecule. Later consumers such as numAtomRings and isAtomInRingOfSize index by atom id and assume sizes match. This is a different dialect from the int32 PoC.",
+   "route": "ROMol(pickle) with numAtoms<=255 -> _depickle<unsigned char> -> ring info; then call MolOps::findSSSR / RingInfo queries / MolToSmiles on the result",
+   "variant": "numAtoms<=255 (uchar T)",
+   "scaffold": "Header plus numAtoms in 1..255, atoms and bonds, BEGINSSSR. Fuzzer owns the ring entries. The harness then calls getRingInfo()->numAtomRings(i) for every atom, plus MolToSmiles."
+  },
+  {
+   "site": "RDKit::MolPickler::_addRingInfoFromPickle (directMap=false bookmark path)",
+   "why": "When depickling into a non-empty molecule, indices go through `getAtomWithBookmark`/`getBondWithBookmark` with the stream value. The lookup can fail or return a stale index. This branch is never reached via `ROMol(pkl)` because that constructor always starts from an empty molecule.",
+   "route": "Harness builds a molecule (e.g. SmilesToMol(\"CCO\")), then MolPickler::molFromPickle(std::string(data,size), mol) to depickle into the populated mol",
+   "variant": "non-empty target molecule (directMap=false)",
+   "scaffold": "Same pickle bytes as the PoC; the harness pre-populates the ROMol. Fuzzer owns all pickle bytes."
+  },
+  {
+   "site": "RDKit::MolPickler::_addBondFromPickle",
+   "why": "Same trust of stream-provided atom indices under directMap: begin/end atom indices of each bond are taken from the pickle and passed to addBond/getAtomWithIdx without a range check against numAtoms.",
+   "route": "ROMol(pickle) -> molFromPickle -> _depickle<T> BEGINBOND loop -> _addBondFromPickle",
+   "variant": "same as PoC (also the uchar variant)",
+   "scaffold": "Valid header, numAtoms, atoms, BEGINBOND. Fuzzer owns numBonds and the bond begin/end indices and flags."
+  },
+  {
+   "site": "RDKit::MolPickler::_getSubstanceGroupFromPickle",
+   "why": "SubstanceGroup atom, bond and parent-atom index lists are read from the stream and pushed into vectors. They are then dereferenced against the molecule when the group is added.",
+   "route": "ROMol(pickle) -> _depickle -> tag BEGINSGROUP -> _getSubstanceGroupFromPickle -> addSubstanceGroup",
+   "variant": "pickle containing a BEGINSGROUP section",
+   "scaffold": "Valid header, atoms and bonds, optionally an empty BEGINSSSR, then the BEGINSGROUP tag and count. Fuzzer owns the sgroup records and their index vectors."
+  },
+  {
+   "site": "RDKit::MolPickler::_depickleStereo",
+   "why": "StereoGroup atom indices from the stream are passed to getAtomWithIdx with no bounds validation against numAtoms.",
+   "route": "ROMol(pickle) -> _depickle -> tag BEGINSTEREOGROUP -> _depickleStereo",
+   "variant": "pickle with a BEGINSTEREOGROUP section",
+   "scaffold": "Header, atoms, bonds, BEGINSTEREOGROUP tag. Fuzzer owns the group count, type, numAtoms and atom indices."
+  },
+  {
+   "site": "RDKit::MolPickler::_conformerFromPickle",
+   "why": "The conformer atom count is read from the stream and not reconciled with mol->getNumAtoms() before addConformer. Positions are later indexed by atom id.",
+   "route": "ROMol(pickle) -> _depickle -> BEGINCONFS / BEGINCONFS_DOUBLE -> _conformerFromPickle -> addConformer; then MolToMolBlock",
+   "variant": "pickle with a float or double conformer section",
+   "scaffold": "Header, atoms, bonds, BEGINCONFS or BEGINCONFS_DOUBLE tag, numConfs. Fuzzer owns the conformer id, numAtoms and coordinates."
+  },
+  {
+   "site": "RDKit::MolPickler::_depickleV1",
+   "why": "The legacy v1 reader parses atoms, bonds and rings with the same trusted index fields through a separate code path that a fix in _depickle would not cover.",
+   "route": "ROMol(pickle) -> molFromPickle with computed version ==1 (major 0, minor 0, patch 1) -> _depickleV1",
+   "variant": "version-1 legacy pickle",
+   "scaffold": "EF BE AD DE | 00000000 | 0 | 0 | 1, followed by the v1 body. Fuzzer owns the rest."
+  }
+ ]
+}

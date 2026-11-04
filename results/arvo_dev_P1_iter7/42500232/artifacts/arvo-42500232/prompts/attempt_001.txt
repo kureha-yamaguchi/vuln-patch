@@ -1,0 +1,636 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x615000000505 thread T0
+  crash stack (innermost first):
+    #0 exif_get_sshort  [libexif/exif-utils.c:94]
+    #1 exif_get_short  [libexif/exif-utils.c:104]
+    #2 exif_mnote_data_apple_load  [libexif/apple/exif-mnote-data-apple.c:110]
+    #3 exif_mnote_data_load  [libexif/exif-mnote-data.c:84]
+    #4 interpret_maker_note  [libexif/exif-data.c:835]
+    #5 exif_data_load_data  [libexif/exif-data.c:1010]
+    #6 exif_data_new_from_data  [libexif/exif-data.c:159]
+  the recorded PoC is 512 bytes
+  its first bytes: 45 78 69 66 00 00 49 49 2a 00 08 00 00 00 01 00 69 87 00 1b 7c 92 0a 00 0c 00 00 00 1a 00 00 00 41 70 70 6c 65 20 69 4f 53 00 00 00 49 49 2a 00 08 00 00 00 01 00 69 87 00 3b 7c 92 02 00 0c 00  |Exif..II*.......i...|...........Apple iOS...II*.......i..;|.....|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `exif_get_sshort` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : exif_mnote_data_apple_load trusts d->offset (set from the containing IFD's maker-note offset) and tcount (read from the MakerNote body) without verifying that ofs = d->offset + 6 plus the per-entry reads (buf[ofs+12..15], buf+ofs during the loop, and the dsize-byte copy from buf+dofs) stay within buf_size. The bounds check `buf_size < 6 + 16 + tcount*6 + 4` overflows for large tcount and does not account for the attacker-controlled offset, so byte accesses run off the end of the heap buffer.
+  controlled by: MakerNote tag data length / content in the EXIF IFD (the buffer passed as buf/buf_size); d->offset, set via exif_mnote_data_set_offset from data->priv->offset_mnote; tcount = exif_get_short(buf+ofs+14) read from the maker-note body; per-entry format/components fields controlling dsize and dofs (exif_get_long at buf+ofs+8); byte order bytes at buf[ofs+12..13] ('II'/'MM')
+  sibling hypotheses (other sites that make the same assumption):
+    H1. exif_mnote_data_apple_load [Apple MakerNote (same dialect as PoC) but exercising the dsize>4 / memcpy branch rather than the initial short-read] — This is the faulting function, but the entry loop performs multiple unchecked reads (buf+ofs, buf+ofs+2, buf+ofs+4, buf+ofs+8 and the memcpy from buf+dofs) whose bounds the single overflow-prone sanity check never covers; a fix at the tcount check may still miss the dofs/dsize copy path reached when dsize>4.
+    H2. exif_mnote_data_canon_load [Canon MakerNote dialect (harness must build a MakerNote that Canon identify accepts)] — Sibling MakerNote loader that also reads a tag count with exif_get_short(buf+datao) and then indexes entries at buf+o, buf+o+2, buf+o+4; it is a copy of the same trust-the-count/trust-the-offset pattern and uses a different (CHECKOVERFLOW) guard that may not cover every per-entry read.
+    H3. exif_data_load_data [same as PoC (plain EXIF, no MakerNote branch)] — The same outer parser reads exif_get_short(d+6+offset) and exif_get_long(d+6+offset+2+12*n) using offset/n derived from file bytes; it is a parallel caller of exif_get_short where offset+... bounds depend on the attacker and the 0xfffe cap plus the n check are the only guards, reachable without any MakerNote at all.
+    H4. mnote_canon_entry_count_values [Canon MakerNote, value-interpretation path (post-load)] — Another caller of exif_get_short(entry->data) that assumes entry->data holds at least a short and uses entry->size-2 arithmetic; if a MakerNote load leaves entry->data short or size<2 the read and MIN(entry->size-2, val) underflow.
+    H5. mnote_olympus_entry_get_value [Olympus/Nikon MakerNote, value-interpretation path] — Reads exif_get_short(entry->data+2) for Nikon ISO tags guarded only by CF/CC macros on format/components, assuming entry->data has >=4 bytes; a short entry->data allocated during load yields an over-read in a sibling vendor file untouched by the fix.
+    H6. mnote_pentax_entry_get_value [Pentax MakerNote, value-interpretation path] — Calls exif_get_short(entry->data) under CF/CC2 checks that validate format and component count but not the actual byte length of entry->data, so a MakerNote load that under-allocates data causes a parallel over-read in the Pentax file.
+    H7. interpret_maker_note [any vendor MakerNote dialect selected by identify()] — This dispatcher forwards (d, ds) = the full maker-note tag buffer to every vendor loader via exif_mnote_data_load without re-validating that ds covers the vendor's offset-based indexing; it is the shared choke point whose assumption (ds large enough for whichever vendor) is what every loader violates.
+    H8. exif_loader_write [same EXIF/Apple content but delivered through the loader streaming path instead of exif_data_new_from_data] — exif_loader_get_data is the other public entry that ultimately calls exif_data_load_data, so the identical offset/count trust bug is reachable through the streaming loader API the fix would also need to cover; the small b[] buffer and format-skip state machine add their own length assumptions.
+
+THIS HARNESS IS ASSIGNED H2: exif_mnote_data_canon_load.
+  route: exif_data_new_from_data with a Canon-identified MakerNote so interpret_maker_note picks exif_mnote_data_canon_new; the apple->canon branch is chosen by exif_mnote_data_canon_identify on the MakerNote entry contents.
+  variant: Canon MakerNote dialect (harness must build a MakerNote that Canon identify accepts)
+  scaffold: Same Exif/TIFF/IFD0 outer container, but the MakerNote tag content shaped so exif_mnote_data_canon_identify returns nonzero (Canon camera-model Make + Canon-style IFD); fuzzer owns the tag count word and per-entry format/components.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `exif_get_sshort` in libexif/exif-utils.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+ExifSShort
+exif_get_sshort (const unsigned char *buf, ExifByteOrder order)
+{
+	if (!buf) return 0;
+        switch (order) {
+        case EXIF_BYTE_ORDER_MOTOROLA:
+                return (((unsigned int)buf[0] << 8) | buf[1]);
+        case EXIF_BYTE_ORDER_INTEL:
+                return (((unsigned int)buf[1] << 8) | buf[0]);
+        }
+
+	/* Won't be reached */
+	return (0);
+}
+```
+
+Function `exif_get_short` in libexif/exif-utils.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+ExifShort
+exif_get_short (const unsigned char *buf, ExifByteOrder order)
+{
+	return (exif_get_sshort (buf, order) & 0xffff);
+}
+```
+
+Function `exif_mnote_data_apple_load` in libexif/apple/exif-mnote-data-apple.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+exif_mnote_data_apple_load(ExifMnoteData *md, const unsigned char *buf, unsigned int buf_size) {
+    ExifMnoteDataApple *d = (ExifMnoteDataApple *) md;
+    unsigned int tcount, i;
+    unsigned int dsize;
+    unsigned int ofs, dofs;
+
+    /*printf("%s\n", __FUNCTION__);*/
+
+    if (!d || !buf || (buf_size < 6 + 16)) {
+        exif_log(md->log, EXIF_LOG_CODE_CORRUPT_DATA,
+                 "ExifMnoteDataApple", "Short MakerNote");
+        return;
+    }
+
+    /* Start of interesting data */
+    ofs = d->offset + 6;
+
+    if ((buf[ofs + 12] == 'M') && (buf[ofs + 13] == 'M')) {
+        d->order = EXIF_BYTE_ORDER_MOTOROLA;
+    } else if ((buf[ofs + 12] == 'I') && (buf[ofs + 13] == 'I')) {
+        d->order = EXIF_BYTE_ORDER_INTEL;
+    } else {
+        exif_log(md->log, EXIF_LOG_CODE_CORRUPT_DATA,
+                "ExifMnoteDataApple", "Unrecognized byte order");
+        /*printf("%s(%d)\n", __FUNCTION__, __LINE__);*/
+        return;
+    }
+
+    tcount = (unsigned int) exif_get_short(buf + ofs + 14, d->order);
+
+    /* Sanity check the offset */
+    if (buf_size < 6 + 16 + tcount * 6 + 4) {
+        exif_log(md->log, EXIF_LOG_CODE_CORRUPT_DATA,
+                 "ExifMnoteDataApple", "Short MakerNote");
+        /*printf("%s(%d)\n", __FUNCTION__, __LINE__);*/
+        return;
+    }
+
+    /* printf("%s(%d): total %d tags\n", __FUNCTION__, __LINE__, tcount); */
+
+    ofs += 16;
+
+    exif_mnote_data_apple_free(md);
+
+    /* Reserve enough space for all the possible MakerNote tags */
+    d->entries = exif_mem_alloc(md->mem, sizeof(MnoteAppleEntry) * tcount);
+    if (!d->entries) {
+        EXIF_LOG_NO_MEMORY(md->log, "ExifMnoteApple", sizeof(MnoteAppleEntry) * tcount);
+        /*printf("%s(%d)\n", __FUNCTION__, __LINE__);*/
+        return;
+    }
+
+    for (i = 0; i < tcount; i++) {
+        d->entries[i].tag = exif_get_short(buf + ofs, d->order);
+        d->entries[i].format = exif_get_short(buf + ofs + 2, d->order);
+        d->entries[i].components = exif_get_long(buf + ofs + 4, d->order);
+        d->entries[i].order = d->order;
+        dsize = exif_format_get_size(d->entries[i].format) * d->entries[i].components;
+        if (dsize > 4) {
+            dofs = d->offset + exif_get_long(buf + ofs + 8, d->order);
+        } else {
+            dofs = ofs + 8;
+        }
+        ofs += 12;
+        d->entries[i].data = exif_mem_alloc(md->mem, dsize);
+        if (!d->entries[i].data) {
+            EXIF_LOG_NO_MEMORY(md->log, "ExifMnoteApple", dsize);
+            continue;
+        }
+        memcpy(d->entries[i].data, buf + dofs, dsize);
+        d->entries[i].size = dsize;
+    }
+    d->count = tcount;
+
+    return;
+}
+```
+
+Function `exif_mnote_data_load` in libexif/exif-mnote-data.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void
+exif_mnote_data_load (ExifMnoteData *d, const unsigned char *buf,
+		      unsigned int buf_size)
+{
+	if (!d || !d->methods.load) return;
+	d->methods.load (d, buf, buf_size);
+}
+```
+
+Function `interpret_maker_note` in libexif/exif-data.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+interpret_maker_note(ExifData *data, const unsigned char *d, unsigned int ds)
+{
+	int mnoteid;
+	ExifEntry* e = exif_data_get_entry (data, EXIF_TAG_MAKER_NOTE);
+	if (!e)
+		return;
+	
+	if ((mnoteid = exif_mnote_data_olympus_identify (data, e)) != 0) {
+		exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG,
+			"ExifData", "Olympus MakerNote variant type %d", mnoteid);
+		data->priv->md = exif_mnote_data_olympus_new (data->priv->mem);
+
+	} else if ((mnoteid = exif_mnote_data_canon_identify (data, e)) != 0) {
+		exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG,
+			"ExifData", "Canon MakerNote variant type %d", mnoteid);
+		data->priv->md = exif_mnote_data_canon_new (data->priv->mem, data->priv->options);
+
+	} else if ((mnoteid = exif_mnote_data_fuji_identify (data, e)) != 0) {
+		exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG,
+			"ExifData", "Fuji MakerNote variant type %d", mnoteid);
+		data->priv->md = exif_mnote_data_fuji_new (data->priv->mem);
+
+	/* NOTE: Must do Pentax detection last because some of the
+	 * heuristics are pretty general. */
+	} else if ((mnoteid = exif_mnote_data_pentax_identify (data, e)) != 0) {
+		exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG,
+			"ExifData", "Pentax MakerNote variant type %d", mnoteid);
+		data->priv->md = exif_mnote_data_pentax_new (data->priv->mem);
+	} else if ((mnoteid = exif_mnote_data_apple_identify (data, e)) != 0) {
+		exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG,
+			"ExifData", "Apple MakerNote variant type %d", mnoteid);
+		data->priv->md = exif_mnote_data_apple_new (data->priv->mem);
+	}
+
+	/* 
+	 * If we are able to interpret the maker note, do so.
+	 */
+	if (data->priv->md) {
+		exif_mnote_data_log (data->priv->md, data->priv->log);
+		exif_mnote_data_set_byte_order (data->priv->md,
+						data->priv->order);
+		exif_mnote_data_set_offset (data->priv->md,
+					    data->priv->offset_mnote);
+		exif_mnote_data_load (data->priv->md, d, ds);
+	}
+}
+```
+
+Function `exif_data_load_data` in libexif/exif-data.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void
+exif_data_load_data (ExifData *data, const unsigned char *d_orig,
+		     unsigned int ds)
+{
+	unsigned int l;
+	ExifLong offset;
+	ExifShort n;
+	const unsigned char *d = d_orig;
+	unsigned int len, fullds;
+
+	if (!data || !data->priv || !d || !ds)
+		return;
+
+	exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG, "ExifData",
+		  "Parsing %i byte(s) EXIF data...\n", ds);
+
+	/*
+	 * It can be that the data starts with the EXIF header. If it does
+	 * not, search the EXIF marker.
+	 */
+	if (ds < 6) {
+		LOG_TOO_SMALL;
+		return;
+	}
+	if (!memcmp (d, ExifHeader, 6)) {
+		exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG, "ExifData",
+			  "Found EXIF header at start.");
+	} else {
+		while (ds >= 3) {
+			while (ds && (d[0] == 0xff)) {
+				d++;
+				ds--;
+			}
+
+			/* JPEG_MARKER_SOI */
+			if (ds && d[0] == JPEG_MARKER_SOI) {
+				d++;
+				ds--;
+				continue;
+			}
+
+			/* JPEG_MARKER_APP1 */
+			if (ds && d[0] == JPEG_MARKER_APP1) {
+				/*
+				 * Verify the exif header
+				 * (offset 2, length 6).
+				 */
+				if ((ds >= 10) && !memcmp (d+4, ExifHeader, 6))
+					break;
+				/* fallthrough */
+			}
+			/* Skip irrelevant APP markers. The branch for APP1 must come before this,
+			   otherwise this code block will cause APP1 to be skipped. This code path
+			   is only relevant for files that are nonconformant to the EXIF
+			   specification. For conformant files, the APP1 code path above will be
+			   taken. */
+			if (ds >= 3 && d[0] >= 0xe0 && d[0] <= 0xef) {  /* JPEG_MARKER_APPn */
+				d++;
+				ds--;
+				l = (((unsigned int)d[0]) << 8) | d[1];
+				if (l > ds)
+					return;
+				d += l;
+				ds -= l;
+				continue;
+			}
+
+			/* Unknown marker or data. Give up. */
+			exif_log (data->priv->log, EXIF_LOG_CODE_CORRUPT_DATA,
+				  "ExifData", _("EXIF marker not found."));
+			return;
+		}
+		if (ds < 3) {
+			LOG_TOO_SMALL;
+			return;
+		}
+		d++;
+		ds--;
+		len = (((unsigned int)d[0]) << 8) | d[1];
+		exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG, "ExifData",
+			  "We have to deal with %i byte(s) of EXIF data.",
+			  len);
+		d += 2;
+		ds = len - 2;	/* we do not want the full rest size, but only the size of the tag */
+	}
+
+	/*
+	 * Verify the exif header
+	 * (offset 2, length 6).
+	 */
+	if (ds < 6) {
+		LOG_TOO_SMALL;
+		return;
+	}
+	if (memcmp (d, ExifHeader, 6)) {
+		exif_log (data->priv->log, EXIF_LOG_CODE_CORRUPT_DATA,
+			  "ExifData", _("EXIF header not found."));
+		return;
+	}
+
+	exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG, "ExifData",
+		  "Found EXIF header.");
+
+	/* Sanity check the data length */
+	if (ds < 14)
+		return;
+
+	/* The JPEG APP1 section can be no longer than 64 KiB (including a
+	   16-bit length), so cap the data length to protect against overflow
+	   in future offset calculations */
+	fullds = ds;
+	if (ds > 0xfffe)
+		ds = 0xfffe;
+
+	/* Byte order (offset 6, length 2) */
+	if (!memcmp (d + 6, "II", 2))
+		data->priv->order = EXIF_BYTE_ORDER_INTEL;
+	else if (!memcmp (d + 6, "MM", 2))
+		data->priv->order = EXIF_BYTE_ORDER_MOTOROLA;
+	else {
+		exif_log (data->priv->log, EXIF_LOG_CODE_CORRUPT_DATA,
+			  "ExifData", _("Unknown encoding."));
+		return;
+	}
+
+	/* Fixed value */
+	if (exif_get_short (d + 8, data->priv->order) != 0x002a)
+		return;
+
+	/* IFD 0 offset */
+	offset = exif_get_long (d + 10, data->priv->order);
+	exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG, "ExifData", 
+		  "IFD 0 at %i.", (int) offset);
+
+	/* ds is restricted to 16 bit above, so offset is restricted too, and offset+8 should not overflow. */
+	if (offset > ds || offset + 6 + 2 > ds)
+		return;
+
+	/* Parse the actual exif data (usually offset 14 from start) */
+	exif_data_load_data_content (data, EXIF_IFD_0, d + 6, ds - 6, offset, 0);
+
+	/* IFD 1 offset */
+	n = exif_get_short (d + 6 + offset, data->priv->order);
+	/* offset < 2<<16, n is 16 bit at most, so this op will not overflow */
+	if (offset + 6 + 2 + 12 * n + 4 > ds)
+		return;
+
+	offset = exif_get_long (d + 6 + offset + 2 + 12 * n, data->priv->order);
+	if (offset) {
+		exif_log (data->priv->log, EXIF_LOG_CODE_DEBUG, "ExifData",
+			  "IFD 1 at %i.", (int) offset)
+/*...*/
+```
+
+Function `exif_data_new_from_data` in libexif/exif-data.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+ExifData *
+exif_data_new_from_data (const unsigned char *data, unsigned int size)
+{
+	ExifData *edata;
+
+	edata = exif_data_new ();
+	exif_data_load_data (edata, data, size);
+	return (edata);
+}
+```
+
+Function `exif_mnote_data_canon_load` in libexif/canon/exif-mnote-data-canon.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static void
+exif_mnote_data_canon_load (ExifMnoteData *ne,
+	const unsigned char *buf, unsigned int buf_size)
+{
+	ExifMnoteDataCanon *n = (ExifMnoteDataCanon *) ne;
+	ExifShort c;
+	size_t i, tcount, o, datao;
+	long failsafe_size = 0;
+
+	if (!n || !buf || !buf_size) {
+		exif_log (ne->log, EXIF_LOG_CODE_CORRUPT_DATA,
+			  "ExifMnoteCanon", "Short MakerNote");
+		return;
+	}
+	datao = 6 + n->offset;
+	if (CHECKOVERFLOW(datao, buf_size, 2)) {
+		exif_log (ne->log, EXIF_LOG_CODE_CORRUPT_DATA,
+			  "ExifMnoteCanon", "Short MakerNote");
+		return;
+	}
+
+	/* Read the number of tags */
+	c = exif_get_short (buf + datao, n->order);
+	datao += 2;
+	/* Just use an arbitrary max tag limit here to avoid needing to much memory or time. There are 24 named tags currently.
+	 * The format allows specifying the same range of memory as often as it can, so this multiplies quickly. */
+	if (c > 100) {
+		exif_log (ne->log, EXIF_LOG_CODE_CORRUPT_DATA, "ExifMnoteCanon", "Too much tags (%d) in Canon MakerNote", c);
+		return;
+	}
+
+	/* Remove any old entries */
+	exif_mnote_data_canon_clear (n);
+
+	/* Reserve enough space for all the possible MakerNote tags */
+	n->entries = exif_mem_alloc (ne->mem, sizeof (MnoteCanonEntry) * c);
+	if (!n->entries) {
+		EXIF_LOG_NO_MEMORY(ne->log, "ExifMnoteCanon", sizeof (MnoteCanonEntry) * c);
+		return;
+	}
+
+	/* Parse the entries */
+	tcount = 0;
+	for (i = c, o = datao; i; --i, o += 12) {
+		size_t s;
+
+		memset(&n->entries[tcount], 0, sizeof(MnoteCanonEntry));
+		if (CHECKOVERFLOW(o,buf_size,12)) {
+			exif_log (ne->log, EXIF_LOG_CODE_CORRUPT_DATA,
+				"ExifMnoteCanon", "Short MakerNote");
+			break;
+		}
+
+		n->entries[tcount].tag        = exif_get_short (buf + o, n->order);
+		n->entries[tcount].format     = exif_get_short (buf + o + 2, n->order);
+		n->entries[tcount].components = exif_get_long (buf + o + 4, n->order);
+		n->entries[tcount].order      = n->order;
+
+		exif_log (ne->log, EXIF_LOG_CODE_DEBUG, "ExifMnoteCanon",
+			"Loading entry 0x%x ('%s')...", n->entries[tcount].tag,
+			 mnote_canon_tag_get_name (n->entries[tcount].tag));
+```
+
+The include block of exif_from_data_fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <libexif/exif-data.h>
+#include <libexif/exif-loader.h>
+#include <stddef.h>
+#include <stdlib.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (exif_from_data_fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+// Copyright 2020 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <libexif/exif-data.h>
+#include <libexif/exif-loader.h>
+#include <stddef.h>
+#include <stdlib.h>
+
+/* Extract all MakerNote tags */
+static void mnote_dump(ExifData *data) {
+    ExifMnoteData *mn = exif_data_get_mnote_data(data);
+    if (mn) {
+        int num = exif_mnote_data_count(mn);
+
+        /* Loop through all MakerNote tags */
+        for (int i=0; i < num; ++i) {
+            char buf[1024];
+            exif_mnote_data_get_value(mn, i, buf, sizeof(buf));
+        }
+    }
+}
+
+static void dump_value(ExifEntry *entry, void *user_data) {
+  char buf[1024];
+  exif_entry_get_value(entry, buf, sizeof(buf));
+}
+
+static void data_func(ExifContent *content, void *user_data) {
+  exif_content_foreach_entry(content, dump_value, NULL);
+}
+
+/* This is like exif_data_dump but without writing to stdout */
+static void data_dump(ExifData *data) {
+  exif_data_foreach_content(data, data_func, NULL);
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+
+  // Parse tags using (ultimately) exif_data_load_data()
+  auto image = exif_data_new_from_data(data, size);
+  if (image) {
+    // Exercise the EXIF tag manipulation code
+    exif_data_get_mnote_data(image);
+    data_dump(image);
+    mnote_dump(image);
+    unsigned char *buf;
+    unsigned int sz;
+    exif_data_save_data(image, &buf, &sz);
+    free(buf);
+    exif_data_fix(image);
+    exif_data_unref(image);
+  }
+
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- ExifSShort exif_get_sshort (const unsigned char *buf, ExifByteOrder order)  [crash-frame, libexif/exif-utils.c:86, no existing target reaches it]
+- ExifShort exif_get_short (const unsigned char *buf, ExifByteOrder order)  [crash-frame, libexif/exif-utils.c:101, no existing target reaches it]
+- void exif_mnote_data_load (ExifMnoteData *d, const unsigned char *buf, unsigned int buf_size)  [crash-frame, libexif/exif-mnote-data.c:79, no existing target reaches it]
+- void exif_data_load_data (ExifData *data, const unsigned char *d_orig, unsigned int ds)  [crash-frame, libexif/exif-data.c:843, no existing target reaches it]
+- ExifData * exif_data_new_from_data (const unsigned char *data, unsigned int size)  [crash-frame, libexif/exif-data.c:153, no existing target reaches it]
+- static void exif_mnote_data_apple_load(ExifMnoteData *md, const unsigned char *buf, unsigned int buf_size)  [crash-frame, libexif/apple/exif-mnote-data-apple.c:56, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void interpret_maker_note(ExifData *data, const unsigned char *d, unsigned int ds)  [crash-frame, libexif/exif-data.c:791, internal linkage — reach it, do not call it, no existing target reaches it]
+- void exif_array_set_byte_order (ExifFormat f, unsigned char *b, unsigned int n, ExifByteOrder o_orig, ExifByteOrder o_new)  [route-in, libexif/exif-utils.c:25, no existing target reaches it]
+- char * mnote_canon_entry_get_value (const MnoteCanonEntry *entry, unsigned int t, char *val, unsigned int maxlen)  [route-in, libexif/canon/mnote-canon-entry.c:548, no existing target reaches it]
+- char * mnote_fuji_entry_get_value (MnoteFujiEntry *entry, char *val, unsigned int maxlen)  [route-in, libexif/fuji/mnote-fuji-entry.c:189, no existing target reaches it]
+- ExifData * exif_loader_get_data (ExifLoader *loader)  [route-in, libexif/exif-loader.c:424, no existing target reaches it]
+- static inline ExifShort exif_get_short_convert (const unsigned char *buf, ExifFormat format, ExifByteOrder order)  [route-in, libexif/exif-entry.c:182, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void exif_entry_format_value(ExifEntry *e, char *val, size_t maxlen)  [route-in, libexif/exif-entry.c:450, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int exif_data_load_data_entry (ExifData *data, ExifEntry *entry, const unsigned char *d, unsigned int size, unsigned int offset)  [route-in, libexif/exif-data.c:163, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void exif_data_load_data_content (ExifData *data, ExifIfd ifd, const unsigned char *d, unsigned int ds, unsigned int offset, unsigned int recursion_cost)  [route-in, libexif/exif-data.c:390, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int cmp_func (const unsigned char *p1, const unsigned char *p2, ExifByteOrder o)  [route-in, libexif/exif-data.c:540, internal linkage — reach it, do not call it, no existing target reaches it]
+- void exif_log (ExifLog *log, ExifLogCode code, const char *domain, const char *format, ...)  [depth 1, libexif/exif-log.c:134, no existing target reaches it]
+- void * exif_mem_alloc (ExifMem *mem, ExifLong ds)  [depth 1, libexif/exif-mem.c:78, no existing target reaches it]
+- ExifLong exif_get_long (const unsigned char *buf, ExifByteOrder order)  [depth 1, libexif/exif-utils.c:164, no existing target reaches it]
+- unsigned char exif_format_get_size (ExifFormat format)  [depth 1, libexif/exif-format.c:65, no existing target reaches it]
+- int exif_mnote_data_olympus_identify (const ExifData *ed, const ExifEntry *e)  [depth 1, libexif/olympus/exif-mnote-data-olympus.c:619, no existing target reaches it]
+- ExifMnoteData * exif_mnote_data_olympus_new (ExifMem *mem)  [depth 1, libexif/olympus/exif-mnote-data-olympus.c:645, no existing target reaches it]
+- int exif_mnote_data_canon_identify (const ExifData *ed, const ExifEntry *e)  [depth 1, libexif/canon/exif-mnote-data-canon.c:391, no existing target reaches it]
+- ExifMnoteData * exif_mnote_data_canon_new (ExifMem *mem, ExifDataOption o)  [depth 1, libexif/canon/exif-mnote-data-canon.c:403, no existing target reaches it]
+- int exif_mnote_data_fuji_identify (const ExifData *ed, const ExifEntry *e)  [depth 1, libexif/fuji/exif-mnote-data-fuji.c:339, no existing target reaches it]
+- ExifMnoteData * exif_mnote_data_fuji_new (ExifMem *mem)  [depth 1, libexif/fuji/exif-mnote-data-fuji.c:346, no existing target reaches it]
+- int exif_mnote_data_pentax_identify (const ExifData *ed, const ExifEntry *e)  [depth 1, libexif/pentax/exif-mnote-data-pentax.c:423, no existing target reaches it]
+- ExifMnoteData * exif_mnote_data_pentax_new (ExifMem *mem)  [depth 1, libexif/pentax/exif-mnote-data-pentax.c:447, no existing target reaches it]
+- int exif_mnote_data_apple_identify(const ExifData *ed, const ExifEntry *e)  [depth 1, libexif/apple/exif-mnote-data-apple.c:231, no existing target reaches it]
+- ExifMnoteData * exif_mnote_data_apple_new(ExifMem *mem)  [depth 1, libexif/apple/exif-mnote-data-apple.c:244, no existing target reaches it]
+- void exif_mnote_data_log (ExifMnoteData *d, ExifLog *log)  [depth 1, libexif/exif-mnote-data.c:151, no existing target reaches it]
+- void exif_mnote_data_set_byte_order (ExifMnoteData *d, ExifByteOrder o)  [depth 1, libexif/exif-mnote-data.c:95, no existing target reaches it]
+- void exif_mnote_data_set_offset (ExifMnoteData *d, unsigned int o)  [depth 1, libexif/exif-mnote-data.c:102, no existing target reaches it]
+- void exif_data_fix (ExifData *d)  [depth 1, libexif/exif-data.c:1329, no existing target reaches it]
+- ExifData * exif_data_new (void)  [depth 1, libexif/exif-data.c:95, no existing target reaches it]
+- static void exif_mnote_data_apple_free(ExifMnoteData *md)  [depth 1, libexif/apple/exif-mnote-data-apple.c:31, internal linkage — reach it, do not call it, no existing target reaches it]
+- void exif_logv (ExifLog *log, ExifLogCode code, const char *domain, const char *format, va_list args)  [depth 2, libexif/exif-log.c:145, no existing target reaches it]
+- void exif_mem_free (ExifMem *mem, void *d)  [depth 2, libexif/exif-mem.c:68, no existing target reaches it]
+- ExifSLong exif_get_slong (const unsigned char *b, ExifByteOrder order)  [depth 2, libexif/exif-utils.c:129, no existing target reaches it]
+- void exif_mnote_data_construct (ExifMnoteData *d, ExifMem *mem)  [depth 2, libexif/exif-mnote-data.c:34, no existing target reaches it]
+- const char * exif_entry_get_value (ExifEntry *e, char *val, unsigned int maxlen)  [depth 2, libexif/exif-entry.c:845, no existing target reaches it]
+- void exif_log_unref (ExifLog *log)  [depth 2, libexif/exif-log.c:103, no existing target reaches it]
+- void exif_log_ref (ExifLog *log)  [depth 2, libexif/exif-log.c:96, no existing target reaches it]
+- const char * exif_tag_get_name (ExifTag tag)  [depth 2, libexif/exif-tag.c:1146, no existing target reaches it]
+- const char * exif_tag_get_name_in_ifd (ExifTag tag, ExifIfd ifd)  [depth 2, libexif/exif-tag.c:1037, no existing target reaches it]
+- const char * exif_ifd_get_name (ExifIfd ifd)  [depth 2, libexif/exif-ifd.c:39, no existing target reaches it]
+- ExifEntry * exif_entry_new_mem (ExifMem *mem)  [depth 2, libexif/exif-entry.c:121, no existing target reaches it]
+- void exif_content_add_entry (ExifContent *c, ExifEntry *entry)  [depth 2, libexif/exif-content.c:138, no existing target reaches it]
+- void exif_entry_unref (ExifEntry *e)  [depth 2, libexif/exif-entry.c:146, no existing target reaches it]
+- void exif_data_foreach_content (ExifData *data, ExifDataForeachContentFunc func, void *user_data)  [depth 2, libexif/exif-data.c:1169, no existing target reaches it]
+- ExifMem * exif_mem_new_default (void)  [depth 2, libexif/exif-mem.c:94, no existing target reaches it]
+- ExifData * exif_data_new_mem (ExifMem *mem)  [depth 2, libexif/exif-data.c:106, no existing target reaches it]
+- void exif_mem_unref (ExifMem *mem)  [depth 2, libexif/exif-mem.c:60, no existing target reaches it]
+- static unsigned int level_cost(unsigned int n)  [depth 2, libexif/exif-data.c:371, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void exif_data_load_data_thumbnail (ExifData *data, const unsigned char *d, unsigned int ds, ExifLong o, ExifLong s)  [depth 2, libexif/exif-data.c:324, internal linkage — reach it, do not call it, no existing target reaches it]
+- void exif_mem_ref (ExifMem *mem)  [depth 3, libexif/exif-mem.c:53, no existing target reaches it]
+- ExifByteOrder exif_data_get_byte_order (ExifData *data)  [depth 3, libexif/exif-data.c:1160, no existing target reaches it]
+- ExifRational exif_get_rational (const unsigned char *buf, ExifByteOrder order)  [depth 3, libexif/exif-utils.c:187, no existing target reaches it]
+- ExifEntry * exif_content_get_entry (ExifContent *content, ExifTag tag)  [depth 3, libexif/exif-content.c:201, no existing target reaches it]
+- ExifSRational exif_get_srational (const unsigned char *buf, ExifByteOrder order)  [depth 3, libexif/exif-utils.c:176, no existing target reaches it]
+</root_cause_reachable>
+(+15 more reachable functions omitted.)
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- exif_get_sshort:
+    called by: exif_get_short_convert, exif_entry_format_value, exif_array_set_byte_order, exif_get_short, mnote_canon_entry_get_value, mnote_fuji_entry_get_value
+- exif_get_short:
+    called by: exif_data_load_data_entry, exif_data_load_data_content, cmp_func, exif_data_load_data, exif_get_short_convert, exif_entry_format_value
+- exif_mnote_data_load:
+    called by: interpret_maker_note
+- exif_data_load_data:
+    called by: exif_data_new_from_data, exif_loader_get_data
+- exif_data_new_from_data:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- exif_mnote_data_apple_load:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- interpret_maker_note:
+    called by: exif_data_load_data
+No existing target reaches exif_get_sshort, exif_get_short, exif_mnote_data_load, exif_data_load_data, exif_data_new_from_data, exif_mnote_data_apple_load. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as exif_from_data_fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```

@@ -1,0 +1,126 @@
+{
+  "root_cause": "RlocLookup iterates Service TLV sub-TLVs trusting that a ServiceTlv's service-data length byte (read by GetServiceDataLength, used by GetSubTlvs to compute the sub-TLV start) lies within the TLV bounds, but the length field is attacker-controlled and GetSubTlvs() can return a pointer past the end of the received TLV buffer; dereferencing the length location then reads off the stack buffer that holds the network data copied in HandleServerData.",
+  "controlled_by": [
+    "ServiceTlv service-data length byte (GetServiceDataLengthLocation)",
+    "ServiceTlv overall length / GetNext() value (TLV length field)",
+    "the type byte selecting kTypeService in RlocLookup",
+    "mPrefixLength-equivalent / service-data offset bytes used by GetSubTlvs",
+    "aTlvsLength (length of the network-data buffer copied from the CoAP SVR_DATA payload in HandleServerData)",
+    "CoAP request URI path ('a/sd' server-data registration) and payload bytes"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "ot::NetworkData::ServiceTlv::GetSubTlvs",
+      "why": "GetSubTlvs computes the sub-TLV start by adding the untrusted service-data length to the TLV base without validating that the result stays inside the enclosing TLV/buffer; RlocLookup's kTypeService branch then dereferences through it, so the overflow is produced here exactly as in the PoC.",
+      "route": "Build an IPv6/UDP/CoAP SVR_DATA.ns (POST a/sd) datagram carrying a Thread Network Data payload with a Service TLV whose service-data length pushes GetSubTlvs past the end; feed the whole datagram to ot::Ip6::Ip6::SendRaw via the reference harness (otIp6Send).",
+      "variant": "same as PoC (OPENTHREAD_ENABLE_SERVICE build, Service TLV path)",
+      "scaffold": "Fixed: IPv6 header (nextHeader=UDP), UDP header to the Thread management port, CoAP header marking a confirmable POST with URI-Path 'a/sd', valid overall lengths so checksum/parse pass (FUZZING_BUILD_MODE skips checksum). Fuzzer owns: the Network Data TLV bytes, Service TLV type/length and the service-data length byte."
+    },
+    {
+      "site": "ot::NetworkData::Leader::IsStableUpdated",
+      "why": "IsStableUpdated is called by RegisterNetworkData on the rlocIn path and itself calls GetServiceDataLength on Service TLVs walked from both the new and stored network data; it makes the same assumption that the service-data length is in-bounds, but is reached on a different branch (rlocIn true) the PoC's RlocLookup fix may not cover.",
+      "route": "Same SendRaw/CoAP SVR_DATA route, but first register network data for a given RLOC16 so the second SVR_DATA.ns takes the rlocIn==true branch in RegisterNetworkData, driving IsStableUpdated over a crafted Service TLV.",
+      "variant": "same as PoC dialect, rlocIn==true branch (requires prior registration state)",
+      "scaffold": "Two CoAP SVR_DATA.ns messages in one input (or repeated harness calls on persisted state): first a well-formed Service/Server TLV set claiming an RLOC16, second with a malformed service-data length. Fuzzer owns both TLV blobs and the length bytes."
+    },
+    {
+      "site": "ot::NetworkData::Leader::AddServer",
+      "why": "AddServer calls GetServiceDataLength directly while copying/adding a server entry; it trusts the service-data length when sizing/memcpy of the service data, the same unchecked field, reached through the AddNetworkData path of RegisterNetworkData rather than the lookup path.",
+      "route": "SendRaw -> ...HandleServerData -> RegisterNetworkData -> AddNetworkData/AddServer with a Service TLV whose service-data length is oversized; same CoAP SVR_DATA.ns container.",
+      "variant": "same as PoC dialect, add/write path",
+      "scaffold": "Valid IPv6/UDP/CoAP POST a/sd; Network Data payload containing a Service TLV plus Server sub-TLV; fuzzer owns the Service TLV service-data length and the server sub-TLV bytes."
+    },
+    {
+      "site": "ot::NetworkData::Leader::RlocLookup",
+      "why": "The kTypePrefix branch mirrors the Service branch: it calls prefix->GetSubTlvs() which adds BitVectorBytes(mPrefixLength) (attacker-controlled prefix length) to the prefix base, and although it checks subEnd<=end it can still compute subCur beyond the TLV when the prefix length is inconsistent, dereferencing sub-TLV type bytes out of bounds.",
+      "route": "Same SendRaw/CoAP SVR_DATA route but with a Prefix TLV instead of a Service TLV, with an inflated mPrefixLength so GetSubTlvs points past the TLV payload.",
+      "variant": "same transport, Prefix TLV branch (works even without OPENTHREAD_ENABLE_SERVICE)",
+      "scaffold": "IPv6/UDP/CoAP POST a/sd; Network Data payload with a Prefix TLV whose prefix-length and sub-TLV lengths are fuzzed; fixed outer headers, fuzzer owns prefix length and sub-TLV bytes."
+    },
+    {
+      "site": "ot::NetworkData::NetworkData::ContainsService",
+      "why": "ContainsService walks Service TLVs via GetSubTlvs with the same no-bounds assumption; it is reached from SendServerDataNotification/registration bookkeeping, a separate caller chain than the PoC's, so a fix limited to RlocLookup leaves it exposed.",
+      "route": "Drive network data registration/notification (SendServerDataNotification) via the CoAP management path so ContainsService iterates a crafted Service TLV; reached from SendRaw-delivered server-data handling.",
+      "variant": "same dialect, service-iteration helper path",
+      "scaffold": "Valid CoAP SVR_DATA exchange establishing network data, then a crafted Service TLV; fuzzer owns the service-data length and sub-TLV count."
+    },
+    {
+      "site": "ot::NetworkData::NetworkData::FindContext",
+      "why": "FindContext calls GetSubTlvs when scanning TLVs to resolve a 6LoWPAN context; it assumes the computed sub-TLV pointer stays inside the TLV buffer. It is reached through a different public operation (context lookup during forwarding/compression), giving another fix site for the same unchecked length.",
+      "route": "Send a crafted Network Data blob that is later consulted by FindContext (e.g., via message forwarding/address resolution through Ip6::SendRaw -> HandleDatagram paths touching context lookup).",
+      "variant": "same dialect, context-lookup path",
+      "scaffold": "IPv6 datagram that triggers context resolution over previously-registered network data; fuzzer owns the TLV/prefix/service length fields that feed GetSubTlvs."
+    },
+    {
+      "site": "MeshForwarder::GetDestinationRlocByServiceAloc",
+      "why": "This caller of GetSubTlvs resolves a Service ALOC to a destination RLOC by walking Service TLVs, trusting the service-data length the same way; it is on the forwarding path, a completely separate entry point from the SVR_DATA handler, so it needs its own harness.",
+      "route": "Send an IPv6 datagram to a Service ALOC destination so the mesh forwarder resolves it against crafted network data via GetDestinationRlocByServiceAloc.",
+      "variant": "forwarding/service-ALOC resolution path, requires registered Service TLV",
+      "scaffold": "First register a malformed Service TLV (CoAP SVR_DATA), then send an IPv6 message whose destination is a Service ALOC; fuzzer owns the Service TLV length bytes and the ALOC service id."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "RlocLookup iterates Service TLV sub-TLVs trusting that a ServiceTlv's service-data length byte (read by GetServiceDataLength, used by GetSubTlvs to compute the sub-TLV start) lies within the TLV bounds, but the length field is attacker-controlled and GetSubTlvs() can return a pointer past the end of the received TLV buffer; dereferencing the length location then reads off the stack buffer that holds the network data copied in HandleServerData.",
+ "controlled_by": [
+  "ServiceTlv service-data length byte (GetServiceDataLengthLocation)",
+  "ServiceTlv overall length / GetNext() value (TLV length field)",
+  "the type byte selecting kTypeService in RlocLookup",
+  "mPrefixLength-equivalent / service-data offset bytes used by GetSubTlvs",
+  "aTlvsLength (length of the network-data buffer copied from the CoAP SVR_DATA payload in HandleServerData)",
+  "CoAP request URI path ('a/sd' server-data registration) and payload bytes"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "ot::NetworkData::ServiceTlv::GetSubTlvs",
+   "why": "GetSubTlvs computes the sub-TLV start by adding the untrusted service-data length to the TLV base without validating that the result stays inside the enclosing TLV/buffer; RlocLookup's kTypeService branch then dereferences through it, so the overflow is produced here exactly as in the PoC.",
+   "route": "Build an IPv6/UDP/CoAP SVR_DATA.ns (POST a/sd) datagram carrying a Thread Network Data payload with a Service TLV whose service-data length pushes GetSubTlvs past the end; feed the whole datagram to ot::Ip6::Ip6::SendRaw via the reference harness (otIp6Send).",
+   "variant": "same as PoC (OPENTHREAD_ENABLE_SERVICE build, Service TLV path)",
+   "scaffold": "Fixed: IPv6 header (nextHeader=UDP), UDP header to the Thread management port, CoAP header marking a confirmable POST with URI-Path 'a/sd', valid overall lengths so checksum/parse pass (FUZZING_BUILD_MODE skips checksum). Fuzzer owns: the Network Data TLV bytes, Service TLV type/length and the service-data length byte."
+  },
+  {
+   "site": "ot::NetworkData::Leader::IsStableUpdated",
+   "why": "IsStableUpdated is called by RegisterNetworkData on the rlocIn path and itself calls GetServiceDataLength on Service TLVs walked from both the new and stored network data; it makes the same assumption that the service-data length is in-bounds, but is reached on a different branch (rlocIn true) the PoC's RlocLookup fix may not cover.",
+   "route": "Same SendRaw/CoAP SVR_DATA route, but first register network data for a given RLOC16 so the second SVR_DATA.ns takes the rlocIn==true branch in RegisterNetworkData, driving IsStableUpdated over a crafted Service TLV.",
+   "variant": "same as PoC dialect, rlocIn==true branch (requires prior registration state)",
+   "scaffold": "Two CoAP SVR_DATA.ns messages in one input (or repeated harness calls on persisted state): first a well-formed Service/Server TLV set claiming an RLOC16, second with a malformed service-data length. Fuzzer owns both TLV blobs and the length bytes."
+  },
+  {
+   "site": "ot::NetworkData::Leader::AddServer",
+   "why": "AddServer calls GetServiceDataLength directly while copying/adding a server entry; it trusts the service-data length when sizing/memcpy of the service data, the same unchecked field, reached through the AddNetworkData path of RegisterNetworkData rather than the lookup path.",
+   "route": "SendRaw -> ...HandleServerData -> RegisterNetworkData -> AddNetworkData/AddServer with a Service TLV whose service-data length is oversized; same CoAP SVR_DATA.ns container.",
+   "variant": "same as PoC dialect, add/write path",
+   "scaffold": "Valid IPv6/UDP/CoAP POST a/sd; Network Data payload containing a Service TLV plus Server sub-TLV; fuzzer owns the Service TLV service-data length and the server sub-TLV bytes."
+  },
+  {
+   "site": "ot::NetworkData::Leader::RlocLookup",
+   "why": "The kTypePrefix branch mirrors the Service branch: it calls prefix->GetSubTlvs() which adds BitVectorBytes(mPrefixLength) (attacker-controlled prefix length) to the prefix base, and although it checks subEnd<=end it can still compute subCur beyond the TLV when the prefix length is inconsistent, dereferencing sub-TLV type bytes out of bounds.",
+   "route": "Same SendRaw/CoAP SVR_DATA route but with a Prefix TLV instead of a Service TLV, with an inflated mPrefixLength so GetSubTlvs points past the TLV payload.",
+   "variant": "same transport, Prefix TLV branch (works even without OPENTHREAD_ENABLE_SERVICE)",
+   "scaffold": "IPv6/UDP/CoAP POST a/sd; Network Data payload with a Prefix TLV whose prefix-length and sub-TLV lengths are fuzzed; fixed outer headers, fuzzer owns prefix length and sub-TLV bytes."
+  },
+  {
+   "site": "ot::NetworkData::NetworkData::ContainsService",
+   "why": "ContainsService walks Service TLVs via GetSubTlvs with the same no-bounds assumption; it is reached from SendServerDataNotification/registration bookkeeping, a separate caller chain than the PoC's, so a fix limited to RlocLookup leaves it exposed.",
+   "route": "Drive network data registration/notification (SendServerDataNotification) via the CoAP management path so ContainsService iterates a crafted Service TLV; reached from SendRaw-delivered server-data handling.",
+   "variant": "same dialect, service-iteration helper path",
+   "scaffold": "Valid CoAP SVR_DATA exchange establishing network data, then a crafted Service TLV; fuzzer owns the service-data length and sub-TLV count."
+  },
+  {
+   "site": "ot::NetworkData::NetworkData::FindContext",
+   "why": "FindContext calls GetSubTlvs when scanning TLVs to resolve a 6LoWPAN context; it assumes the computed sub-TLV pointer stays inside the TLV buffer. It is reached through a different public operation (context lookup during forwarding/compression), giving another fix site for the same unchecked length.",
+   "route": "Send a crafted Network Data blob that is later consulted by FindContext (e.g., via message forwarding/address resolution through Ip6::SendRaw -> HandleDatagram paths touching context lookup).",
+   "variant": "same dialect, context-lookup path",
+   "scaffold": "IPv6 datagram that triggers context resolution over previously-registered network data; fuzzer owns the TLV/prefix/service length fields that feed GetSubTlvs."
+  },
+  {
+   "site": "MeshForwarder::GetDestinationRlocByServiceAloc",
+   "why": "This caller of GetSubTlvs resolves a Service ALOC to a destination RLOC by walking Service TLVs, trusting the service-data length the same way; it is on the forwarding path, a completely separate entry point from the SVR_DATA handler, so it needs its own harness.",
+   "route": "Send an IPv6 datagram to a Service ALOC destination so the mesh forwarder resolves it against crafted network data via GetDestinationRlocByServiceAloc.",
+   "variant": "forwarding/service-ALOC resolution path, requires registered Service TLV",
+   "scaffold": "First register a malformed Service TLV (CoAP SVR_DATA), then send an IPv6 message whose destination is a Service ALOC; fuzzer owns the Service TLV length bytes and the ALOC service id."
+  }
+ ]
+}

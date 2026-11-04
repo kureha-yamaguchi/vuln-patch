@@ -1,0 +1,126 @@
+{
+  "root_cause": "The RAR5 filter runners assume that a filter's block range (solid_offset + block_start .. + block_length) lies entirely within the already-allocated window buffer and within what circular_memcpy can read, but these offsets/lengths come from untrusted filter descriptors in the compressed stream and are never validated against the actual window size (rar->cstate.window_mask / allocated window_buf). circular_memcpy reads past the end of window_buf when block_start/block_length exceed the window.",
+  "controlled_by": [
+    "filter descriptor block_start (flt->block_start) parsed from compressed stream",
+    "filter descriptor block_length (flt->block_length)",
+    "filter type (flt->type: FILTER_DELTA / FILTER_E8 / FILTER_E8E9 / FILTER_ARM)",
+    "rar->cstate.solid_offset (solid archive accumulated offset)",
+    "rar->cstate.window_mask / window_size allocated in init_unpack",
+    "rar->main.solid flag (drives the extract-and-dispose skip path)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "circular_memcpy",
+      "why": "This is the copy helper that actually overreads; every filter type reaches it via run_*_filter with unvalidated start/end offsets, so the same unchecked read exists regardless of which filter type is requested.",
+      "route": "archive_read_new + archive_read_support_format_rar5 + archive_read_open_memory(data,size); loop archive_read_next_header -> rar5_read_header -> process_base_block -> rar5_read_data_skip -> uncompress_file -> apply_filters -> run_filter -> circular_memcpy; fuzzer mutates filter block_start/block_length and window size fields.",
+      "variant": "same as PoC (solid RAR5 with filter descriptors)",
+      "scaffold": "Rar!\\x1a\\x07\\x01\\x00 signature, a HEAD_MAIN with solid flag set, then a HEAD_FILE with compressed data defining a filter whose block_start/block_length exceed window size; fuzzer owns the filter offset/length and window-size varint bytes."
+    },
+    {
+      "site": "run_delta_filter",
+      "why": "The FILTER_DELTA branch of run_filter reads the same window region using the same unvalidated flt->block_start/block_length and solid_offset; the fix to bound the window would have to cover this path too, and it reads the identical fields without checking them.",
+      "route": "Same public API path as PoC but craft the filter descriptor so flt->type == FILTER_DELTA; reach apply_filters -> run_filter -> run_delta_filter and its circular_memcpy/window reads.",
+      "variant": "RAR5 with a DELTA filter descriptor instead of E8/E8E9",
+      "scaffold": "Same RAR5 container as PoC but set the filter type field to the DELTA encoding and over-large block_start/block_length; fuzzer owns type, block_start, block_length."
+    },
+    {
+      "site": "run_arm_filter",
+      "why": "The FILTER_ARM branch likewise copies from window_buf using the attacker-controlled block range with no bound against the window; it is a distinct fix site that makes the same assumption as run_e8e9_filter.",
+      "route": "Public API path as PoC; craft filter descriptor with flt->type == FILTER_ARM so run_filter dispatches to run_arm_filter, which performs the same unchecked window access.",
+      "variant": "RAR5 with an ARM filter descriptor",
+      "scaffold": "RAR5 container as PoC with filter type set to ARM encoding and oversized block_start/block_length; fuzzer owns the type and offset/length varints."
+    },
+    {
+      "site": "run_filter",
+      "why": "run_filter mallocs filtered_buf of size flt->block_length (attacker-controlled) and passes block_start/block_length onward without validating them against the window; an integer-overflow or zero block_length here, or a block_length larger than available window data, feeds the overread. The bound belongs here before dispatch.",
+      "route": "Public API path as PoC; reach apply_filters -> run_filter with a filter whose block_length is extreme (0, huge, or overflowing); fuzzer mutates block_length.",
+      "variant": "same as PoC",
+      "scaffold": "Same RAR5 container; vary the filter block_length varint to extreme values while keeping a valid outer header; fuzzer owns block_length and block_start."
+    },
+    {
+      "site": "do_uncompress_file",
+      "why": "do_uncompress_file computes max_end_pos from flt->block_start vs write_ptr and decides when filters are 'fully covered' in apply_filters; it trusts block_start/block_length relative to write_ptr without checking them against window allocation, so the coverage check that gates run_filter is itself based on unvalidated offsets.",
+      "route": "Public API path; the solid extract-and-dispose path (rar5_read_data_skip -> uncompress_file -> do_uncompress_file) iterates process_block/apply_filters so a crafted filter whose block_start < write_ptr but beyond window triggers run_filter.",
+      "variant": "solid RAR5, skip/extract-and-dispose path",
+      "scaffold": "RAR5 with main.solid set and a following file header so process_base_block calls rar5_read_data_skip which drives do_uncompress_file; fuzzer owns filter offsets and block data sizes."
+    },
+    {
+      "site": "process_head_service",
+      "why": "process_head_service is another caller of rar5_read_data_skip, giving a second public entry route into uncompress_file/apply_filters/run_filter with the same unchecked filter offsets, reached via a HEAD_SERVICE record rather than HEAD_FILE.",
+      "route": "archive_read_open_memory then archive_read_next_header; craft a HEAD_SERVICE block with remaining compressed data containing a malicious filter; process_base_block -> process_head_service -> rar5_read_data_skip -> ... -> run_filter.",
+      "variant": "RAR5 with a HEAD_SERVICE (0x03) record carrying filtered compressed data",
+      "scaffold": "RAR5 signature + solid main header + HEAD_SERVICE record with bytes_remaining compressed stream defining an over-large filter; fuzzer owns the service block's filter descriptor fields."
+    },
+    {
+      "site": "init_unpack",
+      "why": "init_unpack allocates window_buf and sets window_mask from a size field in the main/file header; if that window size is chosen too small relative to the filter offsets used later, every downstream filter read overreads — the fix could also clamp or cross-check window size against filter ranges here.",
+      "route": "Public API path; craft main/file header so init_unpack allocates a small window_buf, then supply filter descriptors with block_start beyond that window; reached through normal rar5_read_header -> process_base_block flow.",
+      "variant": "RAR5 with a small declared window/dictionary size",
+      "scaffold": "RAR5 container with the window-size field in the compression-info header set minimal, plus filter descriptors with large offsets; fuzzer owns both the window-size varint and the filter offsets."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The RAR5 filter runners assume that a filter's block range (solid_offset + block_start .. + block_length) lies entirely within the already-allocated window buffer and within what circular_memcpy can read, but these offsets/lengths come from untrusted filter descriptors in the compressed stream and are never validated against the actual window size (rar->cstate.window_mask / allocated window_buf). circular_memcpy reads past the end of window_buf when block_start/block_length exceed the window.",
+ "controlled_by": [
+  "filter descriptor block_start (flt->block_start) parsed from compressed stream",
+  "filter descriptor block_length (flt->block_length)",
+  "filter type (flt->type: FILTER_DELTA / FILTER_E8 / FILTER_E8E9 / FILTER_ARM)",
+  "rar->cstate.solid_offset (solid archive accumulated offset)",
+  "rar->cstate.window_mask / window_size allocated in init_unpack",
+  "rar->main.solid flag (drives the extract-and-dispose skip path)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "circular_memcpy",
+   "why": "This is the copy helper that actually overreads; every filter type reaches it via run_*_filter with unvalidated start/end offsets, so the same unchecked read exists regardless of which filter type is requested.",
+   "route": "archive_read_new + archive_read_support_format_rar5 + archive_read_open_memory(data,size); loop archive_read_next_header -> rar5_read_header -> process_base_block -> rar5_read_data_skip -> uncompress_file -> apply_filters -> run_filter -> circular_memcpy; fuzzer mutates filter block_start/block_length and window size fields.",
+   "variant": "same as PoC (solid RAR5 with filter descriptors)",
+   "scaffold": "Rar!\\x1a\\x07\\x01\\x00 signature, a HEAD_MAIN with solid flag set, then a HEAD_FILE with compressed data defining a filter whose block_start/block_length exceed window size; fuzzer owns the filter offset/length and window-size varint bytes."
+  },
+  {
+   "site": "run_delta_filter",
+   "why": "The FILTER_DELTA branch of run_filter reads the same window region using the same unvalidated flt->block_start/block_length and solid_offset; the fix to bound the window would have to cover this path too, and it reads the identical fields without checking them.",
+   "route": "Same public API path as PoC but craft the filter descriptor so flt->type == FILTER_DELTA; reach apply_filters -> run_filter -> run_delta_filter and its circular_memcpy/window reads.",
+   "variant": "RAR5 with a DELTA filter descriptor instead of E8/E8E9",
+   "scaffold": "Same RAR5 container as PoC but set the filter type field to the DELTA encoding and over-large block_start/block_length; fuzzer owns type, block_start, block_length."
+  },
+  {
+   "site": "run_arm_filter",
+   "why": "The FILTER_ARM branch likewise copies from window_buf using the attacker-controlled block range with no bound against the window; it is a distinct fix site that makes the same assumption as run_e8e9_filter.",
+   "route": "Public API path as PoC; craft filter descriptor with flt->type == FILTER_ARM so run_filter dispatches to run_arm_filter, which performs the same unchecked window access.",
+   "variant": "RAR5 with an ARM filter descriptor",
+   "scaffold": "RAR5 container as PoC with filter type set to ARM encoding and oversized block_start/block_length; fuzzer owns the type and offset/length varints."
+  },
+  {
+   "site": "run_filter",
+   "why": "run_filter mallocs filtered_buf of size flt->block_length (attacker-controlled) and passes block_start/block_length onward without validating them against the window; an integer-overflow or zero block_length here, or a block_length larger than available window data, feeds the overread. The bound belongs here before dispatch.",
+   "route": "Public API path as PoC; reach apply_filters -> run_filter with a filter whose block_length is extreme (0, huge, or overflowing); fuzzer mutates block_length.",
+   "variant": "same as PoC",
+   "scaffold": "Same RAR5 container; vary the filter block_length varint to extreme values while keeping a valid outer header; fuzzer owns block_length and block_start."
+  },
+  {
+   "site": "do_uncompress_file",
+   "why": "do_uncompress_file computes max_end_pos from flt->block_start vs write_ptr and decides when filters are 'fully covered' in apply_filters; it trusts block_start/block_length relative to write_ptr without checking them against window allocation, so the coverage check that gates run_filter is itself based on unvalidated offsets.",
+   "route": "Public API path; the solid extract-and-dispose path (rar5_read_data_skip -> uncompress_file -> do_uncompress_file) iterates process_block/apply_filters so a crafted filter whose block_start < write_ptr but beyond window triggers run_filter.",
+   "variant": "solid RAR5, skip/extract-and-dispose path",
+   "scaffold": "RAR5 with main.solid set and a following file header so process_base_block calls rar5_read_data_skip which drives do_uncompress_file; fuzzer owns filter offsets and block data sizes."
+  },
+  {
+   "site": "process_head_service",
+   "why": "process_head_service is another caller of rar5_read_data_skip, giving a second public entry route into uncompress_file/apply_filters/run_filter with the same unchecked filter offsets, reached via a HEAD_SERVICE record rather than HEAD_FILE.",
+   "route": "archive_read_open_memory then archive_read_next_header; craft a HEAD_SERVICE block with remaining compressed data containing a malicious filter; process_base_block -> process_head_service -> rar5_read_data_skip -> ... -> run_filter.",
+   "variant": "RAR5 with a HEAD_SERVICE (0x03) record carrying filtered compressed data",
+   "scaffold": "RAR5 signature + solid main header + HEAD_SERVICE record with bytes_remaining compressed stream defining an over-large filter; fuzzer owns the service block's filter descriptor fields."
+  },
+  {
+   "site": "init_unpack",
+   "why": "init_unpack allocates window_buf and sets window_mask from a size field in the main/file header; if that window size is chosen too small relative to the filter offsets used later, every downstream filter read overreads \u2014 the fix could also clamp or cross-check window size against filter ranges here.",
+   "route": "Public API path; craft main/file header so init_unpack allocates a small window_buf, then supply filter descriptors with block_start beyond that window; reached through normal rar5_read_header -> process_base_block flow.",
+   "variant": "RAR5 with a small declared window/dictionary size",
+   "scaffold": "RAR5 container with the window-size field in the compression-info header set minimal, plus filter descriptors with large offsets; fuzzer owns both the window-size varint and the filter offsets."
+  }
+ ]
+}

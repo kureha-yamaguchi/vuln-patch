@@ -1,0 +1,138 @@
+{
+  "root_cause": "The pre-R13 header-variable free (header_variables_r11.spec, reached through dwg_free_preR13_header_vars) assumes it owns the handle-ref objects stored in dwg->header_vars. In fact those refs are global refs: dwg_add_Document creates them with dwg_add_handleref/dwg_new_ref while decode_preR13 runs, and dwg_new_ref registers each one in dwg->object_ref[]. So dwg_free releases the same pointer twice: first through the header var, then in the object_ref[] loop (free.c:1553). Nothing NULLs either alias, and nothing checks whether a ref is owned by object_ref.",
+  "controlled_by": [
+    "file magic/version string (AC1010 / any pre-R13 'ACxxxx' => header.version < R_13, which selects dwg_free_preR13_header_vars and decode_preR13)",
+    "the reference harness's dispatch on the leading 'AC' bytes (dwg_decode vs dxf_read)",
+    "pre-R13 header section contents: entity/table section offsets and counts (0xffffffff fields in the PoC), which decide whether decode_preR13 reaches dwg_add_Document before failing",
+    "whether decode returns an error (harness still calls dwg_free on the partially built dwg)",
+    "number of header handle vars set by dwg_add_Document (CLAYER, CELTYPE, TEXTSTYLE, DIMSTYLE, block-control refs, etc.)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "dwg_free_header_vars",
+      "why": "This is the R13+ header free generated from header_variables.spec. If its FIELD_HANDLE/HANDLE free macro frees header refs that were created by dwg_add_handleref/dwg_new_ref and also stored in object_ref[], dwg_free double-frees the same way. A fix confined to the r11 spec would leave this copy untouched.",
+      "route": "LLVMFuzzerTestOneInput: if data starts with 'AC', set dat.chain=data, dat.size=size, call dwg_decode(&dat,&dwg), then dwg_free(&dwg). Use an AC1015/AC1018 header so dwg->header.version >= R_13.",
+      "variant": "R13-R2000 DWG (AC1012/AC1014/AC1015)",
+      "scaffold": "6-byte 'AC1015' magic plus the R2000 file-header layout (section locator count and records). The fuzzer owns the section offsets and the header-variables section bytes."
+    },
+    {
+      "site": "dwg_free_preR13_header_vars",
+      "why": "This is the same spec, reached from an R2.x/R10/R11 version string other than AC1010. A different pre-R13 version takes different branches in header_variables_r11.spec (version-guarded fields), so other handle fields there may still be freed while also being aliased in object_ref[].",
+      "route": "Call dwg_decode on an AC1009 / AC1006 / AC1004 / AC2.10 header, then call dwg_free.",
+      "variant": "R11/R12 (AC1009) and R2.x-R9 version strings",
+      "scaffold": "'AC1009' magic followed by the pre-R13 fixed header (entity start/end, block/extra section offsets, table descriptors). The fuzzer owns the table counts, offsets and header var bytes."
+    },
+    {
+      "site": "dwg_free_object",
+      "why": "Pre-R13 table records and entities built by decode_preR13 (layer, style, ltype and block refs) are also created through dwg_add_handleref, so their refs live in object_ref[]. If the per-object free (the first or control-object loop in dwg_free) frees those refs too, the object_ref loop frees them a second time.",
+      "route": "dwg_decode on a pre-R13 file whose table sections contain valid LAYER/STYLE/LTYPE records with nonzero counts, then dwg_free.",
+      "variant": "pre-R13 with populated table sections",
+      "scaffold": "'AC1009' header with valid table descriptor (size, count, address) for LAYER/LTYPE/STYLE. The fuzzer owns the record bytes and the entity section."
+    },
+    {
+      "site": "dwg_add_Document",
+      "why": "dwg_add_Document is the public creator that installs header-var refs via dwg_add_handleref. It is reachable from the public dwg_api without any file, through dwg_new_Document, and freeing that document with dwg_free exercises the same alias/free mismatch for both pre-R13 and R13+ versions.",
+      "route": "Use the fuzz bytes to choose a version for dwg_new_Document (or call dwg_add_Document directly), add a few objects with dwg_add_* APIs, then call dwg_free. Separately run the standard dwg_decode path on the main input.",
+      "variant": "in-memory document creation (no file), version chosen by fuzz byte",
+      "scaffold": "No file bytes needed. The harness maps the first fuzz byte to a Dwg_Version_Type (R_11, R_2000 ...) and an imperial flag. The fuzzer owns the version and the count of added entities."
+    },
+    {
+      "site": "dwg_new_ref",
+      "why": "When realloc of object_ref[] grows the array, stale pointers or partially filled entries plus header aliases can be freed twice or freed after free. Every caller assumes the returned ref is owned only by object_ref[].",
+      "route": "dwg_decode on a pre-R13 file with many entities and table records, so that object_ref grows past its initial capacity, then dwg_free.",
+      "variant": "same as PoC (pre-R13) with large table and entity counts",
+      "scaffold": "'AC1010' header with large table counts and the entity section range. The fuzzer owns the counts and record bytes."
+    },
+    {
+      "site": "dxf_read_file / dwg_free (via in_dxf)",
+      "why": "The DXF importer (dxf_read in the reference harness, non-'AC' branch) also builds header refs with dwg_add_handleref and dwg_new_ref. For an old $ACADVER (AC1009) it sets header.version < R_13, so dwg_free takes the preR13 header-vars free on refs that are also in object_ref[].",
+      "route": "Input not starting with 'AC': set dat.chain=data, dat.size=size, call dxf_read_file-style decoding (dxf_read) as the reference harness does, then dwg_free.",
+      "variant": "ASCII DXF with $ACADVER AC1009 or older",
+      "scaffold": "'  0\\nSECTION\\n  2\\nHEADER\\n  9\\n$ACADVER\\n  1\\nAC1009\\n' followed by header vars (9/$CLAYER 8/...) and ENDSEC/EOF. The fuzzer owns the variable names and values."
+    },
+    {
+      "site": "dwg_free (control-object loop / object_ref loop)",
+      "why": "dwg_free is not idempotent: freed pointers are not NULLed. A second dwg_free on the same Dwg_Data (re-entrant use, or a library error path that already called dwg_free) double-frees the header vars and object_ref entries.",
+      "route": "Call dwg_decode on the input, then dwg_free(&dwg) twice. Also call dwg_decode, then dwg_free, then dwg_decode on the same buffer again into a fresh dwg.",
+      "variant": "same as PoC, repeated free",
+      "scaffold": "No extra bytes. The PoC-shaped input is passed unchanged."
+    },
+    {
+      "site": "dwg_free_summaryinfo / dwg_free_appinfo",
+      "why": "These are R2004+ section frees called from dwg_free right after the header-vars free. They also free strings and pointers that decode may share or leave partially initialised on error, with no NULLing.",
+      "route": "dwg_decode on an AC1018 file with SummaryInfo and AppInfo sections, then dwg_free.",
+      "variant": "R2004+ (AC1018/AC1021) sectioned DWG",
+      "scaffold": "'AC1018' magic with the encrypted R2004 file header and section map. The fuzzer owns the summaryinfo and appinfo section payloads."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The pre-R13 header-variable free (header_variables_r11.spec, reached through dwg_free_preR13_header_vars) assumes it owns the handle-ref objects stored in dwg->header_vars. In fact those refs are global refs: dwg_add_Document creates them with dwg_add_handleref/dwg_new_ref while decode_preR13 runs, and dwg_new_ref registers each one in dwg->object_ref[]. So dwg_free releases the same pointer twice: first through the header var, then in the object_ref[] loop (free.c:1553). Nothing NULLs either alias, and nothing checks whether a ref is owned by object_ref.",
+ "controlled_by": [
+  "file magic/version string (AC1010 / any pre-R13 'ACxxxx' => header.version < R_13, which selects dwg_free_preR13_header_vars and decode_preR13)",
+  "the reference harness's dispatch on the leading 'AC' bytes (dwg_decode vs dxf_read)",
+  "pre-R13 header section contents: entity/table section offsets and counts (0xffffffff fields in the PoC), which decide whether decode_preR13 reaches dwg_add_Document before failing",
+  "whether decode returns an error (harness still calls dwg_free on the partially built dwg)",
+  "number of header handle vars set by dwg_add_Document (CLAYER, CELTYPE, TEXTSTYLE, DIMSTYLE, block-control refs, etc.)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "dwg_free_header_vars",
+   "why": "This is the R13+ header free generated from header_variables.spec. If its FIELD_HANDLE/HANDLE free macro frees header refs that were created by dwg_add_handleref/dwg_new_ref and also stored in object_ref[], dwg_free double-frees the same way. A fix confined to the r11 spec would leave this copy untouched.",
+   "route": "LLVMFuzzerTestOneInput: if data starts with 'AC', set dat.chain=data, dat.size=size, call dwg_decode(&dat,&dwg), then dwg_free(&dwg). Use an AC1015/AC1018 header so dwg->header.version >= R_13.",
+   "variant": "R13-R2000 DWG (AC1012/AC1014/AC1015)",
+   "scaffold": "6-byte 'AC1015' magic plus the R2000 file-header layout (section locator count and records). The fuzzer owns the section offsets and the header-variables section bytes."
+  },
+  {
+   "site": "dwg_free_preR13_header_vars",
+   "why": "This is the same spec, reached from an R2.x/R10/R11 version string other than AC1010. A different pre-R13 version takes different branches in header_variables_r11.spec (version-guarded fields), so other handle fields there may still be freed while also being aliased in object_ref[].",
+   "route": "Call dwg_decode on an AC1009 / AC1006 / AC1004 / AC2.10 header, then call dwg_free.",
+   "variant": "R11/R12 (AC1009) and R2.x-R9 version strings",
+   "scaffold": "'AC1009' magic followed by the pre-R13 fixed header (entity start/end, block/extra section offsets, table descriptors). The fuzzer owns the table counts, offsets and header var bytes."
+  },
+  {
+   "site": "dwg_free_object",
+   "why": "Pre-R13 table records and entities built by decode_preR13 (layer, style, ltype and block refs) are also created through dwg_add_handleref, so their refs live in object_ref[]. If the per-object free (the first or control-object loop in dwg_free) frees those refs too, the object_ref loop frees them a second time.",
+   "route": "dwg_decode on a pre-R13 file whose table sections contain valid LAYER/STYLE/LTYPE records with nonzero counts, then dwg_free.",
+   "variant": "pre-R13 with populated table sections",
+   "scaffold": "'AC1009' header with valid table descriptor (size, count, address) for LAYER/LTYPE/STYLE. The fuzzer owns the record bytes and the entity section."
+  },
+  {
+   "site": "dwg_add_Document",
+   "why": "dwg_add_Document is the public creator that installs header-var refs via dwg_add_handleref. It is reachable from the public dwg_api without any file, through dwg_new_Document, and freeing that document with dwg_free exercises the same alias/free mismatch for both pre-R13 and R13+ versions.",
+   "route": "Use the fuzz bytes to choose a version for dwg_new_Document (or call dwg_add_Document directly), add a few objects with dwg_add_* APIs, then call dwg_free. Separately run the standard dwg_decode path on the main input.",
+   "variant": "in-memory document creation (no file), version chosen by fuzz byte",
+   "scaffold": "No file bytes needed. The harness maps the first fuzz byte to a Dwg_Version_Type (R_11, R_2000 ...) and an imperial flag. The fuzzer owns the version and the count of added entities."
+  },
+  {
+   "site": "dwg_new_ref",
+   "why": "When realloc of object_ref[] grows the array, stale pointers or partially filled entries plus header aliases can be freed twice or freed after free. Every caller assumes the returned ref is owned only by object_ref[].",
+   "route": "dwg_decode on a pre-R13 file with many entities and table records, so that object_ref grows past its initial capacity, then dwg_free.",
+   "variant": "same as PoC (pre-R13) with large table and entity counts",
+   "scaffold": "'AC1010' header with large table counts and the entity section range. The fuzzer owns the counts and record bytes."
+  },
+  {
+   "site": "dxf_read_file / dwg_free (via in_dxf)",
+   "why": "The DXF importer (dxf_read in the reference harness, non-'AC' branch) also builds header refs with dwg_add_handleref and dwg_new_ref. For an old $ACADVER (AC1009) it sets header.version < R_13, so dwg_free takes the preR13 header-vars free on refs that are also in object_ref[].",
+   "route": "Input not starting with 'AC': set dat.chain=data, dat.size=size, call dxf_read_file-style decoding (dxf_read) as the reference harness does, then dwg_free.",
+   "variant": "ASCII DXF with $ACADVER AC1009 or older",
+   "scaffold": "'  0\\nSECTION\\n  2\\nHEADER\\n  9\\n$ACADVER\\n  1\\nAC1009\\n' followed by header vars (9/$CLAYER 8/...) and ENDSEC/EOF. The fuzzer owns the variable names and values."
+  },
+  {
+   "site": "dwg_free (control-object loop / object_ref loop)",
+   "why": "dwg_free is not idempotent: freed pointers are not NULLed. A second dwg_free on the same Dwg_Data (re-entrant use, or a library error path that already called dwg_free) double-frees the header vars and object_ref entries.",
+   "route": "Call dwg_decode on the input, then dwg_free(&dwg) twice. Also call dwg_decode, then dwg_free, then dwg_decode on the same buffer again into a fresh dwg.",
+   "variant": "same as PoC, repeated free",
+   "scaffold": "No extra bytes. The PoC-shaped input is passed unchanged."
+  },
+  {
+   "site": "dwg_free_summaryinfo / dwg_free_appinfo",
+   "why": "These are R2004+ section frees called from dwg_free right after the header-vars free. They also free strings and pointers that decode may share or leave partially initialised on error, with no NULLing.",
+   "route": "dwg_decode on an AC1018 file with SummaryInfo and AppInfo sections, then dwg_free.",
+   "variant": "R2004+ (AC1018/AC1021) sectioned DWG",
+   "scaffold": "'AC1018' magic with the encrypted R2004 file header and section map. The fuzzer owns the summaryinfo and appinfo section payloads."
+  }
+ ]
+}

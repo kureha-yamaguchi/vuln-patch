@@ -1,0 +1,301 @@
+## Bug A
+
+Project: lwan  (original fuzz target template_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 post_process_template  /src/lwan/src/lib/lwan-template.c:1007
+  #1 parser_shutdown  /src/lwan/src/lib/lwan-template.c:1153
+  #2 parse_string  /src/lwan/src/lib/lwan-template.c:1185
+  #3 lwan_tpl_compile_string_full  /src/lwan/src/lib/lwan-template.c:1301
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6130000001c0 at pc 0x00000058ab48 bp 0x7f39627907d0 sp 0x7f39627907c8
+READ of size 4 at 0x6130000001c0 thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x58ab47 in post_process_template /src/lwan/src/lib/lwan-template.c:1007:28
+    #1 0x5867b2 in parser_shutdown /src/lwan/src/lib/lwan-template.c:1153:26
+    #2 0x584ee8 in parse_string /src/lwan/src/lib/lwan-template.c:1185:12
+    #3 0x584ca4 in lwan_tpl_compile_string_full /src/lwan/src/lib/lwan-template.c:1301:13
+    #4 0x59a89e in LLVMFuzzerTestOneInput /src/lwan/src/bin/fuzz/template_fuzzer.cc:65:11
+    #5 0x45dcb1 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #6 0x4488d1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:292:6
+    #7 0x44e58e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #8 0x478702 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #9 0x7f4131feb82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #10 0x421c88 in _start (/out/template_fuzzer+0x421c88)
+
+DEDUP_TOKEN: post_process_template--parser_shutdown--parse_string
+0x6130000001c0 is located 0 bytes to the right of 384-byte region [0x613000000040,0x6130000001c0)
+allocated by thread T0 here:
+    #0 0x5257f9 in realloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cpp:164:3
+    #1 0x55b9ff in lwan_array_append_heap /src/lwan/src/lib/lwan-array.c:80:20
+    #2 0x586b65 in emit_chunk /src/lwan/src/lib/lwan-template.c:563:13
+    #3 0x587231 in parser_identifier /src/lwan/src/lib/lwan-template.c:780:9
+    #4 0x584eb0 in parse_string /src/lwan/src/lib/lwan-template.c:1182:17
+    #5 0x584ca4 in lwan_tpl_compile_string_full /src/lwan/src/lib/lwan-template.c:1301:13
+    #6 0x59a89e in LLVMFuzzerTestOneInput /src/lwan/src/bin/fuzz/template_fuzzer.cc:65:11
+    #7 0x45dcb1 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #8 0x4488d1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:292:6
+    #9 0x44e58e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigne
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): post_process_template trusts the chunk array built by the parser to be well formed. It assumes every ACTION_IF_VARIABLE_NOT_EMPTY / ACTION_START_ITER chunk has a matching end chunk, and that an ACTION_LAST sentinel always sits inside the allocation. On that basis its inner `for (;; chunk++)` walks, and the `chunk = prev_chunk + 1` skip followed by the FOREACH increment, have no bound against the array's element count. A template whose opener and closer disagree, such as `{{rel_path?}}` closed by a plain `{{/rel_path}}`, still passes parser_shutdown's sanity checks but leaves no matching end chunk with equal data and no reachable terminator. The walk then reads chunk->action past the heap block that emit_chunk / lwan_array_append_heap allocated.
+  H1: post_process_template — The ACTION_START_ITER branch runs the same unbounded `for (;; chunk++)` walk. It looks for ACTION_END_ITER whose stored start index equals prev_index. A closer recorded with the wrong index, or a miss
+  H2: post_process_template — The negated not-empty form `{{^rel_path?}}` sets FLAGS_NEGATE on the IF_VARIABLE_NOT_EMPTY chunk and goes through the same pairing loop. The data comparison `chunk->data == prev_chunk->data` may fail 
+  H3: post_process_template — After handling a section, `chunk = prev_chunk + 1` is followed by the FOREACH increment, so one chunk is skipped. With adjacent or empty sections the skipped chunk can be ACTION_LAST or the last valid
+  H4: post_process_template — The ACTION_VARIABLE branch dereferences chunk->data as a lwan_var_descriptor. A section-close chunk whose data is an index or NULL (from mismatched pairing) could be reinterpreted as a VARIABLE. Misma
+  H5: parser_shutdown — parser_shutdown is the only gate before post_process_template. It checks the stack, symtab, negate and quote flags, but never checks that the last emitted chunk is ACTION_LAST or that the open/close k
+  H6: lwan_tpl_compile_string_full — The same parser is used with different template flags. Without LWAN_TPL_FLAG_CONST_TEMPLATE, text chunks are copied and freed differently, which changes chunk layout and FLAGS_NO_FREE handling around 
+  H7: lwan_tpl_apply — When post_process_template succeeds on an oddly paired template, cd->chunk may point at ACTION_LAST or one past it (`chunk + 1`). The interpreter then jumps through these chunk_descriptor pointers, tr
+  H8: parse_config — This is the parallel parser in lwan-config.c, with the same lexer/state-machine design (lex_next loop, state functions returning the next state). It trusts lexeme ring-buffer contents and section brac
+  H9: parse_key_value — It drains the lexeme ring buffer and joins keys, then processes LEXEME_VARIABLE_DEFAULT by calling lex_next again and trusting the next lexeme to exist and be a string. Like the template parser, it as
+  H10: cache_pruner_job — It walks a list (list_for_each_safe) and trusts entry state such as refs and time_to_die, the same list helpers used by parser_shutdown's stack teardown. This is low likelihood but shares the teardown
+
+## Harness (vp_harness_2)
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern "C" {
+#include "lwan.h"
+#include "lwan-template.h"
+}
+
+#include <cstddef>
+#include <cstdlib>
+
+struct file_list {
+    const char *full_path;
+    const char *rel_path;
+    const char *readme;
+    struct {
+        coro_function_t generator;
+
+        const char *icon;
+        const char *icon_alt;
+        const char *name;
+        const char *type;
+
+        int size;
+        const char *unit;
+
+        const char *zebra_class;
+    } file_list;
+};
+
+int directory_list_generator(struct coro *, void *)
+{
+    return 0;
+}
+
+#undef TPL_STRUCT
+#define TPL_STRUCT struct file_list
+static const struct lwan_var_descriptor file_list_desc[] = {
+    TPL_VAR_STR_ESCAPE(full_path),
+    TPL_VAR_STR_ESCAPE(rel_path),
+    TPL_VAR_STR_ESCAPE(readme),
+    TPL_VAR_SEQUENCE(file_list,
+                     directory_list_generator,
+                     ((const struct lwan_var_descriptor[]){
+                         TPL_VAR_STR(file_list.icon),
+                         TPL_VAR_STR(file_list.icon_alt),
+                         TPL_VAR_STR(file_list.name),
+                         TPL_VAR_STR(file_list.type),
+                         TPL_VAR_INT(file_list.size),
+                         TPL_VAR_STR(file_list.unit),
+                         TPL_VAR_STR(file_list.zebra_class),
+                         TPL_VAR_SENTINEL,
+                     })),
+    TPL_VAR_SENTINEL,
+};
+
+static void fill_vars(struct file_list *vars)
+{
+    memset(vars, 0, sizeof(*vars));
+    vars->full_path = "/full/<path>&\"x\"";
+    vars->rel_path = "rel'path";
+    vars->readme = "";
+    vars->file_list.generator = directory_list_generator;
+    vars->file_list.icon = "icon";
+    vars->file_list.icon_alt = "alt";
+    vars->file_list.name = "name";
+    vars->file_list.type = "type";
+    vars->file_list.size = 42;
+    vars->file_list.unit = "kB";
+    vars->file_list.zebra_class = "odd";
+}
+
+/* Compile, then render twice (render path after post_process_template
+ * rewrote chunk->data into chunk_descriptors). Rendering is a pure function
+ * of (template, variables), so the two outputs must match. */
+static void compile_and_render(const char *text, int flags_variant)
+{
+    struct lwan_tpl *tpl = lwan_tpl_compile_string_full(
+        text, file_list_desc,
+        flags_variant ? LWAN_TPL_FLAG_CONST_TEMPLATE : (enum lwan_tpl_flag)0);
+    if (!tpl)
+        return;
+
+    struct file_list vars;
+    fill_vars(&vars);
+
+    struct lwan_strbuf *a = lwan_tpl_apply(tpl, &vars);
+    struct lwan_strbuf *b = lwan_tpl_apply(tpl, &vars);
+
+    if (a && b) {
+        size_t la = lwan_strbuf_get_length(a);
+        size_t lb = lwan_strbuf_get_length(b);
+        if (la != lb ||
+            (la && memcmp(lwan_strbuf_get_buffer(a),
+                          lwan_strbuf_get_buffer(b), la) != 0)) {
+            fprintf(stderr,
+                    "[oracle:tpl-render-determinism] two renders of the same "
+                    "template with same vars differ (%zu vs %zu)\n",
+                    la, lb);
+            std::abort();
+        }
+    }
+
+    if (a)
+        lwan_strbuf_free(a);
+    if (b)
+        lwan_strbuf_free(b);
+
+    lwan_tpl_free(tpl);
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size > 32767)
+        size = 32767;
+
+    /* Anchor: same bytes-to-API mapping as the reference harness. */
+    char *copy = (char *)malloc(size + 1);
+    if (!copy)
+        return 0;
+    memcpy(copy, data, size);
+    copy[size] = '\0';
+
+    compile_and_render(copy, 1);
+
+    /* H3 container: splice the fuzz text between back-to-back empty
+     * sections, so adjacent/empty sections sit at start and at EOF. */
+    static const char *const prefixes[] = {
+        "{{rel_path?}}{{/rel_path?}}",
+        "{{#file_list}}{{/file_list}}",
+        "{{rel_path?}}{{#file_list}}{{/file_list}}{{/rel_path?}}",
+        "",
+    };
+    static const char *const suffixes[] = {
+        "{{#file_list}}{{/file_list}}",
+        "{{rel_path?}}{{/rel_path?}}",
+        "{{^rel_path?}}{{/rel_path?}}",
+        "{{rel_path?}}{{#file_list}}{{/file_list}}{{/rel_path?}}",
+    };
+
+    unsigned sel = size ? data[0] : 0;
+    const char *pre = prefixes[sel & 3];
+    const char *suf = suffixes[(sel >> 2) & 3];
+    int const_flag = (sel >> 4) & 1;
+
+    size_t lp = strlen(pre), ls = strlen(suf);
+    char *wrapped = (char *)malloc(lp + size + ls + 1);
+    if (wrapped) {
+        memcpy(wrapped, pre, lp);
+        memcpy(wrapped + lp, copy, size);
+        memcpy(wrapped + lp + size, suf, ls);
+        wrapped[lp + size + ls] = '\0';
+
+        compile_and_render(wrapped, const_flag);
+        free(wrapped);
+    }
+
+    free(copy);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@apply
+Stack (project frames, innermost first):
+  apply /src/lwan/src/lib/lwan-template.c
+  lwan_tpl_apply_with_buffer  /src/lwan/src/lib/lwan-template.c:1547
+  lwan_tpl_apply  /src/lwan/src/lib/lwan-template.c:1560
+  compile_and_render  /src/lwan/src/bin/fuzz/template_fuzzer.cc:88
+
+Sanitizer report:
+```
+==1791==ERROR: AddressSanitizer: SEGV on unknown address 0x00013ece6226 (pc 0x00000058549c bp 0x7f54f3107730 sp 0x7f54f3107680 T0)
+==1791==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x58549b in apply /src/lwan/src/lib/lwan-template.c
+    #1 0x58531b in lwan_tpl_apply_with_buffer /src/lwan/src/lib/lwan-template.c:1547:10
+    #2 0x585e5a in lwan_tpl_apply /src/lwan/src/lib/lwan-template.c:1560:9
+    #3 0x59ab98 in compile_and_render(char const*, int) /src/lwan/src/bin/fuzz/template_fuzzer.cc:88:29
+    #4 0x59aa0c in LLVMFuzzerTestOneInput /src/lwan/src/bin/fuzz/template_fuzzer.cc:155:9
+    #5 0x45dcd1 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #6 0x45fbd5 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:743:3
+    #7 0x460199 in fuzzer::Fuzzer::Loop(std::Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:792:3
+    #8 0x44e6a8 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #9 0x478722 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #10 0x7fe4dd03482f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #11 0x421ca8 in _start (/out/template_fuzzer+0x421ca8)
+
+DEDUP_TOKEN: apply--lwan_tpl_apply_with_buffer--lwan_tpl_apply
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/lwan/src/lib/lwan-template.c in apply
+==1791==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+
+
+artifact_prefix='/tmp/vp-art-5z1nz9cr/'; Test unit written to /tmp/vp-art-5z1nz9cr/crash-da39a3ee5e6b4b0d3255bfef95601890afd80709
+Base64: 
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/5 base64_validate /src/lwan/src/lib/base64.c:50
+UNCOVERED_FUNC: hits: 0 edges: 0/13 base64_encode /src/lwan/src/lib/base64.c:73
+UNCOVERED_FUNC: hits: 0 edges: 0/19 base64_decode /src/lwan/src/lib/base64.c:136
+UNCOVERED_FUNC: hits: 0 edges: 0/1 initialize_odd_constant /src/lwan/src/lib/hash.c:169
+UNCOVERED_FUNC: hits: 0 edges: 0/7 get_random_unsigned /src/lwan/src/lib/hash.c:84
+UNCOVERED_FUNC: hits: 0 edges: 0/5 hash_int_new /src/lwan/src/lib/hash.c:225
+UNCOVERED_FUNC: hits: 0 edges: 0/4 hash_internal_new /src/lwan/src/lib/hash.c:199
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hash_int_key_cmp /src/lwan/src/lib/hash.c:185
+UNCOVERED_FUNC: hits: 0 edges: 0/1 no_op /src/lwan/src/lib/hash.c:192
+UNCOVERED_FUNC: hits: 0 edges: 0/5 hash_str_new /src/lwan/src/lib/hash.c:233
+UNCOVERED_FUNC: hits: 0 edges: 0/8 hash_free /src/lwan/src/lib/hash.c:246
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hash_n_buckets /src/lwan/src/lib/hash.c:241
+UNCOVERED_FUNC: hits: 0 edges: 0/4 hash_add /src/lwan/src/lib/hash.c:379
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hash_add_entry /src/lwan/src/lib/hash.c:366
+UNCOVERED_FUNC: hits: 0 edges: 0/18 rehash /src/lwan/src/lib/hash.c:311
+UNCOVERED_FUNC: hits: 0 edges: 0/6 hash_add_unique /src/lwan/src/lib/hash.c:399
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hash_find /src/lwan/src/lib/hash.c:437
+UNCOVERED_FUNC: hits: 0 edges: 0/7 hash_find_entry /src/lwan/src/lib/hash.c:419
+UNCOVERED_FUNC: hits: 0 edges: 0/11 hash_del /src/lwan/src/lib/hash.c:447
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hash_get_count /src/lwan/src/lib/hash.c:494
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hash_iter_init /src/lwan/src/lib/hash.c:497
+UNCOVERED_FUNC: hits: 0 edges: 0/9 hash_iter_next /src/lwan/src/lib/hash.c:506
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hash_int_shift_mult /src/lwan/src/lib/hash.c:111
+UNCOVERED_FUNC: hits: 0 edges: 0/11 hash_add_entry_hashed /src/lwan/src/lib/hash.c:270
+UNCOVERED_FUNC: hits: 0 edges: 0/3 uint_to_string_2_digits /src/lwan/src/lib/int-to-str.c:35
+UNCOVERED_FUNC
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.55, "reason": "The crash comes from the harness's well-formed wrapper of back-to-back empty sections (empty input, sel=0) and fits post_process_template's `chunk = prev_chunk + 1` plus loop-increment skip. That skip would leave the next section opener's data unconverted, so apply jumps through a bogus chunk_descriptor pointer (wild read). This would be the same untrusted chunk-pairing walk in post_process_template that causes A, surfacing downstream in its consumer. The harness uses the API correctly."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.55,
+ "reason": "The crash comes from the harness's well-formed wrapper of back-to-back empty sections (empty input, sel=0) and fits post_process_template's `chunk = prev_chunk + 1` plus loop-increment skip. That skip would leave the next section opener's data unconverted, so apply jumps through a bogus chunk_descriptor pointer (wild read). This would be the same untrusted chunk-pairing walk in post_process_template that causes A, surfacing downstream in its consumer. The harness uses the API correctly.",
+ "signature": "AddressSanitizer:SEGV@apply",
+ "harness": "vp_harness_2",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

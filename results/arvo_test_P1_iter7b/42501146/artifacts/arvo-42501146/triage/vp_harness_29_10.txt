@@ -1,0 +1,238 @@
+## Bug A
+
+Project: kamailio  (original fuzz target fuzz_parse_msg)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 parse_content_length  /src/kamailio/src/core/parser/parse_content.c:251
+  #1 get_hdr_field  /src/kamailio/src/core/parser/msg_parser.c:180
+  #2 parse_headers  /src/kamailio/src/core/parser/msg_parser.c:336
+  #3 parse_msg  /src/kamailio/src/core/parser/msg_parser.c:704
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x603000000111 at pc 0x00000060c0ea bp 0x7fbab400a110 sp 0x7fbab400a108
+READ of size 1 at 0x603000000111 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x60c0e9 in parse_content_length /src/kamailio/src/core/parser/parse_content.c:251:2
+    #1 0x5c725a in get_hdr_field /src/kamailio/src/core/parser/msg_parser.c:180:8
+    #2 0x5d20cb in parse_headers /src/kamailio/src/core/parser/msg_parser.c:336:8
+    #3 0x5dd42b in parse_msg /src/kamailio/src/core/parser/msg_parser.c:704:6
+    #4 0x56c0b8 in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:20:9
+    #5 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #6 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #7 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #8 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7ff5760e80b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #10 0x41fa3d in _start (/out/fuzz_parse_msg+0x41fa3d)
+
+DEDUP_TOKEN: parse_content_length--get_hdr_field--parse_headers
+0x603000000111 is located 0 bytes to the right of 17-byte region [0x603000000100,0x603000000111)
+allocated by thread T0 here:
+    #0 0x521efd in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x43a0a7 in operator new(unsigned long) (/out/fuzz_parse_msg+0x43a0a7)
+    #2 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #3 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #4 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7ff5760e80b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+
+DEDUP_TOKEN: malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/kamailio/src/core/parser/parse_content.c:251:2 in parse_content_length
+Shadow bytes around the buggy address:
+  0x0c067fff7fd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c067fff7fe0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): parse_content_length() assumes the header body it scans is always followed by at least one readable byte (a terminator) beyond `end`. So it dereferences `p` unconditionally in the error path (`LM_ERR(... *p, *p)` after `p==end`). It also reads `*(p+1)` when a '\n' is the last byte, and does a second `*(p++)` after a trailing '\r' without re-checking `p<end`. Fuzz/raw buffers passed to parse_msg are not NUL-padded, so a message ending inside a Content-Length header ("L:3 " with no CRLF) reads one byte past the heap allocation.
+  H1: parse_content_length — In the header-terminator check, after a '\r' that is the last byte, `*(p++)!='\n'` reads `end[0]` without a bound check. This is a different statement from the error-path *p deref, so a fix limited to
+  H2: patch_content_length — Calls parse_headers(HDR_CONTENTLENGTH_F) which reaches get_hdr_field->parse_content_length on the same unpadded buffer; it is a second public-reachable caller that triggers the same under-read when th
+  H3: adjust_clen — Another independent caller of parse_headers(HDR_CONTENTLENGTH_F) on the raw msg->buf; reaches parse_content_length over the same non-NUL-terminated buffer and would hit the identical out-of-bounds rea
+  H4: sr_kemi_hdr_insert — Calls parse_headers(HDR_EOH_F,0) on the message, driving the header loop (and thus parse_content_length for a Content-Length header) over the untrusted buffer through a different public entry point.
+  H5: get_hdr_field — HDR_RETRY_AFTER_T path calls parse_retry_after(tmp,end,...) which scans a numeric body the same way as parse_content_length; a sibling number-parse helper reached from the same switch likely makes the
+  H6: parse_headers — parse_headers(next=1) re-enters the header loop from msg->unparsed; the second parse pass with HDR_CONTENTLENGTH_F re-walks the same final, unterminated header, so a fix that only hardens the first pa
+  H7: eval_elem — Routing-expression evaluation calls parse_headers(HDR_CSEQ_F) and other parse paths on the live msg; any header kind that is the last, unterminated field re-enters the same scanning helpers lacking an
+  H8: print_content_length — A sibling Content-Length routine in tm; it bounds against sizeof(content_length) but assumes int2str output fits and copies len bytes — worth checking that its length handling of an attacker-influence
+
+## Harness (vp_harness_29)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../parser/sdp/sdp.h"
+#include "../parser/parse_uri.c"
+#include "../parser/parse_hname2.h"
+#include "../parser/contact/parse_contact.h"
+#include "../parser/parse_refer_to.h"
+#include "../parser/parse_ppi_pai.h"
+#include "../parser/parse_privacy.h"
+#include "../parser/parse_diversion.h"
+
+int LLVMFuzzerInitialize(int *argc, char ***argv) {
+    ksr_hname_init_index();
+    return 0;
+}
+
+/*
+ * H4 route: emulate sr_kemi_hdr_insert's parse behavior.
+ *
+ * sr_kemi_hdr_insert() is static in kemi.c (not linkable), but its
+ * defining action on the untrusted buffer is:
+ *     parse_headers(msg, HDR_EOH_F, 0)
+ * i.e. a FULL walk of every header down to end-of-headers.  The
+ * reference harness only ever requests HDR_TO_F (stops at the first
+ * To header) and HDR_VIA_F (via parse_msg), so it may never walk a
+ * trailing Content-Length header that sits AFTER the To/Via headers.
+ *
+ * By requesting HDR_EOH_F on the live, non-NUL-terminated buffer we
+ * drive get_hdr_field -> parse_content_length over a message whose
+ * final, unterminated header is Content-Length -- the exact
+ * under-read the crash report describes, reached through the KEMI
+ * full-header-parse path rather than the reference generic path.
+ *
+ * The container (request line) is emitted here so the fuzzer starts
+ * inside the right dialect; the fuzz bytes become the header block so
+ * mutations can vary the terminator, the header name (compact 'l:' /
+ * long 'Content-Length:') and whether the buffer ends mid-body.
+ */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    /* Fixed request line + minimal mandatory headers to let parse_msg
+     * accept the message and reach the header loop; the fuzz payload is
+     * appended as additional header bytes. */
+    static const char prefix[] =
+        "INVITE sip:a@b SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP h\r\n";
+
+    size_t plen = sizeof(prefix) - 1;
+    size_t total = plen + size;
+
+    /* Build the message in an exact-sized (non over-allocated, non
+     * NUL-padded) heap buffer so ASan can observe reads past end -- the
+     * parser receives [buf, buf+len) and must never touch buf[len]. */
+    char *buf = (char *)malloc(total ? total : 1);
+    if (!buf)
+        return 0;
+
+    memcpy(buf, prefix, plen);
+    if (size)
+        memcpy(buf + plen, data, size);
+
+    sip_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.buf = buf;
+    msg.len = (unsigned int)total;
+
+    /* parse_msg does the first-line + first Via walk (HDR_VIA_F). */
+    if (parse_msg(msg.buf, msg.len, &msg) < 0) {
+        goto cleanup;
+    }
+
+    /* NEW ROUTE (H4): full-header parse exactly as sr_kemi_hdr_insert
+     * requests it.  This walks every header -- including a trailing,
+     * unterminated Content-Length header -- which the reference
+     * harness's HDR_TO_F / HDR_VIA_F walks may stop short of. */
+    parse_headers(&msg, HDR_EOH_F, 0);
+
+    /* Also explicitly request the Content-Length flag, the other flag
+     * sr_kemi callers combine; this forces the loop to keep walking if
+     * EOH was reached before Content-Length was resolved. */
+    parse_headers(&msg, HDR_CONTENTLENGTH_F, 0);
+
+    /* Re-entrant pass (next=1) over the same final, unterminated
+     * header, mirroring repeated KEMI header operations on one msg. */
+    parse_headers(&msg, HDR_CONTENTLENGTH_F, 1);
+
+cleanup:
+    free_sip_msg(&msg);
+    free(buf);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@parse_via
+Stack (project frames, innermost first):
+  parse_via  /src/kamailio/src/core/parser/parse_via.c:2067
+  get_hdr_field  /src/kamailio/src/core/parser/msg_parser.c:125
+  parse_headers  /src/kamailio/src/core/parser/msg_parser.c:336
+  parse_msg  /src/kamailio/src/core/parser/msg_parser.c:704
+
+Sanitizer report:
+```
+==11322==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6040000000fc at pc 0x00000064d6f6 bp 0x7f232e792d70 sp 0x7f232e792d68
+READ of size 1 at 0x6040000000fc thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x64d6f5 in parse_via /src/kamailio/src/core/parser/parse_via.c:2067:8
+    #1 0x5c7453 in get_hdr_field /src/kamailio/src/core/parser/msg_parser.c:125:8
+    #2 0x5d214b in parse_headers /src/kamailio/src/core/parser/msg_parser.c:336:8
+    #3 0x5dd4ab in parse_msg /src/kamailio/src/core/parser/msg_parser.c:704:6
+    #4 0x56c146 in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:71:9
+    #5 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #6 0x45a644 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) (/out/fuzz_parse_msg+0x45a644)
+    #7 0x45aad9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) (/out/fuzz_parse_msg+0x45aad9)
+    #8 0x44a344 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a344)
+    #9 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7fbecad1c0b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #11 0x41fa3d in _start (/out/fuzz_parse_msg+0x41fa3d)
+
+DEDUP_TOKEN: parse_via--get_hdr_field--parse_headers
+0x6040000000fc is located 0 bytes to the right of 44-byte region [0x6040000000d0,0x6040000000fc)
+allocated by thread T0 here:
+    #0 0x521efd in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x56c067 in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:57:25
+    #2 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #3 0x45a644 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) (/out/fuzz_parse_msg+0x45a644)
+    #4 0x45aad9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) (/out/fuzz_parse_msg+0x45aad9)
+    #5 0x44a344 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a344)
+    #6 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #7 0x7fbecad1c0b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+
+DEDUP_TOKEN: malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/kamailio/src/core/parser/parse_via.c:2067:8 in parse_via
+Shadow bytes around the buggy address:
+  0x0c087fff7fc0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff7fd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff7fe0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff8000: fa fa 00 00 00 00 00 00 fa fa 00 00 00 00 00 00
+=>0x0c087fff8010: fa fa 00 00 00 00 00 00 fa fa 00 00 00 00 00[04]
+  0x0c087fff8020: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8030: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8040: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Pois
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.85, "reason": "The crash is the same class of 1-byte heap-buffer-overflow under-read on the non-NUL-terminated message buffer, reached through get_hdr_field->parse_headers->parse_msg (the same header-scanning data flow as A); parse_via is a sibling header-body scanner lacking the same end-of-buffer bound check that A's fix could miss."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.85,
+ "reason": "The crash is the same class of 1-byte heap-buffer-overflow under-read on the non-NUL-terminated message buffer, reached through get_hdr_field->parse_headers->parse_msg (the same header-scanning data flow as A); parse_via is a sibling header-body scanner lacking the same end-of-buffer bound check that A's fix could miss.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@parse_via",
+ "harness": "vp_harness_29",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

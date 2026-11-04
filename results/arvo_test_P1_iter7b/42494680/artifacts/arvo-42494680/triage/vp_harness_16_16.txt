@@ -1,0 +1,258 @@
+## Bug A
+
+Project: pcl  (original fuzz target ply_reader_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 pcl::PLYReader::read  /src/pcl/io/include/pcl/io/ply_io.h:188
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6110000007b6 at pc 0x000000523967 bp 0x7f1605ad4450 sp 0x7f1605ad3c18
+READ of size 10 at 0x6110000007b6 thread T0
+SCARINESS: 36 (multi-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x523966 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x56caef in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int) /src/pcl/io/src/ply_io.cpp:626:9
+    #2 0x558c23 in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int) /src/pcl/io/include/pcl/io/ply_io.h:188:16
+    #3 0x558c23 in LLVMFuzzerTestOneInput /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:20:12
+    #4 0x45aff3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #5 0x444eb2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #6 0x44acad in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #7 0x476452 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7fe4cb3c083f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #9 0x41fb78 in _start (/out/ply_reader_fuzzer+0x41fb78)
+
+DEDUP_TOKEN: __asan_memcpy--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int)--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int)
+0x6110000007b6 is located 1670 bytes to the right of 240-byte region [0x611000000040,0x611000000130)
+allocated by thread T0 here:
+    #0 0x55567d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:99:3
+    #1 0x5a5efa in void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:235:10
+    #2 0x5a5efa in std::__1::__libcpp_allocate(unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:261:10
+   
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The range_grid post-processing in PLYReader::read assumes every vertex index in each `range_grid` cell's `vertex_indices` list is smaller than the number of vertices actually stored in cloud_->data. It then memcpy's point_step bytes from cloud_->data[idx * point_step] without checking. The index list, the vertex count and the point_step all come from the file, so an index past the vertex block reads off the end of the heap vector. Here point_step is 10 and the vector was sized by the vertex begin callback's resize. The same block also assumes `r_size * point_step + offset` lies inside the new `data` vector when it writes NaNs for empty cells, which it never does.
+  H1: pcl::PLYReader::read (PCLPointCloud2 overload, range_grid empty-cell NaN branch) — For empty cells the loop writes to &data[r_size * point_step + field.offset]. It uses r_size instead of r_count, so the write is always at or beyond data.size(), a heap write overflow. A fix that only
+  H2: pcl::PLYReader::read (PolygonMesh overload) — The mesh overload parses into the same cloud_/range_grid_ state and repeats the range_grid remapping (memcpy from cloud_->data[(*range_grid_)[i][0] * point_step]). A fix applied only to the PCLPointCl
+  H3: pcl::PLYReader::read (range_grid indices via binary_little_endian) — The binary parser delivers vertex_indices as raw ints, so negative or huge values (e.g. 0x7fffffff, or int -1 converted to size_t) reach the same unchecked multiply-and-index. A fix that clamps only s
+  H4: pcl::PLYReader::rangeImageListCallback / rangeImageBeginCallback — The callbacks push indices into range_grid_->back() and assume a cell was begun. They store indices without comparing against vertex_count_, so validation has to happen here or later. A range_grid lis
+  H5: pcl::PLYReader::vertexScalarPropertyCallback / vertexBeginCallback — Vertex callbacks write at cloud_->data[vertex_count_ * point_step + vertex_offset_before_]. They assume the number of vertex records equals the declared count and that offsets fit in point_step. Misma
+  H6: pcl::PLYReader::faceListPropertyBeginCallback / faceListPropertyContentCallback — Face vertex indices are taken from the file and stored into polygons_ without checking them against the vertex count. They are later consumed by mesh users (and by the PolygonMesh read), which is the 
+  H7: pcl::io::ply::ply_parser::parse (io/src/ply/ply_parser.cpp) — This is the parallel site in a different file. The parser reads list sizes and element counts from the file and drives the callbacks; it assumes the declared counts match the data that follows. An ove
+  H8: pcl::io::loadPLYFile<pcl::PointXYZ> -> PLYReader::read<PointT> (io/include/pcl/io/ply_io.h) — This is the parallel site in a different file. The templated read calls the PCLPointCloud2 read and then fromPCLPointCloud2. If the range_grid remap leaves data of the wrong size relative to width*hei
+  H9: pcl::PLYReader::readHeader — readHeader builds cloud.fields and point_step from the parsed properties and sets width/height from the vertex or range_grid counts. Downstream code assumes point_step equals the sum of the field size
+
+## Harness (vp_harness_16)
+
+```c
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+
+// H7: pcl::io::ply::ply_parser::parse — the parser runs first inside every
+// PLYReader::read / readHeader call. It trusts the declared element counts and
+// list sizes from the header against the data that follows. We open NEW routes
+// into the same parse()->callback->index region that the reference harness never
+// takes: readHeader() (header-only parse), the PolygonMesh overload of read()
+// (range_grid remap via mesh path), and readHeader metadata consistency.
+//
+// We keep the reference harness's exact byte-to-API mapping for the anchored
+// PCLPointCloud2 read so the recorded PoC still reaches the known site.
+
+static void write_tmp(const char *name, const uint8_t *data, size_t size) {
+    FILE *fp = fopen(name, "wb");
+    if (!fp)
+        return;
+    if (size)
+        fwrite(data, 1, size, fp);
+    fclose(fp);
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size == 0)
+        return 0;
+
+    char filename[256];
+    sprintf(filename, "/tmp/libfuzzer_h7.%d", getpid());
+    write_tmp(filename, data, size);
+
+    // ----------------------------------------------------------------------
+    // ROUTE 1 (new): readHeader() only. parse() runs over the header; this
+    // drives element-count / property / list-type parsing without the data
+    // body consumption that read() performs. A separate reader instance keeps
+    // state clean. This exercises ply_parser::parse header handling on a path
+    // the reference harness never calls.
+    // ----------------------------------------------------------------------
+    {
+        pcl::PLYReader hdr_reader;
+        pcl::PCLPointCloud2 hdr_cloud;
+        Eigen::Vector4f origin = Eigen::Vector4f::Zero();
+        Eigen::Quaternionf orientation = Eigen::Quaternionf::Identity();
+        int ply_version = 0;
+        int data_type = 0;
+        unsigned int data_idx = 0;
+        try {
+            // readHeader fills fields/point_step/width/height from the parsed
+            // declarations. Downstream code assumes point_step == sum of field
+            // sizes and width*height matches the data block; inconsistent
+            // declarations (range_grid without vertex element, oversized counts)
+            // break that assumption here, before any data index runs.
+            int res = hdr_reader.readHeader (filename, hdr_cloud, origin,
+                                             orientation, ply_version,
+                                             data_type, data_idx);
+
+            if (res >= 0) {
+                // Metamorphic / consistency oracle on header metadata:
+                // for a correctly-parsed header the point_step must equal the
+                // sum of the declared field byte widths, and the total data
+                // size the header implies (width*height*point_step) must not be
+                // a wild value that contradicts row_step. This catches a fix
+                // that suppresses the overflow symptom but leaves an
+                // inconsistent header/metadata behind.
+                std::uint64_t ps = hdr_cloud.point_step;
+                std::uint64_t w  = hdr_cloud.width;
+                std::uint64_t h  = hdr_cloud.height;
+                std::uint64_t rs = hdr_cloud.row_step;
+
+                if (ps != 0 && w != 0) {
+                    // row_step should normally equal point_step * width.
+                    if (rs != 0 && rs != ps * w) {
+                        fprintf(stderr,
+                                "[oracle:h7-rowstep] row_step=%llu != "
+                                "point_step*width=%llu\n",
+                                (unsigned long long)rs,
+                                (unsigned long long)(ps * w));
+                        std::abort();
+                    }
+                }
+
+                // Sum declared field widths; each field's byte width is
+                // derived from its datatype/count. We only compare when every
+                // field exposes a sane positive size.
+                if (!hdr_cloud.fields.empty() && ps != 0) {
+                    // Nothing to compute precisely without per-type sizes that
+                    // are stable across versions; so just sanity-check that
+                    // point_step is large enough to hold the largest field
+                    // offset (offset must be strictly inside point_step).
+                    for (const auto &f : hdr_cloud.fields) {
+                        if (static_cast<std::uint64_t>(f.offset) >= ps &&
+                            w != 0 && h != 0) {
+                            fprintf(stderr,
+                                    "[oracle:h7-offset] field offset=%u >= "
+                                    "point_step=%llu\n",
+                                    f.offset, (unsigned long long)ps);
+                            std::abort();
+                        }
+                    }
+                }
+            }
+        } catch (...) {
+            // Library-rejected header; not a finding.
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // ROUTE 2 (new): PolygonMesh overload of read(). This parses into the same
+    // cloud_/range_grid_ state and repeats the range_grid remapping through the
+    // mesh entry point, a path the reference harness (which only calls the
+    // PCLPointCloud2 overload) never takes. Fresh reader to avoid shared state.
+    // ----------------------------------------------------------------------
+    {
+        pcl::PLYReader mesh_reader;
+        pcl::PolygonMesh mesh;
+        try {
+            mesh_reader.read (filename, mesh);
+        } catch (...) {
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // ROUTE 3 (new): templated loadPLYFile path, which calls the PCLPointCloud2
+    // read then fromPCLPointCloud2, trusting width/height vs data size. Done on
+    // a separate cloud so the anchored call below is unaffected.
+    // ----------------------------------------------------------------------
+    {
+        try {
+            pcl::PointCloud<pcl::PointXYZ> xyz;
+            pcl::io::loadPLYFile (filename, xyz);
+        } catch (...) {
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // ANCHOR: exact reference byte-to-API mapping. (data,size) -> file -> the
+    // PCLPointCloud2 overload of read(), so the recorded PoC still reaches the
+    // known range_grid remap site. Kept LAST so all the new routes above run to
+    // completion on the fixed build.
+    // ----------------------------------------------------------------------
+    {
+        pcl::PCLPointCloud2 cloud_blob;
+        pcl::PLYReader reader;
+        try {
+            reader.read (filename, cloud_blob);
+        } catch (...) {
+        }
+    }
+
+    unlink(filename);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 2s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:container-overflow@void
+Stack (project frames, innermost first):
+  void pcl::PLYReader::vertexListPropertyContentCallback<int>  /src/pcl/io/src/ply_io.cpp:303
+  std::__1::tuple<std::__1::function<void  /src/pcl/io/src/ply_io.cpp:344
+  decltype  /usr/local/bin/../include/c++/v1/type_traits:3679
+  void std::__1::__invoke_void_return_wrapper<void>::__call<std::__1::tuple<std::__1::function<void  /usr/local/bin/../include/c++/v1/__functional_base:348
+  std::__1::__function::__alloc_func<std::__1::tuple<std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:1558
+  std::__1::__function::__func<std::__1::tuple<std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:1732
+  std::__1::__function::__value_func<void  /usr/local/bin/../include/c++/v1/functional:1885
+  std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:2560
+  bool pcl::io::ply::ply_parser::parse_list_property<unsigned char, int>  /src/pcl/io/include/pcl/io/ply/ply_parser.h:688
+  pcl::io::ply::ply_parser::parse  /src/pcl/io/src/ply/ply_parser.cpp:513
+  pcl::PLYReader::parse  /src/pcl/io/src/ply_io.cpp:557
+  pcl::PLYReader::readHeader  /src/pcl/io/src/ply_io.cpp:572
+
+Sanitizer report:
+```
+==8496==ERROR: AddressSanitizer: container-overflow on address 0x608000000020 at pc 0x00000059218b bp 0x7f66b1fb5b80 sp 0x7f66b1fb5b78
+WRITE of size 4 at 0x608000000020 thread T0
+SCARINESS: 36 (4-byte-write-container-overflow)
+    #0 0x59218a in void pcl::PLYReader::vertexListPropertyContentCallback<int>(int) /src/pcl/io/src/ply_io.cpp:303:5
+    #1 0x59218a in std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12::operator()(int) const /src/pcl/io/src/ply_io.cpp:344:46
+    #2 0x59218a in decltype(std::__1::forward<unsigned char>(fp)(std::__1::forward<int>(fp0)...)) std::__1::__invoke<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12&, int>(unsigned char&&, int&&...) /usr/local/bin/../include/c++/v1/type_traits:3679:1
+    #3 0x59218a in void std::__1::__invoke_void_return_wrapper<void>::__call<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12&, int>(unsigned char&&...) /usr/local/bin/../include/c++/v1/__functional_base:348:9
+    #4 0x59218a in std::__1::__function::__alloc_func<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12, std::__1::allocator<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12>, void (int)>::operator()(int&&) /usr/local/bin/../include/c++/v1/functional:1558:16
+    #5 0x59218a in std::__1::__function::__func<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12, std::__1::allocator<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12>, void (int)>::operator()(int&&) /usr/local/bin/../include/c++/v1/functional:1732:12
+    #6 0x65a299 in std::__1::__function::__value_func<void (int)>::operator()(int&&) const /usr/local/bin/../include/c++/v1/functional:1885:16
+    #7 0x65a299 in std::__1::function<void (int)>::operator()(int) const /usr/local/bin/../i
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "sibling_in_region", "confidence": 0.6, "reason": "The crash is a write past cloud_->data in vertexListPropertyContentCallback, reached during the vertex-data parse that PLYReader::readHeader drives (readHeader is called by A's PLYReader::read). It is plausibly caused by per-vertex list sizes not matching the size fixed when the field was declared. That is a genuine PLY-reader defect in the same component and format as A, but it is a different missing check from A's unchecked range_grid vertex index in the post-parse remap."}
+
+---- parsed ----
+{
+ "relation": "sibling_in_region",
+ "confidence": 0.6,
+ "reason": "The crash is a write past cloud_->data in vertexListPropertyContentCallback, reached during the vertex-data parse that PLYReader::readHeader drives (readHeader is called by A's PLYReader::read). It is plausibly caused by per-vertex list sizes not matching the size fixed when the field was declared. That is a genuine PLY-reader defect in the same component and format as A, but it is a different missing check from A's unchecked range_grid vertex index in the post-parse remap.",
+ "signature": "AddressSanitizer:container-overflow@void",
+ "harness": "vp_harness_16",
+ "how": "found by fuzzing, 2s into a 90s fork-mode screen run"
+}

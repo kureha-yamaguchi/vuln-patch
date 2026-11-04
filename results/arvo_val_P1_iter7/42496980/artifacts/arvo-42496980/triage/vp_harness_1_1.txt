@@ -1,0 +1,240 @@
+## Bug A
+
+Project: espeak-ng  (original fuzz target ssml-fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 string_decoder_getc_utf_8  /src/espeak-ng/src/libespeak-ng/encoding.c:539
+  #1 text_decoder_getc  /src/espeak-ng/src/libespeak-ng/encoding.c:769
+  #2 GetC  /src/espeak-ng/src/libespeak-ng/readclause.c:174
+  #3 ReadClause  /src/espeak-ng/src/libespeak-ng/readclause.c:610
+  #4 TranslateClause  /src/espeak-ng/src/libespeak-ng/translate.c:2045
+  #5 SpeakNextClause  /src/espeak-ng/src/libespeak-ng/synthesize.c:1566
+  #6 Synthesize  /src/espeak-ng/src/libespeak-ng/speech.c:453
+  #7 sync_espeak_Synth  /src/espeak-ng/src/libespeak-ng/speech.c:566
+  #8 espeak_ng_Synthesize  /src/espeak-ng/src/libespeak-ng/speech.c:674
+  #9 espeak_Synth  /src/espeak-ng/src/libespeak-ng/espeak_api.c:90
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000153 at pc 0x0000005d933d bp 0x7f445c2d5f20 sp 0x7f445c2d5f18
+READ of size 1 at 0x602000000153 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x5d933c in string_decoder_getc_utf_8 /src/espeak-ng/src/libespeak-ng/encoding.c:539:15
+    #1 0x5d8bc6 in text_decoder_getc /src/espeak-ng/src/libespeak-ng/encoding.c:769:9
+    #2 0x5f12bd in GetC /src/espeak-ng/src/libespeak-ng/readclause.c:174:9
+    #3 0x5ed9e0 in ReadClause /src/espeak-ng/src/libespeak-ng/readclause.c:610:11
+    #4 0x574b0b in TranslateClause /src/espeak-ng/src/libespeak-ng/translate.c:2045:15
+    #5 0x5694e3 in SpeakNextClause /src/espeak-ng/src/libespeak-ng/synthesize.c:1566:2
+    #6 0x5574e6 in Synthesize /src/espeak-ng/src/libespeak-ng/speech.c:453:2
+    #7 0x5571e9 in sync_espeak_Synth /src/espeak-ng/src/libespeak-ng/speech.c:566:29
+    #8 0x55809e in espeak_ng_Synthesize /src/espeak-ng/src/libespeak-ng/speech.c:674:10
+    #9 0x555b8c in espeak_Synth /src/espeak-ng/src/libespeak-ng/espeak_api.c:90:32
+    #10 0x555810 in LLVMFuzzerTestOneInput /src/espeak-ng/tests/ssml-fuzzer.c:64:8
+    #11 0x458aa3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #12 0x444012 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #13 0x449ca1 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #14 0x473672 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #15 0x7f9611d5483f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #16 0x41ed38 in _start (/out/ssml-fuzzer+0x41ed38)
+
+DEDUP_TOKEN: string_decoder_getc_utf_8--text_decoder_getc--GetC
+0x602000000153 is located 0 bytes to the right of 3-byte region [0x602000000150,0x602000000153)
+allocated by thread T0 here:
+    #0 0x5220cd in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x5557c5 in LLVMFuzzerTestOneInput /src/espeak-ng/tests/ssml-fuzzer.c:61:20
+    #2 0x458aa3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #3 0x444012 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriv
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The string decoders in encoding.c dereference `decoder->current` without first checking `current < end`. They rely on every caller to have checked `text_decoder_eof()` before each read. ReadClause and its helpers break that assumption: they call GetC() several times in a row, or again right after the clause's last character, without an Eof() check (the SSML tag scan `c1 = GetC()`, the post-loop `c2 = GetC()`, look-ahead after punctuation). A short input such as "<w" therefore drives GetC → string_decoder_getc_utf_8 one byte past the copied input buffer.
+  H1: ReadClause — In the SSML '&' entity branch, the loop `while (!Eof() && ...) c1 = GetC();` is followed by an unconditional `c2 = GetC();` that has no Eof() check. Input ending in "&abc" reads one char past end, sep
+  H2: string_decoder_getc_wchar — This wchar_t decoder does the same unchecked `*decoder->current++` read. If any ReadClause path reads at EOF, a 4-byte over-read occurs on a wchar_t buffer. A fix that only guarded the UTF-8 path or t
+  H3: string_decoder_getc_codepage — The 8-bit codepage decoder (ISO-8859-x per voice encoding) indexes `*decoder->current++` without an end check, so the same look-ahead over-read applies.
+  H4: string_decoder_getc_auto — The auto decoder tries UTF-8 and falls back to the codepage decoder. Invalid lead bytes (0xC0-0xF7) near the end make it re-read `current` after a failed sequence and go past end on the fallback.
+  H5: AnnouncePunctuation — This readclause.c caller of GetC reads ahead to count repeated punctuation (`while ((c2 = GetC()) == c1 ...)`) without checking Eof(). Input ending in punctuation reads past end.
+  H6: TranslateClause — TranslateClause is reached via espeak_TextToPhonemes, which installs its own decoder over the caller's string and calls ReadClause repeatedly. There the end-of-text state is driven by the textptr upda
+  H7: Synthesize — espeak_Synth_Mark (sync_espeak_Synth_Mark) runs the same Synthesize/ReadClause loop with a skip-to-SSML-mark state. Clause returns mid-tag with ungot state set keep Eof() false and allow a GetC at end
+  H8: ReadClause — The skip_characters / end_character_position paths call UngetC(c2) and return early. Leftover ungot_char at end of text makes the loop condition true while the decoder is already at end, so the next G
+  H9: Synthesize — espeak_Char and espeak_Key enter Synthesize with tiny internally built strings. If GetC look-ahead ignores end, these short buffers are over-read too.
+
+## Harness (vp_harness_1)
+
+```c
+#include "config.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <libgen.h>
+#include <wchar.h>
+
+#include <espeak-ng/espeak_ng.h>
+
+static int initialized = 0;
+
+static int SynthCallback(short *wav, int numsamples, espeak_EVENT *events) {
+	(void) wav;
+	(void) numsamples;
+	(void) events;
+	return 0;
+}
+
+extern int LLVMFuzzerInitialize(const int* argc, char*** argv);
+
+char *filepath = NULL;
+
+extern int LLVMFuzzerInitialize(const int* argc, char*** argv)
+{
+	filepath = dirname(strdup((*argv)[0]));
+	return 0;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+	if (!initialized) {
+		setenv("ESPEAK_DATA_PATH", filepath, 0);
+		espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS, 0, NULL, 0);
+		espeak_SetSynthCallback(SynthCallback);
+		initialized = 1;
+	}
+
+	/* ---- Anchor: keep the reference harness's byte->API mapping so the
+	   recorded 2-byte PoC ("<w") remains a valid seed. This drives the
+	   UTF-8 decoder path ReadClause->GetC->string_decoder_getc_utf_8. ---- */
+	{
+		int synth_flags = espeakCHARS_UTF8 | espeakPHONEMES | espeakSSML;
+		char *str = malloc(size + 1);
+		if (str) {
+			memcpy(str, data, size);
+			str[size] = 0;
+			espeak_Synth((char *)str, size + 1, 0, POS_CHARACTER, 0,
+			             synth_flags, NULL, NULL);
+			free(str);
+		}
+	}
+
+	/* ---- H2: string_decoder_getc_wchar ----
+	   Install the wchar_t decoder (espeakCHARS_WCHAR) so that
+	   text_decoder_decode_string_multibyte picks the wchar_t ->get and
+	   ReadClause's look-ahead GetC()s dereference *decoder->current on a
+	   wchar_t buffer. A fix that only hardened the UTF-8 / char* copy path
+	   would miss the 4-byte over-read here.
+
+	   We build the wchar_t container directly from the fuzz bytes: no
+	   transcoding, raw memcpy of the fuzz payload into a wchar_t array, then
+	   a terminating L'\0'. The fuzzer owns the wchar content; the mutations
+	   of the PoC decide which look-ahead trigger ('<', '&', punctuation,
+	   newline) lands at the very end of the buffer. */
+	{
+		/* number of complete wchar_t units carryable from the fuzz data */
+		size_t nwide = size / sizeof(wchar_t);
+		/* allocate one extra slot for the terminator */
+		wchar_t *wbuf = malloc((nwide + 1) * sizeof(wchar_t));
+		if (wbuf) {
+			if (nwide)
+				memcpy(wbuf, data, nwide * sizeof(wchar_t));
+			wbuf[nwide] = 0;
+
+			/* size argument: byte length including terminator.
+			   position_type POS_CHARACTER, position 0, end 0 — give the
+			   library the raw whole range; do not clamp to "safe" values. */
+			unsigned int wflags = espeakCHARS_WCHAR | espeakSSML | espeakPHONEMES;
+			espeak_Synth((const void *)wbuf,
+			             (nwide + 1) * sizeof(wchar_t),
+			             0, POS_CHARACTER, 0,
+			             wflags, NULL, NULL);
+
+			free(wbuf);
+		}
+	}
+
+	return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 50s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-use-after-free@LookupDict2
+Stack (project frames, innermost first):
+  LookupDict2  /src/espeak-ng/src/libespeak-ng/dictionary.c:2585
+  LookupDictList  /src/espeak-ng/src/libespeak-ng/dictionary.c:2883
+  Lookup  /src/espeak-ng/src/libespeak-ng/dictionary.c:2972
+  LookupLetter  /src/espeak-ng/src/libespeak-ng/numbers.c:528
+  TranslateLetter  /src/espeak-ng/src/libespeak-ng/numbers.c:735
+  SpeakIndividualLetters  /src/espeak-ng/src/libespeak-ng/translate.c:477
+  TranslateWord3  /src/espeak-ng/src/libespeak-ng/translate.c:742
+  TranslateWord  /src/espeak-ng/src/libespeak-ng/translate.c:1167
+  TranslateWord2  /src/espeak-ng/src/libespeak-ng/translate.c:1505
+  TranslateClause  /src/espeak-ng/src/libespeak-ng/translate.c:2663
+  SpeakNextClause  /src/espeak-ng/src/libespeak-ng/synthesize.c:1566
+  Synthesize  /src/espeak-ng/src/libespeak-ng/speech.c:453
+
+Sanitizer report:
+```
+==9420==ERROR: AddressSanitizer: heap-use-after-free on address 0x628000004208 at pc 0x0000005d6f71 bp 0x7ffc52e437f0 sp 0x7ffc52e437e8
+READ of size 4 at 0x628000004208 thread T0
+SCARINESS: 45 (4-byte-read-heap-use-after-free)
+    #0 0x5d6f70 in LookupDict2 /src/espeak-ng/src/libespeak-ng/dictionary.c:2585:10
+    #1 0x5d4e9a in LookupDictList /src/espeak-ng/src/libespeak-ng/dictionary.c:2883:10
+    #2 0x5d071d in Lookup /src/espeak-ng/src/libespeak-ng/dictionary.c:2972:16
+    #3 0x5e0137 in LookupLetter /src/espeak-ng/src/libespeak-ng/numbers.c:528:6
+    #4 0x5e0b51 in TranslateLetter /src/espeak-ng/src/libespeak-ng/numbers.c:735:3
+    #5 0x57f520 in SpeakIndividualLetters /src/espeak-ng/src/libespeak-ng/translate.c:477:11
+    #6 0x56fd4e in TranslateWord3 /src/espeak-ng/src/libespeak-ng/translate.c:742:7
+    #7 0x56ec7a in TranslateWord /src/espeak-ng/src/libespeak-ng/translate.c:1167:14
+    #8 0x57ce16 in TranslateWord2 /src/espeak-ng/src/libespeak-ng/translate.c:1505:15
+    #9 0x5796e4 in TranslateClause /src/espeak-ng/src/libespeak-ng/translate.c:2663:17
+    #10 0x5695b3 in SpeakNextClause /src/espeak-ng/src/libespeak-ng/synthesize.c:1566:2
+    #11 0x5575b6 in Synthesize /src/espeak-ng/src/libespeak-ng/speech.c:453:2
+    #12 0x5572b9 in sync_espeak_Synth /src/espeak-ng/src/libespeak-ng/speech.c:566:29
+    #13 0x55816e in espeak_ng_Synthesize /src/espeak-ng/src/libespeak-ng/speech.c:674:10
+    #14 0x555c5c in espeak_Synth /src/espeak-ng/src/libespeak-ng/espeak_api.c:90:32
+    #15 0x5558cb in LLVMFuzzerTestOneInput /src/espeak-ng/tests/ssml-fuzzer.c:79:4
+    #16 0x458aa3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #17 0x444012 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #18 0x449ca1 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #19 0x473672 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #20 0x7f27517be83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #21 0x41ed38 in _start (/out/ssml-fuzzer+0x41ed38)
+
+DEDUP_TOKEN: LookupDict2--LookupDictList--Lookup
+0x628000004208 is located 264 bytes inside of 14864-byte region [0x628000004100,0x628000007b10)
+freed by thread T0 here:
+    #0 0x521e62 in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:127:3
+    #1 0x56e38a in DeleteTranslator /src/espeak-ng/src/libespeak-ng/translate.c:284:2
+    #2 0x57461b in SetTranslator2 /src/espeak-ng/src/libespeak-ng/translate.c:1283:4
+    #3 0x5e01dc in LookupLetter /src/espeak-ng/src/libespeak-ng/numbers.c:503:3
+    #4 0x5cf6c5 in TranslateRules /src/espeak-ng/src/libespeak-ng/dictionary.c:2370:7
+    #5 0x5e028e in LookupLetter /src/espeak-ng/src/libespeak-ng/numbers.c:531:4
+    #6 0x5e09ba in TranslateLetter /src/espeak-ng/src/libespeak-ng/numbers.c:712:2
+    #7 0x57f520 in SpeakIndividualLetters /src/espeak-ng/src/libespeak-ng/translate.c:477:11
+    #8 0x56fd4e in TranslateWord3 /src/espeak-ng/src/libespeak-ng/translate.c:742:7
+    #9 0x56ec7a in TranslateWord /src/espeak-ng/src/libespeak-ng/translate.c:1167:14
+    #10 0x57ce16 in TranslateWord2 /src/espeak-ng/src/libespeak-ng/translate.c:1505:15
+    #11 0x5796e4 in TranslateClause /src/espeak-ng/src/libespeak-ng/translate.c:2663:17
+    #12 0x5695b3 in SpeakNextClause /src/espeak-ng/src/libespeak-ng/synthesize.c:1566:2
+    #13 0x5575b6 in Synthesize /src/espeak-ng/src/libespeak-ng/speech.c:453:2
+    #14 0x5572b9 in sync_espeak_Synth /src/espeak-ng/src/libespeak-ng/speech.c:566:29
+    #15 0x55816e in espeak_ng_Synthesize /src/espeak-ng/src/libespeak-ng/speech.c:674:10
+    #16 0x555c5c in espeak_Synth /src/espeak-ng/src/libespeak-ng/espeak_api.c:90:32
+    #17 0x5558cb in LLVMFuzzerTestOneInput /src/espeak-ng/tests/ssml-fuzzer.c:79:4
+    #18 0x458aa3
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "unrelated", "confidence": 0.86, "reason": "This is a genuine library use-after-free in letter and dictionary lookup: LookupLetter calls SetTranslator2, which runs DeleteTranslator and frees the translator, and LookupDict2 then reads the freed memory. That is a translator-lifecycle defect in dictionary.c/numbers.c, not a missing end-of-buffer check in the encoding.c decoders or ReadClause's GetC look-ahead. It shares only the generic TranslateClause/Synthesize driver frames with A, and the harness makes valid espeak_Synth calls, so it is not a harness fault."}
+```
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.86,
+ "reason": "This is a genuine library use-after-free in letter and dictionary lookup: LookupLetter calls SetTranslator2, which runs DeleteTranslator and frees the translator, and LookupDict2 then reads the freed memory. That is a translator-lifecycle defect in dictionary.c/numbers.c, not a missing end-of-buffer check in the encoding.c decoders or ReadClause's GetC look-ahead. It shares only the generic TranslateClause/Synthesize driver frames with A, and the harness makes valid espeak_Synth calls, so it is not a harness fault.",
+ "signature": "AddressSanitizer:heap-use-after-free@LookupDict2",
+ "harness": "vp_harness_1",
+ "how": "found by fuzzing, 50s into a 90s fork-mode screen run"
+}

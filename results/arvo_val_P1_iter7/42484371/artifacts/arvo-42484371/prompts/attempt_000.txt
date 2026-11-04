@@ -1,0 +1,1577 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x607000000d19 thread T0
+  crash stack (innermost first):
+    #0 bool LercNS::Lerc2::ReadTile<unsigned char>(unsigned char const**, unsigned char*, int, int, int, int, std::__1::vector<unsigned int, std::__1::allocator<unsigned int> >&) const  [gdal/frmts/mrf/libLERC/Lerc2.h:952]
+    #1 bool LercNS::Lerc2::ReadTiles<unsigned char>(unsigned char const**, unsigned char*) const  [gdal/frmts/mrf/libLERC/Lerc2.h:634]
+    #2 bool LercNS::Lerc2::Decode<unsigned char>(unsigned char const**, unsigned char*, unsigned char*)  [gdal/frmts/mrf/libLERC/Lerc2.h:367]
+    #3 GDAL_MRF::LERC_Band::Decompress(GDAL_MRF::buf_mgr&, GDAL_MRF::buf_mgr&)  [gdal/frmts/mrf/LERC_band.cpp:380]
+    #4 GDAL_MRF::GDALMRFRasterBand::IReadBlock(int, int, void*)  [gdal/frmts/mrf/mrf_band.cpp:817]
+    #5 GDALRasterBand::GetLockedBlockRef(int, int, int)  [gdal/gcore/gdalrasterband.cpp:1328]
+    #6 GDALRasterBand::IRasterIO(GDALRWFlag, int, int, int, int, void*, int, int, GDALDataType, long long, long long, GDALRasterIOExtraArg*)  [gdal/gcore/rasterio.cpp:151]
+    #7 GDALRasterBand::RasterIO(GDALRWFlag, int, int, int, int, void*, int, int, GDALDataType, long long, long long, GDALRasterIOExtraArg*)  [gdal/gcore/gdalrasterband.cpp:386]
+    #8 GDALRasterIO  [gdal/gcore/gdalrasterband.cpp:420]
+    #9 GDALChecksumImage  [gdal/alg/gdalchecksum.cpp:155]
+  the memory involved was allocated/freed at:
+    #0 GDAL_MRF::GDALMRFRasterBand::IReadBlock(int, int, void*)  [gdal/frmts/mrf/mrf_band.cpp:746]
+    #1 GDALRasterBand::GetLockedBlockRef(int, int, int)  [gdal/gcore/gdalrasterband.cpp:1328]
+    #2 GDALRasterBand::IRasterIO(GDALRWFlag, int, int, int, int, void*, int, int, GDALDataType, long long, long long, GDALRasterIOExtraArg*)  [gdal/gcore/rasterio.cpp:151]
+    #3 GDALRasterBand::RasterIO(GDALRWFlag, int, int, int, int, void*, int, int, GDALDataType, long long, long long, GDALRasterIOExtraArg*)  [gdal/gcore/gdalrasterband.cpp:386]
+    #4 GDALRasterIO  [gdal/gcore/gdalrasterband.cpp:420]
+    #5 GDALChecksumImage  [gdal/alg/gdalchecksum.cpp:155]
+  the recorded PoC is 70 bytes
+  its first bytes: 4c 65 72 63 32 20 43 6e 74 fa 01 00 00 00 00 00 4a 00 00 fa 23 fa 4a 00 00 20 00 00 00 00 01 00 00 00 fa fa fa fa 06 07 00 00 00 00 00 00 fa 00 00 b5 00 00 00 00 02 00 00 00 00 00 00 00 00 00  |Lerc2 Cnt.......J...#.J.. ......................................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `bool LercNS::Lerc2::ReadTile<unsigned char>` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `Lerc2::ReadTile` in gdal/frmts/mrf/libLERC/Lerc2.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+bool Lerc2::ReadTile(const Byte** ppByte, T* data, int i0, int i1, int j0, int j1,
+                     std::vector<unsigned int>& bufferVec) const
+{
+  const Byte* ptr = *ppByte;
+  int numPixel = 0;
+
+  Byte comprFlag = *ptr++;
+  int bits67 = comprFlag >> 6;
+  //comprFlag &= 63;
+
+  int testCode = (comprFlag >> 2) & 15;    // use bits 2345 for integrity check
+  if (testCode != ((j0 >> 3) & 15))
+    return false;
+
+  comprFlag &= 3;
+
+  if (comprFlag == 2)    // entire tile is constant 0 (if valid or invalid doesn't matter)
+  {
+    for (int i = i0; i < i1; i++)
+    {
+      int k = i * m_headerInfo.nCols + j0;
+      for (int j = j0; j < j1; j++, k++)
+        if (m_bitMask.IsValid(k))
+          data[k] = 0;
+    }
+
+    *ppByte = ptr;
+    return true;
+  }
+
+  else if (comprFlag == 0)    // read z's binary uncompressed
+  {
+    const T* srcPtr = (const T*)ptr;
+
+    for (int i = i0; i < i1; i++)
+    {
+      int k = i * m_headerInfo.nCols + j0;
+      for (int j = j0; j < j1; j++, k++)
+        if (m_bitMask.IsValid(k))
+        {
+          data[k] = *srcPtr++;
+          numPixel++;
+        }
+    }
+
+    ptr += numPixel * sizeof(T);
+  }
+  else
+  {
+    // read z's as int arr bit stuffed
+    DataType dtUsed = GetDataTypeUsed(bits67);
+    double offset = ReadVariableDataType(&ptr, dtUsed);
+
+    if (comprFlag == 3)
+    {
+      for (int i = i0; i < i1; i++)
+      {
+        int k = i * m_headerInfo.nCols + j0;
+        for (int j = j0; j < j1; j++, k++)
+          if (m_bitMask.IsValid(k))
+            data[k] = (T)offset;
+      }
+    }
+    else
+    {
+      if (!m_bitStuffer2.Decode(&ptr, bufferVec))
+        return false;
+
+      double invScale = 2 * m_headerInfo.maxZError;    // for int types this is int
+      unsigned int* srcPtr = &bufferVec[0];
+
+      if (bufferVec.size() == size_t((i1 - i0) * (j1 - j0)))    // all valid
+      {
+        for (int i = i0; i < i1; i++)
+        {
+          int k = i * m_headerInfo.nCols + j0;
+          for (int j = j0; j < j1; j++, k++)
+          {
+            double z = offset + *srcPtr++ * invScale;
+            data[k] = (T)std::min(z, m_headerInfo.zMax);    // make sure we stay in the orig range
+          }
+        }
+      }
+      else    // not all valid
+      {
+        for (int i = i0; i < i1; i++)
+        {
+          int k = i * m_headerInfo.nCols + j0;
+          for (int j = j0; j < j1; j++, k++)
+            if (m_bitMask.IsValid(k))
+            {
+              double z = offset + *srcPtr++ * invScale;
+              data[k] = (T)std::min(z, m_headerInfo.zMax);    // make sure we stay in the orig range
+            }
+        }
+      }
+    }
+  }
+
+  *ppByte = ptr;
+  return true;
+}
+```
+
+Function `Lerc2::ReadTiles` in gdal/frmts/mrf/libLERC/Lerc2.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+bool Lerc2::ReadTiles(const Byte** ppByte, T* data) const
+{
+  if (!data || !ppByte || !(*ppByte))
+    return false;
+
+#ifdef TryHuffman
+  if (m_headerInfo.version > 1
+    && (m_headerInfo.dt == DT_Byte || m_headerInfo.dt == DT_Char)    // try Huffman coding
+    && m_headerInfo.maxZError == 0.5)    // for lossless only, maybe later extend to lossy, but Byte and lossy is rare
+  {
+    Byte flag = **ppByte;    // read flag Huffman / Lerc2
+    (*ppByte)++;
+
+    if (flag == 1)    // decode Huffman
+    {
+      Huffman huffman;
+      if (!huffman.ReadCodeTable(ppByte))    // header and code table
+        return false;
+
+      m_huffmanCodes = huffman.GetCodes();
+
+      if (!DecodeHuffman(ppByte, data))    // data
+        return false;
+
+      return true;    // done.
+    }
+    // else decode Lerc2
+  }
+#endif  // TryHuffman
+
+  std::vector<unsigned int> bufferVec;
+
+  int mbSize = m_headerInfo.microBlockSize;
+  int height = m_headerInfo.nRows;
+  int width = m_headerInfo.nCols;
+
+  int numTilesVert = (height + mbSize - 1) / mbSize;
+  int numTilesHori = (width + mbSize - 1) / mbSize;
+
+  for (int iTile = 0; iTile < numTilesVert; iTile++)
+  {
+    int tileH = mbSize;
+    int i0 = iTile * tileH;
+    if (iTile == numTilesVert - 1)
+      tileH = height - i0;
+
+    for (int jTile = 0; jTile < numTilesHori; jTile++)
+    {
+      int tileW = mbSize;
+      int j0 = jTile * tileW;
+      if (jTile == numTilesHori - 1)
+        tileW = width - j0;
+
+      if (!ReadTile(ppByte, data, i0, i0 + tileH, j0, j0 + tileW, bufferVec))
+        return false;
+    }
+  }
+
+  return true;
+}
+```
+
+Function `Lerc2::Decode` in gdal/frmts/mrf/libLERC/Lerc2.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+bool Lerc2::Decode(const Byte** ppByte, T* arr, Byte* pMaskBits)
+{
+  if (!arr || !ppByte)
+    return false;
+
+  if (!ReadHeader(ppByte, m_headerInfo))
+    return false;
+
+  if (!ReadMask(ppByte))
+    return false;
+
+  if (pMaskBits)    // return proper mask bits even if they were not stored
+    memcpy(pMaskBits, m_bitMask.Bits(), m_bitMask.Size());
+
+  memset(arr, 0, m_headerInfo.nCols * m_headerInfo.nRows * sizeof(T));
+
+  if (m_headerInfo.numValidPixel == 0)
+    return true;
+
+  if (m_headerInfo.zMin == m_headerInfo.zMax)    // image is const
+  {
+    T z0 = (T)m_headerInfo.zMin;
+    for (int i = 0; i < m_headerInfo.nRows; i++)
+    {
+      int k = i * m_headerInfo.nCols;
+      for (int j = 0; j < m_headerInfo.nCols; j++, k++)
+        if (m_bitMask.IsValid(k))
+          arr[k] = z0;
+    }
+    return true;
+  }
+
+  Byte readDataOneSweep = **ppByte;    // read flag
+  (*ppByte)++;
+
+  if (!readDataOneSweep)
+  {
+    if (!ReadTiles(ppByte, arr))
+      return false;
+  }
+  else
+  {
+    if (!ReadDataOneSweep(ppByte, arr))
+      return false;
+  }
+
+  return true;
+}
+```
+
+Function `LERC_Band::Decompress` in gdal/frmts/mrf/LERC_band.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+CPLErr LERC_Band::Decompress(buf_mgr &dst, buf_mgr &src)
+{
+    const Byte *ptr = reinterpret_cast<Byte *>(src.buffer);
+    Lerc2::HeaderInfo hdInfo;
+    Lerc2 lerc2;
+    if (src.size < Lerc2::ComputeNumBytesHeader()) {
+        CPLError(CE_Failure, CPLE_AppDefined, "MRF: Invalid LERC");
+        return CE_Failure;
+    }
+
+    // If not Lerc2 switch to Lerc
+    if (!lerc2.GetHeaderInfo(ptr, hdInfo))
+        return DecompressLERC(dst, src, img);
+
+    // It is Lerc2 test that it looks reasonable
+    if (static_cast<size_t>(hdInfo.blobSize) > src.size) {
+        CPLError(CE_Failure, CPLE_AppDefined, "MRF: Lerc2 object too large");
+        return CE_Failure;
+    }
+
+    if (img.pagesize.x != hdInfo.nCols
+        || img.pagesize.y != hdInfo.nRows
+        || img.dt != GetL2DataType(hdInfo.dt)
+        || dst.size < static_cast<size_t>(hdInfo.nCols * hdInfo.nRows * GDALGetDataTypeSizeBytes(img.dt))) {
+        CPLError(CE_Failure, CPLE_AppDefined, "MRF: Lerc2 format");
+        return CE_Failure;
+    }
+
+    bool success = false;
+    BitMask2 bitMask(img.pagesize.x, img.pagesize.y);
+    switch (img.dt) {
+#define DECODE(T) success = lerc2.Decode(&ptr, reinterpret_cast<T *>(dst.buffer), bitMask.Bits())
+    case GDT_Byte:      DECODE(GByte);      break;
+    case GDT_UInt16:    DECODE(GUInt16);    break;
+    case GDT_Int16:     DECODE(GInt16);     break;
+    case GDT_Int32:     DECODE(GInt32);     break;
+    case GDT_UInt32:    DECODE(GUInt32);    break;
+    case GDT_Float32:   DECODE(float);      break;
+    case GDT_Float64:   DECODE(double);     break;
+    default:            CPLAssert(false);   break;
+#undef DECODE
+    }
+    if (!success) {
+        CPLError(CE_Failure, CPLE_AppDefined, "MRF: Error during LERC2 decompression");
+        return CE_Failure;
+    }
+    if (!img.hasNoData)
+        return CE_None;
+
+    // Fill in no data values
+    switch (img.dt) {
+#define UNMASK(T) UnMask(bitMask, reinterpret_cast<T *>(dst.buffer), img)
+    case GDT_Byte:      UNMASK(GByte);      break;
+    case GDT_UInt16:    UNMASK(GUInt16);    break;
+    case GDT_Int16:     UNMASK(GInt16);     break;
+    case GDT_Int32:     UNMASK(GInt32);     break;
+    case GDT_UInt32:    UNMASK(GUInt32);    break;
+    case GDT_Float32:   UNMASK(float);      break;
+    case GDT_Float64:   UNMASK(double);     break;
+    default:            CPLAssert(false);   break;
+#undef DECODE
+    }
+    return CE_None;
+}
+```
+
+Function `GDALMRFRasterBand::IReadBlock` in gdal/frmts/mrf/mrf_band.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+CPLErr GDALMRFRasterBand::IReadBlock(int xblk, int yblk, void *buffer)
+{
+    ILIdx tinfo;
+    GInt32 cstride = img.pagesize.c;
+    ILSize req(xblk, yblk, 0, (nBand-1)/cstride, m_l);
+    CPLDebug("MRF_IB", "IReadBlock %d,%d,0,%d, level %d, idxoffset " CPL_FRMT_GIB "\n",
+        xblk, yblk, nBand-1, m_l, IdxOffset(req,img));
+
+    // If this is a caching file and bypass is on, just do the fetch
+    if (poDS->bypass_cache && !poDS->source.empty())
+        return FetchBlock(xblk, yblk, buffer);
+
+    if (CE_None != poDS->ReadTileIdx(tinfo, req, img)) {
+        if (poDS->no_errors) {
+            return FillBlock(buffer);
+        }
+        else {
+            CPLError(CE_Failure, CPLE_AppDefined,
+                "MRF: Unable to read index at offset " CPL_FRMT_GIB, IdxOffset(req, img));
+            return CE_Failure;
+        }
+    }
+
+    if (0 == tinfo.size) { // Could be missing or it could be caching
+        // Offset != 0 means no data, Update mode is for local MRFs only
+        // if caching index mode is RO don't try to fetch
+        // Also, caching MRFs can't be opened in update mode
+        if ( 0 != tinfo.offset || GA_Update == poDS->eAccess
+            || poDS->source.empty() || IdxMode() == GF_Read )
+            return FillBlock(buffer);
+
+        // caching MRF, need to fetch a block
+        return FetchBlock(xblk, yblk, buffer);
+    }
+
+    CPLDebug("MRF_IB","Tinfo offset " CPL_FRMT_GIB ", size  " CPL_FRMT_GIB "\n", tinfo.offset, tinfo.size);
+    // If we have a tile, read it
+
+    // Should use a permanent buffer, like the pbuffer mechanism
+    // Get a large buffer, in case we need to unzip
+
+    // We add a padding of 3 bytes since in LERC1 decompression, we can
+    // dereference a unsigned int at the end of the buffer, that can be
+    // partially out of the buffer.
+    // Can be reproduced with :
+    // gdal_translate ../autotest/gcore/data/byte.tif out.mrf -of MRF -co COMPRESS=LERC -co OPTIONS=V1:YES -ot Float32
+    // valgrind gdalinfo -checksum out.mrf
+    // Invalid read of size 4
+    // at BitStuffer::read(unsigned char**, std::vector<unsigned int, std::allocator<unsigned int> >&) const (BitStuffer.cpp:153)
+
+    // No stored tile should be larger than twice the raw size.
+    if (tinfo.size <= 0 || tinfo.size > poDS->pbsize * 2)
+    {
+        if (poDS->no_errors) {
+            return FillBlock(buffer);
+        }
+        else {
+            CPLError(CE_Failure, CPLE_OutOfMemory,
+                "Stored tile is too large: " CPL_FRMT_GIB, tinfo.size);
+            return CE_Failure;
+        }
+    }
+
+    VSILFILE *dfp = DataFP();
+
+    // No data file to read from
+    if (dfp == NULL)
+        return CE_Failure;
+
+    void *data = VSIMalloc(static_cast<size_t>(tinfo.size + 3));
+    if (data == NULL)
+    {
+        CPLError(CE_Failure, CPLE_OutOfMemory,
+            "Could not allocate memory for tile size: " CPL_FRMT_GIB, tinfo.size);
+        return CE_Failure;
+    }
+
+    // This part is not thread safe, but it is what GDAL expects
+    VSIFSeekL(dfp, tinfo.offset, SEEK_SET);
+    if (1 != VSIFReadL(data, static_cast<size_t>(tinfo.size), 1, dfp)) {
+        CPLFree(data);
+        if (poDS->no_errors) {
+            return FillBlock(buffer);
+        }
+        else {
+            CPLError(CE_Failure, CPLE_AppDefined, "Unable to read data page, %d@%x",
+                int(tinfo.size), int(tinfo.offset));
+            return CE_Failure;
+        }
+    }
+
+    /* initialize padding bytes */
+    memset(((char*)data) + static_cast<size_t>(tinfo.size), 0, 3);
+
+    buf_mgr src = {(char *)data, static_cast<size_t>(tinfo.size)};
+    buf_mgr dst;
+
+    // We got the data, do we need to decompress it before decoding?
+    if (deflatep) {
+        if( img.pageSizeBytes > INT_MAX - 1440 )
+        {
+            CPLFree(data);
+            CPLError(CE_Failure, CPLE_AppDefined, "Page size too big at %d",
+                     img.pageSizeBytes);
+            return CE_Failure;
+        }
+        dst.size = img.pageSizeBytes + 1440; // in case the packed page is
+/*...*/
+```
+
+Function `GDALRasterBand::GetLockedBlockRef` in gdal/gcore/gdalrasterband.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+GDALRasterBlock * GDALRasterBand::GetLockedBlockRef( int nXBlockOff,
+                                                     int nYBlockOff,
+                                                     int bJustInitialize )
+
+{
+/* -------------------------------------------------------------------- */
+/*      Try and fetch from cache.                                       */
+/* -------------------------------------------------------------------- */
+    GDALRasterBlock *poBlock = TryGetLockedBlockRef( nXBlockOff, nYBlockOff );
+
+/* -------------------------------------------------------------------- */
+/*      If we didn't find it in our memory cache, instantiate a         */
+/*      block (potentially load from disk) and "adopt" it into the      */
+/*      cache.                                                          */
+/* -------------------------------------------------------------------- */
+    if( poBlock == NULL )
+    {
+        if( !InitBlockInfo() )
+            return( NULL );
+
+    /* -------------------------------------------------------------------- */
+    /*      Validate the request                                            */
+    /* -------------------------------------------------------------------- */
+        if( nXBlockOff < 0 || nXBlockOff >= nBlocksPerRow )
+        {
+            ReportError( CE_Failure, CPLE_IllegalArg,
+                      "Illegal nBlockXOff value (%d) in "
+                      "GDALRasterBand::GetLockedBlockRef()\n",
+                      nXBlockOff );
+
+            return( NULL );
+        }
+
+        if( nYBlockOff < 0 || nYBlockOff >= nBlocksPerColumn )
+        {
+            ReportError( CE_Failure, CPLE_IllegalArg,
+                      "Illegal nBlockYOff value (%d) in "
+                      "GDALRasterBand::GetLockedBlockRef()\n",
+                      nYBlockOff );
+
+            return( NULL );
+        }
+
+        poBlock = poBandBlockCache->CreateBlock( nXBlockOff, nYBlockOff );
+        if( poBlock == NULL )
+            return NULL;
+
+        poBlock->AddLock();
+
+        /* We need to temporarily drop the read-write lock in the following */
+        /*scenario. Imagine 2 threads T1 and T2 that respectively write dataset */
+        /* D1 and D2. T1 will take the mutex on D1 and T2 on D2. Now when the */
+        /* block cache fills, T1 might need to flush dirty blocks of D2 in the */
+        /* below Internalize(), which will cause GDALRasterBlock::Write() to be */
+        /* called and attempt at taking the lock on T2 (already taken). Similarly */
+        /* for T2 with D1, hence a deadlock situation (#6163) */
+        /* But this may open the door to other problems... */
+        if( poDS )
+            poDS->TemporarilyDropReadWriteLock();
+        /* allocate data space */
+        CPLErr eErr = poBlock->Internalize();
+        if( poDS )
+            poDS->ReacquireReadWriteLock();
+        if( eErr != CE_None )
+        {
+            poBlock->DropLock();
+            delete poBlock;
+            return NULL;
+        }
+
+        if ( poBandBlockCache->AdoptBlock(poBlock) != CE_None )
+        {
+            poBlock->DropLock();
+            delete poBlock;
+            return NULL;
+        }
+
+        if( !bJustInitialize )
+        {
+            int bCallLeaveReadWrite = EnterReadWrite(GF_Read);
+            eErr = IReadBlock(nXBlockOff,nYBlockOff,poBlock->GetDataRef());
+            if( bCallLeaveReadWrite) LeaveReadWrite();
+            if( eErr != CE_None )
+            {
+                poBlock->DropLock();
+                FlushBlock( nXBlockOff, nYBlockOff );
+                ReportError( CE_Failure, CPLE_AppDefined,
+                    "IReadBlock failed at X offset %d, Y offset %d",
+                    nXBlockOff, nYBlockOff );
+                return NULL;
+            }
+
+            nBlockReads++;
+            if( static_cast<GIntBig>(nBlockReads) ==
+                static_cast<GIntBig>(nBlocksPerRow) * nBlocksPerColumn + 1
+                && nBand == 1 && poDS != NULL )
+            {
+                CPLDeb
+/*...*/
+```
+
+Function `GDALRasterBand::IRasterIO` in gdal/gcore/rasterio.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+CPLErr GDALRasterBand::IRasterIO( GDALRWFlag eRWFlag,
+                                  int nXOff, int nYOff, int nXSize, int nYSize,
+                                  void * pData, int nBufXSize, int nBufYSize,
+                                  GDALDataType eBufType,
+                                  GSpacing nPixelSpace, GSpacing nLineSpace,
+                                  GDALRasterIOExtraArg* psExtraArg )
+
+{
+    if( eRWFlag == GF_Write && eFlushBlockErr != CE_None )
+    {
+        CPLError( eFlushBlockErr, CPLE_AppDefined,
+                  "An error occurred while writing a dirty block" );
+        CPLErr eErr = eFlushBlockErr;
+        eFlushBlockErr = CE_None;
+        return eErr;
+    }
+    if( nBlockXSize <= 0 || nBlockYSize <= 0 )
+    {
+        CPLError( CE_Failure, CPLE_AppDefined, "Invalid block size" );
+        return CE_Failure;
+    }
+
+    const int nBandDataSize = GDALGetDataTypeSizeBytes( eDataType );
+    const int nBufDataSize = GDALGetDataTypeSizeBytes( eBufType );
+    GByte *pabySrcBlock = NULL;
+    GDALRasterBlock *poBlock = NULL;
+    int nLBlockX = -1;
+    int nLBlockY = -1;
+    int iBufYOff = 0;
+    int iBufXOff = 0;
+    int iSrcY = 0;
+    const bool bUseIntegerRequestCoords =
+           (!psExtraArg->bFloatingPointWindowValidity ||
+            (nXOff == psExtraArg->dfXOff &&
+             nYOff == psExtraArg->dfYOff &&
+             nXSize == psExtraArg->dfXSize &&
+             nYSize == psExtraArg->dfYSize));
+
+/* ==================================================================== */
+/*      A common case is the data requested with the destination        */
+/*      is packed, and the block width is the raster width.             */
+/* ==================================================================== */
+    if( nPixelSpace == nBufDataSize
+        && nLineSpace == nPixelSpace * nXSize
+        && nBlockXSize == GetXSize()
+        && nBufXSize == nXSize
+        && nBufYSize == nYSize
+        && bUseIntegerRequestCoords )
+    {
+        CPLErr eErr = CE_None;
+
+        for( iBufYOff = 0; iBufYOff < nBufYSize; iBufYOff++ )
+        {
+            iSrcY = iBufYOff + nYOff;
+
+            if( iSrcY < nLBlockY * nBlockYSize
+                || iSrcY - nBlockYSize >= nLBlockY * nBlockYSize )
+            {
+                nLBlockY = iSrcY / nBlockYSize;
+                bool bJustInitialize =
+                    eRWFlag == GF_Write
+                    && nXOff == 0 && nXSize == nBlockXSize
+                    && nYOff <= nLBlockY * nBlockYSize
+                    && nYOff + nYSize - nBlockYSize >= nLBlockY * nBlockYSize;
+
+                // Is this a partial tile at right and/or bottom edges of
+                // the raster, and that is going to be completely written?
+                // If so, do not load it from storage, but zero it so that
+                // the content outsize of the validity area is initialized.
+                bool bMemZeroBuffer = false;
+                if( eRWFlag == GF_Write && !bJustInitialize &&
+                    nXOff == 0 && nXSize == nBlockXSize &&
+                    nYOff <= nLBlockY * nBlockYSize &&
+                    nYOff + nYSize == GetYSize() &&
+                    nLBlockY * nBlockYSize > GetYSize() - nBlockYSize )
+                {
+                    bJustInitialize = true;
+                    bMemZeroBuffer = true;
+                }
+
+                if( poBlock )
+                    poBlock->DropLock();
+
+                poBlock = GetLockedBlockRef( 0, nLBlockY, bJustInitialize );
+                if( poBlock == NULL )
+                {CPLError( CE_Failure, CPLE_AppDefined,
+                              "GetBlockRef failed at X block offset %d, "
+                              "Y block offset %d", 0, nLBlockY );
+                    eErr = CE_Failure;
+                    break;
+                }
+
+                if( eRWFlag == GF_Write )
+                    poBlock->MarkDirty();
+
+                pabySrcBlock = (GByte *) poBlock->GetDataRef();
+                if( bMemZeroBuffer )
+     
+/*...*/
+```
+
+Function `GDALRasterBand::RasterIO` in gdal/gcore/gdalrasterband.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+CPLErr GDALRasterBand::RasterIO( GDALRWFlag eRWFlag,
+                                 int nXOff, int nYOff, int nXSize, int nYSize,
+                                 void * pData, int nBufXSize, int nBufYSize,
+                                 GDALDataType eBufType,
+                                 GSpacing nPixelSpace,
+                                 GSpacing nLineSpace,
+                                 GDALRasterIOExtraArg* psExtraArg )
+
+{
+    GDALRasterIOExtraArg sExtraArg;
+    if( psExtraArg == NULL )
+    {
+        INIT_RASTERIO_EXTRA_ARG(sExtraArg);
+        psExtraArg = &sExtraArg;
+    }
+    else if( psExtraArg->nVersion != RASTERIO_EXTRA_ARG_CURRENT_VERSION )
+    {
+        ReportError( CE_Failure, CPLE_AppDefined,
+                     "Unhandled version of GDALRasterIOExtraArg" );
+        return CE_Failure;
+    }
+
+    GDALRasterIOExtraArgSetResampleAlg(psExtraArg, nXSize, nYSize,
+                                       nBufXSize, nBufYSize);
+
+    if( NULL == pData )
+    {
+        ReportError( CE_Failure, CPLE_AppDefined,
+                  "The buffer into which the data should be read is null" );
+        return CE_Failure;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Some size values are "noop".  Lets just return to avoid         */
+/*      stressing lower level functions.                                */
+/* -------------------------------------------------------------------- */
+    if( nXSize < 1 || nYSize < 1 || nBufXSize < 1 || nBufYSize < 1 )
+    {
+        CPLDebug( "GDAL",
+                  "RasterIO() skipped for odd window or buffer size.\n"
+                  "  Window = (%d,%d)x%dx%d\n"
+                  "  Buffer = %dx%d\n",
+                  nXOff, nYOff, nXSize, nYSize,
+                  nBufXSize, nBufYSize );
+
+        return CE_None;
+    }
+
+    if( eRWFlag == GF_Write && eFlushBlockErr != CE_None )
+    {
+        ReportError( eFlushBlockErr, CPLE_AppDefined,
+                     "An error occurred while writing a dirty block");
+        CPLErr eErr = eFlushBlockErr;
+        eFlushBlockErr = CE_None;
+        return eErr;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      If pixel and line spaceing are defaulted assign reasonable      */
+/*      value assuming a packed buffer.                                 */
+/* -------------------------------------------------------------------- */
+    if( nPixelSpace == 0 )
+    {
+        nPixelSpace = GDALGetDataTypeSizeBytes( eBufType );
+    }
+
+    if( nLineSpace == 0 )
+    {
+        nLineSpace = nPixelSpace * nBufXSize;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Do some validation of parameters.                               */
+/* -------------------------------------------------------------------- */
+    if( nXOff < 0 || nXOff > INT_MAX - nXSize || nXOff + nXSize > nRasterXSize
+        || nYOff < 0 || nYOff > INT_MAX - nYSize || nYOff + nYSize > nRasterYSize )
+    {
+        ReportError( CE_Failure, CPLE_IllegalArg,
+                  "Access window out of range in RasterIO().  Requested\n"
+                  "(%d,%d) of size %dx%d on raster of %dx%d.",
+                  nXOff, nYOff, nXSize, nYSize, nRasterXSize, nRasterYSize );
+        return CE_Failure;
+    }
+
+    if( eRWFlag != GF_Read && eRWFlag != GF_Write )
+    {
+        ReportError( CE_Failure, CPLE_IllegalArg,
+                  "eRWFlag = %d, only GF_Read (0) and GF_Write (1) are legal.",
+                  eRWFlag );
+        return CE_Failure;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Call the format specific function.                              */
+/* -------------------------------------------------------------------- */
+
+    const bool bCallLeaveReadWrite = CPL_TO_BOOL(EnterReadWrite(eRWFlag));
+
+    CPLErr eErr;
+    if( bForceCachedIO )
+        eErr = GDALRasterBand::IRasterIO(eRWFlag, nXOff, nYOff, nXSize, nYSize,
+                      
+/*...*/
+```
+
+Function `CPL_STDCALL::GDALRasterIO` in gdal/gcore/gdalrasterband.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+CPLErr CPL_STDCALL
+GDALRasterIO( GDALRasterBandH hBand, GDALRWFlag eRWFlag,
+              int nXOff, int nYOff, int nXSize, int nYSize,
+              void * pData, int nBufXSize, int nBufYSize,
+              GDALDataType eBufType,
+              int nPixelSpace, int nLineSpace )
+
+{
+    VALIDATE_POINTER1( hBand, "GDALRasterIO", CE_Failure );
+
+    GDALRasterBand *poBand = static_cast<GDALRasterBand*>(hBand);
+
+    return( poBand->RasterIO( eRWFlag, nXOff, nYOff, nXSize, nYSize,
+                              pData, nBufXSize, nBufYSize, eBufType,
+                              nPixelSpace, nLineSpace, NULL) );
+}
+```
+
+Function `CPL_STDCALL::GDALChecksumImage` in gdal/alg/gdalchecksum.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int CPL_STDCALL
+GDALChecksumImage( GDALRasterBandH hBand,
+                   int nXOff, int nYOff, int nXSize, int nYSize )
+
+{
+    VALIDATE_POINTER1( hBand, "GDALChecksumImage", 0 );
+
+    const static int anPrimes[11] =
+        { 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43 };
+
+    int nChecksum = 0;
+    int iPrime = 0;
+    const GDALDataType eDataType = GDALGetRasterDataType(hBand);
+    const bool bComplex = CPL_TO_BOOL(GDALDataTypeIsComplex(eDataType));
+
+    if( eDataType == GDT_Float32 || eDataType == GDT_Float64 ||
+        eDataType == GDT_CFloat32 || eDataType == GDT_CFloat64 )
+    {
+        const GDALDataType eDstDataType = bComplex ? GDT_CFloat64 : GDT_Float64;
+
+        double* padfLineData = static_cast<double *>(
+            VSI_MALLOC2_VERBOSE(nXSize,
+                                GDALGetDataTypeSizeBytes(eDstDataType)));
+        if( padfLineData == NULL )
+        {
+            return 0;
+        }
+
+        for( int iLine = nYOff; iLine < nYOff + nYSize; iLine++ )
+        {
+            if( GDALRasterIO( hBand, GF_Read, nXOff, iLine, nXSize, 1,
+                              padfLineData, nXSize, 1,
+                              eDstDataType, 0, 0 ) != CE_None )
+            {
+                CPLError(CE_Failure, CPLE_FileIO,
+                         "Checksum value couldn't be computed due to "
+                         "I/O read error.");
+                break;
+            }
+            const int nCount = bComplex ? nXSize * 2 : nXSize;
+
+            for( int i = 0; i < nCount; i++ )
+            {
+                double dfVal = padfLineData[i];
+                int nVal;
+                if( CPLIsNan(dfVal) || CPLIsInf(dfVal) )
+                {
+                    // Most compilers seem to cast NaN or Inf to 0x80000000.
+                    // but VC7 is an exception. So we force the result
+                    // of such a cast.
+                    nVal = 0x80000000;
+                }
+                else
+                {
+                    // Standard behaviour of GDALCopyWords when converting
+                    // from floating point to Int32.
+                    dfVal += 0.5;
+
+                    if( dfVal < -2147483647.0 )
+                        nVal = -2147483647;
+                    else if( dfVal > 2147483647 )
+                        nVal = 2147483647;
+                    else
+                        nVal = static_cast<GInt32>(floor(dfVal));
+                }
+
+                nChecksum += nVal % anPrimes[iPrime++];
+                if( iPrime > 10 )
+                    iPrime = 0;
+
+                nChecksum &= 0xffff;
+            }
+        }
+
+        CPLFree(padfLineData);
+    }
+    else
+    {
+        const GDALDataType eDstDataType = bComplex ? GDT_CInt32 : GDT_Int32;
+
+        int *panLineData = static_cast<GInt32 *>(
+            VSI_MALLOC2_VERBOSE(nXSize,
+                                GDALGetDataTypeSizeBytes(eDstDataType)));
+        if( panLineData == NULL )
+        {
+            return 0;
+        }
+
+        for( int iLine = nYOff; iLine < nYOff + nYSize; iLine++ )
+        {
+            if( GDALRasterIO( hBand, GF_Read, nXOff, iLine, nXSize, 1,
+                              panLineData, nXSize, 1, eDstDataType,
+                              0, 0 ) != CE_None )
+            {
+                CPLError(CE_Failure, CPLE_FileIO,
+                         "Checksum value could not be computed due to I/O "
+                         "read error.");
+                break;
+            }
+            const int nCount = bComplex ? nXSize * 2 : nXSize;
+
+            for( int i = 0; i < nCount; i++ )
+            {
+                nChecksum += panLineData[i] % anPrimes[iPrime++];
+                if( iPrime > 10 )
+                    iPrime = 0;
+
+                nChecksum &= 0xffff;
+            }
+        }
+
+        CPLFree( panLineData );
+    }
+
+    return nChecksum;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- CPL_STDCALL::GDALRasterIO:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> CPL_STDCALL::GDALChecksumImage -> CPL_STDCALL::GDALRasterIO
+    called by: thread_func, GDALContourGenerate, CPL_STDCALL::GDALChecksumImage, GDALDitherRGB2PCTInternal, GeoLocLoadFullData, GDALComputeMedianCutPCTInternal
+- CPL_STDCALL::GDALChecksumImage:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> CPL_STDCALL::GDALChecksumImage
+    called by: test_raw_auto, GDALInfo, WorkerFunc, LLVMFuzzerTestOneInput, GDALRasterBandShadow_Checksum
+- Lerc2::ReadTile:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Lerc2::ReadTiles:
+    called by: Lerc2::Decode
+- Lerc2::Decode:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- LERC_Band::Decompress:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- GDALMRFRasterBand::IReadBlock:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- GDALRasterBand::GetLockedBlockRef:
+    called by: CPL_STDCALL::GDALGetRandomRasterSample, GDALRasterBand::Fill, GDALRasterBand::GetHistogram, GDALRasterBand::ComputeStatistics, GDALRasterBand::ComputeRasterMinMax, GDALRasterBand::IRasterIO
+- GDALRasterBand::IRasterIO:
+    called by: GDALNoDataMaskBand::IRasterIO, GDALRasterBand::RasterIO, GDALRescaledAlphaBand::IRasterIO, JP2LuraRasterBand::IRasterIO, MEMRasterBand::IRasterIO, MrSIDRasterBand::IRasterIO
+- GDALRasterBand::RasterIO:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches Lerc2::ReadTile, Lerc2::ReadTiles, Lerc2::Decode, LERC_Band::Decompress, GDALMRFRasterBand::IReadBlock, GDALRasterBand::GetLockedBlockRef. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `CPL_STDCALL::GDALReprojectImage` in gdal/alg/gdalwarper.cpp (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+CPLErr CPL_STDCALL
+GDALReprojectImage( GDALDatasetH hSrcDS, const char *pszSrcWKT,
+                    GDALDatasetH hDstDS, const char *pszDstWKT,
+                    GDALResampleAlg eResampleAlg,
+                    CPL_UNUSED double dfWarpMemoryLimit,
+                    double dfMaxError,
+                    GDALProgressFunc pfnProgress, void *pProgressArg,
+                    GDALWarpOptions *psOptions )
+
+{
+/* -------------------------------------------------------------------- */
+/*      Setup a reprojection based transformer.                         */
+/* -------------------------------------------------------------------- */
+    void *hTransformArg =
+        GDALCreateGenImgProjTransformer( hSrcDS, pszSrcWKT, hDstDS, pszDstWKT,
+                                         TRUE, 1000.0, 0 );
+
+    if( hTransformArg == NULL )
+        return CE_Failure;
+
+/* -------------------------------------------------------------------- */
+/*      Create a copy of the user provided options, or a defaulted      */
+/*      options structure.                                              */
+/* -------------------------------------------------------------------- */
+    GDALWarpOptions *psWOptions =
+        psOptions == NULL
+        ? GDALCreateWarpOptions()
+        : GDALCloneWarpOptions( psOptions );
+
+    psWOptions->eResampleAlg = eResampleAlg;
+
+/* -------------------------------------------------------------------- */
+/*      Set transform.                                                  */
+/* -------------------------------------------------------------------- */
+    if( dfMaxError > 0.0 )
+    {
+        psWOptions->pTransformerArg =
+            GDALCreateApproxTransformer( GDALGenImgProjTransform,
+                                         hTransformArg, dfMaxError );
+
+        psWOptions->pfnTransformer = GDALApproxTransform;
+    }
+    else
+    {
+        psWOptions->pfnTransformer = GDALGenImgProjTransform;
+        psWOptions->pTransformerArg = hTransformArg;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Set file and band mapping.                                      */
+/* -------------------------------------------------------------------- */
+    psWOptions->hSrcDS = hSrcDS;
+    psWOptions->hDstDS = hDstDS;
+
+    GDALWarpInitDefaultBandMapping(
+        psWOptions, std::min(GDALGetRasterCount(hSrcDS),
+                                    GDALGetRasterCount(hDstDS)));
+
+/* -------------------------------------------------------------------- */
+/*      Set source nodata values if the source dataset seems to have    */
+/*      any. Same for target nodata values                              */
+```
+
+Function `AIGReadTile` in gdal/frmts/aigrid/aigopen.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+CPLErr AIGReadTile( AIGInfo_t * psInfo, int nBlockXOff, int nBlockYOff,
+                    GInt32 *panData )
+
+{
+    int		nBlockID;
+    CPLErr	eErr;
+    int         iTileX, iTileY;
+    AIGTileInfo *psTInfo;
+
+/* -------------------------------------------------------------------- */
+/*      Compute our tile, and ensure it is accessible (open).  Then     */
+/*      reduce block x/y values to be the block within that tile.       */
+/* -------------------------------------------------------------------- */
+    iTileX = nBlockXOff / psInfo->nBlocksPerRow;
+    iTileY = nBlockYOff / psInfo->nBlocksPerColumn;
+
+    eErr = AIGAccessTile( psInfo, iTileX, iTileY );
+    if( eErr == CE_Failure )
+        return eErr;
+
+    psTInfo = psInfo->pasTileInfo + iTileX + iTileY * psInfo->nTilesPerRow;
+
+    nBlockXOff -= iTileX * psInfo->nBlocksPerRow;
+    nBlockYOff -= iTileY * psInfo->nBlocksPerColumn;
+
+/* -------------------------------------------------------------------- */
+/*      Request for tile from a file which does not exist - treat as    */
+/*      all nodata.                                                     */
+/* -------------------------------------------------------------------- */
+    if( psTInfo->fpGrid == NULL )
+    {
+        int i;
+        for( i = psInfo->nBlockXSize * psInfo->nBlockYSize - 1; i >= 0; i-- )
+            panData[i] = ESRI_GRID_NO_DATA;
+        return CE_None;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      validate block id.                                              */
+/* -------------------------------------------------------------------- */
+    nBlockID = nBlockXOff + nBlockYOff * psInfo->nBlocksPerRow;
+    if( nBlockID < 0
+        || nBlockID >= psInfo->nBlocksPerRow * psInfo->nBlocksPerColumn )
+    {
+        CPLError( CE_Failure, CPLE_AppDefined,
+                  "Illegal block requested." );
+        return CE_Failure;
+    }
+
+    if( nBlockID >= psTInfo->nBlocks )
+    {
+        int i;
+        CPLDebug( "AIG",
+                  "Request legal block, but from beyond end of block map.\n"
+                  "Assuming all nodata." );
+        for( i = psInfo->nBlockXSize * psInfo->nBlockYSize - 1; i >= 0; i-- )
+            panData[i] = ESRI_GRID_NO_DATA;
+        return CE_None;
+    }
+
+/* -------------------------------------------------------------------- */
+```
+
+Function `TIFFReadTile` in gdal/frmts/gtiff/libtiff/tif_read.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+tmsize_t
+TIFFReadTile(TIFF* tif, void* buf, uint32 x, uint32 y, uint32 z, uint16 s)
+{
+	if (!TIFFCheckRead(tif, 1) || !TIFFCheckTile(tif, x, y, z, s))
+		return ((tmsize_t)(-1));
+	return (TIFFReadEncodedTile(tif,
+	    TIFFComputeTile(tif, x, y, z, s), buf, (tmsize_t)(-1)));
+}
+```
+
+Function `Lerc2::ReadHeader` in gdal/frmts/mrf/libLERC/Lerc2.cpp (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+bool Lerc2::ReadHeader(const Byte** ppByte, struct HeaderInfo& headerInfo) const
+{
+  if (!ppByte || !*ppByte)
+    return false;
+
+  const Byte* ptr = *ppByte;
+
+  string fileKey = FileKey();
+  HeaderInfo& hd = headerInfo;
+  hd.RawInit();
+
+  if (0 != memcmp(ptr, fileKey.c_str(), fileKey.length()))
+    return false;
+
+  ptr += fileKey.length();
+
+  memcpy(&(hd.version), ptr, sizeof(int));
+  ptr += sizeof(int);
+
+  if (hd.version > m_currentVersion)    // this reader is outdated
+    return false;
+
+  std::vector<int>  intVec(7, 0);
+  std::vector<double> dblVec(3, 0);
+
+  memcpy(&intVec[1], ptr, sizeof(int) * (intVec.size() - 1));
+  ptr += sizeof(int) * (intVec.size() - 1);
+
+  memcpy(&dblVec[0], ptr, sizeof(double) * dblVec.size());
+  ptr += sizeof(double) * dblVec.size();
+
+  hd.nRows          = intVec[1];
+  hd.nCols          = intVec[2];
+  hd.numValidPixel  = intVec[3];
+  hd.microBlockSize = intVec[4];
+  hd.blobSize       = intVec[5];
+  hd.dt             = static_cast<DataType>(intVec[6]);
+
+  hd.maxZError      = dblVec[0];
+  hd.zMin           = dblVec[1];
+  hd.zMax           = dblVec[2];
+
+  *ppByte = ptr;
+  return true;
+}
+```
+
+Function `GDALDataset::BlockBasedRasterIO` in gdal/gcore/rasterio.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+CPLErr
+GDALDataset::BlockBasedRasterIO( GDALRWFlag eRWFlag,
+                                 int nXOff, int nYOff, int nXSize, int nYSize,
+                                 void * pData, int nBufXSize, int nBufYSize,
+                                 GDALDataType eBufType,
+                                 int nBandCount, int *panBandMap,
+                                 GSpacing nPixelSpace, GSpacing nLineSpace,
+                                 GSpacing nBandSpace,
+                                 GDALRasterIOExtraArg* psExtraArg )
+
+{
+    CPLAssert( NULL != pData );
+
+    GByte **papabySrcBlock = NULL;
+    GDALRasterBlock *poBlock = NULL;
+    GDALRasterBlock **papoBlocks = NULL;
+    int nLBlockX = -1;
+    int nLBlockY = -1;
+    int iBufYOff;
+    int iBufXOff;
+    int iSrcY;
+    int nBlockXSize = 1;
+    int nBlockYSize = 1;
+    CPLErr eErr = CE_None;
+    GDALDataType eDataType = GDT_Byte;
+
+/* -------------------------------------------------------------------- */
+/*      Ensure that all bands share a common block size and data type.  */
+/* -------------------------------------------------------------------- */
+    for( int iBand = 0; iBand < nBandCount; iBand++ )
+    {
+        GDALRasterBand *poBand = GetRasterBand( panBandMap[iBand] );
+
+        if( iBand == 0 )
+        {
+            poBand->GetBlockSize( &nBlockXSize, &nBlockYSize );
+            eDataType = poBand->GetRasterDataType();
+        }
+        else
+        {
+          int nThisBlockXSize = 0;
+          int nThisBlockYSize = 0;
+            poBand->GetBlockSize( &nThisBlockXSize, &nThisBlockYSize );
+            if( nThisBlockXSize != nBlockXSize
+                || nThisBlockYSize != nBlockYSize )
+            {
+                CPLDebug( "GDAL",
+                          "GDALDataset::BlockBasedRasterIO() ... "
+                          "mismatched block sizes, use std method." );
+                return BandBasedRasterIO( eRWFlag,
+                                          nXOff, nYOff, nXSize, nYSize,
+                                          pData, nBufXSize, nBufYSize,
+                                          eBufType,
+                                          nBandCount, panBandMap,
+                                          nPixelSpace, nLineSpace,
+                                          nBandSpace, psExtraArg );
+            }
+
+            if( eDataType != poBand->GetRasterDataType()
+                && (nXSize != nBufXSize || nYSize != nBufYSize) )
+            {
+```
+
+Function `PostGISRasterDataset::CacheTile` in gdal/frmts/postgisraster/postgisrasterdataset.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void PostGISRasterDataset::CacheTile(const char* pszMetadata,
+                                     const char* pszRaster,
+                                     const char *pszPKID,
+                                     int nBand,
+                                     int bAllBandCaching)
+{
+    /**
+    * Get metadata record and unpack it
+    **/
+    char* pszRes = CPLStrdup(pszMetadata);
+
+    // Skip first "("
+    char* pszFilteredRes = pszRes + 1;
+
+    // Skip last ")"
+    pszFilteredRes[strlen(pszFilteredRes)-1] = '\0';
+
+    // Tokenize
+    char** papszParams =
+        CSLTokenizeString2(pszFilteredRes, ",",
+            CSLT_HONOURSTRINGS | CSLT_ALLOWEMPTYTOKENS);
+    CPLAssert(CSLCount(papszParams) >= ELEMENTS_OF_METADATA_RECORD);
+
+    CPLFree(pszRes);
+
+    double dfTilePixelSizeX = CPLAtof(papszParams[POS_UPPERLEFTX]);
+    double dfTilePixelSizeY = CPLAtof(papszParams[POS_UPPERLEFTY]);
+    int nTileXSize = atoi(papszParams[POS_WIDTH]);
+    int nTileYSize = atoi(papszParams[POS_HEIGHT]);
+
+    CSLDestroy(papszParams);
+    papszParams = NULL;
+
+    /**
+        * Get actual raster band data
+        **/
+    int nBandDataTypeSize = GDALGetDataTypeSize(GetRasterBand(nBand)->GetRasterDataType()) / 8;
+    int nExpectedBandDataSize =
+        nTileXSize * nTileYSize * nBandDataTypeSize;
+
+    int nWKBLength = 0;
+    GByte* pbyData = CPLHexToBinary(pszRaster, &nWKBLength);
+
+    int nExpectedBands = bAllBandCaching ? GetRasterCount() : 1;
+    int nExpectedWKBLength = RASTER_HEADER_SIZE + BAND_SIZE(nBandDataTypeSize, nExpectedBandDataSize) * nExpectedBands;
+    if( nWKBLength != nExpectedWKBLength )
+    {
+        CPLDebug("PostGIS_Raster", "nWKBLength=%d, nExpectedWKBLength=%d", nWKBLength, nExpectedWKBLength );
+        CPLFree(pbyData);
+        return;
+    }
+
+    // Do byte-swapping if necessary */
+    int bIsLittleEndian = (pbyData[0] == 1);
+#ifdef CPL_LSB
+    int bSwap = !bIsLittleEndian;
+#else
+    int bSwap = bIsLittleEndian;
+#endif
+
+    PostGISRasterTileDataset* poRTDS = NULL;
+```
+
+Function `VRTWarpedDataset::ProcessBlock` in gdal/frmts/vrt/vrtwarped.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+CPLErr VRTWarpedDataset::ProcessBlock( int iBlockX, int iBlockY )
+
+{
+    if( m_poWarper == NULL )
+        return CE_Failure;
+
+    int nReqXSize = m_nBlockXSize;
+    if( iBlockX * m_nBlockXSize + nReqXSize > nRasterXSize )
+        nReqXSize = nRasterXSize - iBlockX * m_nBlockXSize;
+    int nReqYSize = m_nBlockYSize;
+    if( iBlockY * m_nBlockYSize + nReqYSize > nRasterYSize )
+        nReqYSize = nRasterYSize - iBlockY * m_nBlockYSize;
+
+    GByte *pabyDstBuffer = static_cast<GByte *>(
+        m_poWarper->CreateDestinationBuffer(nReqXSize, nReqYSize));
+
+    if( pabyDstBuffer == NULL )
+    {
+        return CE_Failure;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Warp into this buffer.                                          */
+/* -------------------------------------------------------------------- */
+    
+    const GDALWarpOptions *psWO = m_poWarper->GetOptions();
+    const CPLErr eErr =
+        m_poWarper->WarpRegionToBuffer(
+            iBlockX * m_nBlockXSize, iBlockY * m_nBlockYSize,
+            nReqXSize, nReqYSize,
+            pabyDstBuffer, psWO->eWorkingDataType );
+
+    if( eErr != CE_None )
+    {
+        m_poWarper->DestroyDestinationBuffer(pabyDstBuffer);
+        return eErr;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Copy out into cache blocks for each band.                       */
+/* -------------------------------------------------------------------- */
+    const int nWordSize = GDALGetDataTypeSizeBytes(psWO->eWorkingDataType);
+    for( int i = 0; i < psWO->nBandCount; i++ )
+    {
+        int nDstBand = psWO->panDstBands[i];
+        if( GetRasterCount() < nDstBand ) { continue; }
+
+        GDALRasterBand *poBand = GetRasterBand(nDstBand);
+        GDALRasterBlock *poBlock
+            = poBand->GetLockedBlockRef( iBlockX, iBlockY, TRUE );
+
+        const GByte* pabyDstBandBuffer = 
+            pabyDstBuffer + i*nReqXSize*nReqYSize*nWordSize;
+
+        if( poBlock != NULL )
+        {
+            if ( poBlock->GetDataRef() != NULL )
+            {
+                if( nReqXSize == m_nBlockXSize && nReqYSize == m_nBlockYSize )
+                {
+                    GDALCopyWords(
+```
+
+Function `GDALWMSRasterBand::ReadBlockFromFile` in gdal/frmts/wms/gdalwmsrasterband.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+CPLErr GDALWMSRasterBand::ReadBlockFromFile(int x, int y, const char *file_name,
+                                            int to_buffer_band, void *buffer, int advise_read)
+{
+    CPLErr ret = CE_None;
+    GDALDataset *ds = NULL;
+    GByte *color_table = NULL;
+    int i;
+
+    //CPLDebug("WMS", "ReadBlockFromFile: to_buffer_band=%d, (x,y)=(%d, %d)", to_buffer_band, x, y);
+
+    /* expected size */
+    const int esx =
+        std::min(std::max(0, (x + 1) * nBlockXSize),
+                 nRasterXSize) - std::min(std::max(0, x * nBlockXSize),
+                                          nRasterXSize);
+    const int esy =
+        std::min(std::max(0, (y + 1) * nBlockYSize),
+                 nRasterYSize) - std::min(std::max(0, y * nBlockYSize),
+                                          nRasterYSize);
+
+    ds = reinterpret_cast<GDALDataset*>(GDALOpenEx(file_name,
+                                                    GDAL_OF_RASTER 
+                                                    | GDAL_OF_READONLY 
+                                                    | GDAL_OF_VERBOSE_ERROR,
+                                                    NULL, 
+                                                    m_parent_dataset->m_tileOO, 
+                                                    NULL));
+
+    if (ds != NULL) {
+        int sx = ds->GetRasterXSize();
+        int sy = ds->GetRasterYSize();
+        /* Allow bigger than expected so pre-tiled constant size images work on corners */
+        if ((sx > nBlockXSize) || (sy > nBlockYSize) || (sx < esx) || (sy < esy)) {
+            CPLError(CE_Failure, CPLE_AppDefined, "GDALWMS: Incorrect size %d x %d of downloaded block, expected %d x %d, max %d x %d.",
+                sx, sy, esx, esy, nBlockXSize, nBlockYSize);
+            ret = CE_Failure;
+        }
+        int nDSRasterCount = ds->GetRasterCount();
+        if (ret == CE_None) {
+            if (nDSRasterCount != m_parent_dataset->nBands) {
+                /* Maybe its an image with color table */
+                if ((eDataType == GDT_Byte) && (ds->GetRasterCount() == 1)) {
+                    GDALRasterBand *rb = ds->GetRasterBand(1);
+                    if (rb->GetRasterDataType() == GDT_Byte) {
+                        GDALColorTable *ct = rb->GetColorTable();
+                        if (ct != NULL) {
+                            if (!advise_read) {
+                                color_table = new GByte[256 * 4];
+                                const int count =
+                                    std::min(256, ct->GetColorEntryCount());
+                                for (i = 0; i < count; ++i) {
+                                    GDALColorEntry ce;
+                                    ct->GetColorEntryAsRGB(i, &ce);
+                                    color_table[i] = static_cast<GByte>(ce.c1);
+                                    color_table[i + 256] = static_cast<GByte>(ce.c2);
+                                    color_table[i + 512] = static_cast<GByte>(ce.c3);
+                                    color_table[i + 768] = static_cast<GByte>(ce.c4);
+                                }
+                                for (i = count; i < 256; ++i) {
+                                    color_table[i] = 0;
+                                    color_table[i + 256] = 0;
+```
+
+Function `GDALWMSRasterBand::ZeroBlock` in gdal/frmts/wms/gdalwmsrasterband.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+CPLErr GDALWMSRasterBand::ZeroBlock(int x, int y, int to_buffer_band, void *buffer) {
+    CPLErr ret = CE_None;
+
+    for (int ib = 1; ib <= m_parent_dataset->nBands; ++ib) {
+        if (ret == CE_None) {
+            void *p = NULL;
+            GDALRasterBlock *b = NULL;
+            if ((buffer != NULL) && (ib == to_buffer_band)) {
+                p = buffer;
+            } else {
+                GDALWMSRasterBand *band = static_cast<GDALWMSRasterBand *>(m_parent_dataset->GetRasterBand(ib));
+                if (m_overview >= 0) band = static_cast<GDALWMSRasterBand *>(band->GetOverview(m_overview));
+                if (!band->IsBlockInCache(x, y)) {
+                    b = band->GetLockedBlockRef(x, y, true);
+                    if (b != NULL) {
+                        p = b->GetDataRef();
+                        if (p == NULL) {
+                          CPLError(CE_Failure, CPLE_AppDefined, "GDALWMS: GetDataRef returned NULL.");
+                          ret = CE_Failure;
+                        }
+                    }
+                }
+            }
+            if (p != NULL) {
+                unsigned char *paby = reinterpret_cast<unsigned char *>(p);
+                int block_size = nBlockXSize * nBlockYSize * (GDALGetDataTypeSize(eDataType) / 8);
+                for (int i = 0; i < block_size; ++i) paby[i] = 0;
+            }
+            if (b != NULL) {
+                b->DropLock();
+            }
+        }
+    }
+
+    return ret;
+}
+```
+
+Function `CPL_STDCALL::GDALComputeProximity` in gdal/alg/gdalproximity.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+CPLErr CPL_STDCALL
+GDALComputeProximity( GDALRasterBandH hSrcBand,
+                      GDALRasterBandH hProximityBand,
+                      char **papszOptions,
+                      GDALProgressFunc pfnProgress,
+                      void * pProgressArg )
+
+{
+    VALIDATE_POINTER1( hSrcBand, "GDALComputeProximity", CE_Failure );
+    VALIDATE_POINTER1( hProximityBand, "GDALComputeProximity", CE_Failure );
+
+    if( pfnProgress == NULL )
+        pfnProgress = GDALDummyProgress;
+
+/* -------------------------------------------------------------------- */
+/*      Are we using pixels or georeferenced coordinates for distances? */
+/* -------------------------------------------------------------------- */
+    double dfDistMult = 1.0;
+    const char *pszOpt = CSLFetchNameValue( papszOptions, "DISTUNITS" );
+    if( pszOpt )
+    {
+        if( EQUAL(pszOpt, "GEO") )
+        {
+            GDALDatasetH hSrcDS = GDALGetBandDataset( hSrcBand );
+            if( hSrcDS )
+            {
+                double adfGeoTransform[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+
+                GDALGetGeoTransform( hSrcDS, adfGeoTransform );
+                if( std::abs(adfGeoTransform[1]) !=
+                    std::abs(adfGeoTransform[5]) )
+                    CPLError(
+                        CE_Warning, CPLE_AppDefined,
+                        "Pixels not square, distances will be inaccurate." );
+                dfDistMult = std::abs(adfGeoTransform[1]);
+            }
+        }
+        else if( !EQUAL(pszOpt, "PIXEL") )
+        {
+            CPLError(
+                CE_Failure, CPLE_AppDefined,
+                "Unrecognized DISTUNITS value '%s', should be GEO or PIXEL.",
+                pszOpt );
+            return CE_Failure;
+        }
+    }
+
+/* -------------------------------------------------------------------- */
+/*      What is our maxdist value?                                      */
+/* -------------------------------------------------------------------- */
+    pszOpt = CSLFetchNameValue( papszOptions, "MAXDIST" );
+    const double dfMaxDist = pszOpt ?
+        CPLAtof(pszOpt) / dfDistMult :
+        GDALGetRasterBandXSize(hSrcBand) + GDALGetRasterBandYSize(hSrcBand);
+
+    CPLDebug( "GDAL", "MAXDIST=%g, DISTMULT=%g", dfMaxDist, dfDistMult );
+
+/* -------------------------------------------------------------------- */
+/*      Verify the source and destination are compatible.               */
+/* -------------------------------------------------------------------- */
+    const int nXSize = GDALGetRasterBandXSize( hSrcBand );
+```
+
+Function `GPMaskImageData` in gdal/alg/gdalsievefilter.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static CPLErr
+GPMaskImageData( GDALRasterBandH hMaskBand, GByte *pabyMaskLine,
+                 int iY, int nXSize,
+                 GInt32 *panImageLine )
+
+{
+    const CPLErr eErr =
+        GDALRasterIO( hMaskBand, GF_Read, 0, iY, nXSize, 1,
+                      pabyMaskLine, nXSize, 1, GDT_Byte, 0, 0 );
+    if( eErr == CE_None )
+    {
+        for( int i = 0; i < nXSize; i++ )
+        {
+            if( pabyMaskLine[i] == 0 )
+                panImageLine[i] = GP_NODATA_MARKER;
+        }
+    }
+
+    return eErr;
+}
+```
+
+Function `CPL_STDCALL::GDALSimpleImageWarp` in gdal/alg/gdalsimplewarp.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+int CPL_STDCALL
+GDALSimpleImageWarp( GDALDatasetH hSrcDS, GDALDatasetH hDstDS,
+                     int nBandCount, int *panBandList,
+                     GDALTransformerFunc pfnTransform, void *pTransformArg,
+                     GDALProgressFunc pfnProgress, void *pProgressArg,
+                     char **papszWarpOptions )
+
+{
+    VALIDATE_POINTER1( hSrcDS, "GDALSimpleImageWarp", 0 );
+    VALIDATE_POINTER1( hDstDS, "GDALSimpleImageWarp", 0 );
+
+    bool bError = false;
+
+/* -------------------------------------------------------------------- */
+/*      If no bands provided assume we should process all bands.        */
+/* -------------------------------------------------------------------- */
+    if( nBandCount == 0 )
+    {
+        nBandCount = GDALGetRasterCount( hSrcDS );
+        if( nBandCount == 0 )
+        {
+            CPLError(CE_Failure, CPLE_AppDefined,
+                     "No raster band in source dataset");
+            return FALSE;
+        }
+
+        panBandList = static_cast<int *>(CPLCalloc(sizeof(int), nBandCount));
+
+        for( int iBand = 0; iBand < nBandCount; iBand++ )
+            panBandList[iBand] = iBand + 1;
+
+        const int nResult =
+            GDALSimpleImageWarp( hSrcDS, hDstDS, nBandCount, panBandList,
+                                 pfnTransform, pTransformArg,
+                                 pfnProgress, pProgressArg,
+                                 papszWarpOptions );
+        CPLFree( panBandList );
+        return nResult;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Post initial progress.                                          */
+/* -------------------------------------------------------------------- */
+    if( pfnProgress )
+    {
+        if( !pfnProgress( 0.0, "", pProgressArg ) )
+            return FALSE;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Load the source image band(s).                                  */
+/* -------------------------------------------------------------------- */
+    const int nSrcXSize = GDALGetRasterXSize(hSrcDS);
+    const int nSrcYSize = GDALGetRasterYSize(hSrcDS);
+    GByte **papabySrcData = static_cast<GByte **>(
+        CPLCalloc(nBandCount, sizeof(GByte*)) );
+
+    bool ok = true;
+    for( int iBand = 0; iBand < nBandCount; iBand++ )
+    {
+        papabySrcData[iBand] = static_cast<GByte *>(
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

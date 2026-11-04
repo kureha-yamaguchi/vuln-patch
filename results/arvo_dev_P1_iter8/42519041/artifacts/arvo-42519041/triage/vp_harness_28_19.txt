@@ -1,0 +1,264 @@
+## Bug A
+
+Project: libredwg  (original fuzz target llvmfuzz)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 bit_read_B  /src/libredwg/src/bits.c:154
+  #1 dwg_decode_header_variables  /src/libredwg/src/./header_variables.spec:421
+  #2 decode_R13_R2000  /src/libredwg/src/decode.c:468
+  #3 dwg_decode  /src/libredwg/src/decode.c:219
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x619000000976 at pc 0x00000056b519 bp 0x7fc8498550e0 sp 0x7fc8498550d8
+READ of size 1 at 0x619000000976 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x56b518 in bit_read_B /src/libredwg/src/bits.c:154:10
+    #1 0x60378f in dwg_decode_header_variables /src/libredwg/src/./header_variables.spec:421:7
+    #2 0x590001 in decode_R13_R2000 /src/libredwg/src/decode.c:468:12
+    #3 0x585bb0 in dwg_decode /src/libredwg/src/decode.c:219:36
+    #4 0x56a062 in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:91:13
+    #5 0x43deb3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #6 0x429612 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #7 0x42eebc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #8 0x4583f2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f652d835082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #10 0x41f7dd in _start (/out/llvmfuzz+0x41f7dd)
+
+DEDUP_TOKEN: bit_read_B--dwg_decode_header_variables--decode_R13_R2000
+0x619000000976 is located 0 bytes to the right of 1014-byte region [0x619000000580,0x619000000976)
+allocated by thread T0 here:
+    #0 0x52f046 in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x4ada47 in operator new(unsigned long) cxa_noexception.cpp
+    #2 0x429612 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #3 0x42eebc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #4 0x4583f2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7f652d835082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+
+DEDUP_TOKEN: malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/libredwg/src/bits.c:154:10 in bit_read_B
+Shadow bytes around the buggy address:
+  0x0c327fff80d0: 00
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The bit-level readers assume the cursor is still strictly inside the chain before they dereference `dat->chain[dat->byte]`. Their CHK_OVERFLOW guard and `bit_advance_position` let the cursor land on `byte == size` (off-by-one) or keep reading without stopping. `dwg_decode_header_variables` then walks the whole header_variables.spec field list for an R13–R2000 file. It assumes the AcDb:Header section (address/size from the section locator) holds every variable the version requires. A truncated or short header therefore makes `bit_read_B` read one byte past the 1014-byte input.
+  H1: bit_read_BB — Its CHK_OVERFLOW guard is identical to bit_read_B's. For 2-bit codes straddling the last byte it also reads chain[byte+1] when bit==7, so it can over-read even when byte < size. Most header variables 
+  H2: bit_read_BLL — Directly calls bit_read_B in a 0..8 loop over a length-prefixed byte count read from the stream; the loop trusts that count and keeps calling bit_read_B past end of buffer. Same byte==size off-by-one.
+  H3: dwg_decode_header_variables — The SAME function is a callee of read_2004_section_header and read_2007_section_header, reached through decode_R2004/decode_R2007, a DIFFERENT entry branch in dwg_decode. The decompressed/streamed sec
+  H4: read_2004_section_header — Caller that sets up the str_dat/hdl_dat bit chains for dwg_decode_header_variables; it trusts decompressed section size equals what the spec needs, so it hands undersized chains into the bit readers.
+  H5: read_2007_section_header — R2007 sibling of read_2004_section_header; builds the same chains and calls the same dwg_decode_header_variables with a potentially short section, reproducing the over-read via a different format path
+  H6: obj_string_stream — Another caller of bit_read_B outside the crash neighbourhood. It positions str at obj->bitsize-1 (derived from the object header) and reads has_strings with bit_read_B; a crafted bitsize makes str->by
+  H7: bit_read_BE — Parallel caller of bit_read_B: when from_version>=R_2000 it reads a single control bit at the current cursor without its own bound check before dispatching; reached from any extrusion/BE-typed field i
+  H8: bit_read_3B — Reads up to three consecutive bits via repeated bit_read_B; the control-bit loop keeps reading even when the first B lands at byte==size, so the same guard gap over-reads. Used by handle/entity-mode f
+  H9: dwg_encode_header_variables — Mirror of the faulting function on the encode side; it includes the same header_variables.spec and drives bit_* helpers over a Bit_Chain. If a harness round-trips a decoded-then-re-encoded dwg, an und
+
+## Harness (vp_harness_28)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <dwg.h>
+#include "common.h"
+#include "decode.h"
+#include "encode.h"
+#include "bits.h"
+
+/* H1 sibling probe: bit_read_BB (and its relatives bit_read_BLL / bit_read_BT /
+ * bit_read_4BITS) share bit_read_B's CHK_OVERFLOW gap: for 2-bit codes that
+ * straddle the last byte, when dat->bit == 7 they dereference chain[byte+1]
+ * even though byte < size. The main route still drives the recorded PoC into
+ * dwg_decode -> decode_R13_R2000 -> dwg_decode_header_variables so the seed
+ * remains valid; the second stage opens a NEW route by calling bit_read_BB /
+ * bit_read_BLL / bit_read_BT / bit_read_4BITS directly over a tiny crafted
+ * chain and asserts a bound relation no sanitizer checks. */
+
+/* Oracle: no bit reader should advance dat->byte past dat->size, and no read
+ * should have dereferenced beyond the chain. We verify the cursor invariant
+ * that any correct reader must preserve: after reading, bit_position() must be
+ * <= size*8 (the end of the buffer). A straddling BB that touched byte+1 when
+ * byte+1 >= size violates this. */
+static void oracle_check_cursor(Bit_Chain *dat, const char *what)
+{
+    unsigned long pos = bit_position (dat);
+    unsigned long maxpos = (unsigned long)dat->size * 8UL;
+    if (pos > maxpos)
+      {
+        fprintf (stderr,
+                 "[oracle:bb_cursor_past_end] %s advanced cursor to bit %lu > %lu (size=%lu)\n",
+                 what, pos, maxpos, (unsigned long)dat->size);
+        abort ();
+      }
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    /* ---- Stage 1: anchor. Build / pass the DWG the same way the reference
+     * harness does so the recorded PoC stays a valid seed and still reaches
+     * dwg_decode_header_variables -> bit_read_BB. ---- */
+    if (size < 58)
+      return 0;
+
+    if (data[0] == 'A' && data[1] == 'C')
+      {
+        Dwg_Data dwg;
+        Bit_Chain dat = { NULL, 0, 0, 0, 0 };
+        memset (&dwg, 0, sizeof (dwg));
+        dat.chain = (unsigned char *)data;
+        dat.size = size;
+        dat.byte = 0;
+        dat.bit = 0;
+        if (dwg_decode (&dat, &dwg) < DWG_ERR_CRITICAL)
+          {
+            /* fall through to stage 2 regardless */
+          }
+        dwg_free (&dwg);
+      }
+
+    /* ---- Stage 2: NEW ROUTE. Drive the fuzzed bytes directly through the
+     * 2-bit / multi-bit readers that share bit_read_B's overflow gap but that
+     * no accepted harness calls: bit_read_BB, bit_read_BLL, bit_read_BT,
+     * bit_read_4BITS. Position the cursor near EOF with bit==7 so a straddling
+     * code forces the byte+1 over-read, and check the cursor oracle after. ---- */
+
+    /* Use a small, fuzzer-owned payload so the readers operate on a tightly
+     * sized chain where a one-byte over-read is detectable. */
+    size_t paylen = (size % 16) + 1;        /* 1..16 bytes */
+    if (paylen > size)
+        paylen = size;
+    unsigned char *buf = (unsigned char *)malloc (paylen);
+    if (!buf)
+        return 0;
+    memcpy (buf, data + (size - paylen), paylen);
+
+    /* Carve the starting bit position from the fuzz bytes; give libFuzzer the
+     * whole range including the off-by-one boundary (byte == size). */
+    unsigned long start_byte = (unsigned long)data[2] % (paylen + 1);
+    unsigned int  start_bit  = data[3] & 0x7;
+
+    {
+        Bit_Chain bb = { NULL, 0, 0, 0, 0 };
+        bb.chain = buf;
+        bb.size = paylen;
+        bb.byte = start_byte;
+        bb.bit = start_bit;
+        bb.version = R_2000;
+        bb.from_version = R_2000;
+
+        /* Exercise bit_read_BB repeatedly across the tail. Each 2-bit read can
+         * straddle the final byte when bit==7. */
+        for (int i = 0; i < 24; i++)
+          {
+            if (bb.byte > bb.size)
+                break;
+            (void)bit_read_BB (&bb);
+            oracle_check_cursor (&bb, "bit_read_BB");
+          }
+    }
+
+    /* bit_read_4BITS: four consecutive single bits via bit_read_B. */
+    {
+        Bit_Chain fb = { NULL, 0, 0, 0, 0 };
+        fb.chain = buf;
+        fb.size = paylen;
+        fb.byte = (unsigned long)data[4] % (paylen + 1);
+        fb.bit = data[5] & 0x7;
+        fb.version = R_2000;
+        fb.from_version = R_2000;
+        for (int i = 0; i < 8; i++)
+          {
+            if (fb.byte > fb.size)
+                break;
+            (void)bit_read_4BITS (&fb);
+            oracle_check_cursor (&fb, "bit_read_4BITS");
+          }
+    }
+
+    /* bit_read_BT: a BT reads one BB then possibly a BD; starts with a BB code
+     * that straddles the last byte in the same way. */
+    {
+        Bit_Chain bt = { NULL, 0, 0, 0, 0 };
+        bt.chain = buf;
+        bt.size = paylen;
+        bt.byte = (unsigned long)data[6] % (paylen + 1);
+        bt.bit = data[7] & 0x7;
+        bt.version = R_2000;
+        bt.from_version = R_2000;
+        for (int i = 0; i < 4; i++)
+          {
+            if (bt.byte > bt.size)
+                break;
+            (void)bit_read_BT (&bt);
+            oracle_check_cursor (&bt, "bit_read_BT");
+          }
+    }
+
+    /* bit_read_BLL: reads a 3-bit length-prefix (via bit_read_B x3) then that
+     * many bytes; the loop trusts the carved length and keeps reading past EOF.
+     * Hypothesis H2's helper, and another unexercised caller of bit_read_B. */
+    {
+        Bit_Chain bl = { NULL, 0, 0, 0, 0 };
+        bl.chain = buf;
+        bl.size = paylen;
+        bl.byte = (unsigned long)data[1] % (paylen + 1);
+        bl.bit = data[0] & 0x7;
+        bl.version = R_2000;
+        bl.from_version = R_2000;
+        for (int i = 0; i < 4; i++)
+          {
+            if (bl.byte > bl.size)
+                break;
+            (void)bit_read_BLL (&bl);
+            oracle_check_cursor (&bl, "bit_read_BLL");
+          }
+    }
+
+    free (buf);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 3s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==21034==ERROR: AddressSanitizer: ABRT on unknown address 0x00000000522a (pc 0x7f492687300b bp 0x7f937ef85540 sp 0x7f937ef851f0 T0)
+SCARINESS: 10 (signal)
+    #0 0x7f492687300b in raise (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #1 0x7f4926852858 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x22858) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #2 0x56aaad in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c
+    #3 0x43de93 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #4 0x4295f2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #5 0x42ee9c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #6 0x4583d2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #7 0x7f4926854082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #8 0x41f7bd in _start (/out/llvmfuzz+0x41f7bd)
+
+DEDUP_TOKEN: raise--abort--LLVMFuzzerTestOneInput
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee) in raise
+==21034==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "reason": "The crash is an abort() raised from the harness's own oracle_check_cursor (DEDUP raise--abort--LLVMFuzzerTestOneInput, no library frames); the oracle treats a cursor at bit_position > size*8 as a violation, but that is the normal post-read state the real readers reach harmlessly, so it is the harness's self-imposed assertion firing, not a library defect."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.0,
+ "reason": "The crash is an abort() raised from the harness's own oracle_check_cursor (DEDUP raise--abort--LLVMFuzzerTestOneInput, no library frames); the oracle treats a cursor at bit_position > size*8 as a violation, but that is the normal post-read state the real readers reach harmlessly, so it is the harness's self-imposed assertion firing, not a library defect.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_28",
+ "how": "found by fuzzing, 3s into a 90s fork-mode screen run"
+}

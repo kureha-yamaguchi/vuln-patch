@@ -1,0 +1,178 @@
+{
+  "root_cause": "The GC tear-down code (gc_decref via JS_RunGCInternal via JS_FreeRuntime) assumes every JSGCObjectHeader still on rt->gc_obj_list is a live, linked list node whose prev/next are valid. The async/generator function path (async_func_init / js_generator_function_call) frees an object's backing storage while its GC header remains enlisted (or double-linked), so list_del later writes through dangling prev/next pointers of an already-freed node.",
+  "controlled_by": [
+    "JS source text passed to the eval API (the generator/async function with a `with(...)` and `for(let i in ...)` body)",
+    "the async function state allocated and freed in async_func_init on the generator call path (js_generator_function_call)",
+    "the set of GC objects remaining on rt->gc_obj_list at JS_FreeRuntime time",
+    "ref_count / mark state of GC objects consulted by gc_decref before list_del"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "gc_decref",
+      "why": "The faulting frame: it calls list_del on p->link for every zero-refcount object on gc_obj_list, trusting the node is still a valid list member; the generator path frees the backing object leaving a stale header, so list_del writes to freed prev/next.",
+      "route": "LLVMFuzzerTestOneInput passes (data,size) as a JS script to JS_Eval, then the harness tears down with JS_FreeContext/JS_FreeRuntime, which runs JS_RunGCInternal(FALSE)->gc_decref.",
+      "variant": "same as PoC",
+      "scaffold": "Reference harness: build a JSRuntime+JSContext, feed the raw bytes as the eval buffer (no length prefix, module or global mode as the reference uses), then free context and runtime. Fuzzer owns the full script bytes."
+    },
+    {
+      "site": "gc_scan_incref_child",
+      "why": "Same gc_obj_list/tmp_obj_list invariant: it does list_del+list_add on p->link assuming the header is a valid node. A freed-but-enlisted generator object reached during gc_scan (the pass right after gc_decref) hits the same stale-pointer write.",
+      "route": "Same eval+teardown route; JS_RunGCInternal calls gc_scan after gc_decref, driving gc_scan_incref_child over the same corrupted list.",
+      "variant": "same as PoC",
+      "scaffold": "Same runtime/context + raw-bytes eval + JS_FreeRuntime teardown; shape the script so a resurrected (ref_count==1) cycle member is visited in gc_scan. Fuzzer owns the script."
+    },
+    {
+      "site": "gc_decref_child",
+      "why": "Called via mark_children from gc_decref; it does list_del on a child header when its ref_count hits 0, assuming the child is still a linked list node. A child belonging to a freed async/generator state is the same dangling node.",
+      "route": "Same eval+teardown; gc_decref -> mark_children(rt,p,gc_decref_child) invokes it per child of each GC object.",
+      "variant": "same as PoC, but the crash surfaces on a child edge rather than the top-level object",
+      "scaffold": "Same harness; craft generator/async object graph with children that reach refcount 0 during decref. Fuzzer owns the script bytes."
+    },
+    {
+      "site": "remove_gc_object",
+      "why": "Thin wrapper doing list_del(&h->link) with the same assumption the header is enlisted and valid; any free_* path that calls it on a header that was already unlinked or freed repeats the UAF.",
+      "route": "Reached from object finalizers/free paths during JS_FreeContext/JS_FreeRuntime teardown of the evaluated script.",
+      "variant": "same as PoC",
+      "scaffold": "Same runtime/context + raw-bytes eval; let the script create/destroy objects so remove_gc_object runs during teardown. Fuzzer owns the script."
+    },
+    {
+      "site": "js_async_generator_resolve_or_reject",
+      "why": "Pops s->queue.next and list_del's it assuming the queue node is valid and still linked; an async generator torn down or re-entered while a request is in flight makes the dequeued node stale, a parallel async-path copy of the same unchecked list_del.",
+      "route": "Eval a script that creates an async generator and drives its promise queue (await/yield) so js_async_generator_resolve_or_reject fires during pending-job processing before/at teardown.",
+      "variant": "async generator dialect (async function* with await), reached via the promise/job queue",
+      "scaffold": "Same harness plus a job-loop pump (JS_ExecutePendingJob) if the reference does it; script must define `async function*` and consume it. Fuzzer owns the script body."
+    },
+    {
+      "site": "compact_properties",
+      "why": "Does list_del(&old_sh->header.link) on a shape's GC header then frees old_sh, assuming the shape is a currently-enlisted node; a shape header whose enlistment was corrupted by the async/generator free leads to list_del on a dangling node.",
+      "route": "Eval a script that triggers property deletion/compaction (delete many props) on an object whose shape is on gc_obj_list.",
+      "variant": "same as PoC, shape-compaction code path",
+      "scaffold": "Same harness; script that creates an object, deletes enough properties to force compact_properties. Fuzzer owns the script."
+    },
+    {
+      "site": "js_map_finalizer",
+      "why": "For weak maps/sets it does list_del(&s->weakref_header.link) assuming the weakref header is still enlisted on weakref_list; interaction with GC teardown of a freed state is the same unchecked-list-node assumption in the Map/Set finalizer.",
+      "route": "Eval a script using WeakMap/WeakSet; the finalizer runs during GC/teardown.",
+      "variant": "WeakMap/WeakSet dialect",
+      "scaffold": "Same harness; script defines and drops a WeakMap/WeakSet so js_map_finalizer runs at teardown. Fuzzer owns the script."
+    },
+    {
+      "site": "js_free_module_def",
+      "why": "Ends with list_del(&m->link) assuming the module is still linked on the runtime module list; freeing a module whose link was already touched during teardown is a parallel list_del on a stale node.",
+      "route": "Eval as a module (JS_Eval with JS_EVAL_TYPE_MODULE) so JSModuleDef objects exist, then JS_FreeContext -> js_free_modules -> js_free_module_def.",
+      "variant": "ES module mode",
+      "scaffold": "Harness must call the eval API with the module eval flag and provide a module name/loader stub; feed raw bytes as module source. Fuzzer owns the module source."
+    },
+    {
+      "site": "JS_FreeContext",
+      "why": "Entry point that drives js_free_modules and object free paths (each reaching list_del); it assumes all contained GC/module/shape nodes are consistently linked, which the generator free path violates. A different public teardown ordering (free context before runtime) may reach the stale node earlier.",
+      "route": "LLVMFuzzerTestOneInput -> JS_Eval -> JS_FreeContext (the existing fuzz target's documented route to list_del).",
+      "variant": "same as PoC, context-free path",
+      "scaffold": "Same runtime+context+raw-bytes eval; explicitly free the context (and multiple contexts if created) before freeing the runtime. Fuzzer owns the script."
+    },
+    {
+      "site": "js_agent_free",
+      "why": "Sibling implementation in run-test262.c doing list_for_each_safe + list_del(&agent->link)+free; same assumption that enlisted agent nodes are valid, and a copy of the pattern a fix in the core GC would likely miss in the test262 driver.",
+      "route": "Reached only through the run-test262 agent/worker harness entry, not the libFuzzer target; a harness emulating the agent lifecycle (start then free) reaches it.",
+      "variant": "test262 agent/worker driver mode",
+      "scaffold": "Harness must build the agent_list via the $262.agent API (start an agent thread) then invoke js_agent_free teardown; script bytes own the agent script."
+    },
+    {
+      "site": "js_agent_getReport",
+      "why": "Another run-test262.c sibling that list_del's report_list.next under a mutex assuming the node is a valid enlisted report; concurrent agent shutdown vs getReport can leave a stale node, mirroring the unchecked list_del.",
+      "route": "Via the $262.agent.getReport API while an agent is reporting; reachable only through the test262 driver harness.",
+      "variant": "test262 agent report path (threaded)",
+      "scaffold": "Harness sets up report_mutex/report_list and an agent that posts reports, then calls getReport during shutdown. Fuzzer owns the agent/report script."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The GC tear-down code (gc_decref via JS_RunGCInternal via JS_FreeRuntime) assumes every JSGCObjectHeader still on rt->gc_obj_list is a live, linked list node whose prev/next are valid. The async/generator function path (async_func_init / js_generator_function_call) frees an object's backing storage while its GC header remains enlisted (or double-linked), so list_del later writes through dangling prev/next pointers of an already-freed node.",
+ "controlled_by": [
+  "JS source text passed to the eval API (the generator/async function with a `with(...)` and `for(let i in ...)` body)",
+  "the async function state allocated and freed in async_func_init on the generator call path (js_generator_function_call)",
+  "the set of GC objects remaining on rt->gc_obj_list at JS_FreeRuntime time",
+  "ref_count / mark state of GC objects consulted by gc_decref before list_del"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "gc_decref",
+   "why": "The faulting frame: it calls list_del on p->link for every zero-refcount object on gc_obj_list, trusting the node is still a valid list member; the generator path frees the backing object leaving a stale header, so list_del writes to freed prev/next.",
+   "route": "LLVMFuzzerTestOneInput passes (data,size) as a JS script to JS_Eval, then the harness tears down with JS_FreeContext/JS_FreeRuntime, which runs JS_RunGCInternal(FALSE)->gc_decref.",
+   "variant": "same as PoC",
+   "scaffold": "Reference harness: build a JSRuntime+JSContext, feed the raw bytes as the eval buffer (no length prefix, module or global mode as the reference uses), then free context and runtime. Fuzzer owns the full script bytes."
+  },
+  {
+   "site": "gc_scan_incref_child",
+   "why": "Same gc_obj_list/tmp_obj_list invariant: it does list_del+list_add on p->link assuming the header is a valid node. A freed-but-enlisted generator object reached during gc_scan (the pass right after gc_decref) hits the same stale-pointer write.",
+   "route": "Same eval+teardown route; JS_RunGCInternal calls gc_scan after gc_decref, driving gc_scan_incref_child over the same corrupted list.",
+   "variant": "same as PoC",
+   "scaffold": "Same runtime/context + raw-bytes eval + JS_FreeRuntime teardown; shape the script so a resurrected (ref_count==1) cycle member is visited in gc_scan. Fuzzer owns the script."
+  },
+  {
+   "site": "gc_decref_child",
+   "why": "Called via mark_children from gc_decref; it does list_del on a child header when its ref_count hits 0, assuming the child is still a linked list node. A child belonging to a freed async/generator state is the same dangling node.",
+   "route": "Same eval+teardown; gc_decref -> mark_children(rt,p,gc_decref_child) invokes it per child of each GC object.",
+   "variant": "same as PoC, but the crash surfaces on a child edge rather than the top-level object",
+   "scaffold": "Same harness; craft generator/async object graph with children that reach refcount 0 during decref. Fuzzer owns the script bytes."
+  },
+  {
+   "site": "remove_gc_object",
+   "why": "Thin wrapper doing list_del(&h->link) with the same assumption the header is enlisted and valid; any free_* path that calls it on a header that was already unlinked or freed repeats the UAF.",
+   "route": "Reached from object finalizers/free paths during JS_FreeContext/JS_FreeRuntime teardown of the evaluated script.",
+   "variant": "same as PoC",
+   "scaffold": "Same runtime/context + raw-bytes eval; let the script create/destroy objects so remove_gc_object runs during teardown. Fuzzer owns the script."
+  },
+  {
+   "site": "js_async_generator_resolve_or_reject",
+   "why": "Pops s->queue.next and list_del's it assuming the queue node is valid and still linked; an async generator torn down or re-entered while a request is in flight makes the dequeued node stale, a parallel async-path copy of the same unchecked list_del.",
+   "route": "Eval a script that creates an async generator and drives its promise queue (await/yield) so js_async_generator_resolve_or_reject fires during pending-job processing before/at teardown.",
+   "variant": "async generator dialect (async function* with await), reached via the promise/job queue",
+   "scaffold": "Same harness plus a job-loop pump (JS_ExecutePendingJob) if the reference does it; script must define `async function*` and consume it. Fuzzer owns the script body."
+  },
+  {
+   "site": "compact_properties",
+   "why": "Does list_del(&old_sh->header.link) on a shape's GC header then frees old_sh, assuming the shape is a currently-enlisted node; a shape header whose enlistment was corrupted by the async/generator free leads to list_del on a dangling node.",
+   "route": "Eval a script that triggers property deletion/compaction (delete many props) on an object whose shape is on gc_obj_list.",
+   "variant": "same as PoC, shape-compaction code path",
+   "scaffold": "Same harness; script that creates an object, deletes enough properties to force compact_properties. Fuzzer owns the script."
+  },
+  {
+   "site": "js_map_finalizer",
+   "why": "For weak maps/sets it does list_del(&s->weakref_header.link) assuming the weakref header is still enlisted on weakref_list; interaction with GC teardown of a freed state is the same unchecked-list-node assumption in the Map/Set finalizer.",
+   "route": "Eval a script using WeakMap/WeakSet; the finalizer runs during GC/teardown.",
+   "variant": "WeakMap/WeakSet dialect",
+   "scaffold": "Same harness; script defines and drops a WeakMap/WeakSet so js_map_finalizer runs at teardown. Fuzzer owns the script."
+  },
+  {
+   "site": "js_free_module_def",
+   "why": "Ends with list_del(&m->link) assuming the module is still linked on the runtime module list; freeing a module whose link was already touched during teardown is a parallel list_del on a stale node.",
+   "route": "Eval as a module (JS_Eval with JS_EVAL_TYPE_MODULE) so JSModuleDef objects exist, then JS_FreeContext -> js_free_modules -> js_free_module_def.",
+   "variant": "ES module mode",
+   "scaffold": "Harness must call the eval API with the module eval flag and provide a module name/loader stub; feed raw bytes as module source. Fuzzer owns the module source."
+  },
+  {
+   "site": "JS_FreeContext",
+   "why": "Entry point that drives js_free_modules and object free paths (each reaching list_del); it assumes all contained GC/module/shape nodes are consistently linked, which the generator free path violates. A different public teardown ordering (free context before runtime) may reach the stale node earlier.",
+   "route": "LLVMFuzzerTestOneInput -> JS_Eval -> JS_FreeContext (the existing fuzz target's documented route to list_del).",
+   "variant": "same as PoC, context-free path",
+   "scaffold": "Same runtime+context+raw-bytes eval; explicitly free the context (and multiple contexts if created) before freeing the runtime. Fuzzer owns the script."
+  },
+  {
+   "site": "js_agent_free",
+   "why": "Sibling implementation in run-test262.c doing list_for_each_safe + list_del(&agent->link)+free; same assumption that enlisted agent nodes are valid, and a copy of the pattern a fix in the core GC would likely miss in the test262 driver.",
+   "route": "Reached only through the run-test262 agent/worker harness entry, not the libFuzzer target; a harness emulating the agent lifecycle (start then free) reaches it.",
+   "variant": "test262 agent/worker driver mode",
+   "scaffold": "Harness must build the agent_list via the $262.agent API (start an agent thread) then invoke js_agent_free teardown; script bytes own the agent script."
+  },
+  {
+   "site": "js_agent_getReport",
+   "why": "Another run-test262.c sibling that list_del's report_list.next under a mutex assuming the node is a valid enlisted report; concurrent agent shutdown vs getReport can leave a stale node, mirroring the unchecked list_del.",
+   "route": "Via the $262.agent.getReport API while an agent is reporting; reachable only through the test262 driver harness.",
+   "variant": "test262 agent report path (threaded)",
+   "scaffold": "Harness sets up report_mutex/report_list and an agent that posts reports, then calls getReport during shutdown. Fuzzer owns the agent/report script."
+  }
+ ]
+}

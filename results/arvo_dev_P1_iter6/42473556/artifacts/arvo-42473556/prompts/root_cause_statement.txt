@@ -1,0 +1,154 @@
+{
+  "root_cause": "The JP2/J2K codestream decode path trusts the tile-component dimensions and precision declared in the SIZ/COD/tile headers when allocating the per-tile component data buffer, then reads/writes based on a different (mismatched) computed extent; the decoder assumes the allocated tile-component buffer is large enough for the decoded coefficients derived from the (attacker-controlled) tile and reduction parameters, which the PoC violates.",
+  "controlled_by": [
+    "SIZ marker fields: image/tile grid size, tile width/height, component count, subsampling, precision (Xsiz/Ysiz/XTsiz/YTsiz/XOsiz/YOsiz)",
+    "COD/COC decomposition levels and transform settings",
+    "tile-part SOT/tile index and tile data length",
+    "jp2:reduce-factor option (cp_reduce) and jp2:quality-layers (cp_layer) when supplied via ImageInfo",
+    "codec selection (J2K vs JP2 vs JPT) chosen from the first 4 bytes / magick string",
+    "the (blob,length) passed to BlobToImage which becomes the openjpeg stream user data length"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "ReadJP2Image",
+      "why": "The crash frame itself: opj_decode is called with the parsed jp2_image whose tile-component allocation (opj_alloc_tile_component_data) is sized from header fields the reader never cross-checks against the actual decoded extent; the fix did not change this function so the trusting call remains.",
+      "route": "Magick++ Image::read(Blob) -> BlobToImage -> ReadImage -> ReadJP2Image, with blob_info->magick forced to the JP2/J2K coder; pass raw (data,size) as the blob unmodified.",
+      "variant": "J2K raw codestream (starts with ff 4f ff 51, the PoC dialect)",
+      "scaffold": "Build an ImageInfo/Blob whose first bytes are the SOC+SIZ markers (ff4f ff51 ...) so IsJ2K() picks OPJ_CODEC_J2K; fuzzer owns the SIZ/COD/tile-length bytes while the leading 2-byte SOC and SIZ marker code stay fixed."
+    },
+    {
+      "site": "ReadJP2Image",
+      "why": "Same allocation/extent assumption is reached through opj_get_decoded_tile when image_info->number_scenes!=0 and scene!=0 (the per-tile decode branch), a different code path than opj_decode but it drives the identical tcd tile-component allocation.",
+      "route": "BlobToImage with an ImageInfo that sets number_scenes and scene (e.g. filename 'JP2:[0]' or scene option) so the opj_get_decoded_tile branch is taken; pass JP2 blob bytes.",
+      "variant": "JP2/J2K with scene/tile selection mode",
+      "scaffold": "Set image_info->scene=1 and number_scenes=1 before calling into the reader; leave codestream (SIZ/COD/SOT) bytes to the fuzzer, keep SOC/SIZ magic fixed."
+    },
+    {
+      "site": "ReadJP2Image",
+      "why": "The JP2 (boxed) codec branch reaches the same opj_read_header/opj_decode and thus the same tile-component allocation, but the header parsing goes through the jp2 box layer which may compute different (still unchecked) dimensions feeding tcd.",
+      "route": "BlobToImage with magick 'JP2' and a blob beginning with the JP2 signature box so opj_create_decompress(OPJ_CODEC_JP2) is chosen.",
+      "variant": "JP2 file format (signature box 00 00 00 0C 6A 50 ... jp2c), different dialect from PoC's raw J2K",
+      "scaffold": "Harness emits the fixed JP2 signature box + ftyp box + jp2h header box, then a jp2c box wrapping fuzzer-controlled codestream (SIZ/COD); fuzzer owns the inner codestream, outer box magic fixed."
+    },
+    {
+      "site": "ReadJP2Image",
+      "why": "JPT (JPIP progressive) codec branch selected via magick 'JPT' uses opj_create_decompress(OPJ_CODEC_JPT) and the same decode/alloc helpers; the reduce-factor/quality-layer scaling of dimensions is applied without revalidation.",
+      "route": "BlobToImage with image_info->magick='JPT' and jp2:reduce-factor option set, feeding a JPT/J2K-like stream.",
+      "variant": "JPT codec mode with cp_reduce scaling",
+      "scaffold": "Set magick to 'JPT' and define image option jp2:reduce-factor to a nonzero value; fuzzer supplies the stream body, codec marker bytes fixed."
+    },
+    {
+      "site": "BlobToImage",
+      "why": "BlobToImage sets blob_info->length from the caller's length and this is handed to opj_stream_set_user_data_length as the authoritative stream size; it trusts that length matches the declared codestream, so a short/long length vs header dimensions is never reconciled before decode.",
+      "route": "Direct public entry: BlobToImage(image_info, data, size, exception) with magick coerced to JP2, mirroring the Magick++ path.",
+      "variant": "same as PoC (raw J2K blob)",
+      "scaffold": "Harness calls BlobToImage with (data,size) directly and image_info->magick pre-set to 'J2K'; fuzzer owns full blob, no re-encoding."
+    },
+    {
+      "site": "ReadImage",
+      "why": "ReadImage dispatches to the JP2 decoder by magick and performs no per-format size/geometry sanity on image->columns/rows before calling the decoder, so opj_set_decode_area receives extract geometry derived from unvalidated columns/rows (the extract branch reaches the same tcd allocation).",
+      "route": "ReadImage(read_info) where read_info->filename/magick select JP2 and extract_info / columns are set via a size option, reaching the opj_set_decode_area branch.",
+      "variant": "JP2/J2K with extract/crop geometry set",
+      "scaffold": "Set read_info->size or extract geometry and magick 'J2K'; write blob to temp or use blob support; fuzzer controls codestream bytes."
+    },
+    {
+      "site": "ReadCLIPImage",
+      "why": "Parallel caller of ReadImage that rewrites magick to 'MIFF' then re-reads — if an embedded or coerced stream can be steered into the JP2 coder via the same ReadImage dispatch, the unchecked tile-allocation assumption is reachable with no added guard here.",
+      "route": "BlobToImage/ReadImage with magick 'CLIP' so ReadCLIPImage clones ImageInfo and calls ReadImage; craft inner content that resolves to a JP2 codestream.",
+      "variant": "CLIP container wrapping a JP2-decodable payload",
+      "scaffold": "Harness builds a CLIP/MIFF wrapper whose referenced image data is a J2K codestream; fuzzer owns the codestream, wrapper keywords fixed."
+    },
+    {
+      "site": "GetImageCache",
+      "why": "Another ReadImage caller (MagickWand/mogrify) that reads a path into cache without format-specific extent validation; reaching the JP2 decoder through it exercises the same allocation bug via a different public entry (CLI/wand).",
+      "route": "MagickWand mogrify-style entry supplying a path/blob that dispatches to ReadJP2Image via ReadImage inside GetImageCache.",
+      "variant": "same J2K dialect, reached via wand/CLI path",
+      "scaffold": "Set up an ImageInfo with filename pointing at an in-memory JP2 blob registered as a cache key; fuzzer controls codestream bytes."
+    },
+    {
+      "site": "MagickBooleanType::MagickReadImage",
+      "why": "Public MagickWand read API is another independent entry that funnels into ReadImage and the JP2 coder; a fix localized to the Magick++ or BlobToImage path would not cover this entry, yet it makes the same trust assumption about header-driven allocation.",
+      "route": "MagickReadImage(wand, filename) / MagickReadImageBlob with JP2 bytes, reaching ReadImage -> ReadJP2Image.",
+      "variant": "same as PoC via MagickWand C API",
+      "scaffold": "Harness creates a MagickWand and calls MagickReadImageBlob(wand,data,size) with magick hint 'J2K'; fuzzer owns the blob."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The JP2/J2K codestream decode path trusts the tile-component dimensions and precision declared in the SIZ/COD/tile headers when allocating the per-tile component data buffer, then reads/writes based on a different (mismatched) computed extent; the decoder assumes the allocated tile-component buffer is large enough for the decoded coefficients derived from the (attacker-controlled) tile and reduction parameters, which the PoC violates.",
+ "controlled_by": [
+  "SIZ marker fields: image/tile grid size, tile width/height, component count, subsampling, precision (Xsiz/Ysiz/XTsiz/YTsiz/XOsiz/YOsiz)",
+  "COD/COC decomposition levels and transform settings",
+  "tile-part SOT/tile index and tile data length",
+  "jp2:reduce-factor option (cp_reduce) and jp2:quality-layers (cp_layer) when supplied via ImageInfo",
+  "codec selection (J2K vs JP2 vs JPT) chosen from the first 4 bytes / magick string",
+  "the (blob,length) passed to BlobToImage which becomes the openjpeg stream user data length"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "ReadJP2Image",
+   "why": "The crash frame itself: opj_decode is called with the parsed jp2_image whose tile-component allocation (opj_alloc_tile_component_data) is sized from header fields the reader never cross-checks against the actual decoded extent; the fix did not change this function so the trusting call remains.",
+   "route": "Magick++ Image::read(Blob) -> BlobToImage -> ReadImage -> ReadJP2Image, with blob_info->magick forced to the JP2/J2K coder; pass raw (data,size) as the blob unmodified.",
+   "variant": "J2K raw codestream (starts with ff 4f ff 51, the PoC dialect)",
+   "scaffold": "Build an ImageInfo/Blob whose first bytes are the SOC+SIZ markers (ff4f ff51 ...) so IsJ2K() picks OPJ_CODEC_J2K; fuzzer owns the SIZ/COD/tile-length bytes while the leading 2-byte SOC and SIZ marker code stay fixed."
+  },
+  {
+   "site": "ReadJP2Image",
+   "why": "Same allocation/extent assumption is reached through opj_get_decoded_tile when image_info->number_scenes!=0 and scene!=0 (the per-tile decode branch), a different code path than opj_decode but it drives the identical tcd tile-component allocation.",
+   "route": "BlobToImage with an ImageInfo that sets number_scenes and scene (e.g. filename 'JP2:[0]' or scene option) so the opj_get_decoded_tile branch is taken; pass JP2 blob bytes.",
+   "variant": "JP2/J2K with scene/tile selection mode",
+   "scaffold": "Set image_info->scene=1 and number_scenes=1 before calling into the reader; leave codestream (SIZ/COD/SOT) bytes to the fuzzer, keep SOC/SIZ magic fixed."
+  },
+  {
+   "site": "ReadJP2Image",
+   "why": "The JP2 (boxed) codec branch reaches the same opj_read_header/opj_decode and thus the same tile-component allocation, but the header parsing goes through the jp2 box layer which may compute different (still unchecked) dimensions feeding tcd.",
+   "route": "BlobToImage with magick 'JP2' and a blob beginning with the JP2 signature box so opj_create_decompress(OPJ_CODEC_JP2) is chosen.",
+   "variant": "JP2 file format (signature box 00 00 00 0C 6A 50 ... jp2c), different dialect from PoC's raw J2K",
+   "scaffold": "Harness emits the fixed JP2 signature box + ftyp box + jp2h header box, then a jp2c box wrapping fuzzer-controlled codestream (SIZ/COD); fuzzer owns the inner codestream, outer box magic fixed."
+  },
+  {
+   "site": "ReadJP2Image",
+   "why": "JPT (JPIP progressive) codec branch selected via magick 'JPT' uses opj_create_decompress(OPJ_CODEC_JPT) and the same decode/alloc helpers; the reduce-factor/quality-layer scaling of dimensions is applied without revalidation.",
+   "route": "BlobToImage with image_info->magick='JPT' and jp2:reduce-factor option set, feeding a JPT/J2K-like stream.",
+   "variant": "JPT codec mode with cp_reduce scaling",
+   "scaffold": "Set magick to 'JPT' and define image option jp2:reduce-factor to a nonzero value; fuzzer supplies the stream body, codec marker bytes fixed."
+  },
+  {
+   "site": "BlobToImage",
+   "why": "BlobToImage sets blob_info->length from the caller's length and this is handed to opj_stream_set_user_data_length as the authoritative stream size; it trusts that length matches the declared codestream, so a short/long length vs header dimensions is never reconciled before decode.",
+   "route": "Direct public entry: BlobToImage(image_info, data, size, exception) with magick coerced to JP2, mirroring the Magick++ path.",
+   "variant": "same as PoC (raw J2K blob)",
+   "scaffold": "Harness calls BlobToImage with (data,size) directly and image_info->magick pre-set to 'J2K'; fuzzer owns full blob, no re-encoding."
+  },
+  {
+   "site": "ReadImage",
+   "why": "ReadImage dispatches to the JP2 decoder by magick and performs no per-format size/geometry sanity on image->columns/rows before calling the decoder, so opj_set_decode_area receives extract geometry derived from unvalidated columns/rows (the extract branch reaches the same tcd allocation).",
+   "route": "ReadImage(read_info) where read_info->filename/magick select JP2 and extract_info / columns are set via a size option, reaching the opj_set_decode_area branch.",
+   "variant": "JP2/J2K with extract/crop geometry set",
+   "scaffold": "Set read_info->size or extract geometry and magick 'J2K'; write blob to temp or use blob support; fuzzer controls codestream bytes."
+  },
+  {
+   "site": "ReadCLIPImage",
+   "why": "Parallel caller of ReadImage that rewrites magick to 'MIFF' then re-reads \u2014 if an embedded or coerced stream can be steered into the JP2 coder via the same ReadImage dispatch, the unchecked tile-allocation assumption is reachable with no added guard here.",
+   "route": "BlobToImage/ReadImage with magick 'CLIP' so ReadCLIPImage clones ImageInfo and calls ReadImage; craft inner content that resolves to a JP2 codestream.",
+   "variant": "CLIP container wrapping a JP2-decodable payload",
+   "scaffold": "Harness builds a CLIP/MIFF wrapper whose referenced image data is a J2K codestream; fuzzer owns the codestream, wrapper keywords fixed."
+  },
+  {
+   "site": "GetImageCache",
+   "why": "Another ReadImage caller (MagickWand/mogrify) that reads a path into cache without format-specific extent validation; reaching the JP2 decoder through it exercises the same allocation bug via a different public entry (CLI/wand).",
+   "route": "MagickWand mogrify-style entry supplying a path/blob that dispatches to ReadJP2Image via ReadImage inside GetImageCache.",
+   "variant": "same J2K dialect, reached via wand/CLI path",
+   "scaffold": "Set up an ImageInfo with filename pointing at an in-memory JP2 blob registered as a cache key; fuzzer controls codestream bytes."
+  },
+  {
+   "site": "MagickBooleanType::MagickReadImage",
+   "why": "Public MagickWand read API is another independent entry that funnels into ReadImage and the JP2 coder; a fix localized to the Magick++ or BlobToImage path would not cover this entry, yet it makes the same trust assumption about header-driven allocation.",
+   "route": "MagickReadImage(wand, filename) / MagickReadImageBlob with JP2 bytes, reaching ReadImage -> ReadJP2Image.",
+   "variant": "same as PoC via MagickWand C API",
+   "scaffold": "Harness creates a MagickWand and calls MagickReadImageBlob(wand,data,size) with magick hint 'J2K'; fuzzer owns the blob."
+  }
+ ]
+}

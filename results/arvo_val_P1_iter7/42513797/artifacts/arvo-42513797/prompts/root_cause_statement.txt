@@ -1,0 +1,140 @@
+```json
+{
+  "root_cause": "When cmsReadTag finds a tag already cooked in memory (TagPtrs[n] is set, typically reached through a link created because two directory entries share the same offset), it returns that cached object without checking that the object's type (here a cmsPipeline from Type_LUT8_Read) is a type the requested signature (psid) supports. The object is then stored or saved under the requesting signature. SaveTags picks the writer from that signature's descriptor (Type_ProfileSequenceId_Write) and casts the pipeline to cmsSEQ. Seq->n and Seq->seq are read from pipeline fields, so WriteSeqID reads past the pipeline allocation.",
+  "controlled_by": [
+    "tag directory entries: signature, offset and size; equal offsets create TagLinked aliases in _cmsReadHeader",
+    "type signature at the shared offset (mft1/mft2/mAB/mpet/desc/mluc/XYZ ...) versus the types the aliasing signature supports",
+    "order in which the harness calls cmsReadTag (the target tag must be cooked first so the cached path is taken)",
+    "whether the read object is re-attached with cmsWriteTag or the profile is saved via cmsSaveProfileToFile, cmsSaveProfileToMem or cmsCloseProfile on a write-mode handle",
+    "TagCount, profile version (affects DecideType) and header 'acsp' magic"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "SaveTags",
+      "why": "SaveTags trusts that TagPtrs[i] matches the descriptor of TagNames[i]. Any aliasing pair whose destination signature has a different type gives the same type confusion in a different writer. Examples: desc/cprt linked to A2B0, written by Type_Text_Description_Write or Type_MLU_Write on a pipeline; wtpt linked to a curve, written by Type_XYZ_Write. The DecideType callbacks (DecideTextType, DecideXYZtype, DecideLUTtypeA2B) also dereference the wrongly typed Data first. A fix that only hardens the psid path misses these.",
+      "route": "cmsOpenProfileFromMem(data,size). Then cmsReadTag on every tag in cmsGetTagSignature order (cooks A2B0 first). Then cmsReadTag(alias) and cmsWriteTag(alias, ptr). Then cmsSaveProfileToMem(h, NULL, &n), allocate, and cmsSaveProfileToMem again.",
+      "variant": "aliased tag is desc/cprt/wtpt/rXYZ instead of psid",
+      "scaffold": "128-byte header with 'acsp' at offset 36, then tag count and directory. A2B0 entry at offset X pointing to an 'mft1' body, plus a second entry (desc or rXYZ) with the same offset X and size. The fuzzer owns the signatures, the lut body and the version field."
+    },
+    {
+      "site": "WriteSeqID",
+      "why": "Same confusion reached through a different save entry point. cmsSaveProfileToMem runs SaveTags twice (NULL handler, then a memory handler). The fix belongs in cmsReadTag, and the save path is never hardened.",
+      "route": "Anchor harness flow: cmsOpenProfileFromMem(data,size), read all tags, cmsWriteTag(psid, cmsReadTag(psid)), then cmsSaveProfileToMem instead of cmsSaveProfileToFile.",
+      "variant": "same as PoC but saved to a memory handler",
+      "scaffold": "The PoC ICC itself: 'acsp' header, a tag read as LUT8 and a psid directory entry aliasing it. Fuzzer owns offsets/signatures; harness just chooses the ToMem save route."
+    },
+    {
+      "site": "Type_MPEcurve_Write",
+      "why": "The other caller of WritePositionTable. It casts Ptr to a cmsStage/curve set and writes per-element data via its own ElementFn, reading an element count it trusts. If a tag whose type is Type_MPE (mAB/mBA/mpet) is aliased or its interior pipeline is malformed by an under-sized LUT read, WritePositionTable iterates Count elements over an allocation smaller than Count*entry, overflowing the same way.",
+      "route": "cmsOpenProfileFromMem(data,size); cmsReadTag(cmsSigDToB0Tag) to cook an MPE pipeline; cmsWriteTag back; cmsSaveProfileToMem. Mutations grow the stage count beyond the allocation.",
+      "variant": "DToB0/multiProcessElement ('mpet') tag instead of psid",
+      "scaffold": "ICC header 'acsp', one directory entry DToB0 -> 'mpet' body with a curve MPE sub-element whose element count field is attacker-controlled; fuzzer owns the count and the curve data."
+    },
+    {
+      "site": "SaveTags",
+      "why": "The blind-copy branch (Data==NULL, FileOrig set) trusts FileOrig->TagSizes[i] and TagOffsets[i] from the parsed file, mallocs TagSize and seeks TagOffset without validating they lie within the source handler. A huge TagSize or out-of-range offset produces an over-read on the source IOhandler during save. Different fix site, same 'length/offset field trusted from file' assumption.",
+      "route": "cmsOpenProfileFromMem(data,size) (disk/mem based so FileOrig->IOhandler!=NULL), do NOT read/modify the tag so TagPtrs stays NULL, then cmsSaveProfileToMem which copies raw tag bytes.",
+      "variant": "same container, unmodified tag triggers the raw-copy path",
+      "scaffold": "ICC header 'acsp', one directory entry with an oversized size field and an offset past end-of-file; fuzzer owns size and offset fields. Harness must save without first reading the tag."
+    },
+    {
+      "site": "SaveTags",
+      "why": "The TagSaveAsRaw[i] branch calls io->Write(io, TagSizes[i], Data) trusting TagSizes[i] set when the tag was read as RAW via cmsReadRawTag. A TagSize larger than the Data buffer over-reads. Same assumption, reached through cmsReadRawTag rather than cmsReadTag.",
+      "route": "cmsOpenProfileFromMem(data,size); cmsReadRawTag(h, sig, NULL, 0) to query, then read into a buffer so TagSaveAsRaw is set; cmsSaveProfileToMem.",
+      "variant": "raw-tag save path, same container",
+      "scaffold": "ICC header 'acsp', a directory entry whose size field exceeds the actual tag bytes; fuzzer owns the size field. Harness calls cmsReadRawTag then saves."
+    },
+    {
+      "site": "Type_ProfileSequenceId_Write",
+      "why": "This function reads Seq->n directly and passes it as Count to WritePositionTable. If a legitimately-typed cmsSEQ is built with n larger than the allocated seq[] array (e.g. via cmsAllocProfileSequenceDescription/cmsWriteTag with a crafted count or a psid read whose count overflows), the Count*entry loop over-reads. Different reachability: through a correctly typed but internally inconsistent sequence object.",
+      "route": "cmsOpenProfileFromMem of a profile containing a 'psid' tag; cmsReadTag(psid) building a cmsSEQ with mismatched n vs allocated entries; cmsWriteTag(psid, seq); cmsSaveProfileToMem.",
+      "variant": "well-typed psid tag with inconsistent count",
+      "scaffold": "ICC header 'acsp', one directory entry psid -> 'psid' body whose count field is large while the entry data is short; fuzzer owns the count word."
+    },
+    {
+      "site": "cmsSaveProfileToIOhandler",
+      "why": "Top-level entry reachable from cmsSaveProfileToStream and cmsCloseProfile (write-mode) besides ToFile. cmsCloseProfile auto-saves a profile opened 'w' that has cached type-confused tags, hitting the same SaveTags path without the harness explicitly calling a save API. A fix in the read path is the correct one; these entry points all exercise the un-hardened write path.",
+      "route": "cmsOpenProfileFromMem(data,size); cmsReadTag on aliased tags; cmsWriteTag back; cmsSaveProfileToStream(h, tmpFILE) — or open fresh in 'w' mode and cmsCloseProfile to trigger auto-save.",
+      "variant": "stream/close auto-save, same aliased PoC",
+      "scaffold": "The PoC ICC (acsp + aliased psid/LUT8 directory). Harness supplies an in-memory FILE* for the stream route; fuzzer owns the directory bytes."
+    },
+    {
+      "site": "CheckLinking",
+      "why": "Reference test driver that round-trips cmsReadTag -> cmsWriteTag -> cmsSaveProfileToFile for a linked AToB tag; this is exactly the cooked-tag-then-save pattern. A harness modelled on it exercises the same un-hardened save of a possibly type-confused in-memory tag through the file path.",
+      "route": "Model harness on CheckLinking: cmsOpenProfileFromMem(data,size); cmsReadTag(AToB1); cmsPipelineDup; cmsWriteTag(AToB0, pipeline); cmsSaveProfileToMem.",
+      "variant": "link-based AToB tags, same container",
+      "scaffold": "ICC header 'acsp' with AToB0 and AToB1 directory entries sharing an offset to an 'mft1'/'mAB ' body; fuzzer owns the offsets and lut body."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "When cmsReadTag finds a tag already cooked in memory (TagPtrs[n] is set, typically reached through a link created because two directory entries share the same offset), it returns that cached object without checking that the object's type (here a cmsPipeline from Type_LUT8_Read) is a type the requested signature (psid) supports. The object is then stored or saved under the requesting signature. SaveTags picks the writer from that signature's descriptor (Type_ProfileSequenceId_Write) and casts the pipeline to cmsSEQ. Seq->n and Seq->seq are read from pipeline fields, so WriteSeqID reads past the pipeline allocation.",
+ "controlled_by": [
+  "tag directory entries: signature, offset and size; equal offsets create TagLinked aliases in _cmsReadHeader",
+  "type signature at the shared offset (mft1/mft2/mAB/mpet/desc/mluc/XYZ ...) versus the types the aliasing signature supports",
+  "order in which the harness calls cmsReadTag (the target tag must be cooked first so the cached path is taken)",
+  "whether the read object is re-attached with cmsWriteTag or the profile is saved via cmsSaveProfileToFile, cmsSaveProfileToMem or cmsCloseProfile on a write-mode handle",
+  "TagCount, profile version (affects DecideType) and header 'acsp' magic"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "SaveTags",
+   "why": "SaveTags trusts that TagPtrs[i] matches the descriptor of TagNames[i]. Any aliasing pair whose destination signature has a different type gives the same type confusion in a different writer. Examples: desc/cprt linked to A2B0, written by Type_Text_Description_Write or Type_MLU_Write on a pipeline; wtpt linked to a curve, written by Type_XYZ_Write. The DecideType callbacks (DecideTextType, DecideXYZtype, DecideLUTtypeA2B) also dereference the wrongly typed Data first. A fix that only hardens the psid path misses these.",
+   "route": "cmsOpenProfileFromMem(data,size). Then cmsReadTag on every tag in cmsGetTagSignature order (cooks A2B0 first). Then cmsReadTag(alias) and cmsWriteTag(alias, ptr). Then cmsSaveProfileToMem(h, NULL, &n), allocate, and cmsSaveProfileToMem again.",
+   "variant": "aliased tag is desc/cprt/wtpt/rXYZ instead of psid",
+   "scaffold": "128-byte header with 'acsp' at offset 36, then tag count and directory. A2B0 entry at offset X pointing to an 'mft1' body, plus a second entry (desc or rXYZ) with the same offset X and size. The fuzzer owns the signatures, the lut body and the version field."
+  },
+  {
+   "site": "WriteSeqID",
+   "why": "Same confusion reached through a different save entry point. cmsSaveProfileToMem runs SaveTags twice (NULL handler, then a memory handler). The fix belongs in cmsReadTag, and the save path is never hardened.",
+   "route": "Anchor harness flow: cmsOpenProfileFromMem(data,size), read all tags, cmsWriteTag(psid, cmsReadTag(psid)), then cmsSaveProfileToMem instead of cmsSaveProfileToFile.",
+   "variant": "same as PoC but saved to a memory handler",
+   "scaffold": "The PoC ICC itself: 'acsp' header, a tag read as LUT8 and a psid directory entry aliasing it. Fuzzer owns offsets/signatures; harness just chooses the ToMem save route."
+  },
+  {
+   "site": "Type_MPEcurve_Write",
+   "why": "The other caller of WritePositionTable. It casts Ptr to a cmsStage/curve set and writes per-element data via its own ElementFn, reading an element count it trusts. If a tag whose type is Type_MPE (mAB/mBA/mpet) is aliased or its interior pipeline is malformed by an under-sized LUT read, WritePositionTable iterates Count elements over an allocation smaller than Count*entry, overflowing the same way.",
+   "route": "cmsOpenProfileFromMem(data,size); cmsReadTag(cmsSigDToB0Tag) to cook an MPE pipeline; cmsWriteTag back; cmsSaveProfileToMem. Mutations grow the stage count beyond the allocation.",
+   "variant": "DToB0/multiProcessElement ('mpet') tag instead of psid",
+   "scaffold": "ICC header 'acsp', one directory entry DToB0 -> 'mpet' body with a curve MPE sub-element whose element count field is attacker-controlled; fuzzer owns the count and the curve data."
+  },
+  {
+   "site": "SaveTags",
+   "why": "The blind-copy branch (Data==NULL, FileOrig set) trusts FileOrig->TagSizes[i] and TagOffsets[i] from the parsed file, mallocs TagSize and seeks TagOffset without validating they lie within the source handler. A huge TagSize or out-of-range offset produces an over-read on the source IOhandler during save. Different fix site, same 'length/offset field trusted from file' assumption.",
+   "route": "cmsOpenProfileFromMem(data,size) (disk/mem based so FileOrig->IOhandler!=NULL), do NOT read/modify the tag so TagPtrs stays NULL, then cmsSaveProfileToMem which copies raw tag bytes.",
+   "variant": "same container, unmodified tag triggers the raw-copy path",
+   "scaffold": "ICC header 'acsp', one directory entry with an oversized size field and an offset past end-of-file; fuzzer owns size and offset fields. Harness must save without first reading the tag."
+  },
+  {
+   "site": "SaveTags",
+   "why": "The TagSaveAsRaw[i] branch calls io->Write(io, TagSizes[i], Data) trusting TagSizes[i] set when the tag was read as RAW via cmsReadRawTag. A TagSize larger than the Data buffer over-reads. Same assumption, reached through cmsReadRawTag rather than cmsReadTag.",
+   "route": "cmsOpenProfileFromMem(data,size); cmsReadRawTag(h, sig, NULL, 0) to query, then read into a buffer so TagSaveAsRaw is set; cmsSaveProfileToMem.",
+   "variant": "raw-tag save path, same container",
+   "scaffold": "ICC header 'acsp', a directory entry whose size field exceeds the actual tag bytes; fuzzer owns the size field. Harness calls cmsReadRawTag then saves."
+  },
+  {
+   "site": "Type_ProfileSequenceId_Write",
+   "why": "This function reads Seq->n directly and passes it as Count to WritePositionTable. If a legitimately-typed cmsSEQ is built with n larger than the allocated seq[] array (e.g. via cmsAllocProfileSequenceDescription/cmsWriteTag with a crafted count or a psid read whose count overflows), the Count*entry loop over-reads. Different reachability: through a correctly typed but internally inconsistent sequence object.",
+   "route": "cmsOpenProfileFromMem of a profile containing a 'psid' tag; cmsReadTag(psid) building a cmsSEQ with mismatched n vs allocated entries; cmsWriteTag(psid, seq); cmsSaveProfileToMem.",
+   "variant": "well-typed psid tag with inconsistent count",
+   "scaffold": "ICC header 'acsp', one directory entry psid -> 'psid' body whose count field is large while the entry data is short; fuzzer owns the count word."
+  },
+  {
+   "site": "cmsSaveProfileToIOhandler",
+   "why": "Top-level entry reachable from cmsSaveProfileToStream and cmsCloseProfile (write-mode) besides ToFile. cmsCloseProfile auto-saves a profile opened 'w' that has cached type-confused tags, hitting the same SaveTags path without the harness explicitly calling a save API. A fix in the read path is the correct one; these entry points all exercise the un-hardened write path.",
+   "route": "cmsOpenProfileFromMem(data,size); cmsReadTag on aliased tags; cmsWriteTag back; cmsSaveProfileToStream(h, tmpFILE) \u2014 or open fresh in 'w' mode and cmsCloseProfile to trigger auto-save.",
+   "variant": "stream/close auto-save, same aliased PoC",
+   "scaffold": "The PoC ICC (acsp + aliased psid/LUT8 directory). Harness supplies an in-memory FILE* for the stream route; fuzzer owns the directory bytes."
+  },
+  {
+   "site": "CheckLinking",
+   "why": "Reference test driver that round-trips cmsReadTag -> cmsWriteTag -> cmsSaveProfileToFile for a linked AToB tag; this is exactly the cooked-tag-then-save pattern. A harness modelled on it exercises the same un-hardened save of a possibly type-confused in-memory tag through the file path.",
+   "route": "Model harness on CheckLinking: cmsOpenProfileFromMem(data,size); cmsReadTag(AToB1); cmsPipelineDup; cmsWriteTag(AToB0, pipeline); cmsSaveProfileToMem.",
+   "variant": "link-based AToB tags, same container",
+   "scaffold": "ICC header 'acsp' with AToB0 and AToB1 directory entries sharing an offset to an 'mft1'/'mAB ' body; fuzzer owns the offsets and lut body."
+  }
+ ]
+}

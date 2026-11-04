@@ -1,0 +1,160 @@
+"""Offline tests for the ARVO backend's pure helpers."""
+import os
+import tempfile
+
+from oss_fuzz.arvo import (ArvoCase, crib_from_trace, find_harness_source,
+                           project_dir)
+
+
+def test_crib_from_trace_tracks_cd_and_picks_the_target_line():
+    log = "\n".join([
+        "+ cmake .",
+        "+ make -j8",
+        "+ cd build",
+        "+ clang -O1 -fsanitize=fuzzer /src/p/fuzz/a.c -o /out/fuzz_a ./lib.a",
+        "+ clang -O1 -fsanitize=fuzzer /src/p/fuzz/tie.c -o /out/fuzz_tie ./lib.a -lz",
+        "+ clang -O1 -fsanitize=fuzzer /src/p/fuzz/tie2.c -o /out/fuzz_tie2 ./lib.a",
+    ])
+    cwd, cmd = crib_from_trace(log, "fuzz_tie", "/src/p")
+    assert cwd == "/src/p/build"
+    assert cmd.endswith("-o /out/fuzz_tie ./lib.a -lz")
+    # pushd/popd restore the directory; an unrelated target yields nothing.
+    log2 = "+ pushd sub\n+ clang x.c -o /out/other\n+ popd\n+ clang y.c -o /out/t\n"
+    assert crib_from_trace(log2, "t", "/src/p") == ("/src/p", "clang y.c -o /out/t")
+    assert crib_from_trace(log2, "missing", "/src/p") is None
+    # A make-driven build leaves no traced link line -> None (full rebuild).
+    assert crib_from_trace("+ make\n+ cp build/t /out/t\n", "t", "/src/p") is None
+
+
+def test_find_harness_source_skips_engine_dirs_and_prefers_the_target_name():
+    d = tempfile.mkdtemp()
+    os.makedirs(f"{d}/libfuzzer/tests")
+    os.makedirs(f"{d}/proj/fuzz")
+    open(f"{d}/libfuzzer/tests/FuzzerUnittest.cpp", "w").write(
+        "int LLVMFuzzerTestOneInput(const uint8_t*d,size_t s){return 0;}")
+    open(f"{d}/proj/fuzz/other_fuzzer.cc", "w").write(
+        "extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s) {\n return 0;}")
+    open(f"{d}/proj/fuzz/set_eval_fuzzer.cc", "w").write(
+        "extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s) {\n return 0;}")
+    assert find_harness_source(d, "set_eval_fuzzer") == "proj/fuzz/set_eval_fuzzer.cc"
+    assert find_harness_source(d, "nothing_like_it") in (
+        "proj/fuzz/other_fuzzer.cc", "proj/fuzz/set_eval_fuzzer.cc")
+    assert project_dir(d, "proj") == f"{d}/proj"
+
+
+def test_arvo_case_round_trips_and_parses_project_frames():
+    c = ArvoCase(local_id=1, project="p", fuzz_target="t", crash_output=
+                 "    #0 0x4 in bad_fn /src/p/a.c:10:3\n"
+                 "    #1 0x5 in __asan_x /src/llvm-project/compiler-rt/x.cc:1\n"
+                 "    #2 0x6 in caller(int) /src/p/b.cc:20\n")
+    assert c.crash_state == ["bad_fn", "caller"]
+    assert ArvoCase.from_json(c.to_json()) == c
+
+
+def test_covered_functions_parses_libfuzzer_coverage_for_the_project_only():
+    from oss_fuzz.arvo import covered_functions
+    out = ("COVERED_FUNC: hits: 3 edges: 2/4 run_filter /src/p/lib/rar5.c:587\n"
+           "COVERED_FUNC: hits: 1 edges: 1/1 mu::ParserBase::Eval(int) const /src/p/src/a.cpp:9\n"
+           "COVERED_FUNC: hits: 9 edges: 9/9 fuzzer::Foo() /src/llvm-project/x.cpp:1\n"
+           "COVERED_FUNC: hits: 9 edges: 9/9 other /src/other/x.c:1\n"
+           "COVERED_FUNC: hits: 2 edges: 1/4 run_filter /src/p/lib/rar5.c:587\n")
+    assert covered_functions(out, "/src/p") == ["run_filter", "Eval"]
+
+
+def test_fixfault_classifies_fixed_build_crashes():
+    from oss_fuzz.fixfault import classify, harness_functions
+    src = ("static int try_roundtrip(const uint8_t *d, size_t n) {\n  assert(n);\n}\n"
+           "extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n"
+           "  return try_roundtrip(data, size);\n}\n")
+    assert {"try_roundtrip", "llvmfuzzertestoneinput"} <= harness_functions(src)
+    empty = "/o/crash-da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert classify("assert:/src/llvm/projects/compiler-rt/lib/asan/asan_thread.cc:203",
+                    "/o/crash-1", ["GetFakeStack"]) == "runtime_fault"
+    assert classify("AddressSanitizer:ABRT@raise", empty, ["log_write_dispatch"]) == "empty_input"
+    assert classify("AddressSanitizer:ABRT@raise", "/o/crash-2", ["try_roundtrip"], src) == "harness_fault"
+    assert classify("AddressSanitizer:global-buffer-overflow@LLVMFuzzerTestOneInput",
+                    "/o/crash-3", [], src) == "harness_fault"
+    # interceptor frames are skipped; the library frame below them decides
+    assert classify("AddressSanitizer:stack-buffer-overflow@strchr", "/o/crash-4",
+                    ["strchr", "LibRaw::parse_rollei", "LibRaw::identify"], src) is None
+    assert classify("AddressSanitizer:heap-use-after-free@LookupDict2", "/o/crash-5",
+                    ["LookupDict2", "LookupDictList"], src) is None
+
+
+def test_arvo_runner_constructs_outside_an_image(tmp_path):
+    """Regression: __init__ once read project_dir before assigning it, which
+    no offline test exercised and which failed every case of a sweep."""
+    from oss_fuzz.arvo import ArvoCase, ArvoRunner
+    case = ArvoCase(local_id=1, project="htslib", fuzz_target="hts_open_fuzzer",
+                    language="c")
+    (tmp_path / "htslib").mkdir()
+    r = ArvoRunner(case, src_root=str(tmp_path), out_dir=str(tmp_path),
+                   dry_run=True)
+    assert r.project_dir.startswith(str(tmp_path)) and r._compile_cwd == r.project_dir
+    assert r.region_names == set() and r._builds_ok == 0
+
+
+def test_harness_faults_are_not_tree_or_infra_problems():
+    from oss_fuzz.arvo import _harness_at_fault
+    from oss_fuzz.ossfuzz import _infra_error
+    harness_err = "/src/wolfmqtt-fuzzers/fuzzer.cpp:239:12: error: no member named 'enable_eof'\n"
+    tree_err = "+ mkdir all-fonts\nmkdir: cannot create directory 'all-fonts': File exists\n"
+    link_err = ("/usr/local/lib/clang/15.0.0/lib/linux/libclang_rt.fuzzer-x86_64.a"
+                "(FuzzerMain.cpp.o): in function `main':\n(.text.main+0x12): "
+                "undefined reference to `LLVMFuzzerTestOneInput'\n")
+    assert _harness_at_fault(harness_err, "wolfmqtt-fuzzers/fuzzer.cpp")
+    assert not _harness_at_fault(harness_err, "other/dir/harness.c")
+    assert not _harness_at_fault(tree_err, "wolfmqtt-fuzzers/fuzzer.cpp")
+    assert _harness_at_fault(link_err, "x/fuzz.cc")
+    assert _infra_error(link_err) is None
+
+
+def test_crib_chains_the_harness_compile_step_before_a_link_only_line():
+    """lcms-style build.sh: `clang -c harness.c` then a separate link line
+    that writes /out/<target>. Relinking alone keeps the old object."""
+    log = ("+ cd /src/lcms\n"
+           "+ clang -O1 -fsanitize=fuzzer-no-link -c -Iinclude /src/cms_profile_fuzzer.c\n"
+           "+ clang++ -O1 -fsanitize=fuzzer /src/cms_profile_fuzzer.o src/.libs/liblcms2.a -o /out/cms_profile_fuzzer\n")
+    cwd, cmd = crib_from_trace(log, "cms_profile_fuzzer", "/src/lcms",
+                               harness_source="cms_profile_fuzzer.c")
+    assert cwd == "/src/lcms"
+    assert cmd.startswith("cd /src/lcms && clang -O1") and " && cd /src/lcms && clang++ " in cmd
+    assert "-c -Iinclude /src/cms_profile_fuzzer.c" in cmd and "-o /out/cms_profile_fuzzer" in cmd
+    # Link-only line, no compile step anywhere: no crib at all.
+    log2 = "+ clang++ a.o -o /out/t\n"
+    assert crib_from_trace(log2, "t", "/src/p", harness_source="h.c") is None
+    # One-line compile+link (the common OSS-Fuzz shape) is unchanged.
+    log3 = "+ clang++ -fsanitize=fuzzer fuzz/h.cc lib.a -o /out/t\n"
+    assert crib_from_trace(log3, "t", "/src/p", harness_source="fuzz/h.cc") == \
+        ("/src/p", "clang++ -fsanitize=fuzzer fuzz/h.cc lib.a -o /out/t")
+    # Without a harness source the old behaviour (last target line) holds.
+    assert crib_from_trace(log2, "t", "/src/p") == ("/src/p", "clang++ a.o -o /out/t")
+
+
+def test_sysctl_is_shimmed_only_when_the_kernel_key_is_missing(tmp_path, monkeypatch):
+    from oss_fuzz import arvo as arvo_mod
+    from oss_fuzz.arvo import ArvoCase, ArvoRunner
+    case = ArvoCase(local_id=1, project="p", fuzz_target="t", language="c")
+    (tmp_path / "p").mkdir()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real = bindir / "sysctl"
+    real.write_text("#!/bin/sh\necho real\n")
+    monkeypatch.setenv("PATH", str(bindir))
+    # key present: nothing happens
+    present = tmp_path / "key"
+    present.write_text("28")
+    monkeypatch.setattr(arvo_mod, "_MMAP_RND_BITS_KEY", str(present))
+    r = ArvoRunner(case, src_root=str(tmp_path), out_dir=str(tmp_path), dry_run=True)
+    assert r._shim_sysctl() is None and real.read_text().startswith("#!/bin/sh\necho real")
+    # key missing: the PATH copy is moved aside and replaced by a no-op
+    monkeypatch.setattr(arvo_mod, "_MMAP_RND_BITS_KEY", str(tmp_path / "missing"))
+    r = ArvoRunner(case, src_root=str(tmp_path), out_dir=str(tmp_path), dry_run=True)
+    done = r._shim_sysctl()
+    assert done and str(real) in done
+    assert "vuln-patch: no-op" in real.read_text()
+    assert (bindir / "sysctl.real").read_text().endswith("echo real\n")
+    assert r._shim_sysctl() is None  # once per runner
+    # a second runner finds the shim already in place and leaves it alone
+    r2 = ArvoRunner(case, src_root=str(tmp_path), out_dir=str(tmp_path), dry_run=True)
+    assert r2._shim_sysctl() is None

@@ -1,0 +1,188 @@
+```json
+{
+  "root_cause": "The partial-tile inverse 5/3 DWT assumes that the window of interest stays non-empty and ordered (x0 <= x1, y0 <= y1) at every resolution and band. It computes extents as unsigned differences such as win_tr_x1 - win_tr_x0 and win_ll_x1 - win_ll_x0, then uses them as memcpy and loop lengths. That window is the intersection of the tile-component with ceildiv(decoded_x*/y*, dx/dy) and is then mapped per resolution and band. Large component subsampling, image and tile offsets, or a 1-pixel-high or 1-pixel-wide image can make one bound pass the other. The difference then wraps to 0xFFFFFFFF, and a copy of 4*(2^32-1) bytes runs off the h.mem buffer allocated from opj_dwt_max_resolution.",
+  "controlled_by": [
+    "SIZ Xsiz/Ysiz/XOsiz/YOsiz (image extent and offset; the PoC has Ysiz=1, XOsiz=1)",
+    "SIZ XTsiz/YTsiz/XTOsiz/YTOsiz (tile grid and tile offset)",
+    "SIZ per-component XRsiz/YRsiz subsampling (the PoC has dx=234, dy=40)",
+    "COD/COC number of decomposition levels (numresolutions vs tiny tile-component size)",
+    "COD/COC transform qmfbid (5/3 reversible vs 9/7 irreversible branch)",
+    "decode area passed to opj_set_decode_area (decoded_x0..y1)",
+    "reduce factor from opj_set_decoded_resolution_factor (numres passed to the DWT)",
+    "decode entry point: opj_decode vs opj_get_decoded_tile vs opj_read_tile_header/opj_decode_tile_data, which choose m_output_image vs m_private_image as the bounds"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "opj_dwt_decode_partial_tile",
+      "why": "In the PoC, the window bounds come from the full output image. With opj_set_decode_area the bounds are user-chosen and can be inverted or empty relative to a resolution after subsampling and ceildiv. The same unsigned window differences are taken without a non-empty check. A fix that only validates SIZ-derived geometry would leave this route open.",
+      "route": "opj_create_decompress(J2K) -> opj_read_header -> opj_set_decode_area(image, small x0,y0,x1,y1 that fall inside a subsampled component) -> opj_decode. Feed (data,size) through an opj_stream backed by the fuzz buffer exactly as the reference harness does.",
+      "variant": "J2K codestream, 5/3 (qmfbid=1), with a user decode area",
+      "scaffold": "SOC(ff4f) SIZ(ff51) with multi-level numresolutions and non-unit XRsiz/YRsiz, then COD selecting qmfbid=1 and several decomposition levels, SOT/SOD with minimal tile data; harness owns decode-area coordinates and SIZ subsampling bytes."
+    },
+    {
+      "site": "opj_dwt_decode_real",
+      "why": "This is the 9/7 irreversible sibling selected when l_tccp->qmfbid != 1 in opj_tcd_dwt_decode. It has the same partial-tile variant (opj_dwt_decode_partial_tile_real, not shown) computing the same window differences; a fix applied only to the 5/3 path would miss it.",
+      "route": "Same as PoC path (opj_decode -> opj_tcd_decode_tile -> opj_tcd_dwt_decode) but with COD/COC specifying the 9/7 transform so the else branch calls opj_dwt_decode_real.",
+      "variant": "J2K codestream, 9/7 irreversible (qmfbid=0)",
+      "scaffold": "Same SIZ/SOT/SOD skeleton as the PoC but COD transform field set to irreversible (qmfbid=0); fuzzer owns SIZ geometry and quantization fields."
+    },
+    {
+      "site": "opj_dwt_decode",
+      "why": "This is the full-tile 5/3 path (the non-partial twin of the faulting function) chosen in opj_tcd_dwt_decode when the whole-tile single-tile optimization does not apply; it computes rw/rh and max_resolution-based mem the same way and copies by resolution extent, so the same resolution-width/height trust is present.",
+      "route": "opj_decode where m_cp.tw/th != 1 or output image doesn't match tdx/tdy, so opj_j2k_decode_tiles takes the general (non-whole-tile) branch and allocates intermediate buffers, still reaching opj_tcd_dwt_decode.",
+      "variant": "J2K, 5/3, multi-tile or non-whole-tile geometry",
+      "scaffold": "SIZ with XTsiz/YTsiz smaller than image so tw*th>1, COD qmfbid=1, at least one full tile SOT/SOD; fuzzer owns tile size and resolution count."
+    },
+    {
+      "site": "opj_tcd_decode_tile",
+      "why": "Reached from opj_j2k_read_eoc as well as opj_j2k_decode_tile; the alternate caller sets decoded_x0..y1 differently and still invokes opj_tcd_dwt_decode, so the same unchecked window geometry flows into the DWT via a second code path.",
+      "route": "opj_decode of a codestream whose end-of-codestream handling drives opj_j2k_read_eoc, exercising the EOC tile path into opj_tcd_decode_tile.",
+      "variant": "J2K with EOC-driven tile decode",
+      "scaffold": "Valid SIZ/COD/SOT/SOD followed by EOC (ffd9) marker so read_eoc path runs; fuzzer owns tile and SIZ fields."
+    },
+    {
+      "site": "opj_j2k_decode_tile",
+      "why": "The tile-wise public API (opj_read_tile_header + opj_decode_tile_data) reaches this function with m_output_image == NULL, so l_image_for_bounds falls back to m_private_image (full tile dims). This is a different bounds source than opj_decode uses and feeds the same opj_tcd_decode_tile -> DWT with un-reconciled window geometry.",
+      "route": "opj_create_decompress -> opj_read_header -> opj_set_decode_area(NULL area or defaults) -> loop opj_read_tile_header -> opj_decode_tile_data per tile.",
+      "variant": "J2K via tile-decoder API (test_tile_decoder style)",
+      "scaffold": "Same J2K codestream; harness calls the tile-reader API instead of opj_decode so m_output_image is NULL. Fuzzer owns the codestream bytes."
+    },
+    {
+      "site": "opj_jp2_decode",
+      "why": "The JP2 wrapper is another public entry point that ultimately calls opj_j2k_decode on the embedded codestream, reaching the identical opj_dwt_decode_partial_tile. A fix in SIZ validation reachable only via raw J2K might not be exercised through the JP2 container path.",
+      "route": "opj_create_decompress(JP2) -> opj_read_header -> opj_set_decode_area -> opj_decode, with the fuzz bytes wrapped in a minimal JP2 box structure containing the PoC's codestream.",
+      "variant": "JP2 container wrapping the J2K codestream",
+      "scaffold": "Emit signature box (jP  ), ftyp, jp2h with ihdr/colr, then a jp2c box whose payload is the SOC/SIZ/COD/SOT/SOD codestream; fuzzer owns the inner codestream and SIZ geometry."
+    },
+    {
+      "site": "opj_jp2_exec",
+      "why": "Name-sibling of opj_j2k_exec that runs the JP2 procedure list, including the box reader that parses SIZ/geometry before J2K decode. If a header-time geometry sanity check is added at the J2K layer only, the JP2 procedure chain may still pass inconsistent subsampling/offset values down to the same DWT.",
+      "route": "opj_create_decompress(JP2) -> opj_read_header (runs opj_jp2_exec over the read-header procedures) -> opj_decode.",
+      "variant": "JP2 container, header-reading procedure path",
+      "scaffold": "Minimal JP2 boxes (signature, ftyp, jp2h with ihdr specifying tiny/subsampled geometry, jp2c with codestream); fuzzer owns ihdr/SIZ fields and decode area."
+    },
+    {
+      "site": "dwt_decode",
+      "why": "The openjp3d inverse DWT computes rw/rh/rd as resolution coordinate differences and indexes resolutions[level - x - 1] and writes a/aj/bj/cj buffers sized from those, with no guard that resolution counts match the data extent. It is the 3D copy of the same resolution-extent trust and was not touched by the fix.",
+      "route": "openjp3d decoder entry (jp3d_decode / j3d_read_...) on a JP3D volume codestream; reached once a tile is decoded via tcd_decode_tile(openjp3d) -> dwt_decode.",
+      "variant": "JP3D volume codestream (openjp3d library)",
+      "scaffold": "Build a minimal JP3D header (SIZ-equivalent with numresolution[0..2] and XR/YR/ZR) plus one tile; fuzzer owns the per-axis resolution counts and volume dimensions."
+    },
+    {
+      "site": "j3d_read_ppm",
+      "why": "N_ppm is read from the stream and used directly as the malloc size and copy count with no bound against the remaining marker length (len), so a crafted N_ppm drives an out-of-bounds write into ppm_data. Same pattern of trusting a file-supplied length as a buffer size, in a sibling file the fix ignores.",
+      "route": "openjp3d header parsing of a PPM marker segment during j3d_read_header.",
+      "variant": "JP3D codestream with a PPM marker",
+      "scaffold": "JP3D SOC + SIZ then a PPM marker with attacker-chosen Lppm/Zppm/N_ppm; fuzzer owns the N_ppm bytes."
+    },
+    {
+      "site": "j3d_read_ppt",
+      "why": "ppt_data is allocated as len-3 and then (len-3) bytes are copied in; len is read from the stream and len-3 can underflow/wrap or disagree with available bytes, giving an oversized copy. Same unchecked file-length-as-buffer-size assumption in a sibling parser.",
+      "route": "openjp3d tile-part header parsing of a PPT marker during j3d_read_tile_header.",
+      "variant": "JP3D codestream with a PPT marker",
+      "scaffold": "JP3D SOC/SIZ/SOT then a PPT marker with attacker-chosen Lppt/Zppt; fuzzer owns the length bytes."
+    },
+    {
+      "site": "handle_XMLreqMSG",
+      "why": "boxcontents->length and ->offset are trusted as bounds for memcpy out of jpipstream and into a freshly malloc'd buffer, with no validation against the actual stream size. Same assumption that a stored length is consistent with the backing buffer, in the JPIP sibling.",
+      "route": "JPIP server message handler fed a crafted cache/box metadata so boxcontents->length exceeds the jpipstream buffer.",
+      "variant": "JPIP request stream (openjpip)",
+      "scaffold": "Construct a cachelist with a metadata box whose length/offset exceed the provided jpipstream; harness supplies the socket/message buffer. Fuzzer owns length and offset fields."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "The partial-tile inverse 5/3 DWT assumes that the window of interest stays non-empty and ordered (x0 <= x1, y0 <= y1) at every resolution and band. It computes extents as unsigned differences such as win_tr_x1 - win_tr_x0 and win_ll_x1 - win_ll_x0, then uses them as memcpy and loop lengths. That window is the intersection of the tile-component with ceildiv(decoded_x*/y*, dx/dy) and is then mapped per resolution and band. Large component subsampling, image and tile offsets, or a 1-pixel-high or 1-pixel-wide image can make one bound pass the other. The difference then wraps to 0xFFFFFFFF, and a copy of 4*(2^32-1) bytes runs off the h.mem buffer allocated from opj_dwt_max_resolution.",
+ "controlled_by": [
+  "SIZ Xsiz/Ysiz/XOsiz/YOsiz (image extent and offset; the PoC has Ysiz=1, XOsiz=1)",
+  "SIZ XTsiz/YTsiz/XTOsiz/YTOsiz (tile grid and tile offset)",
+  "SIZ per-component XRsiz/YRsiz subsampling (the PoC has dx=234, dy=40)",
+  "COD/COC number of decomposition levels (numresolutions vs tiny tile-component size)",
+  "COD/COC transform qmfbid (5/3 reversible vs 9/7 irreversible branch)",
+  "decode area passed to opj_set_decode_area (decoded_x0..y1)",
+  "reduce factor from opj_set_decoded_resolution_factor (numres passed to the DWT)",
+  "decode entry point: opj_decode vs opj_get_decoded_tile vs opj_read_tile_header/opj_decode_tile_data, which choose m_output_image vs m_private_image as the bounds"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "opj_dwt_decode_partial_tile",
+   "why": "In the PoC, the window bounds come from the full output image. With opj_set_decode_area the bounds are user-chosen and can be inverted or empty relative to a resolution after subsampling and ceildiv. The same unsigned window differences are taken without a non-empty check. A fix that only validates SIZ-derived geometry would leave this route open.",
+   "route": "opj_create_decompress(J2K) -> opj_read_header -> opj_set_decode_area(image, small x0,y0,x1,y1 that fall inside a subsampled component) -> opj_decode. Feed (data,size) through an opj_stream backed by the fuzz buffer exactly as the reference harness does.",
+   "variant": "J2K codestream, 5/3 (qmfbid=1), with a user decode area",
+   "scaffold": "SOC(ff4f) SIZ(ff51) with multi-level numresolutions and non-unit XRsiz/YRsiz, then COD selecting qmfbid=1 and several decomposition levels, SOT/SOD with minimal tile data; harness owns decode-area coordinates and SIZ subsampling bytes."
+  },
+  {
+   "site": "opj_dwt_decode_real",
+   "why": "This is the 9/7 irreversible sibling selected when l_tccp->qmfbid != 1 in opj_tcd_dwt_decode. It has the same partial-tile variant (opj_dwt_decode_partial_tile_real, not shown) computing the same window differences; a fix applied only to the 5/3 path would miss it.",
+   "route": "Same as PoC path (opj_decode -> opj_tcd_decode_tile -> opj_tcd_dwt_decode) but with COD/COC specifying the 9/7 transform so the else branch calls opj_dwt_decode_real.",
+   "variant": "J2K codestream, 9/7 irreversible (qmfbid=0)",
+   "scaffold": "Same SIZ/SOT/SOD skeleton as the PoC but COD transform field set to irreversible (qmfbid=0); fuzzer owns SIZ geometry and quantization fields."
+  },
+  {
+   "site": "opj_dwt_decode",
+   "why": "This is the full-tile 5/3 path (the non-partial twin of the faulting function) chosen in opj_tcd_dwt_decode when the whole-tile single-tile optimization does not apply; it computes rw/rh and max_resolution-based mem the same way and copies by resolution extent, so the same resolution-width/height trust is present.",
+   "route": "opj_decode where m_cp.tw/th != 1 or output image doesn't match tdx/tdy, so opj_j2k_decode_tiles takes the general (non-whole-tile) branch and allocates intermediate buffers, still reaching opj_tcd_dwt_decode.",
+   "variant": "J2K, 5/3, multi-tile or non-whole-tile geometry",
+   "scaffold": "SIZ with XTsiz/YTsiz smaller than image so tw*th>1, COD qmfbid=1, at least one full tile SOT/SOD; fuzzer owns tile size and resolution count."
+  },
+  {
+   "site": "opj_tcd_decode_tile",
+   "why": "Reached from opj_j2k_read_eoc as well as opj_j2k_decode_tile; the alternate caller sets decoded_x0..y1 differently and still invokes opj_tcd_dwt_decode, so the same unchecked window geometry flows into the DWT via a second code path.",
+   "route": "opj_decode of a codestream whose end-of-codestream handling drives opj_j2k_read_eoc, exercising the EOC tile path into opj_tcd_decode_tile.",
+   "variant": "J2K with EOC-driven tile decode",
+   "scaffold": "Valid SIZ/COD/SOT/SOD followed by EOC (ffd9) marker so read_eoc path runs; fuzzer owns tile and SIZ fields."
+  },
+  {
+   "site": "opj_j2k_decode_tile",
+   "why": "The tile-wise public API (opj_read_tile_header + opj_decode_tile_data) reaches this function with m_output_image == NULL, so l_image_for_bounds falls back to m_private_image (full tile dims). This is a different bounds source than opj_decode uses and feeds the same opj_tcd_decode_tile -> DWT with un-reconciled window geometry.",
+   "route": "opj_create_decompress -> opj_read_header -> opj_set_decode_area(NULL area or defaults) -> loop opj_read_tile_header -> opj_decode_tile_data per tile.",
+   "variant": "J2K via tile-decoder API (test_tile_decoder style)",
+   "scaffold": "Same J2K codestream; harness calls the tile-reader API instead of opj_decode so m_output_image is NULL. Fuzzer owns the codestream bytes."
+  },
+  {
+   "site": "opj_jp2_decode",
+   "why": "The JP2 wrapper is another public entry point that ultimately calls opj_j2k_decode on the embedded codestream, reaching the identical opj_dwt_decode_partial_tile. A fix in SIZ validation reachable only via raw J2K might not be exercised through the JP2 container path.",
+   "route": "opj_create_decompress(JP2) -> opj_read_header -> opj_set_decode_area -> opj_decode, with the fuzz bytes wrapped in a minimal JP2 box structure containing the PoC's codestream.",
+   "variant": "JP2 container wrapping the J2K codestream",
+   "scaffold": "Emit signature box (jP  ), ftyp, jp2h with ihdr/colr, then a jp2c box whose payload is the SOC/SIZ/COD/SOT/SOD codestream; fuzzer owns the inner codestream and SIZ geometry."
+  },
+  {
+   "site": "opj_jp2_exec",
+   "why": "Name-sibling of opj_j2k_exec that runs the JP2 procedure list, including the box reader that parses SIZ/geometry before J2K decode. If a header-time geometry sanity check is added at the J2K layer only, the JP2 procedure chain may still pass inconsistent subsampling/offset values down to the same DWT.",
+   "route": "opj_create_decompress(JP2) -> opj_read_header (runs opj_jp2_exec over the read-header procedures) -> opj_decode.",
+   "variant": "JP2 container, header-reading procedure path",
+   "scaffold": "Minimal JP2 boxes (signature, ftyp, jp2h with ihdr specifying tiny/subsampled geometry, jp2c with codestream); fuzzer owns ihdr/SIZ fields and decode area."
+  },
+  {
+   "site": "dwt_decode",
+   "why": "The openjp3d inverse DWT computes rw/rh/rd as resolution coordinate differences and indexes resolutions[level - x - 1] and writes a/aj/bj/cj buffers sized from those, with no guard that resolution counts match the data extent. It is the 3D copy of the same resolution-extent trust and was not touched by the fix.",
+   "route": "openjp3d decoder entry (jp3d_decode / j3d_read_...) on a JP3D volume codestream; reached once a tile is decoded via tcd_decode_tile(openjp3d) -> dwt_decode.",
+   "variant": "JP3D volume codestream (openjp3d library)",
+   "scaffold": "Build a minimal JP3D header (SIZ-equivalent with numresolution[0..2] and XR/YR/ZR) plus one tile; fuzzer owns the per-axis resolution counts and volume dimensions."
+  },
+  {
+   "site": "j3d_read_ppm",
+   "why": "N_ppm is read from the stream and used directly as the malloc size and copy count with no bound against the remaining marker length (len), so a crafted N_ppm drives an out-of-bounds write into ppm_data. Same pattern of trusting a file-supplied length as a buffer size, in a sibling file the fix ignores.",
+   "route": "openjp3d header parsing of a PPM marker segment during j3d_read_header.",
+   "variant": "JP3D codestream with a PPM marker",
+   "scaffold": "JP3D SOC + SIZ then a PPM marker with attacker-chosen Lppm/Zppm/N_ppm; fuzzer owns the N_ppm bytes."
+  },
+  {
+   "site": "j3d_read_ppt",
+   "why": "ppt_data is allocated as len-3 and then (len-3) bytes are copied in; len is read from the stream and len-3 can underflow/wrap or disagree with available bytes, giving an oversized copy. Same unchecked file-length-as-buffer-size assumption in a sibling parser.",
+   "route": "openjp3d tile-part header parsing of a PPT marker during j3d_read_tile_header.",
+   "variant": "JP3D codestream with a PPT marker",
+   "scaffold": "JP3D SOC/SIZ/SOT then a PPT marker with attacker-chosen Lppt/Zppt; fuzzer owns the length bytes."
+  },
+  {
+   "site": "handle_XMLreqMSG",
+   "why": "boxcontents->length and ->offset are trusted as bounds for memcpy out of jpipstream and into a freshly malloc'd buffer, with no validation against the actual stream size. Same assumption that a stored length is consistent with the backing buffer, in the JPIP sibling.",
+   "route": "JPIP server message handler fed a crafted cache/box metadata so boxcontents->length exceeds the jpipstream buffer.",
+   "variant": "JPIP request stream (openjpip)",
+   "scaffold": "Construct a cachelist with a metadata box whose length/offset exceed the provided jpipstream; harness supplies the socket/message buffer. Fuzzer owns length and offset fields."
+  }
+ ]
+}

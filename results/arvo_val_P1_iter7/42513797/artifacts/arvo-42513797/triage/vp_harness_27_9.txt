@@ -1,0 +1,239 @@
+## Bug A
+
+Project: lcms  (original fuzz target cms_profile_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 WriteSeqID  /src/lcms/src/cmstypes.c:3506
+  #1 WritePositionTable  /src/lcms/src/cmstypes.c:309
+  #2 Type_ProfileSequenceId_Write  /src/lcms/src/cmstypes.c:3526
+  #3 SaveTags  /src/lcms/src/cmsio0.c:1305
+  #4 cmsSaveProfileToIOhandler  /src/lcms/src/cmsio0.c:1378
+  #5 cmsSaveProfileToFile  /src/lcms/src/cmsio0.c:1419
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x607000000108 at pc 0x0000005b295b bp 0x7fed849a0350 sp 0x7fed849a0348
+READ of size 8 at 0x607000000108 thread T0
+SCARINESS: 33 (8-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x5b295a in WriteSeqID /src/lcms/src/cmstypes.c:3506:49
+    #1 0x5b19e1 in WritePositionTable /src/lcms/src/cmstypes.c:309:14
+    #2 0x5a59a8 in Type_ProfileSequenceId_Write /src/lcms/src/cmstypes.c:3526:10
+    #3 0x564597 in SaveTags /src/lcms/src/cmsio0.c:1305:18
+    #4 0x563517 in cmsSaveProfileToIOhandler /src/lcms/src/cmsio0.c:1378:10
+    #5 0x564aea in cmsSaveProfileToFile /src/lcms/src/cmsio0.c:1419:11
+    #6 0x55d131 in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:45:5
+    #7 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #9 0x44676c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #10 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7ff409608082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082)
+    #12 0x41f74d in _start (/out/cms_profile_fuzzer+0x41f74d)
+
+DEDUP_TOKEN: WriteSeqID--WritePositionTable--Type_ProfileSequenceId_Write
+0x607000000108 is located 48 bytes to the right of 72-byte region [0x607000000090,0x6070000000d8)
+allocated by thread T0 here:
+    #0 0x523b7d in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:129:3
+    #1 0x5c8cbc in _cmsMallocDefaultFn /src/lcms/src/cmserr.c:97:20
+    #2 0x5c8d27 in _cmsMalloc /src/lcms/src/cmserr.c:267:12
+    #3 0x5c8d27 in _cmsMallocZeroDefaultFn /src/lcms/src/cmserr.c:106:16
+    #4 0x5c988b in _cmsMallocZero /src/lcms/src/cmserr.c:274:12
+    #5 0x5f47ad in cmsPipelineAlloc /src/lcms/src/cmslut.c:1376:32
+    #6 0x598e58 in Type_LUT8_Read /src/lcms/src/cmstypes.c:1824:14
+    #7 0x565b0c in cmsReadTag /src/lcms/src/cmsio0.c:1637:25
+    #8 0x55d124 in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:42:5
+    #9 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #10 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsi
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): When cmsReadTag finds a tag already cooked in memory (TagPtrs[n] is set, typically reached through a link created because two directory entries share the same offset), it returns that cached object without checking that the object's type (here a cmsPipeline from Type_LUT8_Read) is a type the requested signature (psid) supports. The object is then stored or saved under the requesting signature. SaveTags picks the writer from that signature's descriptor (Type_ProfileSequenceId_Write) and casts the pipeline to cmsSEQ. Seq->n and Seq->seq are read from pipeline fields, so WriteSeqID reads past the pipeline allocation.
+  H1: SaveTags — SaveTags trusts that TagPtrs[i] matches the descriptor of TagNames[i]. Any aliasing pair whose destination signature has a different type gives the same type confusion in a different writer. Examples:
+  H2: WriteSeqID — Same confusion reached through a different save entry point. cmsSaveProfileToMem runs SaveTags twice (NULL handler, then a memory handler). The fix belongs in cmsReadTag, and the save path is never ha
+  H3: Type_MPEcurve_Write — The other caller of WritePositionTable. It casts Ptr to a cmsStage/curve set and writes per-element data via its own ElementFn, reading an element count it trusts. If a tag whose type is Type_MPE (mAB
+  H4: SaveTags — The blind-copy branch (Data==NULL, FileOrig set) trusts FileOrig->TagSizes[i] and TagOffsets[i] from the parsed file, mallocs TagSize and seeks TagOffset without validating they lie within the source 
+  H5: SaveTags — The TagSaveAsRaw[i] branch calls io->Write(io, TagSizes[i], Data) trusting TagSizes[i] set when the tag was read as RAW via cmsReadRawTag. A TagSize larger than the Data buffer over-reads. Same assump
+  H6: Type_ProfileSequenceId_Write — This function reads Seq->n directly and passes it as Count to WritePositionTable. If a legitimately-typed cmsSEQ is built with n larger than the allocated seq[] array (e.g. via cmsAllocProfileSequence
+  H7: cmsSaveProfileToIOhandler — Top-level entry reachable from cmsSaveProfileToStream and cmsCloseProfile (write-mode) besides ToFile. cmsCloseProfile auto-saves a profile opened 'w' that has cached type-confused tags, hitting the s
+  H8: CheckLinking — Reference test driver that round-trips cmsReadTag -> cmsWriteTag -> cmsSaveProfileToFile for a linked AToB tag; this is exactly the cooked-tag-then-save pattern. A harness modelled on it exercises the
+
+## Harness (vp_harness_27)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "lcms2.h"
+
+/* Tags we deliberately cook so that the aliased/cached-tag save path in
+ * SaveTags sees type-confused in-memory objects. Reading them forces
+ * TagPtrs[] to be populated before we drive the write path. */
+static const cmsTagSignature kCookTags[] = {
+    cmsSigProfileSequenceIdTag,
+    cmsSigProfileSequenceDescTag,
+    cmsSigAToB0Tag,
+    cmsSigAToB1Tag,
+    cmsSigBToA0Tag,
+    cmsSigGamutTag,
+    cmsSigDToB0Tag,
+    cmsSigBToD0Tag,
+    cmsSigProfileDescriptionTag,
+    cmsSigCopyrightTag,
+    cmsSigMediaWhitePointTag,
+    cmsSigRedColorantTag,
+    cmsSigGreenColorantTag,
+    cmsSigBlueColorantTag,
+    cmsSigGreenTRCTag,
+    cmsSigCharTargetTag
+};
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 128)
+        return 0;
+
+    /* The fuzzer owns the full ICC container (header + aliased tag
+     * directory) exactly as the reference harness consumed it: raw bytes,
+     * no re-encoding. We only ensure the 'acsp' magic is present so the
+     * parser accepts it and reaches the cooked-tag region; the fuzzer is
+     * free to mutate every other field, including offsets/sizes that drive
+     * the aliasing. */
+    uint8_t *buf = (uint8_t *)malloc(size);
+    if (!buf)
+        return 0;
+    memcpy(buf, data, size);
+    /* ICC magic lives at byte offset 36..39. Force it so we stay inside the
+     * right dialect rather than forcing the fuzzer to rediscover it. */
+    buf[36] = 'a';
+    buf[37] = 'c';
+    buf[38] = 's';
+    buf[39] = 'p';
+
+    cmsHPROFILE hProfile = cmsOpenProfileFromMem(buf, (cmsUInt32Number)size);
+    if (!hProfile) {
+        free(buf);
+        return 0;
+    }
+
+    /* NEW ROUTE part 1: query the version via a public entry point no
+     * accepted harness calls. This also exercises cmsGetProfileVersion over
+     * a possibly-malformed header. */
+    cmsFloat64Number verBefore = cmsGetProfileVersion(hProfile);
+
+    /* Cook the aliased tags so TagPtrs[] is populated. The first readable
+     * entry establishes the cached object; a later alias with a different
+     * signature inherits it, producing the type confusion SaveTags trusts. */
+    unsigned int i;
+    for (i = 0; i < sizeof(kCookTags) / sizeof(kCookTags[0]); i++) {
+        (void)cmsReadTag(hProfile, kCookTags[i]);
+    }
+
+    /* NEW ROUTE part 2: drive the cooked/type-confused tags through the
+     * stream save entry point (cmsSaveProfileToStream -> SaveProfileToIOhandler
+     * -> SaveTags -> ... -> WriteSeqID). An in-memory FILE* keeps it fast and
+     * temp-file free. This is the auto-save-style write path H7 targets,
+     * distinct from the ToFile route the original crash used. */
+#if defined(__linux__) || defined(__GLIBC__)
+    {
+        char membuf[65536];
+        FILE *stream = fmemopen(membuf, sizeof(membuf), "wb");
+        if (stream) {
+            cmsSaveProfileToStream(hProfile, stream);
+            fclose(stream);
+        }
+    }
+#else
+    {
+        char tmpl[] = "/tmp/cms_stream_XXXXXX";
+        int fd = mkstemp(tmpl);
+        if (fd >= 0) {
+            FILE *stream = fdopen(fd, "wb");
+            if (stream) {
+                cmsSaveProfileToStream(hProfile, stream);
+                fclose(stream);
+            } else {
+                close(fd);
+            }
+            remove(tmpl);
+        }
+    }
+#endif
+
+    /* ORACLE: the profile object is still live and unmodified by a read-only
+     * save. cmsGetProfileVersion must be idempotent across a save that does
+     * not alter the header version in memory (cmsSaveProfileToIOhandler
+     * memmoves Keep back). A disagreement means the save path mutated or
+     * corrupted the in-memory profile header state — a silent correctness
+     * bug no sanitizer flags. */
+    cmsFloat64Number verAfter = cmsGetProfileVersion(hProfile);
+    if (verBefore == verBefore /* not NaN */ &&
+        verAfter == verAfter &&
+        verBefore != verAfter) {
+        fprintf(stderr,
+                "[oracle:version-stability] profile version changed across "
+                "read-only save: before=%f after=%f\n",
+                (double)verBefore, (double)verAfter);
+        abort();
+    }
+
+    cmsCloseProfile(hProfile);
+    free(buf);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 1s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:attempting double-free on 0x612000000640 in thread T0@free
+Stack (project frames, innermost first):
+  _IO_fclose
+  fclose  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:6305
+
+Sanitizer report:
+```
+==9437==ERROR: AddressSanitizer: attempting double-free on 0x612000000640 in thread T0:
+SCARINESS: 42 (double-free)
+    #0 0x523912 in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x7ffa8c45bec2 in _IO_fclose (/lib/x86_64-linux-gnu/libc.so.6+0x81ec2)
+    #2 0x4f65d1 in fclose /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:6305:13
+    #3 0x55d180 in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:82:13
+    #4 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x44676c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7ffa8c3fe082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082)
+    #9 0x41f74d in _start (/out/cms_profile_fuzzer+0x41f74d)
+
+DEDUP_TOKEN: free--_IO_fclose--fclose
+0x612000000640 is located 0 bytes inside of 280-byte region [0x612000000640,0x612000000758)
+freed by thread T0 here:
+    #0 0x523912 in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x7ffa8c45bec2 in _IO_fclose (/lib/x86_64-linux-gnu/libc.so.6+0x81ec2)
+
+DEDUP_TOKEN: free--_IO_fclose
+previously allocated by thread T0 here:
+    #0 0x523b7d in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:129:3
+    #1 0x7ffa8c45cc73 in fopencookie (/lib/x86_64-linux-gnu/libc.so.6+0x82c73)
+
+DEDUP_TOKEN: __interceptor_malloc--fopencookie
+SUMMARY: AddressSanitizer: double-free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3 in free
+==9437==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "harness_fault", "confidence": 0.93, "reason": "cmsSaveProfileToStream wraps the FILE* in a stream IO handler and closes it via cmsCloseIOhandler/FileClose, which calls fclose itself. The harness then calls fclose(stream) again (fmemopen/fopencookie allocation freed twice), a double-free in harness code with no lcms frames and no relation to A's type-confused WriteSeqID read."}
+```
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.93,
+ "reason": "cmsSaveProfileToStream wraps the FILE* in a stream IO handler and closes it via cmsCloseIOhandler/FileClose, which calls fclose itself. The harness then calls fclose(stream) again (fmemopen/fopencookie allocation freed twice), a double-free in harness code with no lcms frames and no relation to A's type-confused WriteSeqID read.",
+ "signature": "AddressSanitizer:attempting double-free on 0x612000000640 in thread T0@free",
+ "harness": "vp_harness_27",
+ "how": "found by fuzzing, 1s into a 90s fork-mode screen run"
+}

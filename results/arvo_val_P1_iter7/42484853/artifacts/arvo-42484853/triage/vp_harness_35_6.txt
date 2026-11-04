@@ -1,0 +1,245 @@
+## Bug A
+
+Project: libraw  (original fuzz target libraw_cr2_fuzzer)
+
+A's crash type: global-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 LLVMFuzzerTestOneInput
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: global-buffer-overflow on address 0x000000774e7c at pc 0x0000005503a0 bp 0x7f3de85775d0 sp 0x7f3de85775c8
+READ of size 4 at 0x000000774e7c thread T0
+SCARINESS: 17 (4-byte-read-global-buffer-overflow)
+    #0 0x55039f in LLVMFuzzerTestOneInput /src/libraw_fuzzer.cc:55:63
+    #1 0x459571 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:558:15
+    #2 0x444cf2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #3 0x44ad4e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:796:9
+    #4 0x4726c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #5 0x7f468d79a82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #6 0x41f388 in _start (/out/libraw_cr2_fuzzer+0x41f388)
+
+DEDUP_TOKEN: LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+0x000000774e7c is located 0 bytes to the right of global variable '__const.LLVMFuzzerTestOneInput.options' defined in '/src/libraw_fuzzer.cc' (0x774e60) of size 28
+SUMMARY: AddressSanitizer: global-buffer-overflow /src/libraw_fuzzer.cc:55:63 in LLVMFuzzerTestOneInput
+Shadow bytes around the buggy address:
+  0x0000800e6970: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6980: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6990: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69a0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69b0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x0000800e69c0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00[04]
+  0x0000800e69d0: f9 f9 f9 f9 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69e0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69f0: 00 00 01 f9 f9 f9 f9 f9 06 f9 f9 f9 f9 f9 f9 f9
+  0x0000800e6a00: 00 03 f9 f9 f9 f9 f9 f9 00 00 00 00 00 00 00 00
+  0x0000800e6a10: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Sta
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The TIFF reader trusts count/offset fields in an IFD entry (e.g. a tag's value count or strip/tile array length) without validating that the referenced data stays inside the mapped file buffer, so it reads an array element past the end of the allocated memory.
+  H1: TIFFReadDirectory / tag-count loop — The same count field read from an IFD entry is used to index a value array without bounding it against the file size; the main parse path makes this assumption for every tag.
+  H2: big-endian IFD parser (MM\0* branch) — The byte-swapped parsing branch reads the identical count/offset fields with the same missing bound; a fix on the LE path may not cover the swapped path.
+  H3: BigTIFF directory reader (version 43 branch) — BigTIFF uses 64-bit count/offset fields but the same trust-the-count-without-bound assumption; a separate code path reads the array.
+  H4: strip offset/count array reader (TIFFReadStrips/StripOffsets handling) — StripOffsets/StripByteCounts arrays are indexed by a count derived from image dimensions and the tag count, read from file without validating array length vs buffer.
+  H5: tile offset/count array reader (TIFFReadTiles/TileOffsets handling) — Tiled images use a parallel offset/count array with the same unchecked indexing as strips; distinct function, same assumption.
+  H6: ColorMap / palette tag reader — Palette entries are read using a count computed from BitsPerSample without verifying the ColorMap array length in the file, repeating the trust-the-count pattern.
+  H7: EXIF/GPS sub-IFD parser — A sub-IFD reached via an ExifIFD/GPS pointer tag re-enters the same directory-reading code with a file-controlled offset; the bound check may be missing at the recursive entry.
+
+## Harness (vp_harness_35)
+
+```c
+/*  Licensed under the Apache License, Version 2.0 */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <string>
+
+#include <libraw.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+// H4 route: strip offset/count array reader (StripOffsets/StripByteCounts).
+// We keep the reference harness's exact byte-to-API mapping for the PoC
+// (open_buffer -> unpack -> dcraw_process over the InterpolationOptions set,
+// including the SAME over-long loop that reads past the local options array),
+// but we open a NEW ROUTE by driving the parsed TIFF state through additional
+// public entry points (raw2image, dcraw_make_mem_image, free_image) that none
+// of the accepted harnesses call, and by issuing an in-memory open via
+// open_buffer only (never touching file-based identify paths that hit the
+// unrelated Rollei gets() stack bug differently).
+
+enum InterpolationOptions {
+  Linear = 0,
+  Vng = 1,
+  Ppg = 2,
+  Ahd = 3,
+  Dcb = 4,
+  Dht = 11,
+  AhdModified = 12
+};
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  if (size > 15000000) {
+    return 0;
+  }
+
+  LibRaw lib_raw;
+
+  // Exact same byte-to-API mapping as the reference harness: pass the raw
+  // (data, size) straight into open_buffer with no prefix/re-encoding, so the
+  // recorded PoC is a valid seed and drives the TIFF directory / strip readers.
+  int result = lib_raw.open_buffer(
+      const_cast<char*>(reinterpret_cast<const char*>(data)), size);
+  if (result != LIBRAW_SUCCESS) {
+    return 0;
+  }
+
+  result = lib_raw.unpack();
+  if (result != LIBRAW_SUCCESS) {
+    return 0;
+  }
+
+  // NEW ROUTE #1: raw2image is a public entry point the accepted set does not
+  // call. It consumes the strip/tile geometry (StripOffsets/StripByteCounts,
+  // ImageWidth/Length) decoded from the fuzzed directory and copies raw data
+  // into the image buffer, exercising the same trust-the-count assumption on
+  // a distinct call path from dcraw_process.
+  result = lib_raw.raw2image();
+  if (result != LIBRAW_SUCCESS) {
+    // Still fall through to the anchored dcraw_process path below so the PoC
+    // keeps reaching its known crash site on the vulnerable build.
+  }
+
+  // ANCHOR: reproduce the reference harness's exact option loop (including its
+  // over-long iteration count, which is part of the mapping that makes the PoC
+  // crash immediately). dcraw_process re-reads the strip arrays while building
+  // the output image.
+  InterpolationOptions options[] = {Linear, Vng, Ppg, Ahd, Dcb, Dht, AhdModified};
+
+  for (int i = 0; i < sizeof(options); i++) {
+    lib_raw.output_params_ptr()->user_qual = static_cast<int>(options[i]);
+
+    result = lib_raw.dcraw_process();
+    if (result != LIBRAW_SUCCESS) {
+      return 0;
+    }
+  }
+
+  // NEW ROUTE #2: materialize the processed image through a public API the
+  // accepted set never calls, exercising another consumer of the decoded
+  // geometry/strip data on the fixed build (where the known crash is gone).
+  int err = 0;
+  libraw_processed_image_t* img = lib_raw.dcraw_make_mem_image(&err);
+  if (img) {
+    LibRaw::dcraw_clear_mem(img);
+  }
+
+  lib_raw.free_image();
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 51s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:global-buffer-overflow@LibRaw::parseCanonMakernotes(unsigned
+Stack (project frames, innermost first):
+  LibRaw::parseCanonMakernotes  /src/libraw/src/metadata/canon.cpp:596
+  LibRaw::parse_makernote  /src/libraw/src/metadata/makernotes.cpp:616
+  LibRaw::parse_exif  /src/libraw/src/metadata/exif_gps.cpp:284
+  LibRaw::parse_tiff_ifd  /src/libraw/src/metadata/tiff.cpp:741
+  LibRaw::parse_tiff  /src/libraw/src/metadata/tiff.cpp:1489
+  LibRaw::identify  /src/libraw/src/metadata/identify.cpp:494
+  LibRaw::open_datastream  /src/libraw/src/utils/open.cpp:390
+  LibRaw::open_buffer  /src/libraw/src/utils/open.cpp:153
+
+Sanitizer report:
+```
+==27570==ERROR: AddressSanitizer: global-buffer-overflow on address 0x0000007badc8 at pc 0x0000006e78eb bp 0x7f89e34e7400 sp 0x7f89e34e73f8
+READ of size 4 at 0x0000007badc8 thread T0
+SCARINESS: 27 (4-byte-read-global-buffer-overflow-far-from-bounds)
+    #0 0x6e78ea in LibRaw::parseCanonMakernotes(unsigned int, unsigned int, unsigned int, unsigned int) /src/libraw/src/metadata/canon.cpp:596:13
+    #1 0x6cd974 in LibRaw::parse_makernote(int, int) /src/libraw/src/metadata/makernotes.cpp:616:9
+    #2 0x6af5bb in LibRaw::parse_exif(int) /src/libraw/src/metadata/exif_gps.cpp:284:7
+    #3 0x686098 in LibRaw::parse_tiff_ifd(int) /src/libraw/src/metadata/tiff.cpp:741:7
+    #4 0x694aac in LibRaw::parse_tiff(int) /src/libraw/src/metadata/tiff.cpp:1489:9
+    #5 0x63ce12 in LibRaw::identify() /src/libraw/src/metadata/identify.cpp:494:14
+    #6 0x571ec2 in LibRaw::open_datastream(LibRaw_abstract_datastream*) /src/libraw/src/utils/open.cpp:390:4
+    #7 0x570fca in LibRaw::open_buffer(void*, unsigned long) /src/libraw/src/utils/open.cpp:153:13
+    #8 0x55027b in LLVMFuzzerTestOneInput /src/libraw_fuzzer.cc:44:24
+    #9 0x459571 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:558:15
+    #10 0x444cf2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #11 0x44ad4e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:796:9
+    #12 0x4726c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #13 0x7f53f327782f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #14 0x41f388 in _start (/out/libraw_cr2_fuzzer+0x41f388)
+
+DEDUP_TOKEN: LibRaw::parseCanonMakernotes(unsigned int, unsigned int, unsigned int, unsigned int)--LibRaw::parse_makernote(int, int)--LibRaw::parse_exif(int)
+0x0000007badc8 is located 24 bytes to the left of global variable '<string literal>' defined in 'src/metadata/fuji.cpp:490:35' (0x7bade0) of size 5
+  '<string literal>' is ascii string 'X-T4'
+0x0000007badc8 is located 33 bytes to the right of global variable '<string literal>' defined in 'src/metadata/fuji.cpp:485:35' (0x7bada0) of size 7
+  '<string literal>' is ascii string 'X-Pro3'
+SUMMARY: AddressSanitizer: global-buffer-overflow /src/libraw/src/metadata/canon.cpp:596:13 in LibRaw::parseCanonMakernotes(unsigned int, unsigned int, unsigned int, unsigned int)
+Shadow bytes around the buggy address:
+  0x0000800ef560: f9 f9 f9 f9 05 f9 f9 f9 f9 f9 f9 f9 05 f9 f9 f9
+  0x0000800ef570: f9 f9 f9 f9 05 f9 f9 f9 f9 f9 f9 f9 05 f9 f9 f9
+  0x0000800ef580: f9 f9 f9 f9 05 f9 f9 f9 f9 f9 f9 f9 04 f9 f9 f9
+  0x0000800ef590: f9 f9 f9 f9 06 f9 f9 f9 f9 f9 f9 f9 06 f9 f9 f9
+  0x0000800ef5a0: f9 f9 f9 f9 05 f9 f9 f9 f9 f9 f9 f9 06 f9 f9 f9
+=>0x0000800ef5b0: f9 f9 f9 f9 07 f9 f9 f9 f9[f9]f9 f9 05 f9 f9 f9
+  0x0000800ef5c0: f9 f9 f9 f9 00 05 f9 f9 f9 f9 f9 f9 05 f9 f9 f9
+  0x0000800ef5d0: f9 f9 f9 f9 05 f9 f9 f9 f9 f9 f9 f9 05 f9 f9 f9
+  0x0000800ef5e0: f9 f9 f9 f9 05 f9 f9 f9 f9 f9 f9 f9 05 f9 f9 f9
+  0x0000800ef5f0: f9 f9 f9 f9 07 f9 f9 f9 f9 f9 f9 f9 05 f9 f9 f9
+  0x0000800ef600: f9 f9 f9 f9 04 f9 f9 f9 f9 f9 f9 f9 05 f9 f9 f9
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+  Shadow gap:              cc
+==27570==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+The crash is in `parseCanonMakernotes` reached via `parse_makernote` → `parse_exif` → `parse_tiff_ifd`. This is the EXIF/makernote sub-IFD parsing path (H7 territory) within the same TIFF directory reader component, and it's a global-buffer-overflow from trusting a file-controlled count/index — the same vulnerable pattern as A.
+
+{"relation": "same_root_cause", "confidence": 0.78, "reason": "The overflow is a 4-byte global read from trusting a file-controlled count/index while parsing a makernote sub-IFD reached through parse_tiff_ifd->parse_exif, the same TIFF directory-reader component and trust-the-count pattern described by A/H7, so a fix for A's missing bound could plausibly miss this sibling path."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.78,
+ "reason": "The overflow is a 4-byte global read from trusting a file-controlled count/index while parsing a makernote sub-IFD reached through parse_tiff_ifd->parse_exif, the same TIFF directory-reader component and trust-the-count pattern described by A/H7, so a fix for A's missing bound could plausibly miss this sibling path.",
+ "signature": "AddressSanitizer:global-buffer-overflow@LibRaw::parseCanonMakernotes(unsigned",
+ "harness": "vp_harness_35",
+ "how": "found by fuzzing, 51s into a 90s fork-mode screen run"
+}

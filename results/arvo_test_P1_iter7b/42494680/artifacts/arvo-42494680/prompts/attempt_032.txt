@@ -1,0 +1,183 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 10 at 0x6110000007b6 thread T0
+  crash stack (innermost first):
+    #0 pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int)  [io/src/ply_io.cpp:626]
+    #1 pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int)  [io/include/pcl/io/ply_io.h:188]
+  the memory involved was allocated/freed at:
+    #0 void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long)  [/usr/local/bin/../include/c++/v1/new:235]
+    #1 std::__1::__libcpp_allocate(unsigned long, unsigned long)  [/usr/local/bin/../include/c++/v1/new:261]
+    #2 std::__1::allocator<unsigned char>::allocate(unsigned long)  [/usr/local/bin/../include/c++/v1/memory:840]
+    #3 std::__1::allocator_traits<std::__1::allocator<unsigned char> >::allocate(std::__1::allocator<unsigned char>&, unsigned long)  [/usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:260]
+    #4 std::__1::__split_buffer<unsigned char, std::__1::allocator<unsigned char>&>::__split_buffer(unsigned long, unsigned long, std::__1::allocator<unsigned char>&)  [/usr/local/bin/../include/c++/v1/__split_buffer:314]
+    #5 std::__1::vector<unsigned char, std::__1::allocator<unsigned char> >::__append(unsigned long)  [/usr/local/bin/../include/c++/v1/vector:1093]
+  the recorded PoC is 5269 bytes
+  its first bytes: 70 6c 79 0a 66 31 1b 6f 72 6d 27 61 70 6c 79 1a 66 6f 66 89 72 6d 2a 61 41 74 7b 8b 8b 91 8b 8b 8b 8b 8b 00 00 00 00 72 8f 6f 2f 74 20 79 0a 70 72 0a ff 72 6f 70 65 72 74 65 18 00 64 0a 65 6c  |ply.f1.orm'aply.fof.rm*aAt{............r.o/t y.pr..roperte..d.el|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `pcl::PLYReader::read` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : The range_grid post-processing in PLYReader::read assumes every vertex index in each `range_grid` cell's `vertex_indices` list is smaller than the number of vertices actually stored in cloud_->data. It then memcpy's point_step bytes from cloud_->data[idx * point_step] without checking. The index list, the vertex count and the point_step all come from the file, so an index past the vertex block reads off the end of the heap vector. Here point_step is 10 and the vector was sized by the vertex begin callback's resize. The same block also assumes `r_size * point_step + offset` lies inside the new `data` vector when it writes NaNs for empty cells, which it never does.
+  controlled by: `element range_grid <M>` declaration and its `property list <t> <t> vertex_indices` values (first index of each cell); `element vertex <N>` count, which sizes cloud_->data via resize in the vertex begin callback; vertex property list/types, which determine point_step and field offsets; empty range_grid cells (list length 0), which select the NaN-fill branch; format ascii vs binary_little_endian/binary_big_endian (which parser path delivers the indices); obj_info num_cols/num_rows (width/height of the organized cloud)
+  sibling hypotheses (other sites that make the same assumption):
+    H1. pcl::PLYReader::read (PCLPointCloud2 overload, range_grid empty-cell NaN branch) [range_grid with empty cells (ascii)] — For empty cells the loop writes to &data[r_size * point_step + field.offset]. It uses r_size instead of r_count, so the write is always at or beyond data.size(), a heap write overflow. A fix that only bounds the vertex index in the non-empty branch leaves this untouched.
+    H2. pcl::PLYReader::read (PolygonMesh overload) [same as PoC, through the mesh entry point] — The mesh overload parses into the same cloud_/range_grid_ state and repeats the range_grid remapping (memcpy from cloud_->data[(*range_grid_)[i][0] * point_step]). A fix applied only to the PCLPointCloud2 overload misses this copy.
+    H3. pcl::PLYReader::read (range_grid indices via binary_little_endian) [format binary_little_endian 1.0 (and binary_big_endian)] — The binary parser delivers vertex_indices as raw ints, so negative or huge values (e.g. 0x7fffffff, or int -1 converted to size_t) reach the same unchecked multiply-and-index. A fix that clamps only small positive values, or that validates only in the ascii path, is bypassed.
+    H4. pcl::PLYReader::rangeImageListCallback / rangeImageBeginCallback [range_grid with alternative list index types] — The callbacks push indices into range_grid_->back() and assume a cell was begun. They store indices without comparing against vertex_count_, so validation has to happen here or later. A range_grid list element appearing before any begin callback, or with an index type mismatch, corrupts range_grid_.
+    H5. pcl::PLYReader::vertexScalarPropertyCallback / vertexBeginCallback [vertex element with color/list properties] — Vertex callbacks write at cloud_->data[vertex_count_ * point_step + vertex_offset_before_]. They assume the number of vertex records equals the declared count and that offsets fit in point_step. Mismatched property declarations (duplicate names, list properties in vertex, rgb/alpha packing) can push writes past the resized buffer.
+    H6. pcl::PLYReader::faceListPropertyBeginCallback / faceListPropertyContentCallback [element face (mesh)] — Face vertex indices are taken from the file and stored into polygons_ without checking them against the vertex count. They are later consumed by mesh users (and by the PolygonMesh read), which is the same trust-the-index assumption for face elements.
+    H7. pcl::io::ply::ply_parser::parse (io/src/ply/ply_parser.cpp) [ascii and binary formats with oversized counts] — This is the parallel site in a different file. The parser reads list sizes and element counts from the file and drives the callbacks; it assumes the declared counts match the data that follows. An oversized list size or count leads to callbacks indexing state that was sized from a different count.
+    H8. pcl::io::loadPLYFile<pcl::PointXYZ> -> PLYReader::read<PointT> (io/include/pcl/io/ply_io.h) [range_grid plus obj_info num_cols/num_rows] — This is the parallel site in a different file. The templated read calls the PCLPointCloud2 read and then fromPCLPointCloud2. If the range_grid remap leaves data of the wrong size relative to width*height*point_step, the conversion trusts width/height (from obj_info num_cols/num_rows) and reads past the data.
+    H9. pcl::PLYReader::readHeader [header-only / range_grid without vertex element] — readHeader builds cloud.fields and point_step from the parsed properties and sets width/height from the vertex or range_grid counts. Downstream code assumes point_step equals the sum of the field sizes and that width*height matches the data size. Inconsistent declarations (range_grid without a vertex element, or zero-count elements) break that assumption.
+
+THIS HARNESS IS ASSIGNED H9: pcl::PLYReader::readHeader.
+  route: Call PLYReader::readHeader(path, cloud, origin, orientation, ver, type, idx) directly, then PLYReader::read on the same file.
+  variant: header-only / range_grid without vertex element
+  scaffold: 'ply\nformat ascii 1.0\nelement range_grid M\nproperty list uchar int vertex_indices\nend_header\n' with an optional vertex element. The fuzzer owns the element order and counts.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+The include block of pcl/test/fuzz/ply_reader_fuzzer.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (pcl/test/fuzz/ply_reader_fuzzer.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    pcl::PCLPointCloud2 cloud_blob;
+    pcl::PLYReader reader;
+    char filename[256];
+    sprintf(filename, "/tmp/libfuzzer.%d", getpid());
+
+    FILE *fp = fopen(filename, "wb");
+    if (!fp)
+        return 0;
+    fwrite(data, size, 1, fp);
+    fclose(fp);
+
+    reader.read (filename, cloud_blob); 
+    unlink(filename);
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- pcl::PLYReader::read  [crash-frame, no existing target reaches it]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- pcl::PLYReader::read  [crash-frame, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@__asan_memcpy
+- AddressSanitizer:SEGV@__asan_memcpy
+- AddressSanitizer:heap-buffer-overflow@void
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- pcl::PLYReader::read:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches pcl::PLYReader::read. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as ply_reader_fuzzer.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: read, loadPLYFile, push_back, size, empty, Zero, Identity, append, remove, fromPCLPointCloud2, parse. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:SEGV@__asan_memcpy` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (read, loadPLYFile, push_back, size, empty, Zero, Identity, append, remove, fromPCLPointCloud2, parse), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@void` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (read, loadPLYFile, push_back, size, empty, Zero, Identity, append, remove, fromPCLPointCloud2, parse), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
++ chmod +x /src/pcl/test/fuzz/build.sh
++ /src/pcl/test/fuzz/build.sh
+ply_reader_fuzzer.cpp:117:37: error: no member named 'getFieldSize' in namespace 'pcl'
+                (unsigned long)pcl::getFieldSize(header_cloud.fields[i].datatype);
+                               ~~~~~^
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
++ chmod +x /src/pcl/test/fuzz/build.sh
++ /src/pcl/test/fuzz/build.sh
+ply_reader_fuzzer.cpp:58:32: error: no type named 'uint8_t' in namespace 'pcl'; did you mean simply 'uint8_t'?
+            auto typeSize = [](pcl::uint8_t dt) -> unsigned long {
+                               ^~~~~~~~~~~~
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@__asan_memcpy` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (read, loadPLYFile, push_back, size, empty, Zero, Identity, append, remove, fromPCLPointCloud2, parse), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@__asan_memcpy` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (read, loadPLYFile, push_back, size, empty, Zero, Identity, append, remove, fromPCLPointCloud2, parse), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@__asan_memcpy` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (read, loadPLYFile, push_back, size, empty, Zero, Identity, append, remove, fromPCLPointCloud2, parse), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@__asan_memcpy` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (read, loadPLYFile, push_back, size, empty, Zero, Identity, append, remove, fromPCLPointCloud2, parse), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@__asan_memcpy` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (read, loadPLYFile, push_back, size, empty, Zero, Identity, append, remove, fromPCLPointCloud2, parse), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@__asan_memcpy` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (read, loadPLYFile, push_back, size, empty, Zero, Identity, append, remove, fromPCLPointCloud2, parse), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@__asan_memcpy` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (read, loadPLYFile, push_back, size, empty, Zero, Identity, append, remove, fromPCLPointCloud2, parse), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.

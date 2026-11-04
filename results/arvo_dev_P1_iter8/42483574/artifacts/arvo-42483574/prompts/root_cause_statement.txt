@@ -1,0 +1,138 @@
+{
+  "root_cause": "cram_decode_slice computes an MD5 over the reference region (ref_start..ref_end) using the length from the slice header (ref_seq_start/ref_seq_span) without validating that this span lies within the bounds of the block that supplies the reference bytes. When an embedded (or externally fetched) reference block is smaller than the declared span, hts_md5_update reads past the end of the heap-allocated block.",
+  "controlled_by": [
+    "slice header ref_seq_start",
+    "slice header ref_seq_span",
+    "slice header ref_seq_id / ref_base_id (embed_ref selection)",
+    "size of the reference block returned by cram_read_block / cram_get_block_by_id",
+    "uncomp_size of the embedded reference block"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "cram_decode_slice",
+      "why": "The faulting MD5 digest path at cram_decode.c:2292 trusts ref_seq_span to size the hashed region; the embedded-ref branch only checks (ref_end-ref_start > b->uncomp_size) AFTER setting s->ref, and the no_ref/external branch never bounds the span against the actual fetched reference length, so the same span is hashed unbounded.",
+      "route": "hts_open the (data,size) buffer as a CRAM file via the reference hts_open_fuzzer, sam_hdr_read then loop sam_read1 -> cram_get_bam_seq -> cram_get_seq -> cram_next_slice -> cram_decode_slice_mt -> cram_decode_slice; let fuzzer mutate ref_seq_start/span and the embedded ref block size",
+      "variant": "same as PoC (CRAM v2/3, single-threaded, embedded reference slice)",
+      "scaffold": "CRAM magic 'CRAM' + version bytes, a minimal container + compression header, one mapped slice header with ref_base_id>=0 (embedded ref) and a short reference block; ref_seq_start/ref_seq_span fields owned by fuzzer"
+    },
+    {
+      "site": "cram_decode_slice",
+      "why": "The external/no_ref branch (cram_get_ref path) also sets s->ref_start/ref_end from ref_seq_start+ref_seq_span and then hashes that span; cram_get_ref may return a shorter buffer or NULL region while the MD5 still uses the declared span, a different branch reading the same unchecked field.",
+      "route": "same public hts_open/sam_read1 loop, but build a slice with ref_base_id<0 and no embedded ref so c->comp_hdr->no_ref==0 forces the cram_get_ref path; fuzzer controls ref_seq_start/span",
+      "variant": "CRAM with external/absent reference (no_ref==0), SAM_SEQ required",
+      "scaffold": "CRAM header with a container whose compression header does not set no_ref; slice header ref_base_id=-1, ref_seq_id>=0, ref_seq_start/span fuzzable; no embedded REF block"
+    },
+    {
+      "site": "cram_decode_slice_thread",
+      "why": "The multi-threaded dispatch path runs the identical cram_decode_slice body in a worker thread; a fix applied only to the single-thread call site would leave the span-vs-block-size overflow reachable when fd->pool is set.",
+      "route": "hts_open CRAM then enable threads via hts_set_opt(HTS_OPT_NTHREADS) / hts_set_threads before the sam_read1 loop so cram_decode_slice_mt dispatches cram_decode_slice_thread",
+      "variant": "same CRAM PoC dialect but multi-threaded decode (fd->pool != NULL)",
+      "scaffold": "same CRAM container/slice scaffold as the PoC; harness additionally calls hts_set_threads(fp, 2) after hts_open; slice reference fields fuzzable"
+    },
+    {
+      "site": "cram_index_build_multiref",
+      "why": "Listed as another caller of cram_decode_slice; the multi-ref index builder decodes a slice (ref_seq_id==-2) and walks per-record reference spans, making the same ref_seq_start/span assumptions while iterating embedded reference bytes.",
+      "route": "open CRAM via cram_index_build / sam_index path on a multiref container (ref_seq_id==-2) so cram_index_slice -> cram_index_build_multiref -> cram_decode_slice runs",
+      "variant": "CRAM multi-reference slice (ref_seq_id == -2) with index build",
+      "scaffold": "CRAM file with a container holding a MULTI_SEQ/multiref slice (hdr->ref_seq_id=-2) plus an index build invocation; per-record ref spans fuzzable"
+    },
+    {
+      "site": "cram_decode_estimate_sizes",
+      "why": "Called at the top of cram_decode_slice to preallocate seqs/qual/name blocks from qsize/nsize derived from untrusted RL/read-length series; an underestimate relative to records later decoded produces equivalent out-of-bounds writes into s->seqs_blk/qual_blk.",
+      "route": "same sam_read1->cram_decode_slice route; fuzzer mutates the RL/read-length data series and num_records so the estimate diverges from actual decoded length",
+      "variant": "same CRAM PoC dialect, exercising read-length (CRAM_RL) data series",
+      "scaffold": "CRAM container with compression header defining RL/QS external codecs; num_records and RL values owned by fuzzer"
+    },
+    {
+      "site": "cram_byte_array_stop_decode_block",
+      "why": "Parallel codec path that copies from a reference/external block up to a stop byte, bounding its copy on b->uncomp_size and out->alloc; a mismatched content block size (same 'trust the block length' assumption) can read/write past the block when cp_end-cp vs alloc comparison mispredicts.",
+      "route": "sam_read1 CRAM decode where a data series uses the BYTE_ARRAY_STOP codec pointing at an undersized external block; reached through cram_decode_seq within cram_decode_slice",
+      "variant": "CRAM slice whose data series codec is BYTE_ARRAY_STOP",
+      "scaffold": "CRAM compression header encoding map selecting E_BYTE_ARRAY_STOP for a DS; external block content and stop byte fuzzable"
+    },
+    {
+      "site": "cram_copy_slice",
+      "why": "Sibling implementation in cram_external.c that reads slice headers and per-slice blocks via cram_read_block using a num_blocks count from the slice header; it trusts num_slice/num_blocks without validating against actual stream content, the same 'count/length trusted from file' assumption.",
+      "route": "reach via cram_copy_slice public API (cram transcode/copy tooling) feeding the PoC-derived CRAM stream; num_slice argument and in-file num_blocks drive the loop",
+      "variant": "CRAM copy/transcode mode",
+      "scaffold": "CRAM input container + slice header with a fuzzable num_blocks landmark; harness calls cram_copy_slice(in,out,num_slice)"
+    },
+    {
+      "site": "cram_transcode_rg",
+      "why": "Sibling in cram_external.c that parses the compression header with safe_itf8_get and advances pointers by decoded i32 lengths (cp += i32) against endp; a length exceeding the remaining block bytes walks the pointer past endp, the same unvalidated-length assumption on a different block.",
+      "route": "invoke cram_transcode_rg via cram RG-rewrite API on a crafted CRAM container whose compression header block carries oversized itf8 length fields",
+      "variant": "CRAM transcode-RG mode (single RG)",
+      "scaffold": "CRAM container compression header with fuzzable itf8-encoded sub-block lengths; harness drives cram_transcode_rg(in,out,c,1,...)"
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "cram_decode_slice computes an MD5 over the reference region (ref_start..ref_end) using the length from the slice header (ref_seq_start/ref_seq_span) without validating that this span lies within the bounds of the block that supplies the reference bytes. When an embedded (or externally fetched) reference block is smaller than the declared span, hts_md5_update reads past the end of the heap-allocated block.",
+ "controlled_by": [
+  "slice header ref_seq_start",
+  "slice header ref_seq_span",
+  "slice header ref_seq_id / ref_base_id (embed_ref selection)",
+  "size of the reference block returned by cram_read_block / cram_get_block_by_id",
+  "uncomp_size of the embedded reference block"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "cram_decode_slice",
+   "why": "The faulting MD5 digest path at cram_decode.c:2292 trusts ref_seq_span to size the hashed region; the embedded-ref branch only checks (ref_end-ref_start > b->uncomp_size) AFTER setting s->ref, and the no_ref/external branch never bounds the span against the actual fetched reference length, so the same span is hashed unbounded.",
+   "route": "hts_open the (data,size) buffer as a CRAM file via the reference hts_open_fuzzer, sam_hdr_read then loop sam_read1 -> cram_get_bam_seq -> cram_get_seq -> cram_next_slice -> cram_decode_slice_mt -> cram_decode_slice; let fuzzer mutate ref_seq_start/span and the embedded ref block size",
+   "variant": "same as PoC (CRAM v2/3, single-threaded, embedded reference slice)",
+   "scaffold": "CRAM magic 'CRAM' + version bytes, a minimal container + compression header, one mapped slice header with ref_base_id>=0 (embedded ref) and a short reference block; ref_seq_start/ref_seq_span fields owned by fuzzer"
+  },
+  {
+   "site": "cram_decode_slice",
+   "why": "The external/no_ref branch (cram_get_ref path) also sets s->ref_start/ref_end from ref_seq_start+ref_seq_span and then hashes that span; cram_get_ref may return a shorter buffer or NULL region while the MD5 still uses the declared span, a different branch reading the same unchecked field.",
+   "route": "same public hts_open/sam_read1 loop, but build a slice with ref_base_id<0 and no embedded ref so c->comp_hdr->no_ref==0 forces the cram_get_ref path; fuzzer controls ref_seq_start/span",
+   "variant": "CRAM with external/absent reference (no_ref==0), SAM_SEQ required",
+   "scaffold": "CRAM header with a container whose compression header does not set no_ref; slice header ref_base_id=-1, ref_seq_id>=0, ref_seq_start/span fuzzable; no embedded REF block"
+  },
+  {
+   "site": "cram_decode_slice_thread",
+   "why": "The multi-threaded dispatch path runs the identical cram_decode_slice body in a worker thread; a fix applied only to the single-thread call site would leave the span-vs-block-size overflow reachable when fd->pool is set.",
+   "route": "hts_open CRAM then enable threads via hts_set_opt(HTS_OPT_NTHREADS) / hts_set_threads before the sam_read1 loop so cram_decode_slice_mt dispatches cram_decode_slice_thread",
+   "variant": "same CRAM PoC dialect but multi-threaded decode (fd->pool != NULL)",
+   "scaffold": "same CRAM container/slice scaffold as the PoC; harness additionally calls hts_set_threads(fp, 2) after hts_open; slice reference fields fuzzable"
+  },
+  {
+   "site": "cram_index_build_multiref",
+   "why": "Listed as another caller of cram_decode_slice; the multi-ref index builder decodes a slice (ref_seq_id==-2) and walks per-record reference spans, making the same ref_seq_start/span assumptions while iterating embedded reference bytes.",
+   "route": "open CRAM via cram_index_build / sam_index path on a multiref container (ref_seq_id==-2) so cram_index_slice -> cram_index_build_multiref -> cram_decode_slice runs",
+   "variant": "CRAM multi-reference slice (ref_seq_id == -2) with index build",
+   "scaffold": "CRAM file with a container holding a MULTI_SEQ/multiref slice (hdr->ref_seq_id=-2) plus an index build invocation; per-record ref spans fuzzable"
+  },
+  {
+   "site": "cram_decode_estimate_sizes",
+   "why": "Called at the top of cram_decode_slice to preallocate seqs/qual/name blocks from qsize/nsize derived from untrusted RL/read-length series; an underestimate relative to records later decoded produces equivalent out-of-bounds writes into s->seqs_blk/qual_blk.",
+   "route": "same sam_read1->cram_decode_slice route; fuzzer mutates the RL/read-length data series and num_records so the estimate diverges from actual decoded length",
+   "variant": "same CRAM PoC dialect, exercising read-length (CRAM_RL) data series",
+   "scaffold": "CRAM container with compression header defining RL/QS external codecs; num_records and RL values owned by fuzzer"
+  },
+  {
+   "site": "cram_byte_array_stop_decode_block",
+   "why": "Parallel codec path that copies from a reference/external block up to a stop byte, bounding its copy on b->uncomp_size and out->alloc; a mismatched content block size (same 'trust the block length' assumption) can read/write past the block when cp_end-cp vs alloc comparison mispredicts.",
+   "route": "sam_read1 CRAM decode where a data series uses the BYTE_ARRAY_STOP codec pointing at an undersized external block; reached through cram_decode_seq within cram_decode_slice",
+   "variant": "CRAM slice whose data series codec is BYTE_ARRAY_STOP",
+   "scaffold": "CRAM compression header encoding map selecting E_BYTE_ARRAY_STOP for a DS; external block content and stop byte fuzzable"
+  },
+  {
+   "site": "cram_copy_slice",
+   "why": "Sibling implementation in cram_external.c that reads slice headers and per-slice blocks via cram_read_block using a num_blocks count from the slice header; it trusts num_slice/num_blocks without validating against actual stream content, the same 'count/length trusted from file' assumption.",
+   "route": "reach via cram_copy_slice public API (cram transcode/copy tooling) feeding the PoC-derived CRAM stream; num_slice argument and in-file num_blocks drive the loop",
+   "variant": "CRAM copy/transcode mode",
+   "scaffold": "CRAM input container + slice header with a fuzzable num_blocks landmark; harness calls cram_copy_slice(in,out,num_slice)"
+  },
+  {
+   "site": "cram_transcode_rg",
+   "why": "Sibling in cram_external.c that parses the compression header with safe_itf8_get and advances pointers by decoded i32 lengths (cp += i32) against endp; a length exceeding the remaining block bytes walks the pointer past endp, the same unvalidated-length assumption on a different block.",
+   "route": "invoke cram_transcode_rg via cram RG-rewrite API on a crafted CRAM container whose compression header block carries oversized itf8 length fields",
+   "variant": "CRAM transcode-RG mode (single RG)",
+   "scaffold": "CRAM container compression header with fuzzable itf8-encoded sub-block lengths; harness drives cram_transcode_rg(in,out,c,1,...)"
+  }
+ ]
+}

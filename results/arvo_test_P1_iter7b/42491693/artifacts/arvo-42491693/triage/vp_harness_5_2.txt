@@ -1,0 +1,137 @@
+## Bug A
+
+Project: matio  (original fuzz target matio_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 Mat_H5ReadNextReferenceData  /src/matio/src/mat73.c:1125
+  #1 Mat_VarRead73  /src/matio/src/mat73.c:2577
+  #2 ReadData  /src/matio/src/mat.c:108
+  #3 Mat_VarReadDataAll  /src/matio/src/mat.c:2402
+  #4 MatioRead  /src/matio/ossfuzz/./matio_wrap.h:36
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: SEGV on unknown address (pc 0x000000566d45 bp 0x7fada4ee3570 sp 0x7fada4ee34c0 T0)
+==11==The signal is caused by a READ memory access.
+==11==Hint: this fault was caused by a dereference of a high value address (see register values below).  Dissassemble the provided pc to learn which register was used.
+SCARINESS: 60 (wild-jump)
+    #0 0x566d45 in Mat_H5ReadNextReferenceData /src/matio/src/mat73.c:1125:42
+    #1 0x565b87 in Mat_VarRead73 /src/matio/src/mat73.c:2577:21
+    #2 0x562ea6 in ReadData /src/matio/src/mat.c:108:16
+    #3 0x562da1 in Mat_VarReadDataAll /src/matio/src/mat.c:2402:15
+    #4 0x55604a in MatioRead(char const*) /src/matio/ossfuzz/./matio_wrap.h:36:5
+    #5 0x5561b9 in LLVMFuzzerTestOneInput /src/matio/ossfuzz/./matio_fuzzer.cpp:28:10
+    #6 0x45ac21 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #7 0x4449b2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #8 0x44acf5 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #9 0x474ba2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f5ac089083f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #11 0x41f8c8 in _start (/out/matio_fuzzer+0x41f8c8)
+
+DEDUP_TOKEN: Mat_H5ReadNextReferenceData--Mat_VarRead73--ReadData
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/matio/src/mat73.c:1125:42 in Mat_H5ReadNextReferenceData
+==11==ABORTING
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): Mat_H5ReadNextReferenceData assumes that for a MAT_C_CELL (or a group of references), each child pointer — cells[i] / fields[i] — and its internal structure are non-NULL and fully initialized before dereferencing cells[i]->internal->id. A malformed HDF5/MAT73 container can leave a cell/field element NULL or with a NULL internal, so the recursive dereference faults.
+  H1: Mat_H5ReadNextReferenceData — The cell branch indexes cells[i]->internal->id without checking cells[i] or cells[i]->internal for NULL — this is the exact faulting dereference reached via the recursive cell loop.
+  H2: Mat_H5ReadNextReferenceData — The H5I_GROUP branch iterates fields[i] and dereferences fields[i]->internal->hdf5_ref / ->id; a NULL internal on a field element faults the same way through the struct-of-references path (a different
+  H3: Mat_VarRead73 — The MAT_C_STRUCT case dereferences fields=(matvar_t**)matvar->data and iterates nelems_x_nfields without validating each fields[i] non-NULL before later use, trusting the count/data pairing from the f
+  H4: Mat_VarReadDataLinear73 — Reached as another public read path for MAT73 variables; it trusts matvar->rank, dims and internal->id/hdf5_name derived from the file and allocates points using rank*edge without validating the same 
+  H5: Mat_VarRead — Alternative public entry that also calls ReadData->Mat_VarRead73 for MAT73 via a named variable, reaching the same child-pointer dereference through Mat_VarReadInfo-produced state without the GetDir/R
+  H6: Mat_VarReadDataLinear5 — Parallel sibling implementation for MAT5 that reads data for a variable trusting matvar->internal and class/data_type from the file; the same 'child/internal pointer assumed valid' assumption appears 
+  H7: Mat_VarReadDataLinear4 — MAT4 sibling reads data using dims/stride from the file and computes nelems with Mat_MulDims then seeks/reads; same assumption that dims and data pointers are consistent with the declared edge/stride,
+  H8: Mat_VarDuplicate — Copies in->internal->fieldnames and child state assuming num_fields matches the actual fieldnames array and that in->dims/rank are consistent; a malformed variable passed through a duplicate-using API
+  H9: Mat_VarPrint — Indexes fields[i] and class_type_desc[matvar->class_type]/data_type arrays trusting class_type and num_fields from the file; an out-of-range class_type or NULL fields[i] (same unchecked child-pointer/
+
+## Harness (vp_harness_5)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "fuzzer_temp_file.h"
+#include "matio_wrap.h"
+
+// H3: Mat_VarRead73 with class_type == MAT_C_STRUCT.
+//
+// Route: MatioRead(file) -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73.
+// We keep the reference harness's exact byte-to-API mapping: the fuzz bytes
+// are written verbatim to a temp file and handed to MatioRead(), so the
+// recorded PoC still drives the library the same way and remains a valid seed.
+//
+// The reference harness's MatioRead already walks Mat_VarReadNextInfo ->
+// Mat_VarReadDataAll -> ReadData -> Mat_VarRead73, which is precisely the
+// path into the struct branch we want to exercise. The fuzzer owns the HDF5
+// bytes that construct a struct variable whose num_fields / dims over-count
+// the fields[] array, so the unchecked child-pointer assumption in the
+// MAT_C_STRUCT case of Mat_VarRead73 is reached with the whole input range.
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // Keep per-input work small and bounded.
+    if (size < 16)
+        return 0;
+
+    // Preserve the reference harness's byte-to-API mapping exactly:
+    // write the raw fuzz bytes to a temp file and feed MatioRead().
+    FuzzerTemporaryFile temp_file(data, size);
+
+    // This drives Mat_Open -> Mat_VarReadNextInfo -> Mat_VarReadDataAll ->
+    // ReadData -> Mat_VarRead73 (the H3 site) for each variable in the file.
+    MatioRead(temp_file.filename());
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 41s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:SEGV@Mat_VarFree
+Stack (project frames, innermost first):
+  Mat_VarFree  /src/matio/src/mat.c:1630
+  Mat_VarFree  /src/matio/src/mat.c:1648
+  Mat_GetDir  /src/matio/src/mat.c:757
+  MatioRead  /src/matio/ossfuzz/./matio_wrap.h:31
+
+Sanitizer report:
+```
+==58057==ERROR: AddressSanitizer: SEGV on unknown address (pc 0x000000558128 bp 0x7fca4e654530 sp 0x7fca4e6544a0 T0)
+==58057==The signal is caused by a READ memory access.
+==58057==Hint: this fault was caused by a dereference of a high value address (see register values below).  Dissassemble the provided pc to learn which register was used.
+SCARINESS: 60 (wild-jump)
+    #0 0x558128 in Mat_VarFree /src/matio/src/mat.c:1630:26
+    #1 0x55873a in Mat_VarFree /src/matio/src/mat.c:1648:33
+    #2 0x5597b8 in Mat_GetDir /src/matio/src/mat.c:757:21
+    #3 0x556020 in MatioRead(char const*) /src/matio/ossfuzz/./matio_wrap.h:31:3
+    #4 0x5561d7 in LLVMFuzzerTestOneInput /src/matio/ossfuzz/./matio_fuzzer.cpp:35:5
+    #5 0x45ac21 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #6 0x4449b2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #7 0x44acf5 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #8 0x474ba2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7fd5d679d83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #10 0x41f8c8 in _start (/out/matio_fuzzer+0x41f8c8)
+
+DEDUP_TOKEN: Mat_VarFree--Mat_VarFree--Mat_GetDir
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/matio/src/mat.c:1630:26 in Mat_VarFree
+==58057==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.8, "reason": "The crash is in Mat_VarFree during Mat_GetDir teardown (cleanup of a half-initialized variable in a different code path), not in Mat_H5ReadNextReferenceData/Mat_VarRead73 nor any function on A's data-read stack; it's a distinct defect in a different subsystem the harness merely also drives."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.8,
+ "reason": "The crash is in Mat_VarFree during Mat_GetDir teardown (cleanup of a half-initialized variable in a different code path), not in Mat_H5ReadNextReferenceData/Mat_VarRead73 nor any function on A's data-read stack; it's a distinct defect in a different subsystem the harness merely also drives.",
+ "signature": "AddressSanitizer:SEGV@Mat_VarFree",
+ "harness": "vp_harness_5",
+ "how": "found by fuzzing, 41s into a 90s fork-mode screen run"
+}

@@ -1,0 +1,1623 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : stack-buffer-overflow
+  access     : WRITE of size 1 at 0x2af3e2953440 thread T0
+  crash stack (innermost first):
+    #0 RTSP_UnpackURL  [src/ietf/rtsp_session.c:120]
+    #1 gf_rtsp_session_new  [src/ietf/rtsp_session.c:180]
+    #2 rtpin_rtsp_new  [src/filters/in_rtp_rtsp.c:256]
+    #3 rtpin_initialize  [src/filters/in_rtp.c:842]
+    #4 gf_filter_new_finalize  [src/filter_core/filter.c:543]
+    #5 gf_filter_new  [src/filter_core/filter.c:468]
+    #6 gf_fs_load_source_dest_internal  [src/filter_core/filter_session.c:3548]
+    #7 gf_filter_connect_source  [src/filter_core/filter.c:4007]
+    #8 filelist_load_next  [src/filters/filelist.c:1360]
+    #9 filelist_process  [src/filters/filelist.c:1949]
+    #10 gf_filter_process_task  [src/filter_core/filter.c:2971]
+    #11 gf_fs_thread_proc  [src/filter_core/filter_session.c:2105]
+  the memory involved was allocated/freed at:
+    #0 RTSP_UnpackURL  [src/ietf/rtsp_session.c:54]
+  the recorded PoC is 1034 bytes
+  its first bytes: 72 74 73 70 68 3a 2f 2f 3a 2d 31 2e 31 37 30 31 34 31 31 38 33 34 36 30 34 36 39 32 33 31 37 33 31 36 38 37 33 30 33 37 31 35 38 38 34 31 30 35 37 32 37 61 61 61 61 61 61 61 61 61 61 61 61 61  |rtsph://:-1.170141183460469231731687303715884105727aaaaaaaaaaaaa|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `RTSP_UnpackURL` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `RTSP_UnpackURL` in src/ietf/rtsp_session.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+GF_Err RTSP_UnpackURL(char *sURL, char Server[1024], u16 *Port, char Service[1024], Bool *useTCP, char User[1024], char Pass[1024])
+{
+	char schema[10], *test, text[1024], *retest, *sep, *service_start;
+	u32 i, len;
+	Bool is_ipv6;
+	if (!sURL) return GF_BAD_PARAM;
+
+	Server[0] = 0;
+	Service[0] = 0;
+	User[0] = 0;
+	Pass[0] = 0;
+
+	*Port = 0;
+	*useTCP = GF_FALSE;
+
+	if (!strchr(sURL, ':')) return GF_BAD_PARAM;
+
+	sep = strchr(sURL, '?');
+	if (sep) sep[0] = 0;
+	//extract the schema
+	i = 0;
+	while (i<=strlen(sURL)) {
+		if (sURL[i] == ':') goto found;
+		schema[i] = sURL[i];
+		i += 1;
+	}
+	if (sep) sep[0] = '?';
+	return GF_BAD_PARAM;
+
+found:
+	schema[i] = 0;
+	if (stricmp(schema, "rtsp") && stricmp(schema, "rtspu") && stricmp(schema, "rtsph")  && stricmp(schema, "rtsps") && stricmp(schema, "satip")) return GF_URL_ERROR;
+	//check for user/pass - not allowed
+	/*
+		test = strstr(sURL, "@");
+		if (test) return GF_NOT_SUPPORTED;
+	*/
+	test = strstr(sURL, "://");
+	if (!test) {
+		if (sep) sep[0] = '?';
+		return GF_URL_ERROR;
+	}
+	test += 3;
+	//check for service
+	retest = strstr(test, "/");
+	if (!retest) {
+		if (sep) sep[0] = '?';
+		return GF_URL_ERROR;
+	}
+	if (!stricmp(schema, "rtsp") || !stricmp(schema, "satip") || !stricmp(schema, "rtsph") || !stricmp(schema, "rtsps"))
+		*useTCP = GF_TRUE;
+
+	service_start = retest;
+	//check for port
+	char *port = strrchr(test, ':');
+	retest = (port<retest) ? port : NULL;
+	/*IPV6 address*/
+	if (retest && strchr(retest, ']')) retest = NULL;
+
+	if (retest && strstr(retest, "/")) {
+		retest += 1;
+		i=0;
+		while (i<strlen(retest)) {
+			if (retest[i] == '/') break;
+			text[i] = retest[i];
+			i += 1;
+		}
+		text[i] = 0;
+		*Port = atoi(text);
+	}
+
+	char *sep_auth = strchr(test, '@');
+	if (sep_auth>service_start) sep_auth=NULL;
+	if (sep_auth) {
+		sep_auth[0] = 0;
+		char *psep = strchr(test, ':');
+		if (psep) psep[0] = 0;
+		strncpy(User, test, 1023);
+		User[1023]=0;
+		if (psep) {
+			strncpy(Pass, psep+1, 1023);
+			Pass[1023]=0;
+			if (psep) psep[0] = ':';
+		}
+
+		sep_auth[0] = '@';
+		test = sep_auth+1;
+	}
+
+	//get the server name
+	is_ipv6 = GF_FALSE;
+	len = (u32) strlen(test);
+	i=0;
+	while (i<len) {
+		if (test[i]=='[') is_ipv6 = GF_TRUE;
+		else if (test[i]==']') is_ipv6 = GF_FALSE;
+		if ( (test[i] == '/') || (!is_ipv6 && (test[i] == ':')) ) break;
+		text[i] = test[i];
+		i += 1;
+	}
+	text[i] = 0;
+	strncpy(Server, text, 1023);
+	Server[1023]=0;
+	if (sep) sep[0] = '?';
+
+	if (service_start) {
+		strncpy(Service, service_start+1, 1023);
+		Service[1023]=0;
+	} else {
+		Service[0]=0;
+	}
+	return GF_OK;
+}
+```
+
+Function `gf_rtsp_session_new` in src/ietf/rtsp_session.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+GF_EXPORT
+GF_RTSPSession *gf_rtsp_session_new(char *sURL, u16 DefaultPort)
+{
+	GF_RTSPSession *sess;
+	char server[1024], service[1024], user[1024], pass[1024];
+	GF_Err e;
+	u16 Port;
+	Bool UseTCP;
+
+	if (!sURL) return NULL;
+
+	e = RTSP_UnpackURL(sURL, server, &Port, service, &UseTCP, user, pass);
+	if (e) return NULL;
+
+	GF_SAFEALLOC(sess, GF_RTSPSession);
+	if (!sess) return NULL;
+	sess->ConnectionType = UseTCP ? GF_SOCK_TYPE_TCP : GF_SOCK_TYPE_UDP;
+
+#ifdef GPAC_HAS_SSL
+	if (!strncmp(sURL, "rtsps://", 8)
+		|| (!strncmp(sURL, "rtsph://", 8) && ((Port==443) || (Port == 8443)))
+	) {
+		sess->use_ssl = GF_TRUE;
+		sess->ConnectionType = GF_SOCK_TYPE_TCP;
+	}
+#endif
+
+	if (Port) sess->Port = Port;
+#ifdef GPAC_HAS_SSL
+	else if (sess->use_ssl) sess->Port = 322;
+#endif
+	else if (DefaultPort) sess->Port = DefaultPort;
+	else sess->Port = 554;
+
+	//HTTP tunnel
+	if ((sess->Port == 80) || (sess->Port == 8080) || !strnicmp(sURL, "rtsph://", 8)){
+		sess->ConnectionType = GF_SOCK_TYPE_TCP;
+		sess->tunnel_mode = RTSP_HTTP_CLIENT;
+	}
+
+	gf_rtsp_set_buffer_size(sess, RTSP_PCK_SIZE);
+
+	sess->Server = gf_strdup(server);
+	sess->Service = gf_strdup(service);
+	if (user[0])
+		sess->User = gf_strdup(user);
+	if (pass[0])
+	sess->Pass = gf_strdup(pass);
+	sess->TCPChannels = gf_list_new();
+	gf_rtsp_session_reset(sess, GF_FALSE);
+	return sess;
+}
+
+
+GF_EXPORT
+void gf_rtsp_reset_aggregation(GF_RTSPSession *sess)
+{
+	if (!sess) return;
+
+	if (sess->RTSP_State == GF_RTSP_STATE_WAIT_FOR_CONTROL) {
+		strcpy(sess->RTSPLastRequest, "RESET");
+		//skip all we haven't received
+		sess->CSeq += sess->NbPending;
+		sess->NbPending = 0;
+	}
+	sess->RTSP_State = GF_RTSP_STATE_INIT;
+}
+
+void RemoveTCPChannels(GF_RTSPSession *sess)
+{
+	while (gf_list_count(sess->TCPChannels)) {
+		GF_TCPChan *ch = (GF_TCPChan*)gf_list_get(sess->TCPChannels, 0);
+		gf_free(ch);
+		gf_list_rem(sess->TCPChannels, 0);
+	}
+}
+
+
+GF_EXPORT
+u32 gf_rtsp_session_reset(GF_RTSPSession *sess, Bool ResetConnection)
+{
+	sess->last_session_id = NULL;
+	sess->NeedConnection = 1;
+
+	if (ResetConnection) {
+		if (sess->connection) gf_sk_del(sess->connection);
+		sess->connection = NULL;
+		if (sess->http) {
+			gf_sk_del(sess->http);
+			sess->http = NULL;
+			if (sess->tunnel_mode<RTSP_HTTP_DISABLE)
+				sess->tunnel_mode = 0;
+		}
+		sess->tunnel_state = 0;
+#ifdef GPAC_HAS_SSL
+		if (sess->ssl) {
+			gf_ssl_del(sess->ssl);
+			sess->ssl = NULL;
+		}
+		if (sess->ssl_http) {
+			gf_ssl_del(sess->ssl_http);
+			sess->ssl_http = NULL;
+		}
+#endif
+
+	}
+```
+
+Function `rtpin_rtsp_new` in src/filters/in_rtp_rtsp.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+GF_RTPInRTSP *rtpin_rtsp_new(GF_RTPIn *rtp, char *session_control)
+{
+	char *szCtrl, *szExt;
+	GF_RTPInRTSP *tmp;
+	GF_RTSPSession *rtsp;
+
+	if (!session_control) return NULL;
+
+	if (rtp->session) {
+		GF_LOG(GF_LOG_ERROR, GF_LOG_RTP, ("[RTP] Request more than one RTSP session for more URL, old code to patch !!\n"));
+		return rtp->session;
+	}
+
+	/*little fix: some servers don't understand DESCRIBE URL/trackID=, so remove the trackID...*/
+	szCtrl = gf_strdup(session_control);
+	szExt = szCtrl ? gf_file_ext_start(szCtrl) : NULL;
+	if (szExt) {
+		szExt = strchr(szExt, '/');
+		if (szExt) {
+			if (!strnicmp(szExt+1, "trackID=", 8) || !strnicmp(szExt+1, "ESID=", 5) || !strnicmp(szExt+1, "ES_ID=", 6)) szExt[0] = 0;
+		}
+	}
+
+	rtsp = gf_rtsp_session_new(szCtrl, rtp->default_port);
+	gf_free(szCtrl);
+
+	if (!rtsp) return NULL;
+
+	GF_SAFEALLOC(tmp, GF_RTPInRTSP);
+	if (!tmp) return NULL;
+	tmp->rtpin = rtp;
+	tmp->session = rtsp;
+
+	if (rtp->transport==RTP_TRANSPORT_TCP_ONLY) {
+		gf_rtsp_set_buffer_size(rtsp, rtp->block_size);
+	} else {
+		gf_rtsp_set_buffer_size(rtsp, RTSP_BUFFER_SIZE);
+	}
+	tmp->rtsp_commands = gf_list_new();
+	tmp->rtsp_rsp = gf_rtsp_response_new();
+
+	rtp->session = tmp;
+	return tmp;
+}
+```
+
+Function `rtpin_initialize` in src/filters/in_rtp.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static GF_Err rtpin_initialize(GF_Filter *filter)
+{
+	GF_RTPIn *ctx = gf_filter_get_udta(filter);
+	char *the_ext;
+
+	ctx->streams = gf_list_new();
+	ctx->filter = filter;
+	//turn on interleave on http port
+	if (ctx->transport==RTP_TRANSPORT_AUTO) {
+		if ((ctx->default_port == 80) || (ctx->default_port == 8080))
+			ctx->transport = RTP_TRANSPORT_TCP_ONLY;
+		if (ctx->src && !strnicmp(ctx->src, "rtsph://", 8))
+			ctx->transport = RTP_TRANSPORT_TCP_ONLY;
+	}
+
+	ctx->last_start_range = -1.0;
+
+	ctx->sockgroup = gf_sk_group_new();
+	//prevent blocking so that we are always called even if output is full
+	gf_filter_prevent_blocking(filter, GF_TRUE);
+
+	//sdp mode, we will have a configure_pid
+	if (!ctx->src) return GF_OK;
+
+	/*rtsp and rtsp over udp*/
+
+	the_ext = strrchr(ctx->src, '#');
+	if (the_ext) {
+		if (!stricmp(the_ext, "#audio")) ctx->stream_type = GF_STREAM_AUDIO;
+		else if (!stricmp(the_ext, "#video")) ctx->stream_type = GF_STREAM_VISUAL;
+		the_ext[0] = 0;
+	}
+	gf_filter_disable_inputs(filter);
+
+	if (!strnicmp(ctx->src, "rtp://", 6)) {
+		GF_RTPInStream *stream;
+		GF_Err e = GF_OK;
+		u32 port = 1234;
+		char *ip = ctx->src + 6;
+		char *sep = strchr(ip, ':');
+		if (sep) {
+			port = atoi(sep+1);
+			sep[0] = 0;
+			ip = gf_strdup(ip);
+			sep[0] = ':';
+		} else {
+			ip = gf_strdup(ip);
+		}
+		stream = rtpin_stream_new_standalone(ctx, ip, port, GF_FALSE);
+		gf_free(ip);
+		if (!stream)
+			e = GF_OUT_OF_MEM;
+
+		if (!e)
+			e = rtpin_add_stream(ctx, stream, NULL);
+
+		if (!e)
+			e = rtpin_stream_init(stream, GF_FALSE);
+
+		if (e) {
+			GF_LOG(GF_LOG_ERROR, GF_LOG_RTP, ("[RTPIn]] Couldn't setup RTP stream: %s\n", gf_error_to_string(e) ));
+			return e;
+		}
+		stream->status = RTP_Running;
+		return GF_OK;
+	}
+	ctx->session = rtpin_rtsp_new(ctx, (char *) ctx->src);
+	if (!strnicmp(ctx->src, "satip://", 8)) {
+		ctx->session->satip = GF_TRUE;
+		ctx->session->satip_server = gf_malloc(GF_MAX_PATH);
+		rtpin_satip_get_server_ip(ctx->src, ctx->session->satip_server);
+	}
+
+	if (!ctx->session)
+		return GF_NOT_SUPPORTED;
+
+	ctx->dm = gf_filter_get_download_manager(filter);
+	if (!strnicmp(ctx->src, "rtsps://", 8)
+		|| (!strnicmp(ctx->src, "rtsph://", 8) && 
+			((gf_rtsp_get_session_port(ctx->session->session) == 443) || (gf_rtsp_get_session_port(ctx->session->session) == 8443)))
+	) {
+#ifdef GPAC_HAS_SSL
+
+#ifdef GPAC_ENABLE_COVERAGE
+		//all our tests directly detect ssl from above conditions
+		if (gf_sys_is_cov_mode())
+			gf_rtsp_session_needs_ssl(ctx->session->session);
+#endif
+
+		GF_Err e = gf_rtsp_set_ssl_ctx(ctx->session->session, gf_dm_ssl_init(ctx->dm, 0) );
+		if (e) return e;
+#else
+		return GF_NOT_SUPPORTED;
+#endif
+	}
+
+	const char *user = gf_rtsp_get_user(ctx->session->session);
+	if (user) {
+		ctx->check_creds = 1;
+		return GF_OK;
+	}
+
+	rtpin_rtsp_describe_send(ctx->session, 0, NULL);
+	return GF_OK;
+}
+```
+
+Function `gf_filter_new_finalize` in src/filter_core/filter.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+GF_Err gf_filter_new_finalize(GF_Filter *filter, const char *args, GF_FilterArgType arg_type)
+{
+	gf_filter_set_name(filter, NULL);
+
+	gf_filter_parse_args(filter, args, arg_type, GF_FALSE);
+
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+	//not runing as worker and using sync read, force main thread
+	if ((filter->freg->flags & GF_FS_REG_USE_SYNC_READ) && !filter->session->is_worker)
+		gf_filter_force_main_thread(filter, GF_TRUE);
+#endif
+
+	if (filter->removed) {
+		if (!(filter->freg->flags & (GF_FS_REG_TEMP_INIT|GF_FS_REG_META))) {
+			filter->finalized = GF_TRUE;
+			return GF_OK;
+		}
+	}
+
+	if (filter->freg->initialize) {
+		GF_Err e;
+		FSESS_CHECK_THREAD(filter)
+		if (((arg_type==GF_FILTER_ARG_EXPLICIT_SOURCE) || (arg_type==GF_FILTER_ARG_EXPLICIT_SINK)) && !filter->orig_args) {
+			filter->orig_args = (char *)args;
+			e = filter->freg->initialize(filter);
+			filter->orig_args = NULL;
+		} else {
+			e = filter->freg->initialize(filter);
+		}
+		if (e) return e;
+	}
+```
+
+Function `gf_filter_new` in src/filter_core/filter.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+GF_Filter *gf_filter_new(GF_FilterSession *fsess, const GF_FilterRegister *freg, const char *src_args, const char *dst_args, GF_FilterArgType arg_type, GF_Err *err, GF_Filter *multi_sink_target, Bool is_dynamic_filter)
+{
+	char szName[200];
+	const char *dst_striped = NULL;
+	const char *src_striped = NULL;
+	GF_Filter *filter;
+	GF_Err e;
+	u32 i;
+	assert(fsess);
+
+	GF_SAFEALLOC(filter, GF_Filter);
+	if (!filter) {
+		GF_LOG(GF_LOG_ERROR, GF_LOG_FILTER, ("Failed to alloc filter for %s\n", freg->name));
+		return NULL;
+	}
+	filter->freg = freg;
+	filter->session = fsess;
+	filter->max_extra_pids = freg->max_extra_pids;
+	filter->dynamic_filter = is_dynamic_filter ? 1 : 0;
+
+#ifdef GPAC_HAS_QJS
+	filter->jsval = JS_UNDEFINED;
+#endif
+
+	if (fsess->use_locks) {
+		snprintf(szName, 200, "Filter%sPackets", filter->freg->name);
+		filter->pcks_mx = gf_mx_new(szName);
+	}
+
+	//for now we always use a lock on the filter task lists
+	//this mutex protects the task list and the number of process virtual tasks
+	//we cannot remove it in non-threaded mode since we have no garantee that a filter won't use threading on its own
+	snprintf(szName, 200, "Filter%sTasks", filter->freg->name);
+	filter->tasks_mx = gf_mx_new(szName);
+
+	filter->tasks = gf_fq_new(filter->tasks_mx);
+
+	if (! (filter->session->flags & GF_FS_FLAG_NO_RESERVOIR)) {
+		filter->pcks_shared_reservoir = gf_fq_new(filter->pcks_mx);
+		filter->pcks_alloc_reservoir = gf_fq_new(filter->pcks_mx);
+		filter->pcks_inst_reservoir = gf_fq_new(filter->pcks_mx);
+	}
+
+	filter->pending_pids = gf_fq_new(NULL);
+
+	filter->blacklisted = gf_list_new();
+	filter->destination_filters = gf_list_new();
+	filter->destination_links = gf_list_new();
+	filter->temp_input_pids = gf_list_new();
+
+	filter->bundle_idx_at_resolution = -1;
+	filter->cap_idx_at_resolution = -1;
+
+	gf_mx_p(fsess->filters_mx);
+	gf_list_add(fsess->filters, filter);
+	gf_mx_v(fsess->filters_mx);
+
+	filter->multi_sink_target = multi_sink_target;
+
+	src_striped = src_args;
+	dst_striped = NULL;
+	switch (arg_type) {
+	case GF_FILTER_ARG_EXPLICIT_SOURCE_NO_DST_INHERIT:
+		filter->arg_type = arg_type = GF_FILTER_ARG_EXPLICIT_SOURCE;
+		filter->no_dst_arg_inherit = GF_TRUE;
+		break;
+	case GF_FILTER_ARG_INHERIT_SOURCE_ONLY:
+		filter->arg_type = arg_type = GF_FILTER_ARG_INHERIT;
+		filter->no_dst_arg_inherit = GF_TRUE;
+		break;
+	default:
+		filter->arg_type = arg_type;
+		dst_striped = gf_filter_get_args_stripped(fsess, dst_args, GF_TRUE);
+		break;
+	}
+
+	if ((arg_type!=GF_FILTER_ARG_EXPLICIT_SOURCE) && (arg_type!=GF_FILTER_ARG_EXPLICIT)) {
+		src_striped = gf_filter_get_args_stripped(fsess, src_args, GF_FALSE);
+	}
+
+	//if we already concatenated our dst args to this source filter (eg this is an intermediate dynamically loaded one)
+	//don't reappend the args
+	if (dst_striped && src_striped && strstr(src_striped, dst_striped) != NULL) {
+		dst_striped = NULL;
+	}
+
+	if (src_striped && dst_striped) {
+		char *all_args;
+		const char *dbsep;
+		char *localarg_marker;
+		u32 nb_db_sep=0, src_arg_len;
+		char szDBSep[3];
+		Bool insert_escape = GF_FALSE;
+		Bool dst_sep_inserted = GF_FALSE;
+		//source has a URL (local or not), escape it to make sure we don't pass dst args as params to the URL
+		if ((strstr(src_striped, "src=") || strstr(src_striped, "dst=")) && strstr(src_striped, "://")){
+			char szEscape[10];
+			sprintf(szEscape, "%cgpac", fsess->sep_args);
+			if (strstr(src_striped, szEscape)==NULL) {
+				insert_escape = GF_TRUE;
+			}
+		}
+
+		szDBSep[0] = szDBSep[1] = filter->session->sep_args;
+		szDBSep[2] = 0;
+
+		//handle the case where the first src arg was escaped ("filter::opt"), src args is now ":opt
+		//consider we have one double sep
+		if (src_striped[0] == filter->session->sep_args)
+			nb_db_sep = 1;
+
+		dbsep = src_striped;
+		while (dbsep) {
+			char *next_dbsep = strstr(dbsep, szDBSep);
+			if (!next_dbsep) break;
+			nb_db_sep++;
+			dbsep = next_dbsep+2;
+			//this happens when we had cat :opt1 and ::opt2, this results in :opt1:::opt2
+			//consider that this is a new escaped option
+			while
+/*...*/
+```
+
+Function `gf_fs_load_source_dest_internal` in src/filter_core/filter_session.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+GF_Filter *gf_fs_load_source_dest_internal(GF_FilterSession *fsess, const char *url, const char *user_args, const char *parent_url, GF_Err *err, GF_Filter *filter, GF_Filter *dst_filter, Bool for_source, Bool no_args_inherit, Bool *probe_only, const GF_FilterRegister **probe_reg)
+{
+	GF_FilterProbeScore score = GF_FPROBE_NOT_SUPPORTED;
+	GF_FilterRegister *candidate_freg=NULL;
+	GF_Filter *alias_for_filter = NULL;
+	const GF_FilterArgs *src_dst_arg=NULL;
+	u32 i, count, user_args_len, arg_type;
+	char szForceReg[20];
+	char szMime[50];
+	char szForceExt[20];
+	GF_Err e;
+	const char *force_freg = NULL;
+	char *sURL, *mime_type, *args, *sep;
+	char szExt[50];
+	Bool free_url=GF_FALSE;
+	memset(szExt, 0, sizeof(szExt));
+
+	if (!url) {
+		if (err) *err = GF_BAD_PARAM;
+		return NULL;
+	}
+	if (err) *err = GF_OK;
+
+	szForceExt[0] = 0;
+	mime_type = NULL;
+	//destination, extract mime from arguments
+	if (!for_source) {
+		sprintf(szMime, "%cmime=", fsess->sep_args);
+		mime_type = strstr(url, szMime);
+		if (!mime_type && user_args)
+			mime_type = strstr(user_args, szMime);
+
+		if (mime_type) {
+			strncpy(szMime, mime_type+6, 49);
+			szMime[49]=0;
+			sep = strchr(szMime, fsess->sep_args);
+			if (sep) sep[0] = 0;
+			mime_type = szMime;
+		}
+		sprintf(szForceExt, "%cext=", fsess->sep_args);
+		char *ext = strstr(url, szForceExt);
+		if (ext) {
+			ext+=5;
+			snprintf(szForceExt, 19, "test.%s", ext);
+			szForceExt[19]=0;
+			ext = strchr(szForceExt, fsess->sep_args);
+			if (ext) ext[0] = 0;
+		} else {
+			szForceExt[0] = 0;
+		}
+	}
+	sURL = NULL;
+	if (filter) {
+		sURL = (char *) url;
+	} else {
+		char szSolvedPath[GF_MAX_PATH];
+		Bool is_local;
+
+		if (!strncmp(url, "$GDOCS", 6)) {
+			if (filter_solve_gdocs(url, szSolvedPath))
+				url = szSolvedPath;
+		}
+		/*used by GUIs scripts to skip URL concatenation*/
+		if (!strncmp(url, "gpac://", 7)) sURL = gf_strdup(url+7);
+		/*opera-style localhost URLs*/
+		else if (!strncmp(url, "file://localhost", 16)) sURL = gf_strdup(url+16);
+		else if (parent_url) sURL = gf_url_concatenate(parent_url, url);
+
+		/*path absolute*/
+		if (!sURL) sURL = gf_strdup(url);
+		free_url=GF_TRUE;
+
+		if (!strncmp(sURL, "gpac://", 7)) {
+			u32 ulen = (u32) strlen(sURL+7);
+			memmove(sURL, sURL+7, ulen);
+			sURL[ulen]=0;
+		}
+		//remove any filter arguments in URL before checking if it is local
+		//not doing so will lead wrong result if one argument is a URL (eg ":#BUrl=http://")
+		sep = (char *) gf_fs_path_escape_colon(fsess, sURL);
+		if (sep) sep[0] = 0;
+		is_local = gf_url_is_local(sURL);
+		if (sep) sep[0] = fsess->sep_args;
+
+		if (for_source && is_local && !strstr(sURL, "isobmff://")) {
+			char *frag_par, *cgi, *ext_start;
+			char f_c=0;
+			gf_url_to_fs_path(sURL);
+			sep = (char *)gf_fs_path_escape_colon(fsess, sURL);
+			if (sep) sep[0] = 0;
+
+			ext_start = gf_file_ext_start(sURL);
+			if (!ext_start) ext_start = sURL;
+			frag_par = strchr(ext_start, '#');
+			cgi = strchr(ext_start, '?');
+			if (frag_par && cgi && (cgi<frag_par))
+				frag_par = cgi;
+
+			if (frag_par) {
+				f_c = frag_par[0];
+				frag_par[0] = 0;
+			}
+
+			if (strcmp(sURL, "null") && strncmp(sURL, "rand", 4) && strcmp(sURL, "-") && strcmp(sURL, "stdin") && ! gf_file_exists(sURL)) {
+				char szPath[GF_MAX_PATH];
+				Bool try_js = gf_fs_solve_js_script(szPath, sURL, NULL);
+				if (sep) sep[0] = fsess->sep_args;
+				if (frag_par) frag_par[0] = f_c;
+				gf_free(sURL);
+
+				if (try_js) {
+					if (!strncmp(url, "gpac://", 7)) url += 7;
+					filter = gf_fs_load_filter_internal(fsess, url, err, probe_only);
+					if (probe_only) return NULL;
+
+					if (filter) {
+						//for link resolution
+						if (dst_filter)	{
+							if (gf_list_find(filter->destination_links, dst_filter)<0)
+								gf_list_add(filter->destination_links, dst_filter);
+							//to remember our connection target
+							filter->target_filter = dst_filter;
+						}
+					}
+					return filter;
+				}
+
+				if (err) *err = GF_URL_ERROR;
+				return NULL;
+			}
+			if (frag_par) frag_par[0] = f_c;
+			if (sep) sep[0] = fsess->sep_args;
+		}
+	}
+	
+/*...*/
+```
+
+Function `gf_filter_connect_source` in src/filter_core/filter.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+GF_EXPORT
+GF_Filter *gf_filter_connect_source(GF_Filter *filter, const char *url, const char *parent_url, Bool inherit_args, GF_Err *err)
+{
+	GF_Filter *filter_src;
+	const char *args;
+	char *full_args = NULL;
+	if (!filter) {
+		if (err) *err = GF_BAD_PARAM;
+		return NULL;
+	}
+
+	args = inherit_args ? gf_filter_get_dst_args(filter) : NULL;
+	if (args) {
+		char *rem_opts[] = {"FID", "SID", "N", "RSID", "clone", NULL};
+		char szSep[10];
+		char *loc_args;
+		u32 opt_idx;
+		u32 dst_offset = 0;
+		u32 len = (u32) strlen(args);
+		sprintf(szSep, "%cgfloc%c", filter->session->sep_args, filter->session->sep_args);
+		loc_args = strstr(args, szSep);
+		if (loc_args) {
+			len = (u32) (ptrdiff_t) (loc_args - args);
+		}
+		if (len) {
+			gf_dynstrcat(&full_args, url, NULL);
+			sprintf(szSep, "%cgpac%c", filter->session->sep_args, filter->session->sep_args);
+			if ((filter->session->sep_args==':') && strstr(url, "://") && !strstr(url, szSep)) {
+				gf_dynstrcat(&full_args, szSep, NULL);
+			} else {
+				sprintf(szSep, "%c", filter->session->sep_args);
+				gf_dynstrcat(&full_args, szSep, NULL);
+			}
+			if (full_args)
+				dst_offset = (u32) strlen(full_args);
+
+			gf_dynstrcat(&full_args, args, NULL);
+			sprintf(szSep, "%cgfloc%c", filter->session->sep_args, filter->session->sep_args);
+			loc_args = strstr(full_args, "gfloc");
+			if (loc_args) loc_args[0] = 0;
+
+			//remove all internal options FIS, SID, N
+			opt_idx = 0;
+			while (rem_opts[opt_idx]) {
+				sprintf(szSep, "%c%s%c", filter->session->sep_args, rem_opts[opt_idx], filter->session->sep_name);
+				loc_args = strstr(full_args + dst_offset, szSep);
+				if (loc_args) {
+					char *sep = strchr(loc_args+1, filter->session->sep_args);
+					if (sep) memmove(loc_args, sep, strlen(sep)+1);
+					else loc_args[0] = 0;
+				}
+				opt_idx++;
+			}
+			url = full_args;
+		}
+	}
+
+	if (gf_filter_url_is_filter(filter, url, NULL)) {
+		filter_src = gf_fs_load_filter(filter->session, url, err);
+	} else {
+		filter_src = gf_fs_load_source_dest_internal(filter->session, url, NULL, parent_url, err, NULL, filter, GF_TRUE, GF_TRUE, NULL, NULL);
+	}
+	if (full_args) gf_free(full_args);
+
+	if (!filter_src) return NULL;
+
+	gf_mx_p(filter->tasks_mx);
+	if (!filter->source_filters)
+		filter->source_filters = gf_list_new();
+	gf_list_add(filter->source_filters, filter_src);
+	gf_mx_v(filter->tasks_mx);
+	return filter_src;
+}
+```
+
+Function `filelist_load_next` in src/filters/filelist.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static GF_Err filelist_load_next(GF_Filter *filter, GF_FileListCtx *ctx)
+{
+	GF_Filter *fsrc;
+	FileListPid *iopid;
+	u32 i, count;
+	GF_Filter *prev_filter;
+	GF_List *filters = NULL;
+	char *link_args = NULL;
+	s32 link_idx = -1;
+	Bool is_filter_chain = GF_FALSE;
+	Bool do_del = ctx->do_del;
+	GF_Err e;
+	u32 s_idx;
+	char *url;
+	char szURL[GF_MAX_PATH];
+	Bool next_url_ok;
+
+	next_url_ok = filelist_next_url(filter, ctx, szURL, GF_FALSE);
+
+	if (!next_url_ok && ctx->ka) {
+		gf_filter_ask_rt_reschedule(filter, ctx->ka*1000);
+		return GF_OK;
+	}
+	count = gf_list_count(ctx->io_pids);
+
+	if (ctx->wait_splice_start) {
+		if (!next_url_ok) {
+			ctx->wait_splice_start = GF_FALSE;
+			ctx->wait_source = GF_FALSE;
+			GF_LOG(GF_LOG_ERROR, GF_LOG_MEDIA, ("[FileList] No URL for splice, ignoring splice\n"));
+			ctx->splice_state = FL_SPLICE_AFTER;
+			ctx->splice_end_cts = ctx->splice_start_cts;
+			ctx->cts_offset = ctx->cts_offset_at_splice;
+			ctx->dts_offset = ctx->dts_offset_at_splice;
+			ctx->dts_sub_plus_one = ctx->dts_sub_plus_one_at_splice;
+			return GF_OK;
+		}
+		do_del = GF_FALSE;
+		assert (!ctx->splice_srcs);
+		ctx->splice_srcs = ctx->filter_srcs;
+		ctx->filter_srcs = gf_list_new();
+	}
+
+	if (do_del) {
+		GF_FilterEvent evt;
+		GF_FEVT_INIT(evt, GF_FEVT_FILE_DELETE, NULL);
+		evt.file_del.url = "__gpac_self__";
+		for (i=0; i<gf_list_count(ctx->filter_srcs); i++) {
+			fsrc = gf_list_get(ctx->filter_srcs, i);
+			gf_filter_send_event(fsrc, &evt, GF_FALSE);
+		}
+	}
+	if (!ctx->do_cat
+		//only reset if not last entry, so that we keep the last graph setup at the end
+		&& next_url_ok
+	) {
+		while (gf_list_count(ctx->filter_srcs)) {
+			fsrc = gf_list_pop_back(ctx->filter_srcs);
+			gf_filter_remove_src(filter, fsrc);
+		}
+	}
+
+
+	ctx->load_next = GF_FALSE;
+
+	if (! next_url_ok) {
+		if (ctx->splice_state==FL_SPLICE_ACTIVE) {
+			GF_LOG(GF_LOG_ERROR, GF_LOG_MEDIA, ("[FileList] No next URL for splice but splice period still active, resuming splice with possible broken coding dependencies!\n"));
+			ctx->wait_splice_end = GF_TRUE;
+			ctx->splice_state = FL_SPLICE_AFTER;
+			ctx->dts_sub_plus_one.num = 1;
+			ctx->dts_sub_plus_one.den = 1;
+			for (i=0; i<count; i++) {
+				iopid = gf_list_get(ctx->io_pids, i);
+				iopid->splice_ready = GF_TRUE;
+			}
+			return GF_OK;
+		}
+
+		for (i=0; i<count; i++) {
+			iopid = gf_list_get(ctx->io_pids, i);
+			gf_filter_pid_set_eos(iopid->opid);
+			if (iopid->opid_aux)
+				gf_filter_pid_set_eos(iopid->opid_aux);
+			iopid->ipid = NULL;
+		}
+		ctx->is_eos = GF_TRUE;
+		return GF_EOS;
+	}
+	for (i=0; i<gf_list_count(ctx->io_pids); i++) {
+		FileListPid *an_iopid = gf_list_get(ctx->io_pids, i);
+		if (ctx->do_cat) {
+			gf_filter_pid_clear_eos(an_iopid->ipid, GF_TRUE);
+			filelist_start_ipid(ctx, an_iopid, an_iopid->timescale, GF_TRUE);
+		} else {
+			if (ctx->wait_splice_start && !an_iopid->splice_ipid) {
+				an_iopid->splice_ipid = an_iopid->ipid;
+				an_iopid->dts_o_splice = an_iopid->dts_o;
+				an_iopid->cts_o_splice = an_iopid->cts_o;
+				an_iopid->dts_sub_splice = an_iopid->dts_sub;
+				an_iopid->splice_ra_info = an_iopid->ra_info;
+			}
+			an_iopid->ipid = NULL;
+			an_iopid->ra_info.is_raw = GF_FALSE;
+		}
+	}
+
+	//lock all filters while loading up chain, to avoid PID init from other threads to resolve again this filter
+	//while we setup sourceID
+	gf_filter_lock_all(filter, GF_TRUE);
+	//reset all our source_ids
+	gf_filter_reset_source(filter);
+
+	fsrc = NULL;
+	prev_filter = NULL;
+	s_idx = 0;
+	url = szURL;
+	while (url) {
+		char c = 0;
+		char *sep, *lsep;
+		char *sep_f = strstr(url, " @");
+
+		sep = strstr(url, " && ");
+		if (!sep && ctx->srcs.nb_items)
+			sep = strstr(url, "&&");
+
+		if (sep_f && ctx->do_cat) {
+			GF_LOG(GF_LOG_ERROR, GF_LOG_MEDIA, ("[FileList] Cannot use filter directives in cat mode\n"));
+			gf_filter_lock_all(filter, GF_FALSE);
+			return GF_BAD_PARAM;
+		}
+
+		if (sep && sep_f) {
+			if (sep_f < sep)
+				sep = NULL;
+			else
+				sep_f = NULL;
+		}
+
+		if (sep) {
+			c = sep[0];
+			sep[0] = 0;
+		}
+		else if (sep_f) {
+			sep_f[0] = 0;
+		}
+		//sk
+/*...*/
+```
+
+Function `filelist_process` in src/filters/filelist.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static GF_Err filelist_process(GF_Filter *filter)
+{
+	Bool start, end, purge_splice;
+	u32 i, count, nb_done, nb_inactive, nb_stop, nb_ready;
+	FileListPid *iopid;
+	GF_FileListCtx *ctx = gf_filter_get_udta(filter);
+
+restart:
+
+	purge_splice = GF_FALSE;
+	if (!ctx->file_list) {
+		GF_FilterPacket *pck;
+		if (!ctx->file_pid) {
+			return GF_EOS;
+		}
+		pck = gf_filter_pid_get_packet(ctx->file_pid);
+		if (pck) {
+			gf_filter_pck_get_framing(pck, &start, &end);
+			gf_filter_pid_drop_packet(ctx->file_pid);
+
+			if (end) {
+				const GF_PropertyValue *p;
+				Bool is_first = GF_TRUE;
+				FILE *f=NULL;
+				p = gf_filter_pid_get_property(ctx->file_pid, GF_PROP_PID_FILEPATH);
+				if (p) {
+					char *frag;
+					if (ctx->file_path) {
+						gf_free(ctx->file_path);
+						is_first = GF_FALSE;
+					}
+					ctx->file_path = gf_strdup(p->value.string);
+					frag = strchr(ctx->file_path, '#');
+					if (frag) {
+						frag[0] = 0;
+						ctx->frag_url = gf_strdup(frag+1);
+					}
+					f = gf_fopen(ctx->file_path, "rt");
+				}
+				if (!f) {
+					GF_LOG(GF_LOG_ERROR, GF_LOG_MEDIA, ("[FileList] Unable to open file %s\n", ctx->file_path ? ctx->file_path : "no source path"));
+					return GF_SERVICE_ERROR;
+				} else {
+					gf_fclose(f);
+					ctx->load_next = is_first;
+				}
+			}
+		}
+	}
+	if (ctx->is_eos)
+		return GF_EOS;
+
+	if (ctx->load_next) {
+		return filelist_load_next(filter, ctx);
+	}
+
+
+	count = gf_list_count(ctx->io_pids);
+	//init first timestamp
+	if (!ctx->dts_sub_plus_one.num) {
+		u32 nb_eos = 0;
+		u32 nb_ready_av=0, nb_not_ready_av=0, nb_not_ready_sparse=0;
+		u32 nb_continuous=0;
+		for (i=0; i<gf_list_count(ctx->filter_srcs); i++) {
+			GF_Filter *fsrc = gf_list_get(ctx->filter_srcs, i);
+			if (gf_filter_has_pid_connection_pending(fsrc, filter)) {
+				return GF_OK;
+			}
+		}
+
+		for (i=0; i<count; i++) {
+			GF_FilterPacket *pck;
+			u64 dts;
+			iopid = gf_list_get(ctx->io_pids, i);
+            if (!iopid->ipid) {
+				if (ctx->src_error) {
+					nb_eos++;
+					continue;
+				}
+
+				if (iopid->opid) gf_filter_pid_set_eos(iopid->opid);
+				if (iopid->opid_aux) gf_filter_pid_set_eos(iopid->opid_aux);
+				return GF_OK;
+			}
+            if (iopid->skip_dts_init) continue;
+            pck = gf_filter_pid_get_packet(iopid->ipid);
+
+			if (!pck) {
+				if (gf_filter_pid_is_eos(iopid->ipid) || (iopid->play_state==FLIST_STATE_STOP)) {
+					nb_eos++;
+					continue;
+				}
+				if ((iopid->stream_type==GF_STREAM_AUDIO) || (iopid->stream_type==GF_STREAM_VISUAL))
+					nb_not_ready_av++;
+				else
+					nb_not_ready_sparse++;
+				continue;
+			}
+			if ((iopid->stream_type==GF_STREAM_AUDIO) || (iopid->stream_type==GF_STREAM_VISUAL)) {
+				nb_ready_av++;
+			}
+
+			dts = gf_filter_pck_get_dts(pck);
+			if (dts==GF_FILTER_NO_TS)
+				dts = gf_filter_pck_get_cts(pck);
+			if (dts==GF_FILTER_NO_TS)
+				dts = 0;
+
+			//make sure we start all streams on a SAP
+			if (!iopid->wait_rap && gf_filter_pck_get_seek_flag(pck)) {
+				gf_filter_pid_drop_packet(iopid->ipid);
+				pck = NULL;
+			}
+			else if (iopid->wait_rap && !iopid->ra_info.is_raw && !gf_filter_pck_get_sap(pck)) {
+				gf_filter_pid_drop_packet(iopid->ipid);
+				pck = NULL;
+			}
+			if (!pck) {
+				iopid->wait_rap = GF_TRUE;
+				if (!ctx->wait_dts_plus_one.num
+					|| gf_timestamp_greater(dts + 1, iopid->timescale, ctx->wait_dts_plus_one.num, ctx->wait_dts_plus_one.den)
+				) {
+					ctx->wait_dts_plus_one.num = dts + 1;
+					ctx->wait_dts_plus_one.den = iopid->timescale;
+				}
+				ctx->dts_sub_plus_one.num = 0;
+				return GF_OK;
+			}
+			if (ctx->wait_dts_plus_one.num
+				&& gf_timestamp_less(dts, iopid->timescale, (ctx->wait_dts_plus_one.num - 1), ctx->wait_dts_plus_one.den)
+			) {
+				gf_filter_pid_drop_packet(iopid->ipid);
+				iopid->wait_rap = GF_TRUE;
+				ctx->dts_sub_plus_one.num = 0;
+				return GF_OK;
+			}
+			if (iopid->wait_rap) {
+				iopid->wait_rap = GF_FALSE;
+				ctx->dts_sub_plus_one.num = 0;
+				return GF_OK;
+			}
+			if (!ctx->dts_sub_plus_one.num
+				|| gf_timestamp_less(dts, iopid->timescale, (ctx->dts_sub_plus_one.num - 1), ctx-
+/*...*/
+```
+
+Function `gf_filter_process_task` in src/filter_core/filter.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void gf_filter_process_task(GF_FSTask *task)
+{
+	GF_Err e;
+	Bool skip_block_mode = GF_FALSE;
+	GF_Filter *filter = task->filter;
+	Bool force_block_state_check=GF_FALSE;
+	assert(task->filter);
+	assert(filter->freg);
+	assert(filter->freg->process);
+	task->can_swap = 1;
+
+	filter->schedule_next_time = 0;
+
+	if (filter->disabled) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s is disabled, cancelling process\n", filter->name));
+		gf_mx_p(task->filter->tasks_mx);
+		task->filter->process_task_queued = 0;
+		gf_mx_v(task->filter->tasks_mx);
+		return;
+	}
+
+	if (filter->out_pid_connection_pending || filter->detached_pid_inst || filter->caps_negociate) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s has %s pending, requeuing process\n", filter->name, filter->out_pid_connection_pending ? "connections" : filter->caps_negociate ? "caps negociation" : "input pid reassignments"));
+		//do not cancel the process task since it might have been triggered by the filter itself,
+		//we would not longer call it
+		task->requeue_request = GF_TRUE;
+
+ 		assert(filter->process_task_queued);
+		//in we are during the graph resolution phase, to not ask for RT reschedule: this can post-pone process tasks and change their initial
+		//scheduling order, resulting in random change of input pid declaration, for example:
+		//fin1 -> reframe1 -> fA
+		//fin2 -> reframe2 -> fA
+		//if we postpone by 10 us finX process while wating for rfX->fA setup, depending on the CPU charge fin2 might be rescheduled before fin1
+		//leading to pushing new/pending packets ro reframe2 before reframe1, and having fA declare its pid in the reverse order as the one expected
+		//note that this is only valid for single-thread case, as in multithread we do not guarantee PID declaration order
+		if (!filter->out_pid_connection_pending) {
+			task->schedule_next_time = gf_sys_clock_high_res() + 10000;
+			check_filter_error(filter, GF_OK, GF_TRUE);
+		}
+		return;
+	}
+	if (filter->removed || filter->finalized) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s has been %s, skipping process\n", filter->name, filter->finalized ? "finalized" : "removed"));
+		return;
+	}
+
+	if (filter->prevent_blocking) skip_block_mode = GF_TRUE;
+	else if (filter->in_eos_resume) skip_block_mode = GF_TRUE;
+	else if (filter->session->in_final_flush) skip_block_mode = GF_TRUE;
+
+	//blocking filter: remove filter process task - task will be reinserted upon unblock()
+	if (!skip_block_mode && filter->would_block && (filter->would_block + filter->num_out_pids_not_connected == filter->num_output_pids ) ) {
+		gf_mx_p(task->filter->tasks_mx);
+		//it may happen that by the time we get the lock, the filter has been unblocked by another thread. If so, don't skip task
+		if (filter->would_block) {
+			filter->nb_tasks_done--;
+			task->filter->process_task_queued = 0;
+			GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s blocked, skipping process\n", filter->name));
+			gf_mx_v(task->filter->tasks_mx);
+			return;
+		}
+		gf_mx_v(task->filter->tasks_mx);
+	}
+	if (filter->stream_reset_pending) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s has stream reset pending, postponing process\n", filter->name));
+		filter->nb_tasks_done--;
+		task->requeue_request = GF_TRUE;
+		assert(filter->process_task_queued);
+		return;
+	}
+	assert(filter->process_task_queued);
+	assert(!filter->multi_sink_target);
+
+	//the following breaks demuxers where PIDs are not all known from start: if we filter some pids due to user request,
+	//we may end up with the following test true but not all PIDs yet declared, hence no more processing
+	//we could add a filter cap for that, but for now we simply rely on the blocking mode algo only
+#if 0
+	if (filter->num_output_pids && (filter->num_out_pids_not_connected==filter->num_output_pids)) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s has no valid connected outputs, skipping process\n", filter->name));
+		return;
+	}
+#endif
+
+	//we have postponed packets on filter, flush them
+	if (task->filter->postponed_packets) {
+		whi
+/*...*/
+```
+
+Function `gf_fs_thread_proc` in src/filter_core/filter_session.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static u32 gf_fs_thread_proc(GF_SessionThread *sess_thread)
+{
+	GF_FilterSession *fsess = sess_thread->fsess;
+#ifndef GPAC_DISABLE_THREADS
+	u32 i;
+	u32 th_count = fsess->threads ? gf_list_count(fsess->threads) : 0;
+	u32 thid =  1 + gf_list_find(fsess->threads, sess_thread);
+#else
+	u32 th_count = 0;
+	u32 thid = 0;
+#endif
+	u64 enter_time = gf_sys_clock_high_res();
+	Bool use_main_sema = thid ? GF_FALSE : GF_TRUE;
+#ifndef GPAC_DISABLE_LOG
+	u32 sys_thid = gf_th_id();
+#endif
+	u64 next_task_schedule_time = 0;
+	Bool do_regulate = (fsess->flags & GF_FS_FLAG_NO_REGULATION) ? GF_FALSE : GF_TRUE;
+	u32 consecutive_filter_tasks=0;
+	Bool force_secondary_tasks = GF_FALSE;
+	Bool skip_next_sema_wait = GF_FALSE;
+	GF_Filter *current_filter = NULL;
+
+#if defined(GPAC_CONFIG_EMSCRIPTEN) && !defined(GPAC_DISABLE_THREADS)
+	Bool flush_main_blocking = (!thid && !fsess->is_worker) ? GF_TRUE : GF_FALSE;
+	if (flush_main_blocking) do_regulate = GF_FALSE;
+#endif
+
+	//main thread
+	if (!thid) {
+		if (!sess_thread->run_time) {
+			sess_thread->run_time = enter_time;
+		}
+		if (fsess->non_blocking) {
+			GF_LOG(GF_LOG_DEBUG, GF_LOG_SCHEDULER, ("Main thread proc enter\n"));
+		}
+	}
+	//first time we enter the thread proc
+	if (!sess_thread->th_id) {
+		sess_thread->th_id = gf_th_id();
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+		if (fsess->non_blocking && thid) {
+			sess_thread->run_time = 0;
+			safe_int_dec(&fsess->pending_threads);
+		}
+#endif
+
+#ifndef GPAC_DISABLE_REMOTERY
+		gf_rmt_set_thread_name(sess_thread->rmt_name);
+#endif
+	}
+
+#ifndef GPAC_DISABLE_REMOTERY
+	sess_thread->rmt_tasks=40;
+#endif
+
+	gf_rmt_begin(fs_thread, 0);
+
+	safe_int_inc(&fsess->active_threads);
+
+	while (1) {
+		Bool notified;
+		Bool requeue = GF_FALSE;
+		u64 active_start, task_time;
+		GF_FSTask *task=NULL;
+#ifdef CHECK_TASK_LIST_INTEGRITY
+		GF_Filter *prev_current_filter = NULL;
+		Bool skip_filter_task_check = GF_FALSE;
+#endif
+
+		if ((fsess->dbg_flags & GF_FS_DEBUG_CONTINUOUS) && !thid) {
+			gf_fs_print_debug_info(fsess, fsess->dbg_flags ? fsess->dbg_flags : GF_FS_DEBUG_ALL);
+		}
+
+#ifndef GPAC_DISABLE_REMOTERY
+		sess_thread->rmt_tasks--;
+		if (!sess_thread->rmt_tasks) {
+			gf_rmt_end();
+			gf_rmt_begin(fs_thread, 0);
+			sess_thread->rmt_tasks=40;
+		}
+#endif
+
+#if defined(GPAC_CONFIG_EMSCRIPTEN) && !defined(GPAC_DISABLE_THREADS)
+		if (flush_main_blocking)
+			emscripten_main_thread_process_queued_calls();
+#endif
+
+		safe_int_dec(&fsess->active_threads);
+
+		if (!skip_next_sema_wait && (current_filter==NULL)) {
+			gf_rmt_begin(sema_wait, GF_RMT_AGGREGATE);
+			GF_LOG(GF_LOG_DEBUG, GF_LOG_SCHEDULER, ("Thread %u Waiting scheduler %s semaphore\n", sys_thid, use_main_sema ? "main" : "secondary"));
+			//wait for something to be done
+			gf_fs_sema_io(fsess, GF_FALSE, use_main_sema);
+			consecutive_filter_tasks = 0;
+			gf_rmt_end();
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+			//no tasks on main thread, exit setting in_main_sem_wait to trigger a NOT_READY on fs_run
+			//this will give control back to JS
+			if (use_main_sema && fsess->non_blocking && !gf_fq_count(fsess->main_thread_tasks)) {
+				safe_int_inc(&fsess->active_threads);
+				fsess->in_main_sem_wait=1;
+				break;
+			}
+#endif
+		}
+		safe_int_inc(&fsess->active_threads);
+		skip_next_sema_wait = GF_FALSE;
+
+		active_start = gf_sys_clock_high_res();
+
+		if (current_filter==NULL) {
+			//main thread
+			if (thid==0) {
+				if (!force_secondary_tasks) {
+					task = gf_fq_pop(fsess->main_thread_tasks);
+				}
+				if (!task) {
+					task = gf_fq_pop(fsess->tasks);
+					//if task is blocking, don't use it, let a secondary thread deal with it
+					if (task && task->blocking) {
+						gf_fq_add(fsess->tasks, task);
+						task = NULL;
+						gf_fs_sema_io(fsess, GF_TRUE, GF_FALSE);
+					}
+				}
+				force_secondary_tasks = GF_FALSE;
+			} else {
+				task = gf_fq_pop(fsess->tasks);
+				if (task && (task->force_main || (task->filter && task->filter->nb_main_thread_forced) ) ) {
+					//post to main
+					gf_fq_add(fsess->main_thread_tasks, task);
+					gf_fs_sema_io(fsess, GF_TRUE, GF_TRUE);
+					continue;
+	
+/*...*/
+```
+
+Function `gf_fs_run` in src/filter_core/filter_session.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+GF_EXPORT
+GF_Err gf_fs_run(GF_FilterSession *fsess)
+{
+	assert(fsess);
+
+	//non blocking mode and threads created, only run main thread proc
+	if (fsess->non_blocking && (fsess->non_blocking==2) ) {
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+		if (fsess->pending_threads) return GF_NOT_READY;
+#endif
+		gf_fs_thread_proc(&fsess->main_th);
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+		if (fsess->in_main_sem_wait) {
+			fsess->in_main_sem_wait = GF_FALSE;
+			return GF_NOT_READY;
+		}
+#endif
+		return fsess->run_status;
+	}
+
+	//run threads
+	fsess->run_status = GF_OK;
+	fsess->main_th.has_seen_eot = GF_FALSE;
+	fsess->nb_threads_stopped = 0;
+
+#ifndef GPAC_DISABLE_THREADS
+	u32 i, nb_threads;
+	nb_threads = gf_list_count(fsess->threads);
+	for (i=0;i<nb_threads; i++) {
+		GF_SessionThread *sess_th = gf_list_get(fsess->threads, i);
+		if ( gf_th_run(sess_th->th, (gf_thread_run) gf_fs_thread_proc, sess_th) ==GF_OK) {
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+			if (fsess->non_blocking) {
+				safe_int_inc(&fsess->pending_threads);
+			}
+#endif
+		}
+	}
+#endif
+
+
+	//run main thread - for emscripten, we only call if no pending threads
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+	if (!fsess->pending_threads)
+#endif
+	{
+		gf_fs_thread_proc(&fsess->main_th);
+	}
+
+	//non blocking mode init, don't wait for other threads
+	if (fsess->non_blocking) {
+		fsess->non_blocking = 2;
+		return fsess->run_status;
+	}
+
+#ifndef GPAC_DISABLE_THREADS
+	//blocking mode, wait for all threads to be done
+	while (nb_threads+1 != fsess->nb_threads_stopped) {
+		gf_sleep(1);
+	}
+#endif
+
+	return fsess->run_status;
+}
+```
+
+The include block of testsuite/oss-fuzzers/fuzz_probe_analyze.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdio.h>
+#include <unistd.h>
+#include <gpac/filters.h>
+#include <gpac/constants.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (testsuite/oss-fuzzers/fuzz_probe_analyze.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+#include <stdio.h>
+#include <unistd.h>
+
+#include <gpac/filters.h>
+#include <gpac/constants.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    char filename[256];
+    GF_Err e;
+    sprintf(filename, "/tmp/libfuzzer.%d", getpid());
+
+    FILE *fp = fopen(filename, "wb");
+    if (!fp) return 0;
+    fwrite(data, size, 1, fp);
+    fclose(fp);
+
+    GF_FilterSession *fs = gf_fs_new_defaults(0);
+    GF_Filter *src = gf_fs_load_source(fs, filename, NULL, NULL, &e);
+    GF_Filter *insp = gf_fs_load_filter(fs, "inspect:deep:analyze=bs", &e);
+    gf_fs_run(fs);
+	gf_fs_del(fs);
+
+    unlink(filename);
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- GF_Err RTSP_UnpackURL(char *sURL, char Server[1024], u16 *Port, char Service[1024], Bool *useTCP, char User[1024], char Pass[1024])  [crash-frame, src/ietf/rtsp_session.c:53, no existing target reaches it]
+- GF_EXPORT GF_RTSPSession *gf_rtsp_session_new(char *sURL, u16 DefaultPort)  [crash-frame, src/ietf/rtsp_session.c:169, no existing target reaches it]
+- GF_RTPInRTSP *rtpin_rtsp_new(GF_RTPIn *rtp, char *session_control)  [crash-frame, src/filters/in_rtp_rtsp.c:233, no existing target reaches it]
+- GF_Err gf_filter_new_finalize(GF_Filter *filter, const char *args, GF_FilterArgType arg_type)  [crash-frame, src/filter_core/filter.c:519, no existing target reaches it]
+- GF_Filter *gf_filter_new(GF_FilterSession *fsess, const GF_FilterRegister *freg, const char *src_args, const char *dst_args, GF_FilterArgType arg_type, GF_Err *err, GF_Filter *multi_sink_target, Bool is_dynamic_filter)  [crash-frame, src/filter_core/filter.c:286, no existing target reaches it]
+- GF_Filter *gf_fs_load_source_dest_internal(GF_FilterSession *fsess, const char *url, const char *user_args, const char *parent_url, GF_Err *err, GF_Filter *filter, GF_Filter *dst_filter, Bool for_source, Bool no_args_inherit, Bool *probe_only, const GF_FilterRegister **probe_reg)  [crash-frame, src/filter_core/filter_session.c:3269, no existing target reaches it]
+- GF_EXPORT GF_Filter *gf_filter_connect_source(GF_Filter *filter, const char *url, const char *parent_url, Bool inherit_args, GF_Err *err)  [crash-frame, src/filter_core/filter.c:3947, no existing target reaches it]
+- GF_EXPORT GF_Err gf_fs_run(GF_FilterSession *fsess)  [crash-frame, src/filter_core/filter_session.c:2359, no existing target reaches it]
+- static GF_Err rtpin_initialize(GF_Filter *filter)  [crash-frame, src/filters/in_rtp.c:776, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err filelist_load_next(GF_Filter *filter, GF_FileListCtx *ctx)  [crash-frame, src/filters/filelist.c:1157, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err filelist_process(GF_Filter *filter)  [crash-frame, src/filters/filelist.c:1896, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void gf_filter_process_task(GF_FSTask *task)  [crash-frame, src/filter_core/filter.c:2853, internal linkage — reach it, do not call it, no existing target reaches it]
+- static u32 gf_fs_thread_proc(GF_SessionThread *sess_thread)  [crash-frame, src/filter_core/filter_session.c:1580, internal linkage — reach it, do not call it, no existing target reaches it]
+- GF_Err gf_rtsp_load_service_name(GF_RTSPSession *sess, char *URL)  [route-in, src/ietf/rtsp_session.c:976, no existing target reaches it]
+- GF_Err rtpin_add_stream(GF_RTPIn *rtp, GF_RTPInStream *stream, char *session_control)  [route-in, src/filters/in_rtp_rtsp.c:278, no existing target reaches it]
+- GF_Filter *gf_filter_clone(GF_Filter *filter, GF_Filter *source_filter)  [route-in, src/filter_core/filter.c:3140, no existing target reaches it]
+- GF_EXPORT GF_Filter *gf_fs_new_filter(GF_FilterSession *fsess, const char *name, u32 flags, GF_Err *e)  [route-in, src/filter_core/filter_session.c:4348, no existing target reaches it]
+- GF_Filter *gf_fs_load_encoder(GF_FilterSession *fsess, const char *args, GF_List *filter_blacklist, GF_Err *out_err)  [route-in, src/filter_core/filter_session.c:1133, no existing target reaches it]
+- GF_EXPORT Bool gf_filter_is_supported_source(GF_Filter *filter, const char *url, const char *parent_url)  [route-in, src/filter_core/filter.c:3909, no existing target reaches it]
+- GF_EXPORT GF_Filter *gf_filter_connect_destination(GF_Filter *filter, const char *url, GF_Err *err)  [route-in, src/filter_core/filter.c:4021, no existing target reaches it]
+- Bool gf_filter_swap_source_register(GF_Filter *filter)  [route-in, src/filter_core/filter.c:3747, no existing target reaches it]
+- GF_EXPORT Bool gf_fs_is_supported_source(GF_FilterSession *session, const char *url, const char *parent_url)  [route-in, src/filter_core/filter_session.c:4557, no existing target reaches it]
+- GF_EXPORT GF_Filter *gf_fs_load_source(GF_FilterSession *fsess, const char *url, const char *args, const char *parent_url, GF_Err *err)  [route-in, src/filter_core/filter_session.c:3587, no existing target reaches it]
+- void gf_scene_ns_connect_object(GF_Scene *scene, GF_ObjectManager *odm, char *serviceURL, char *parent_url, GF_SceneNamespace *addon_parent_ns)  [route-in, src/compositor/scene_ns.c:437, no existing target reaches it]
+- GF_Err ghi_dmx_init(GF_Filter *filter, GHIDmxCtx *ctx)  [route-in, src/filters/dmx_ghi.c:987, no existing target reaches it]
+- GF_Err vobsubdmx_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove)  [route-in, src/filters/dmx_vobsub.c:66, no existing target reaches it]
+- GF_EXPORT GF_Err gf_fs_stop(GF_FilterSession *fsess)  [route-in, src/filter_core/filter_session.c:2560, no existing target reaches it]
+- GF_Err split_isomedia_file(GF_ISOFile *mp4, Double split_dur, u64 split_size_kb, char *inName, Double InterleavingTime, Double chunk_start_time, u32 adjust_split_end, char *outName, Bool force_rap_split, const char *split_range_str, u32 fs_dump_flags)  [route-in, applications/mp4box/fileimport.c:2166, no existing target reaches it]
+- static GF_Filter *gf_filter_pid_resolve_link_internal(GF_FilterPid *pid, GF_Filter *dst, Bool *filter_reassigned, u32 reconfigurable_only_type, u32 *min_chain_len, GF_List *skip_if_in_filter_list, Bool *skipped)  [route-in, src/filter_core/filter_pid.c:3493, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Filter *gf_fs_load_filter_internal(GF_FilterSession *fsess, const char *name, GF_Err *err_code, Bool *probe_only)  [route-in, src/filter_core/filter_session.c:1315, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err dashdmx_load_source(GF_DASHDmxCtx *ctx, u32 group_index, const char *mime, const char *init_segment_name, u64 start_range, u64 end_range)  [route-in, src/filters/dmx_dash.c:545, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err cryptfin_initialize(GF_Filter *filter)  [route-in, src/filters/io_fcryp.c:123, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void em_main_loop(void*arg)  [route-in, applications/gpac/gpac.c:340, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int gpac_done(GF_Err e, Bool exit_only)  [route-in, applications/gpac/gpac.c:1417, internal linkage — reach it, do not call it, no existing target reaches it]
+- static u32 do_add_cat(int argc, char **argv)  [route-in, applications/mp4box/mp4box.c:4422, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err gf_decrypt_file_ex(GF_ISOFile *mp4, const char *drm_file, const char *dst_file, Double interleave_time, const char *fragment_name, u32 fs_dump_flags)  [route-in, src/media_tools/crypt_tools.c:604, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err gf_crypt_file_ex(GF_ISOFile *mp4, const char *drm_file, const char *dst_file, Double interleave_time, const char *fragment_name, u32 fs_dump_flags)  [route-in, src/media_tools/crypt_tools.c:735, internal linkage — reach it, do not call it, no existing target reaches it]
+- GF_EXPORT GF_Err gf_rtsp_set_buffer_size(GF_RTSPSession *sess, u32 BufferSize)  [depth 1, src/ietf/rtsp_session.c:699, no existing target reaches it]
+- GF_EXPORT char *gf_strdup(const char *str)  [depth 1, src/utils/alloc.c:167, no existing target reaches it]
+- GF_EXPORT GF_List * gf_list_new()  [depth 1, src/utils/list.c:268, no existing target reaches it]
+- GF_EXPORT u32 gf_list_count(const GF_List *ptr)  [depth 1, src/utils/list.c:660, no existing target reaches it]
+- GF_EXPORT void *gf_list_get(GF_List *ptr, u32 itemNumber)  [depth 1, src/utils/list.c:127, no existing target reaches it]
+- GF_EXPORT void gf_free(void *ptr)  [depth 1, src/utils/alloc.c:162, no existing target reaches it]
+- GF_EXPORT GF_Err gf_list_rem(GF_List *ptr, u32 itemNumber)  [depth 1, src/utils/list.c:548, no existing target reaches it]
+- GF_EXPORT void gf_sk_del(GF_Socket *sock)  [depth 1, src/utils/os_net.c:1693, no existing target reaches it]
+- void gf_ssl_del(void *ssl)  [depth 1, src/utils/downloader.c:1635, no existing target reaches it]
+- GF_EXPORT char* gf_file_ext_start(const char* filename)  [depth 1, src/utils/os_file.c:1865, no existing target reaches it]
+- GF_EXPORT GF_RTSPResponse *gf_rtsp_response_new()  [depth 1, src/ietf/rtsp_response.c:33, no existing target reaches it]
+- GF_EXPORT void *gf_filter_get_udta(GF_Filter *filter)  [depth 1, src/filter_core/filter.c:756, no existing target reaches it]
+- GF_SockGroup *gf_sk_group_new()  [depth 1, src/utils/os_net.c:3114, no existing target reaches it]
+- GF_EXPORT GF_Err gf_filter_prevent_blocking(GF_Filter *filter, Bool prevent_blocking_enabled)  [depth 1, src/filter_core/filter.c:5005, no existing target reaches it]
+- GF_EXPORT void gf_filter_disable_inputs(GF_Filter *filter)  [depth 1, src/filter_core/filter.c:4720, no existing target reaches it]
+- GF_RTPInStream *rtpin_stream_new_standalone(GF_RTPIn *rtp, const char *flow_ip, u32 port, Bool for_satip)  [depth 1, src/filters/in_rtp_stream.c:275, no existing target reaches it]
+- GF_Err rtpin_stream_init(GF_RTPInStream *stream, Bool ResetOnly)  [depth 1, src/filters/in_rtp_stream.c:45, no existing target reaches it]
+- GF_EXPORT const char *gf_error_to_string(GF_Err e)  [depth 1, src/utils/error.c:884, no existing target reaches it]
+- GF_EXPORT void *gf_malloc(size_t size)  [depth 1, src/utils/alloc.c:147, no existing target reaches it]
+- void rtpin_satip_get_server_ip(const char *sURL, char *Server)  [depth 1, src/filters/in_rtp.c:72, no existing target reaches it]
+- GF_EXPORT GF_DownloadManager *gf_filter_get_download_manager(GF_Filter *filter)  [depth 1, src/filter_core/filter_session.c:4012, no existing target reaches it]
+- GF_EXPORT u16 gf_rtsp_get_session_port(GF_RTSPSession *sess)  [depth 1, src/ietf/rtsp_session.c:393, no existing target reaches it]
+- GF_EXPORT Bool gf_sys_is_cov_mode()  [depth 1, src/utils/os_divers.c:876, no existing target reaches it]
+</root_cause_reachable>
+(+174 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- GF_Err RTSP_UnpackURL(char *sURL, char Server[1024], u16 *Port, char Service[1024], Bool *useTCP, char User[1024], char Pass[1024])  [crash-frame, src/ietf/rtsp_session.c:53, no existing target reaches it]
+- GF_Filter *gf_filter_new(GF_FilterSession *fsess, const GF_FilterRegister *freg, const char *src_args, const char *dst_args, GF_FilterArgType arg_type, GF_Err *err, GF_Filter *multi_sink_target, Bool is_dynamic_filter)  [crash-frame, src/filter_core/filter.c:286, no existing target reaches it]
+- GF_Err gf_filter_new_finalize(GF_Filter *filter, const char *args, GF_FilterArgType arg_type)  [crash-frame, src/filter_core/filter.c:519, no existing target reaches it]
+- GF_EXPORT GF_Filter *gf_fs_load_source(GF_FilterSession *fsess, const char *url, const char *args, const char *parent_url, GF_Err *err)  [route-in, src/filter_core/filter_session.c:3587, no existing target reaches it]
+- GF_Filter *gf_fs_load_source_dest_internal(GF_FilterSession *fsess, const char *url, const char *user_args, const char *parent_url, GF_Err *err, GF_Filter *filter, GF_Filter *dst_filter, Bool for_source, Bool no_args_inherit, Bool *probe_only, const GF_FilterRegister **probe_reg)  [crash-frame, src/filter_core/filter_session.c:3269, no existing target reaches it]
+- GF_EXPORT GF_RTSPSession *gf_rtsp_session_new(char *sURL, u16 DefaultPort)  [crash-frame, src/ietf/rtsp_session.c:169, no existing target reaches it]
+- static GF_Err rtpin_initialize(GF_Filter *filter)  [crash-frame, src/filters/in_rtp.c:776, internal linkage — reach it, do not call it, no existing target reaches it]
+- GF_RTPInRTSP *rtpin_rtsp_new(GF_RTPIn *rtp, char *session_control)  [crash-frame, src/filters/in_rtp_rtsp.c:233, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:stack-buffer-overflow@RTSP_UnpackURL
+Uncovered functions to steer toward:
+- GF_EXPORT GF_Filter *gf_filter_connect_source(GF_Filter *filter, const char *url, const char *parent_url, Bool inherit_args, GF_Err *err)  [crash-frame, src/filter_core/filter.c:3947, no existing target reaches it]
+- GF_EXPORT GF_Err gf_fs_run(GF_FilterSession *fsess)  [crash-frame, src/filter_core/filter_session.c:2359, no existing target reaches it]
+- static GF_Err filelist_load_next(GF_Filter *filter, GF_FileListCtx *ctx)  [crash-frame, src/filters/filelist.c:1157, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err filelist_process(GF_Filter *filter)  [crash-frame, src/filters/filelist.c:1896, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void gf_filter_process_task(GF_FSTask *task)  [crash-frame, src/filter_core/filter.c:2853, internal linkage — reach it, do not call it, no existing target reaches it]
+- static u32 gf_fs_thread_proc(GF_SessionThread *sess_thread)  [crash-frame, src/filter_core/filter_session.c:1580, internal linkage — reach it, do not call it, no existing target reaches it]
+- GF_Err gf_rtsp_load_service_name(GF_RTSPSession *sess, char *URL)  [route-in, src/ietf/rtsp_session.c:976, no existing target reaches it]
+- GF_Err rtpin_add_stream(GF_RTPIn *rtp, GF_RTPInStream *stream, char *session_control)  [route-in, src/filters/in_rtp_rtsp.c:278, no existing target reaches it]
+- GF_Filter *gf_filter_clone(GF_Filter *filter, GF_Filter *source_filter)  [route-in, src/filter_core/filter.c:3140, no existing target reaches it]
+- GF_EXPORT GF_Filter *gf_fs_new_filter(GF_FilterSession *fsess, const char *name, u32 flags, GF_Err *e)  [route-in, src/filter_core/filter_session.c:4348, no existing target reaches it]
+- GF_Filter *gf_fs_load_encoder(GF_FilterSession *fsess, const char *args, GF_List *filter_blacklist, GF_Err *out_err)  [route-in, src/filter_core/filter_session.c:1133, no existing target reaches it]
+- GF_EXPORT Bool gf_filter_is_supported_source(GF_Filter *filter, const char *url, const char *parent_url)  [route-in, src/filter_core/filter.c:3909, no existing target reaches it]
+- GF_EXPORT GF_Filter *gf_filter_connect_destination(GF_Filter *filter, const char *url, GF_Err *err)  [route-in, src/filter_core/filter.c:4021, no existing target reaches it]
+- Bool gf_filter_swap_source_register(GF_Filter *filter)  [route-in, src/filter_core/filter.c:3747, no existing target reaches it]
+- GF_EXPORT Bool gf_fs_is_supported_source(GF_FilterSession *session, const char *url, const char *parent_url)  [route-in, src/filter_core/filter_session.c:4557, no existing target reaches it]
+- void gf_scene_ns_connect_object(GF_Scene *scene, GF_ObjectManager *odm, char *serviceURL, char *parent_url, GF_SceneNamespace *addon_parent_ns)  [route-in, src/compositor/scene_ns.c:437, no existing target reaches it]
+- GF_Err ghi_dmx_init(GF_Filter *filter, GHIDmxCtx *ctx)  [route-in, src/filters/dmx_ghi.c:987, no existing target reaches it]
+- GF_Err vobsubdmx_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove)  [route-in, src/filters/dmx_vobsub.c:66, no existing target reaches it]
+- GF_EXPORT GF_Err gf_fs_stop(GF_FilterSession *fsess)  [route-in, src/filter_core/filter_session.c:2560, no existing target reaches it]
+- GF_Err split_isomedia_file(GF_ISOFile *mp4, Double split_dur, u64 split_size_kb, char *inName, Double InterleavingTime, Double chunk_start_time, u32 adjust_split_end, char *outName, Bool force_rap_split, const char *split_range_str, u32 fs_dump_flags)  [route-in, applications/mp4box/fileimport.c:2166, no existing target reaches it]
+- static GF_Filter *gf_filter_pid_resolve_link_internal(GF_FilterPid *pid, GF_Filter *dst, Bool *filter_reassigned, u32 reconfigurable_only_type, u32 *min_chain_len, GF_List *skip_if_in_filter_list, Bool *skipped)  [route-in, src/filter_core/filter_pid.c:3493, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Filter *gf_fs_load_filter_internal(GF_FilterSession *fsess, const char *name, GF_Err *err_code, Bool *probe_only)  [route-in, src/filter_core/filter_session.c:1315, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err dashdmx_load_source(GF_DASHDmxCtx *ctx, u32 group_index, const char *mime, const char *init_segment_name, u64 start_range, u64 end_range)  [route-in, src/filters/dmx_dash.c:545, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err cryptfin_initialize(GF_Filter *filter)  [route-in, src/filters/io_fcryp.c:123, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void em_main_loop(void*arg)  [route-in, applications/gpac/gpac.c:340, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int gpac_done(GF_Err e, Bool exit_only)  [route-in, applications/gpac/gpac.c:1417, internal linkage — reach it, do not call it, no existing target reaches it]
+- static u32 do_add_cat(int argc, char **argv)  [route-in, applications/mp4box/mp4box.c:4422, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err gf_decrypt_file_ex(GF_ISOFile *mp4, const char *drm_file, const char *dst_file, Double interleave_time, const char *fragment_name, u32 fs_dump_flags)  [route-in, src/media_tools/crypt_tools.c:604, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err gf_crypt_file_ex(GF_ISOFile *mp4, const char *drm_file, const char *dst_file, Double interleave_time, const char *fragment_name, u32 fs_dump_flags)  [route-in, src/media_tools/crypt_tools.c:735, internal linkage — reach it, do not call it, no existing target reaches it]
+- GF_EXPORT GF_Err gf_rtsp_set_buffer_size(GF_RTSPSession *sess, u32 BufferSize)  [depth 1, src/ietf/rtsp_session.c:699, no existing target reaches it]
+- GF_EXPORT char *gf_strdup(const char *str)  [depth 1, src/utils/alloc.c:167, no existing target reaches it]
+- GF_EXPORT GF_List * gf_list_new()  [depth 1, src/utils/list.c:268, no existing target reaches it]
+- GF_EXPORT u32 gf_list_count(const GF_List *ptr)  [depth 1, src/utils/list.c:660, no existing target reaches it]
+- GF_EXPORT void *gf_list_get(GF_List *ptr, u32 itemNumber)  [depth 1, src/utils/list.c:127, no existing target reaches it]
+- GF_EXPORT void gf_free(void *ptr)  [depth 1, src/utils/alloc.c:162, no existing target reaches it]
+- GF_EXPORT GF_Err gf_list_rem(GF_List *ptr, u32 itemNumber)  [depth 1, src/utils/list.c:548, no existing target reaches it]
+- GF_EXPORT void gf_sk_del(GF_Socket *sock)  [depth 1, src/utils/os_net.c:1693, no existing target reaches it]
+- void gf_ssl_del(void *ssl)  [depth 1, src/utils/downloader.c:1635, no existing target reaches it]
+- GF_EXPORT char* gf_file_ext_start(const char* filename)  [depth 1, src/utils/os_file.c:1865, no existing target reaches it]
+- GF_EXPORT GF_RTSPResponse *gf_rtsp_response_new()  [depth 1, src/ietf/rtsp_response.c:33, no existing target reaches it]
+- GF_EXPORT void *gf_filter_get_udta(GF_Filter *filter)  [depth 1, src/filter_core/filter.c:756, no existing target reaches it]
+- GF_SockGroup *gf_sk_group_new()  [depth 1, src/utils/os_net.c:3114, no existing target reaches it]
+- GF_EXPORT GF_Err gf_filter_prevent_blocking(GF_Filter *filter, Bool prevent_blocking_enabled)  [depth 1, src/filter_core/filter.c:5005, no existing target reaches it]
+- GF_EXPORT void gf_filter_disable_inputs(GF_Filter *filter)  [depth 1, src/filter_core/filter.c:4720, no existing target reaches it]
+- GF_RTPInStream *rtpin_stream_new_standalone(GF_RTPIn *rtp, const char *flow_ip, u32 port, Bool for_satip)  [depth 1, src/filters/in_rtp_stream.c:275, no existing target reaches it]
+- GF_Err rtpin_stream_init(GF_RTPInStream *stream, Bool ResetOnly)  [depth 1, src/filters/in_rtp_stream.c:45, no existing target reaches it]
+- GF_EXPORT const char *gf_error_to_string(GF_Err e)  [depth 1, src/utils/error.c:884, no existing target reaches it]
+- GF_EXPORT void *gf_malloc(size_t size)  [depth 1, src/utils/alloc.c:147, no existing target reaches it]
+- void rtpin_satip_get_server_ip(const char *sURL, char *Server)  [depth 1, src/filters/in_rtp.c:72, no existing target reaches it]
+- GF_EXPORT GF_DownloadManager *gf_filter_get_download_manager(GF_Filter *filter)  [depth 1, src/filter_core/filter_session.c:4012, no existing target reaches it]
+- GF_EXPORT u16 gf_rtsp_get_session_port(GF_RTSPSession *sess)  [depth 1, src/ietf/rtsp_session.c:393, no existing target reaches it]
+- GF_EXPORT Bool gf_sys_is_cov_mode()  [depth 1, src/utils/os_divers.c:876, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- RTSP_UnpackURL:
+    called by: gf_rtsp_session_new, gf_rtsp_load_service_name
+- gf_rtsp_session_new:
+    called by: rtpin_rtsp_new
+- rtpin_rtsp_new:
+    called by: rtpin_initialize, rtpin_add_stream
+- gf_filter_new_finalize:
+    called by: gf_filter_new, gf_fs_load_source_dest_internal
+- gf_filter_new:
+    called by: gf_filter_clone, gf_filter_pid_resolve_link_internal, gf_fs_new_filter, gf_fs_load_source_dest_internal, gf_fs_load_encoder, gf_fs_load_filter_internal
+- gf_fs_load_source_dest_internal:
+    called by: gf_filter_is_supported_source, gf_filter_connect_destination, gf_filter_swap_source_register, gf_filter_connect_source, gf_fs_is_supported_source, gf_fs_load_source
+- gf_filter_connect_source:
+    called by: gf_scene_ns_connect_object, dashdmx_load_source, ghi_dmx_init, vobsubdmx_configure_pid, filelist_load_next, cryptfin_initialize
+- gf_fs_run:
+    called by: em_main_loop, gpac_done, split_isomedia_file, do_add_cat, gf_decrypt_file_ex, gf_crypt_file_ex
+- rtpin_initialize:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- filelist_load_next:
+    called by: filelist_process
+- filelist_process:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- gf_filter_process_task:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches RTSP_UnpackURL, gf_rtsp_session_new, rtpin_rtsp_new, gf_filter_new_finalize, gf_filter_new, gf_fs_load_source_dest_internal. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_probe_analyze.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: gf_rtsp_session_new, gf_rtsp_session_del, RTSP_UnpackURL, gf_sys_init, gf_fs_new_defaults, gf_sys_close, gf_fs_load_source, gf_fs_is_supported_source, gf_fs_run, gf_fs_del. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.

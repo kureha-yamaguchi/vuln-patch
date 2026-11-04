@@ -1,0 +1,283 @@
+## Bug A
+
+Project: libredwg  (original fuzz target llvmfuzz)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 memcpy  /usr/include/x86_64-linux-gnu/bits/string_fortified.h:34
+  #1 decode_preR13_entities  /src/libredwg/src/decode.c:6898
+  #2 decode_preR13  /src/libredwg/src/decode_r11.c:728
+  #3 dwg_decode  /src/libredwg/src/decode.c:218
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x615000000770 at pc 0x00000052e421 bp 0x7ff366497ed0 sp 0x7ff3664976a0
+READ of size 8406 at 0x615000000770 thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x52e420 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x7d01b0 in memcpy /usr/include/x86_64-linux-gnu/bits/string_fortified.h:34:10
+    #2 0x7d01b0 in decode_preR13_entities /src/libredwg/src/decode.c:6898:31
+    #3 0x11a3440 in decode_preR13 /src/libredwg/src/decode_r11.c:728:12
+    #4 0x58f183 in dwg_decode /src/libredwg/src/decode.c:218:17
+    #5 0x56c74a in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:95:11
+    #6 0x43df03 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #7 0x429662 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #8 0x42ef0c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #9 0x458442 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f6439074082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+    #11 0x41f82d in _start (/out/llvmfuzz+0x41f82d)
+
+DEDUP_TOKEN: __asan_memcpy--memcpy--decode_preR13_entities
+0x615000000770 is located 0 bytes to the right of 496-byte region [0x615000000580,0x615000000770)
+allocated by thread T0 here:
+    #0 0x52f096 in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x4ada97 in operator new(unsigned long) cxa_noexception.cpp
+    #2 0x429662 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #3 0x42ef0c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #4 0x458442 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7f6439074082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+
+DEDUP_TOKEN: __interceptor_malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): decode_preR13_entities trusts the section bounds that decode_preR13 takes from the pre-R13 file header: entities_start/entities_end (dwg_size for very old versions), blocks_start/size and extras_start/size. It also trusts each entity's own size and offset fields. It assumes `start + size`, or `obj->address + obj->size`, stays inside dat->chain, and copies that many bytes with memcpy (here 8406 bytes) without clamping to dat->size. A 496-byte AC1006 file whose header claims a much larger entity region therefore makes it read past the heap input buffer.
+  H1: decode_preR13_entities — The same function is called a second time for the BLOCKS section, with blocks_start and blocks_end = blocks_start + (blocks_size & 0xffffff) taken from the header. A fix that only clamps entities_end 
+  H2: decode_preR13_entities — The third call handles the EXTRAS section, bounded by extras_start/extras_size from the header, with the same unchecked copy. It is only reached once the entities and blocks passes return non-critical
+  H3: decode_preR13_entities — In R11 (SINCE R_11), real_start = start - 16 and a sentinel is read before the loop. With start < 16 the RL underflows, so the UNKNOWN_UNTIL and 'start == dat->byte' logic copies with a wrapped bound.
+  H4: decode_preR13_entities — Before R2.0b, entities_start = dat->byte and entities_end = header_vars.dwg_size, a header variable with no bound. size = dwg_size - start drives the loop and the copy, and the per-entity type is read
+  H5: decode_entity_preR13 — It sets obj->address = dat->byte - 1 and parses common_entity_data.spec fields such as the size RS, layer and flags. The caller later uses obj->size and address for copies and position jumps without c
+  H6: dwg_decode_preR13_handleref — It reads an RS or RC r11_idx from the entity stream; the index is later used to look up table entries. When decoding runs near or past the trusted section end, it reads at dat->byte with only the bit-
+  H7: encode_preR13_entities — The writer walks the objects that the overlong decode produced, re-emitting obj->size and unknown_rest buffers. It trusts the decoder's sizes and addresses, so a partially decoded or over-sized entity
+  H8: obj_string_stream — Parallel-file trust of a size field: data_size comes from the object's tail RS (with hi_size), and str->byte is moved backward by it. It checks only part of the range, the same class of 'length from f
+  H9: read_data_section — It allocates decomp from section->data_size, then copies or decompresses page data using per-page sizes taken from the file. The page offset plus comp_size is trusted against dat->size, the same patte
+  H10: read_system_page — size_comp, size_uncomp and repeat_count come from the R2007 header. They are checked against dat->size, but page_size reads at dat->byte and then decompress_r2007 copies with the file's lengths, a par
+
+## Harness (vp_harness_7)
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+#include <sys/stat.h>
+#include <dwg.h>
+#include "common.h"
+#include "decode.h"
+#include "encode.h"
+#include "bits.h"
+#ifndef DISABLE_DXF
+#  include "out_dxf.h"
+#  ifndef DISABLE_JSON
+#    include "in_json.h"
+#    include "out_json.h"
+#  endif
+#  include "in_dxf.h"
+#endif
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+extern int LLVMFuzzerTestOneInput (const unsigned char *data, size_t size);
+
+static void
+put_rs (unsigned char *p, unsigned v)
+{
+  p[0] = (unsigned char)(v & 0xff);
+  p[1] = (unsigned char)((v >> 8) & 0xff);
+}
+
+static void
+put_rl (unsigned char *p, uint32_t v)
+{
+  p[0] = (unsigned char)(v & 0xff);
+  p[1] = (unsigned char)((v >> 8) & 0xff);
+  p[2] = (unsigned char)((v >> 16) & 0xff);
+  p[3] = (unsigned char)((v >> 24) & 0xff);
+}
+
+/* Walk decoded pre-R13 entities: resolve their layer/ltype refs (r11_idx
+   coming straight from the entity stream) through the public lookup, and
+   check that no decoded object claims to start beyond the input. */
+static void
+probe_decoded (Dwg_Data *dwg, size_t insize)
+{
+  BITCODE_BL i;
+  Dwg_Object *ms;
+  Dwg_Object_BLOCK_CONTROL *bc;
+
+  if (!dwg->object || !dwg->num_objects)
+    return;
+  ms = dwg_model_space_object (dwg);
+  (void)ms;
+  bc = dwg_block_control (dwg);
+  (void)bc;
+  dwg_resolve_objectrefs_silent (dwg);
+
+  for (i = 0; i < dwg->num_objects; i++)
+    {
+      Dwg_Object *obj = &dwg->object[i];
+      if (obj->supertype != DWG_SUPERTYPE_ENTITY)
+        continue;
+      if (obj->address > insize)
+        {
+          fprintf (stderr,
+                   "[oracle:preR13-addr] object %u address 0x%zx beyond "
+                   "input size 0x%zx\n",
+                   (unsigned)i, (size_t)obj->address, insize);
+          abort ();
+        }
+      if (obj->tio.entity)
+        {
+          Dwg_Object_Ref *lr = obj->tio.entity->layer;
+          if (lr)
+            {
+              Dwg_Object *lo = dwg_ref_object (dwg, lr);
+              (void)lo;
+            }
+        }
+    }
+}
+
+int
+LLVMFuzzerTestOneInput (const unsigned char *data, size_t size)
+{
+  Dwg_Data dwg;
+  Bit_Chain dat = { NULL, 0, 0, 0, 0 };
+
+  if (size < 4)
+    return 0;
+
+  /* ---- Route 1: constructed R10/R11 container, fuzzer owns the LAYER
+     table count/entry size and the whole entity stream (incl. the layer
+     index bytes read by dwg_decode_preR13_handleref). ---- */
+  {
+    int r11 = data[0] & 1;
+    unsigned layer_num = data[1];
+    unsigned layer_size = (unsigned)data[2] | ((unsigned)data[3] << 8);
+    const unsigned char *payload = data + 4;
+    size_t plen = size - 4;
+    uint32_t start;
+    size_t bufsize;
+    unsigned char *buf;
+
+    if (plen > 8192)
+      plen = 8192;
+    start = r11 ? 0x610 : 0x600;
+    bufsize = (size_t)start + plen;
+    buf = (unsigned char *)calloc (1, bufsize);
+    if (buf)
+      {
+        memcpy (buf, r11 ? "AC1009" : "AC1006", 6);
+        put_rl (buf + 0x14, start);                   /* entities_start */
+        put_rl (buf + 0x18, start + (uint32_t)plen);  /* entities_end */
+        put_rl (buf + 0x1c, 0);                       /* blocks_start */
+        put_rl (buf + 0x20, 0);                       /* blocks_size */
+        put_rl (buf + 0x24, 0);                       /* extras_start */
+        put_rl (buf + 0x28, 0);                       /* extras_size */
+        /* LAYER table header at 0x36: RS size, RS number, RS flags, RL addr */
+        put_rs (buf + 0x36, layer_size);
+        put_rs (buf + 0x38, layer_num);
+        put_rs (buf + 0x3a, 0);
+        put_rl (buf + 0x3c, 0x500);
+        memcpy (buf + start, payload, plen);
+
+        memset (&dwg, 0, sizeof (dwg));
+        dat.chain = buf;
+        dat.size = bufsize;
+        dat.byte = 0;
+        dat.bit = 0;
+        if (dwg_decode (&dat, &dwg) < DWG_ERR_CRITICAL)
+          probe_decoded (&dwg, bufsize);
+        dwg_free (&dwg);
+        free (buf);
+      }
+  }
+
+  /* ---- Route 2 (anchor): raw bytes exactly as the reference harness. ---- */
+  if (size > 2 && data[0] == 'A' && data[1] == 'C')
+    {
+      memset (&dwg, 0, sizeof (dwg));
+      dat.chain = (unsigned char *)data;
+      dat.size = size;
+      dat.byte = 0;
+      dat.bit = 0;
+      dat.opts = 0;
+      if (dwg_decode (&dat, &dwg) < DWG_ERR_CRITICAL)
+        probe_decoded (&dwg, size);
+      dwg_free (&dwg);
+    }
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 82s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:memcpy-param-overlap@__asan_memcpy
+Stack (project frames, innermost first):
+  memcpy  /usr/include/x86_64-linux-gnu/bits/string_fortified.h:34
+  decode_preR13_entities  /src/libredwg/src/decode.c:6898
+  decode_preR13  /src/libredwg/src/decode_r11.c:728
+  dwg_decode  /src/libredwg/src/decode.c:218
+
+Sanitizer report:
+```
+==10260==ERROR: AddressSanitizer: memcpy-param-overlap: memory ranges [0x61b000000780,0x61b000000d7d) and [0x61b000000684, 0x61b000000c81) overlap
+SCARINESS: 10 (memcpy-param-overlap)
+    #0 0x52e30e in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x7e7eb0 in memcpy /usr/include/x86_64-linux-gnu/bits/string_fortified.h:34:10
+    #2 0x7e7eb0 in decode_preR13_entities /src/libredwg/src/decode.c:6898:31
+    #3 0x11bb140 in decode_preR13 /src/libredwg/src/decode_r11.c:728:12
+    #4 0x5a6e83 in dwg_decode /src/libredwg/src/decode.c:218:17
+    #5 0x56c9db in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:132:13
+    #6 0x43def3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #7 0x429652 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #8 0x42eefc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #9 0x458432 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f75b08d1082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+    #11 0x41f81d in _start (/out/llvmfuzz+0x41f81d)
+
+DEDUP_TOKEN: __asan_memcpy--memcpy--decode_preR13_entities
+0x61b000000780 is located 0 bytes inside of 1533-byte region [0x61b000000780,0x61b000000d7d)
+allocated by thread T0 here:
+    #0 0x52f25e in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:77:3
+    #1 0x7e7e3f in decode_preR13_entities /src/libredwg/src/decode.c:6895:59
+    #2 0x11bb140 in decode_preR13 /src/libredwg/src/decode_r11.c:728:12
+    #3 0x5a6e83 in dwg_decode /src/libredwg/src/decode.c:218:17
+    #4 0x56c9db in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:132:13
+    #5 0x43def3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #6 0x429652 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #7 0x42eefc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #8 0x458432 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f75b08d1082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+
+DEDUP_TOKEN: __interceptor_calloc--decode_preR13_entities--decode_preR13
+0x61b000000684 is located 0 bytes to the right of 1540-byte region [0x61b000000080,0x61b000000684)
+allocated by thread T0 here:
+    #0 0x52f25e in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:77:3
+    #1 0x56c747 in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:110:28
+    #2 0x43def3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #3 0x429652 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #4 0x42eefc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #5 0x458432 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #6 0x7f75b08d1082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+
+DEDUP_TOKEN: __interceptor_calloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: memcpy-param-overlap /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_m
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.85, "reason": "The crash is the same memcpy at decode.c:6898 in decode_preR13_entities, reached through decode_preR13. Its source range starts exactly at the end of the 1540-byte input buffer and runs 1533 bytes past it, which is A's unclamped copy of start + size beyond dat->size. ASan labels it param-overlap only because the over-read happens to land in the freshly calloc'd destination."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.85,
+ "reason": "The crash is the same memcpy at decode.c:6898 in decode_preR13_entities, reached through decode_preR13. Its source range starts exactly at the end of the 1540-byte input buffer and runs 1533 bytes past it, which is A's unclamped copy of start + size beyond dat->size. ASan labels it param-overlap only because the over-read happens to land in the freshly calloc'd destination.",
+ "signature": "AddressSanitizer:memcpy-param-overlap@__asan_memcpy",
+ "harness": "vp_harness_7",
+ "how": "found by fuzzing, 82s into a 90s fork-mode screen run"
+}

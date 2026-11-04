@@ -1,0 +1,253 @@
+## Bug A
+
+Project: gpac  (original fuzz target fuzz_probe_analyze)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 gf_hevc_compute_ref_list  /src/gpac/src/media_tools/av_parsers.c:7540
+  #1 gf_hevc_parse_nalu_bs  /src/gpac/src/media_tools/av_parsers.c:9110
+  #2 gf_inspect_dump_nalu_internal  /src/gpac/src/filters/inspect.c:867
+  #3 inspect_dump_packet  /src/gpac/src/filters/inspect.c:3641
+  #4 inspect_process  /src/gpac/src/filters/inspect.c:5124
+  #5 gf_filter_process_task  /src/gpac/src/filter_core/filter.c:3171
+  #6 gf_fs_thread_proc  /src/gpac/src/filter_core/filter_session.c:2156
+  #7 gf_fs_run  /src/gpac/src/filter_core/filter_session.c:2463
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x7fc5bf0f7ad0 at pc 0x562aa74d24f3 bp 0x7f765fae1c90 sp 0x7f765fae1c88
+READ of size 1 at 0x7fc5bf0f7ad0 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x562aa74d24f2 in gf_hevc_compute_ref_list /src/gpac/src/media_tools/av_parsers.c:7540:8
+    #1 0x562aa74d24f2 in gf_hevc_parse_nalu_bs /src/gpac/src/media_tools/av_parsers.c:9110:4
+    #2 0x562aa69105b9 in gf_inspect_dump_nalu_internal /src/gpac/src/filters/inspect.c:867:10
+    #3 0x562aa69209c8 in inspect_dump_packet /src/gpac/src/filters/inspect.c:3641:5
+    #4 0x562aa69209c8 in inspect_process /src/gpac/src/filters/inspect.c:5124:6
+    #5 0x562aa67042fb in gf_filter_process_task /src/gpac/src/filter_core/filter.c:3171:7
+    #6 0x562aa66d9f67 in gf_fs_thread_proc /src/gpac/src/filter_core/filter_session.c:2156:3
+    #7 0x562aa66d7745 in gf_fs_run /src/gpac/src/filter_core/filter_session.c:2463:3
+    #8 0x562aa66b1520 in LLVMFuzzerTestOneInput /src/gpac/testsuite/oss-fuzzers/fuzz_probe_analyze.c:22:5
+    #9 0x562aa6563d60 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #10 0x562aa654e4f4 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #11 0x562aa6553f8a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #12 0x562aa6580382 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7fc5c2f5a082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #14 0x562aa6544fcd in _start (/out/fuzz_probe_analyze+0x875fcd)
+
+DEDUP_TOKEN: gf_hevc_compute_ref_list--gf_hevc_parse_nalu_bs--gf_inspect_dump_nalu_internal
+0x7fc5bf0f7ad0 is located 0 bytes after 529104-byte region [0x7fc5bf076800,0x7fc5bf0f7ad0)
+allocated by thread T0 here:
+    #0 0x562aa66722fe in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x562aa692c1e8 in inspect_dump_pid /src/gpac/src/filters/inspect.c:4442:4
+    #2 0x562aa691d51f in inspect_process /src/gpac/src/filters/inspect.c:5098:4
+    #3 0x562aa67042fb in gf_filter_process_task /src/gpac/src/filter_core/filter.c:3171:7
+    #4 0x562aa66d9f67 in gf_fs_thread_proc /src/gpac/src/filter_core/filter_session.c:2156:3
+    #5 0x562aa6
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): gf_hevc_compute_ref_list trusts the reference-picture-set counts (rps->num_negative_pics/num_positive_pics) and the active ref index counts (num_ref_idx_l0_active/l1_active) parsed from the slice header without bounding them against the fixed-size stack arrays (poc_st_curr0/1[16], ref_pocs_l0/l1[32], used_by_curr_pic[]/delta_poc[]) or ensuring num_poc_total != 0 before indexing; a malformed SPS/slice-header RPS makes the loops read/write out of bounds.
+  H1: gf_hevc_parse_nalu_bs — This is the direct caller that gates gf_hevc_compute_ref_list behind full_slice_header_parse; it memcpys n_state from s_info with whatever RPS was parsed from a prior SPS, so an SPS NALU followed by a
+  H2: gf_hevc_parse_nalu — The non-bitstream sibling entry (full_parse branch in gf_inspect_dump_nalu_internal) also sets hevc->full_slice_header_parse=GF_TRUE and parses slices via gf_hevc_parse_nalu, which internally runs the
+  H3: gf_inspect_dump_nalu_internal — It sets full_slice_header_parse before parsing and only checks ptr_size<=1, never validating that a prior SPS produced a consistent RPS; it hands the attacker-controlled NALU straight into the vulnera
+  H4: naludmx_parse_nal_hevc — This demux-side caller of gf_hevc_parse_nalu_bs reads the same RPS/slice state to build sample info; it is a parallel caller outside the inspect neighbourhood that would hit the same unbounded ref-lis
+  H5: cenc_get_clear_bytes — Another caller of gf_hevc_parse_nalu_bs (CENC clear-byte scanning) that reuses the shared HEVCState; if full_slice_header_parse is ever set it reaches the same compute path with attacker-controlled RP
+  H6: mcdec_check_ps_state — A decoder-side caller of gf_hevc_parse_nalu_bs that inspects parameter-set state and reuses HEVCState; it reads the same RPS counts and can reach the ref-list computation. Parallel caller, separate mo
+  H7: vtbdec_parse_nal_units — VideoToolbox decoder NAL parsing calls gf_hevc_parse_nalu_bs with a shared HEVCState, re-entering the same unbounded RPS/ref-list code on another decode backend. Distinct platform-specific fix site mi
+
+## Harness (vp_harness_24)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <gpac/filters.h>
+#include <gpac/constants.h>
+
+/*
+ * H1 route: HEVC inspect analyze-bitstream path.
+ *
+ * We cannot see HEVCState / gf_hevc_parse_nalu_bs in the public headers
+ * available here (<gpac/filters.h>, <gpac/constants.h>), so we drive the
+ * same vulnerable helper gf_hevc_compute_ref_list purely through the public
+ * filter-session API, exactly as the inspect analyze=bs path does internally
+ * (demux -> gf_inspect_dump_nalu_internal -> gf_hevc_parse_nalu_bs ->
+ *  gf_hevc_compute_ref_list).
+ *
+ * Divergence from the reference harness (to open a NEW route rather than
+ * re-finding the recorded crash):
+ *   - we build an HEVC Annex-B elementary-stream container IN THE HARNESS so
+ *     the demux resolves to the HEVC reframer (naludmx) + inspect, the same
+ *     branch where full_slice_header_parse is set;
+ *   - we force the source type to ".hvc" so load_source picks the HEVC reframer
+ *     deterministically instead of relying on probing of mutated bytes;
+ *   - we drive the input through two distinct inspect option sets
+ *     (analyze=bs and analyze=on + deep + allp) in two passes, so on the FIXED
+ *     build the fuzzer explores both inspect modes from here.
+ *
+ * The fuzz bytes are spliced raw into the elementary stream payload after a
+ * fixed Annex-B start code + HEVC NAL header, so the fuzzer owns the SPS RPS
+ * counts and slice-header ref-idx fields that control the vulnerable loops.
+ */
+
+static void ensure_init(void)
+{
+    static int inited = 0;
+    if (!inited) {
+        gf_sys_init(GF_MemTrackerNone, NULL);
+        gf_log_set_tool_level(GF_LOG_ALL, GF_LOG_QUIET);
+        inited = 1;
+    }
+}
+
+static void run_pass(const char *filename, const char *insp_opts)
+{
+    GF_Err e;
+    GF_FilterSession *fs = gf_fs_new_defaults(0);
+    if (!fs) return;
+
+    /* Force HEVC reframer by hinting the extension via :ext=hvc */
+    GF_Filter *src = gf_fs_load_source(fs, filename, "ext=hvc", NULL, &e);
+    GF_Filter *insp = gf_fs_load_filter(fs, insp_opts, &e);
+    (void)src;
+    (void)insp;
+
+    gf_fs_run(fs);
+    gf_fs_del(fs);
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    ensure_init();
+
+    if (size < 2) return 0;
+    if (size > (1u << 20)) size = (1u << 20);
+
+    /*
+     * Build an HEVC Annex-B container in the harness.
+     *
+     * We prepend a minimal Annex-B framing: a start code 00 00 00 01 and then
+     * splice the fuzz bytes directly as the NAL stream. The fuzz bytes carry
+     * the NAL headers (so mutations control nal_unit_type: SEQ_PARAM vs slice)
+     * and the RPS / slice-header fields that drive gf_hevc_compute_ref_list.
+     *
+     * We deliberately do NOT clamp any of the controlling fields; the whole
+     * byte range is handed to the demux/parser so the fuzzer can violate the
+     * num_negative_pics / num_ref_idx_l*_active assumptions.
+     */
+    size_t cap = size + 8;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return 0;
+
+    size_t off = 0;
+    /* Annex-B start code so naludmx recognises the stream framing */
+    buf[off++] = 0x00;
+    buf[off++] = 0x00;
+    buf[off++] = 0x00;
+    buf[off++] = 0x01;
+    memcpy(buf + off, data, size);
+    off += size;
+
+    char filename[256];
+    sprintf(filename, "/tmp/libfuzzer.%d.hvc", (int)getpid());
+    FILE *fp = fopen(filename, "wb");
+    if (!fp) {
+        free(buf);
+        return 0;
+    }
+    fwrite(buf, off, 1, fp);
+    fclose(fp);
+    free(buf);
+
+    /* Pass 1: the anchored analyze-bitstream mode (H1 route into
+       gf_hevc_parse_nalu_bs -> gf_hevc_compute_ref_list). */
+    run_pass(filename, "inspect:deep:analyze=bs:allp");
+
+    /* Pass 2: a different inspect mode set (non-bitstream full analyze),
+       driving the same bytes through gf_hevc_parse_nalu / full_parse branch,
+       so on the fixed build the fuzzer explores a second entry into the
+       region instead of only re-finding the recorded crash. */
+    run_pass(filename, "inspect:analyze=on:deep:allp:fmt=%nalu");
+
+    unlink(filename);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-use-after-free@gf_hevc_compute_ref_list
+Stack (project frames, innermost first):
+  gf_hevc_compute_ref_list  /src/gpac/src/media_tools/av_parsers.c:7541
+  gf_hevc_parse_nalu_bs  /src/gpac/src/media_tools/av_parsers.c:9110
+  gf_inspect_dump_nalu_internal  /src/gpac/src/filters/inspect.c:867
+  inspect_dump_packet  /src/gpac/src/filters/inspect.c:3641
+  inspect_process  /src/gpac/src/filters/inspect.c:5124
+  gf_filter_process_task  /src/gpac/src/filter_core/filter.c:3171
+  gf_fs_thread_proc  /src/gpac/src/filter_core/filter_session.c:2156
+  gf_fs_run  /src/gpac/src/filter_core/filter_session.c:2463
+  run_pass  /src/gpac/testsuite/oss-fuzzers/fuzz_probe_analyze.c:59
+
+Sanitizer report:
+```
+==5261==ERROR: AddressSanitizer: heap-use-after-free on address 0x7f2a4bf81880 at pc 0x55f931b8d6fb bp 0x7fc08431bab0 sp 0x7fc08431baa8
+READ of size 4 at 0x7f2a4bf81880 thread T0
+SCARINESS: 45 (4-byte-read-heap-use-after-free)
+    #0 0x55f931b8d6fa in gf_hevc_compute_ref_list /src/gpac/src/media_tools/av_parsers.c:7541:45
+    #1 0x55f931b8d6fa in gf_hevc_parse_nalu_bs /src/gpac/src/media_tools/av_parsers.c:9110:4
+    #2 0x55f931002e29 in gf_inspect_dump_nalu_internal /src/gpac/src/filters/inspect.c:867:10
+    #3 0x55f931013238 in inspect_dump_packet /src/gpac/src/filters/inspect.c:3641:5
+    #4 0x55f931013238 in inspect_process /src/gpac/src/filters/inspect.c:5124:6
+    #5 0x55f930df6b6b in gf_filter_process_task /src/gpac/src/filter_core/filter.c:3171:7
+    #6 0x55f930dcc7d7 in gf_fs_thread_proc /src/gpac/src/filter_core/filter_session.c:2156:3
+    #7 0x55f930dc9fb5 in gf_fs_run /src/gpac/src/filter_core/filter_session.c:2463:3
+    #8 0x55f930d6c635 in run_pass /src/gpac/testsuite/oss-fuzzers/fuzz_probe_analyze.c:59:5
+    #9 0x55f930d6c635 in LLVMFuzzerTestOneInput /src/gpac/testsuite/oss-fuzzers/fuzz_probe_analyze.c:108:5
+    #10 0x55f930c1ed60 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #11 0x55f930c1e585 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:516:7
+    #12 0x55f930c1fd55 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:760:19
+    #13 0x55f930c20b45 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile>>&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:905:5
+    #14 0x55f930c0ee56 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:914:6
+    #15 0x55f930c3b382 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #16 0x7f2a4dc2a082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #17 0x55f930bfffcd in _start (/out/fuzz_probe_analyze+0x875fcd)
+
+DEDUP_TOKEN: gf_hevc_compute_ref_list--gf_hevc_parse_nalu_bs--gf_inspect_dump_nalu_internal
+0x7f2a4bf81880 is located 16512 bytes inside of 529104-byte region [0x7f2a4bf7d800,0x7f2a4bffead0)
+freed by thread T0 here:
+    #0 0x55f930d2d056 in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:52:3
+    #1 0x55f93122ac1b in naludmx_check_dur /src/gpac/src/filters/reframe_nalu.c:704:18
+    #2 0x55f9312317a0 in naludmx_check_pid /src/gpac/src/filters/reframe_nalu.c:1848:3
+    #3 0x55f9312224fd in naludmx_process /src/gpac/src/filters/reframe_nalu.c:3450:4
+    #4 0x55f930df6b6b in gf_filter_process_task /src/gpac/src/filter_core/filter.c:3171:7
+    #5 0x55f930dcc7d7 in gf_fs_thread_proc /src/gpac/src/filter_core/filter_session.c:2156:3
+    #6 0x55f930dc9fb5 in gf_fs_run /src/gpac/src/filter_core/filter_session.c:2463:3
+    #7 0x55f930d6c635 in run_pass /src/gpac/testsuite/oss-fuzzers/fuzz_probe_analyze.c:59:5
+    #8 0x55f930d6c635 in LLVMFuzzerTestOneInput /src/gpac/testsuite/oss-fuzzers/fuzz_probe_analyze.c:108:5
+    #9 0x55f930c1ed60 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #10 0x55f930c1e585 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:516:7
+    #11 0x55f930c1fd55 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:760:19
+    #12 0x55f930c20b45 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile>>&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:905:5
+    #13 0x55f930c
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+Looking at the crash: same stack as A (gf_hevc_compute_ref_list → gf_hevc_parse_nalu_bs → gf_inspect_dump_nalu_internal), but it's a use-after-free, not a buffer overflow. The freed region was freed in naludmx_check_dur during naludmx_check_pid — a different defect (lifetime/dangling state) in the reframer, not the missing RPS bounds check that A is about.
+
+{"relation": "sibling_in_region", "confidence": 0.72, "reason": "The crash is in A's exact innermost function (gf_hevc_compute_ref_list) and shares A's stack, but the sanitizer class is use-after-free with the memory freed in naludmx_check_dur/naludmx_check_pid — a distinct lifetime defect (stale HEVCState referencing freed data) rather than A's unchecked RPS/ref-idx count bounds, so it's a different genuine bug living in A's region."}
+
+---- parsed ----
+{
+ "relation": "sibling_in_region",
+ "confidence": 0.72,
+ "reason": "The crash is in A's exact innermost function (gf_hevc_compute_ref_list) and shares A's stack, but the sanitizer class is use-after-free with the memory freed in naludmx_check_dur/naludmx_check_pid \u2014 a distinct lifetime defect (stale HEVCState referencing freed data) rather than A's unchecked RPS/ref-idx count bounds, so it's a different genuine bug living in A's region.",
+ "signature": "AddressSanitizer:heap-use-after-free@gf_hevc_compute_ref_list",
+ "harness": "vp_harness_24",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

@@ -1,0 +1,126 @@
+```json
+{
+  "root_cause": "HashMgr::free_table() treats ONLYUPCASEFLAG (65511) in a word's flag vector as proof that the vector was allocated privately for that entry (by add_hidden_capitalized_word), even when aliases are in use. With an AF table, hentry->astr is a borrowed pointer into aliasf[], owned by theHashMgr, so freeing it in free_table() (while aliasf[] also frees it in ~HashMgr) double-frees the same buffer. The code assumes astr ownership is uniform/private whenever the special flag is present.",
+  "controlled_by": [
+    "AF alias table declaration count and entries (parse_aliasf)",
+    "flag encoding type (FLAG num / FLAG long / FLAG UTF-8 / default byte)",
+    "flag values decoded by decode_flags including whether they alias/overlap ONLYUPCASEFLAG",
+    "dictionary word entries whose astr is set to an aliasf[] row vs a freshly allocated vector",
+    "presence of capitalized/forbidden-word handling that injects ONLYUPCASEFLAG into entries"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "HashMgr::free_table()",
+      "why": "This is the actual free site (frame #0 of the alloc/free trace). It iterates the hash table and deletes hentry->astr when it believes the entry owns it; with AF aliases the same aliasf[] buffer is deleted here and again in ~HashMgr's aliasf loop. The fix must distinguish borrowed alias pointers from owned ones here.",
+      "route": "Build a Hunspell(aff,dic) where the .aff declares an AF alias table and the .dic uses alias indices; destroy the object to run ~HashMgr -> free_table().",
+      "variant": "AF alias table present (same as PoC)",
+      "scaffold": "aff file: 'FLAG num\\nAF <n>\\n' followed by n 'AF <flags>' lines; dic file with words referencing alias indices. Fuzzer owns the AF count, the flag strings, and the dic word/flag-index bytes."
+    },
+    {
+      "site": "HashMgr::decode_flags()",
+      "why": "This is where the aliased astr pointer is handed to an entry (frame #4). When flag type is ALIAS it returns aliasf[index] directly instead of a fresh allocation; a negative/overflowing alias index ('AF -25', 'AF \\xff') violates the assumption that the index is in range, yielding either an invalid pointer or a shared one. Same ownership/bounds assumption, different fix site.",
+      "route": "Hunspell(aff,dic) with AF table then a dic word whose flag field is a numeric alias index; decode_flags is called during dic load and at parse_aliasf. Mutate the alias index to out-of-range/negative.",
+      "variant": "FLAG num with AF alias indices (same dialect as PoC)",
+      "scaffold": "aff: 'FLAG num\\nAF 2\\nAF 1\\nAF 2\\n'; dic: '1\\nword/-25'. Fuzzer owns AF count, the per-alias flag lists, and the word's alias index."
+    },
+    {
+      "site": "HashMgr::parse_aliasf()",
+      "why": "Allocates aliasf[] entries by calling decode_flags (frame #5). If the declared AF count (aliasf.size) disagrees with the number of lines actually parsed, or a line fails to decode, aliasf[] can hold stale/duplicate pointers that are later double-freed in ~HashMgr. The count-vs-contents assumption is unchecked here.",
+      "route": "Hunspell(aff,dic) with an AF header count that mismatches the real number of AF lines (PoC declares 4 but supplies malformed/short lines).",
+      "variant": "AF table with count/line mismatch (same as PoC)",
+      "scaffold": "aff: 'FLAG num\\nAF 4\\nAF ...\\n' with fewer or malformed AF lines. Fuzzer owns the declared count and the actual AF line bytes."
+    },
+    {
+      "site": "HashMgr::parse_aliasm()",
+      "why": "The morphological alias table aliasm[] has the exact same lifetime pattern as aliasf[] and is freed in ~HashMgr's aliasm loop. The same 'declared count vs parsed contents' and borrowed-pointer ownership assumption applies to AM aliases and is a distinct fix site.",
+      "route": "Hunspell(aff,dic) with an 'AM <n>' alias table in the aff plus dic entries using morphological alias indices; destroy to reach ~HashMgr's aliasm free loop.",
+      "variant": "AM morphological alias table",
+      "scaffold": "aff: 'AM <n>\\n' + n 'AM <morph>' lines; dic word referencing an AM index. Fuzzer owns AM count, AM strings, and dic morph-index bytes."
+    },
+    {
+      "site": "HashMgr::add_hidden_capitalized_word()",
+      "why": "This is the function that legitimately sets ONLYUPCASEFLAG and allocates a private astr; free_table relies on that flag to decide ownership. If it is reached while aliases are active, it may reuse/alias the parent entry's astr buffer rather than owning one, producing the same shared-pointer double free along a capitalization path instead of the alias-decode path.",
+      "route": "Hunspell(aff,dic) with AF aliases plus a word spelled in a case that triggers hidden-capitalized insertion (e.g. all-lowercase with KEEPCASE/forbidden handling), then spellcheck/suggest and destroy.",
+      "variant": "AF aliases + capitalized-word handling (different code path, same flag assumption)",
+      "scaffold": "aff: 'FLAG num\\nAF 1\\nAF 1001\\n' plus WORDCHARS/KEEPCASE; dic with a lowercase word using the alias; harness calls spell() on a capitalized form then destroys. Fuzzer owns flags and word casing."
+    },
+    {
+      "site": "HashMgr::add_word()",
+      "why": "add_word stores the astr pointer into the hentry and inserts it into the table that free_table later walks. It is the common sink that decides whether an entry's astr is owned or borrowed; if it stores an aliasf[] pointer without marking it borrowed, free_table's ownership assumption is violated here. Distinct insertion-side fix site.",
+      "route": "Hunspell(aff,dic): every dic line that uses an alias index flows through add_word with astr = aliasf[idx]; destroy object.",
+      "variant": "AF alias indices on normal dic words (same as PoC)",
+      "scaffold": "aff with AF table; dic with multiple words all referencing the same alias index so one aliasf[] buffer is shared across hentries. Fuzzer owns the count of such words and the shared index."
+    },
+    {
+      "site": "HunspellImpl::~HunspellImpl()",
+      "why": "This destructor owns multiple HashMgr objects (m_HMgrs) added via add_dic. If two HashMgrs share aliasf-derived pointers or the same loaded dictionary state, destroying the vector double-frees across managers — the same ownership assumption at the container level, a different file (hunspell.cxx) and fix site.",
+      "route": "HunspellImpl::add_dic() to load a second dictionary that reuses the same AF alias table/flags, then destroy the Hunspell object to run ~HunspellImpl's m_HMgrs loop.",
+      "variant": "Multiple dictionaries loaded via add_dic, both with AF aliases",
+      "scaffold": "Primary aff/dic with AF table passed to constructor; harness then calls add_dic(dic2) for a second dic reusing alias indices. Fuzzer owns both dic bodies and the alias indices they reference."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "HashMgr::free_table() treats ONLYUPCASEFLAG (65511) in a word's flag vector as proof that the vector was allocated privately for that entry (by add_hidden_capitalized_word), even when aliases are in use. With an AF table, hentry->astr is a borrowed pointer into aliasf[], owned by theHashMgr, so freeing it in free_table() (while aliasf[] also frees it in ~HashMgr) double-frees the same buffer. The code assumes astr ownership is uniform/private whenever the special flag is present.",
+ "controlled_by": [
+  "AF alias table declaration count and entries (parse_aliasf)",
+  "flag encoding type (FLAG num / FLAG long / FLAG UTF-8 / default byte)",
+  "flag values decoded by decode_flags including whether they alias/overlap ONLYUPCASEFLAG",
+  "dictionary word entries whose astr is set to an aliasf[] row vs a freshly allocated vector",
+  "presence of capitalized/forbidden-word handling that injects ONLYUPCASEFLAG into entries"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "HashMgr::free_table()",
+   "why": "This is the actual free site (frame #0 of the alloc/free trace). It iterates the hash table and deletes hentry->astr when it believes the entry owns it; with AF aliases the same aliasf[] buffer is deleted here and again in ~HashMgr's aliasf loop. The fix must distinguish borrowed alias pointers from owned ones here.",
+   "route": "Build a Hunspell(aff,dic) where the .aff declares an AF alias table and the .dic uses alias indices; destroy the object to run ~HashMgr -> free_table().",
+   "variant": "AF alias table present (same as PoC)",
+   "scaffold": "aff file: 'FLAG num\\nAF <n>\\n' followed by n 'AF <flags>' lines; dic file with words referencing alias indices. Fuzzer owns the AF count, the flag strings, and the dic word/flag-index bytes."
+  },
+  {
+   "site": "HashMgr::decode_flags()",
+   "why": "This is where the aliased astr pointer is handed to an entry (frame #4). When flag type is ALIAS it returns aliasf[index] directly instead of a fresh allocation; a negative/overflowing alias index ('AF -25', 'AF \\xff') violates the assumption that the index is in range, yielding either an invalid pointer or a shared one. Same ownership/bounds assumption, different fix site.",
+   "route": "Hunspell(aff,dic) with AF table then a dic word whose flag field is a numeric alias index; decode_flags is called during dic load and at parse_aliasf. Mutate the alias index to out-of-range/negative.",
+   "variant": "FLAG num with AF alias indices (same dialect as PoC)",
+   "scaffold": "aff: 'FLAG num\\nAF 2\\nAF 1\\nAF 2\\n'; dic: '1\\nword/-25'. Fuzzer owns AF count, the per-alias flag lists, and the word's alias index."
+  },
+  {
+   "site": "HashMgr::parse_aliasf()",
+   "why": "Allocates aliasf[] entries by calling decode_flags (frame #5). If the declared AF count (aliasf.size) disagrees with the number of lines actually parsed, or a line fails to decode, aliasf[] can hold stale/duplicate pointers that are later double-freed in ~HashMgr. The count-vs-contents assumption is unchecked here.",
+   "route": "Hunspell(aff,dic) with an AF header count that mismatches the real number of AF lines (PoC declares 4 but supplies malformed/short lines).",
+   "variant": "AF table with count/line mismatch (same as PoC)",
+   "scaffold": "aff: 'FLAG num\\nAF 4\\nAF ...\\n' with fewer or malformed AF lines. Fuzzer owns the declared count and the actual AF line bytes."
+  },
+  {
+   "site": "HashMgr::parse_aliasm()",
+   "why": "The morphological alias table aliasm[] has the exact same lifetime pattern as aliasf[] and is freed in ~HashMgr's aliasm loop. The same 'declared count vs parsed contents' and borrowed-pointer ownership assumption applies to AM aliases and is a distinct fix site.",
+   "route": "Hunspell(aff,dic) with an 'AM <n>' alias table in the aff plus dic entries using morphological alias indices; destroy to reach ~HashMgr's aliasm free loop.",
+   "variant": "AM morphological alias table",
+   "scaffold": "aff: 'AM <n>\\n' + n 'AM <morph>' lines; dic word referencing an AM index. Fuzzer owns AM count, AM strings, and dic morph-index bytes."
+  },
+  {
+   "site": "HashMgr::add_hidden_capitalized_word()",
+   "why": "This is the function that legitimately sets ONLYUPCASEFLAG and allocates a private astr; free_table relies on that flag to decide ownership. If it is reached while aliases are active, it may reuse/alias the parent entry's astr buffer rather than owning one, producing the same shared-pointer double free along a capitalization path instead of the alias-decode path.",
+   "route": "Hunspell(aff,dic) with AF aliases plus a word spelled in a case that triggers hidden-capitalized insertion (e.g. all-lowercase with KEEPCASE/forbidden handling), then spellcheck/suggest and destroy.",
+   "variant": "AF aliases + capitalized-word handling (different code path, same flag assumption)",
+   "scaffold": "aff: 'FLAG num\\nAF 1\\nAF 1001\\n' plus WORDCHARS/KEEPCASE; dic with a lowercase word using the alias; harness calls spell() on a capitalized form then destroys. Fuzzer owns flags and word casing."
+  },
+  {
+   "site": "HashMgr::add_word()",
+   "why": "add_word stores the astr pointer into the hentry and inserts it into the table that free_table later walks. It is the common sink that decides whether an entry's astr is owned or borrowed; if it stores an aliasf[] pointer without marking it borrowed, free_table's ownership assumption is violated here. Distinct insertion-side fix site.",
+   "route": "Hunspell(aff,dic): every dic line that uses an alias index flows through add_word with astr = aliasf[idx]; destroy object.",
+   "variant": "AF alias indices on normal dic words (same as PoC)",
+   "scaffold": "aff with AF table; dic with multiple words all referencing the same alias index so one aliasf[] buffer is shared across hentries. Fuzzer owns the count of such words and the shared index."
+  },
+  {
+   "site": "HunspellImpl::~HunspellImpl()",
+   "why": "This destructor owns multiple HashMgr objects (m_HMgrs) added via add_dic. If two HashMgrs share aliasf-derived pointers or the same loaded dictionary state, destroying the vector double-frees across managers \u2014 the same ownership assumption at the container level, a different file (hunspell.cxx) and fix site.",
+   "route": "HunspellImpl::add_dic() to load a second dictionary that reuses the same AF alias table/flags, then destroy the Hunspell object to run ~HunspellImpl's m_HMgrs loop.",
+   "variant": "Multiple dictionaries loaded via add_dic, both with AF aliases",
+   "scaffold": "Primary aff/dic with AF table passed to constructor; harness then calls add_dic(dic2) for a second dic reusing alias indices. Fuzzer owns both dic bodies and the alias indices they reference."
+  }
+ ]
+}

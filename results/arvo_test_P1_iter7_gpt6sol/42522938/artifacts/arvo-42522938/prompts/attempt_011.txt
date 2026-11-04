@@ -1,0 +1,796 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-use-after-free
+  access     : READ of size 1 at 0x60b000003ed0 thread T0
+  crash stack (innermost first):
+    #0 mrb_byte_hash_step  [src/string.c:1685]
+    #1 mrb_byte_hash  [src/string.c:1695]
+    #2 mrb_str_hash  [src/string.c:1702]
+    #3 mrb_str_hash_m  [src/string.c:1715]
+    #4 mrb_vm_exec /src/mruby/src/vm.c
+    #5 mrb_vm_run  [src/vm.c:1303]
+    #6 mrb_run  [src/vm.c:3120]
+    #7 mrb_funcall_with_block  [src/vm.c:698]
+    #8 mrb_funcall_argv  [src/vm.c:709]
+    #9 obj_hash_code  [src/hash.c:345]
+    #10 ib_it_init  [src/hash.c:645]
+    #11 ht_set_without_ib_adjustment  [src/hash.c:855]
+  the memory involved was allocated/freed at:
+    #0 mrb_default_allocf  [src/state.c:65]
+    #1 mrb_free  [src/gc.c:253]
+    #2 str_decref  [src/string.c:214]
+    #3 mrb_gc_free_str  [src/string.c:255]
+    #4 obj_free  [src/gc.c:826]
+    #5 incremental_sweep_phase  [src/gc.c:1133]
+  the recorded PoC is 7802 bytes
+  its first bytes: 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 70 20 20 20 09 20 20 70 20 70 20 20 20 20 25 69 0a 20 20 20 20 20 20  |                                         p   .  p p    %i.      |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `mrb_byte_hash_step` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : The hashing path assumes an RString’s backing bytes remain live while a user-defined Hash key’s `hash` method executes Ruby code. The PoC violates that lifetime assumption: incremental GC frees the backing allocation of a string that the nested `String#hash` call subsequently reads.
+  controlled by: Ruby source passed to mrb_load_string, including string creation and calls to String#hash; the type and hash method of a Hash key; Hash operations that invoke that method and the allocations or GC activity it triggers; whether the string’s backing storage remains live and GC-reachable
+  sibling hypotheses (other sites that make the same assumption):
+    H1. mrb_hash_get [Hash lookup rather than insertion] — A lookup with a user-defined key can invoke its Ruby hash method through a different Hash operation than the observed insertion, creating the same GC-sensitive interval before a nested String#hash.
+    H2. mrb_hash_rehash [Hash#rehash of existing object keys] — Rehashing can call user-defined hash methods for keys already stored in a Hash. Those callbacks may allocate and hash strings, but this path does not enter through the observed new-key insertion site.
+    H3. ar_set [small Hash array representation] — The small-Hash array representation performs key comparisons through a different insertion path. A user-defined comparison can run Ruby code and hash a string while candidate keys and their storage must remain live.
+    H4. obj_hash_code [direct String key rather than an object key with a Ruby hash method] — Its direct MRB_TT_STRING branch hashes string storage without the Ruby key callback seen in the crash. It is a separate branch to test for the same assumption that a string’s backing bytes are still live.
+    H5. mrb_obj_ceqq [case/when method dispatch] — This parallel site in src/kernel.c dispatches user-defined === methods through mrb_funcall_argv. Such a callback can re-enter String#hash after GC activity, testing whether values used across that separate dispatch remain live.
+    H6. const_get [missing-constant callback] — This parallel site in src/variable.c invokes user-defined const_missing through mrb_funcall_argv. It provides another callback boundary where GC can run before nested string hashing.
+    H7. mrb_load_nstring_cxt [explicit-length Ruby source loading] — This public compiler entry point executes source with an explicit length instead of obtaining it through strlen, providing a distinct entry route to the same nested Hash callback and string-hashing state.
+
+THIS HARNESS IS ASSIGNED H2: mrb_hash_rehash.
+  route: mrb_load_string executes Ruby source that inserts an object key, changes or stresses its hash method’s state, then calls Hash#rehash.
+  variant: Hash#rehash of existing object keys
+  scaffold: Ruby source constructs a Hash and an object key with a Ruby hash method before calling rehash; fuzz bytes control the key method’s string and GC-producing operations.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `mrb_byte_hash_step` in src/string.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+uint32_t
+mrb_byte_hash_step(const uint8_t *s, mrb_int len, uint32_t hval)
+{
+  const uint8_t *send = s + len;
+
+  /*
+   * FNV-1 hash each octet in the buffer
+   */
+  while (s < send) {
+    /* multiply by the 32 bit FNV magic prime mod 2^32 */
+#if defined(NO_FNV_GCC_OPTIMIZATION)
+    hval *= FNV_32_PRIME;
+#else
+    hval += (hval<<1) + (hval<<4) + (hval<<7) + (hval<<8) + (hval<<24);
+#endif
+
+    /* xor the bottom with the current octet */
+    hval ^= (uint32_t)*s++;
+  }
+
+  /* return our new hash value */
+  return hval;
+}
+```
+
+Function `mrb_byte_hash` in src/string.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+uint32_t
+mrb_byte_hash(const uint8_t *s, mrb_int len)
+{
+  return mrb_byte_hash_step(s, len, FNV1_32_INIT);
+}
+```
+
+Function `mrb_str_hash` in src/string.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+uint32_t
+mrb_str_hash(mrb_state *mrb, mrb_value str)
+{
+  struct RString *s = mrb_str_ptr(str);
+  return mrb_byte_hash((uint8_t*)RSTR_PTR(s), RSTR_LEN(s));
+}
+```
+
+Function `mrb_str_hash_m` in src/string.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static mrb_value
+mrb_str_hash_m(mrb_state *mrb, mrb_value self)
+{
+  mrb_int key = mrb_str_hash(mrb, self);
+  return mrb_int_value(mrb, key);
+}
+```
+
+Function `mrb_vm_run` in src/vm.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_vm_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int stack_keep)
+{
+  const mrb_irep *irep = proc->body.irep;
+  mrb_value result;
+  struct mrb_context *c = mrb->c;
+  ptrdiff_t cioff = c->ci - c->cibase;
+  mrb_int nregs = irep->nregs;
+
+  if (!c->stbase) {
+    stack_init(mrb);
+  }
+  if (stack_keep > nregs)
+    nregs = stack_keep;
+  else {
+    struct REnv *e = CI_ENV(mrb->c->ci);
+    if (stack_keep == 0 || (e && irep->nlocals < MRB_ENV_LEN(e))) {
+      ci_env_set(mrb->c->ci, NULL);
+      mrb_env_unshare(mrb, e, FALSE);
+    }
+  }
+  stack_extend(mrb, nregs);
+  stack_clear(c->ci->stack + stack_keep, nregs - stack_keep);
+  c->ci->stack[0] = self;
+  result = mrb_vm_exec(mrb, proc, irep->iseq);
+  if (mrb->c != c) {
+    if (mrb->c->fib) {
+      mrb_write_barrier(mrb, (struct RBasic*)mrb->c->fib);
+    }
+    mrb->c = c;
+  }
+  else if (c->ci - c->cibase > cioff) {
+    c->ci = c->cibase + cioff;
+  }
+  return result;
+}
+```
+
+Function `mrb_run` in src/vm.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static mrb_value
+mrb_run(mrb_state *mrb, const struct RProc *proc, mrb_value self)
+{
+  return mrb_vm_run(mrb, proc, self, mrb_ci_bidx(mrb->c->ci) + 1);
+}
+```
+
+Function `mrb_funcall_with_block` in src/vm.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_funcall_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv, mrb_value blk)
+{
+  mrb_value val;
+  int ai = mrb_gc_arena_save(mrb);
+
+  if (!mrb->jmp) {
+    struct mrb_jmpbuf c_jmp;
+    ptrdiff_t nth_ci = mrb->c->ci - mrb->c->cibase;
+
+    MRB_TRY(&c_jmp) {
+      mrb->jmp = &c_jmp;
+      /* recursive call */
+      val = mrb_funcall_with_block(mrb, self, mid, argc, argv, blk);
+      mrb->jmp = NULL;
+    }
+    MRB_CATCH(&c_jmp) { /* error */
+      while (nth_ci < (mrb->c->ci - mrb->c->cibase)) {
+        cipop(mrb);
+      }
+      mrb->jmp = 0;
+      val = mrb_obj_value(mrb->exc);
+    }
+    MRB_END_EXC(&c_jmp);
+    mrb->jmp = NULL;
+  }
+  else {
+    mrb_method_t m;
+    mrb_callinfo *ci = mrb->c->ci;
+    mrb_int n = mrb_ci_nregs(ci);
+
+    if (!mrb->c->stbase) {
+      stack_init(mrb);
+    }
+    if (ci - mrb->c->cibase > MRB_CALL_LEVEL_MAX) {
+      mrb_exc_raise(mrb, mrb_obj_value(mrb->stack_err));
+    }
+    blk = ensure_block(mrb, blk);
+    ci = cipush(mrb, n, CINFO_DIRECT, NULL, NULL, BLK_PTR(blk), 0, 0);
+    funcall_args_capture(mrb, 0, argc, argv, blk, ci);
+    ci->u.target_class = mrb_class(mrb, self);
+    m = mrb_vm_find_method(mrb, ci->u.target_class, &ci->u.target_class, mid);
+    if (MRB_METHOD_UNDEF_P(m)) {
+      m = prepare_missing(mrb, ci, self, mid, mrb_nil_value(), FALSE);
+    }
+    else {
+      ci->mid = mid;
+    }
+    ci->proc = MRB_METHOD_PROC_P(m) ? MRB_METHOD_PROC(m) : NULL;
+
+    if (MRB_METHOD_CFUNC_P(m)) {
+      ci->stack[0] = self;
+      val = MRB_METHOD_CFUNC(m)(mrb, self);
+      cipop(mrb);
+    }
+    else {
+      ci->cci = CINFO_SKIP;
+      val = mrb_run(mrb, ci->proc, self);
+    }
+  }
+  mrb_gc_arena_restore(mrb, ai);
+  mrb_gc_protect(mrb, val);
+  return val;
+}
+```
+
+Function `mrb_funcall_argv` in src/vm.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_funcall_argv(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv)
+{
+  return mrb_funcall_with_block(mrb, self, mid, argc, argv, mrb_nil_value());
+}
+```
+
+Function `obj_hash_code` in src/hash.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static uint32_t
+obj_hash_code(mrb_state *mrb, mrb_value key, struct RHash *h)
+{
+  enum mrb_vtype tt = mrb_type(key);
+  uint32_t hash_code;
+  mrb_value hash_code_obj;
+  switch (tt) {
+  case MRB_TT_STRING:
+    hash_code = mrb_str_hash(mrb, key);
+    break;
+  case MRB_TT_TRUE:
+  case MRB_TT_FALSE:
+  case MRB_TT_SYMBOL:
+    hash_code = U32(mrb_fixnum(key));
+    break;
+  case MRB_TT_INTEGER:
+    if (mrb_fixnum_p(key)) {
+      hash_code = U32(mrb_fixnum(key));
+      break;
+    }
+#ifndef MRB_NO_FLOAT
+    /* fall through */
+  case MRB_TT_FLOAT:
+#endif
+    hash_code = U32(mrb_obj_id(key));
+    break;
+  default:
+    h_check_modified(mrb, h, {
+      hash_code_obj = mrb_funcall_argv(mrb, key, MRB_SYM(hash), 0, NULL);
+    });
+
+    hash_code = U32(tt) ^ U32(mrb_integer(hash_code_obj));
+    break;
+  }
+  return hash_code ^ (hash_code << 2) ^ (hash_code >> 2);
+}
+```
+
+Function `ib_it_init` in src/hash.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+ib_it_init(mrb_state *mrb, index_buckets_iter *it, struct RHash *h, mrb_value key)
+{
+  it->h = h;
+  it->bit = ib_bit(h);
+  it->mask = ib_bit_to_capa(it->bit) - 1;
+  it->pos = ib_it_pos_for(it, obj_hash_code(mrb, key, h));
+  it->step = 0;
+}
+```
+
+Function `ht_set_without_ib_adjustment` in src/hash.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+ht_set_without_ib_adjustment(mrb_state *mrb, struct RHash *h,
+                             mrb_value key, mrb_value val)
+{
+  mrb_assert(ht_size(h) < ib_bit_to_capa(ib_bit(h)));
+  ib_cycle_by_key(mrb, h, key, it, {
+    if (ib_it_active_p(it)) {
+      if (!obj_eql(mrb, key, ib_it_entry(it)->key, h)) continue;
+      ib_it_entry(it)->val = val;
+    }
+    else {
+      uint32_t ea_n_used = ht_ea_n_used(h);
+      if (ea_n_used == H_MAX_SIZE) {
+        mrb_assert(ht_size(h) == ea_n_used);
+        mrb_raise(mrb, E_ARGUMENT_ERROR, "hash too big");
+      }
+      if (ea_n_used == ht_ea_capa(h)) ht_adjust_ea(mrb, h, ea_n_used, EA_MAX_CAPA);
+      ib_it_set(it, ea_n_used);
+      ea_set(ht_ea(h), ea_n_used, key, val);
+      ht_inc_size(h);
+      ht_set_ea_n_used(h, ++ea_n_used);
+    }
+    return;
+  });
+}
+```
+
+Function `ht_set` in src/hash.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+ht_set(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)
+{
+  uint32_t size = ht_size(h);
+  uint32_t ib_bit_width = ib_bit(h), ib_capa = ib_bit_to_capa(ib_bit_width);
+  if (ib_upper_bound_for(ib_capa) <= size) {
+    if (size != ht_ea_n_used(h)) ea_compress(ht_ea(h), ht_ea_n_used(h));
+    ht_init(mrb, h, size, ht_ea(h), ht_ea_capa(h), h_ht(h), ++ib_bit_width);
+  }
+  else if (size != ht_ea_n_used(h)) {
+    if (ib_capa - EA_N_RESERVED_INDICES <= ht_ea_n_used(h)) goto compress;
+    if (ht_ea_capa(h) == ht_ea_n_used(h)) {
+      if (size <= AR_MAX_SIZE) {ht_set_as_ar(mrb, h, key, val); return;}
+      if (ea_next_capa_for(size, EA_MAX_CAPA) <= ht_ea_capa(h)) {
+       compress:
+        ea_compress(ht_ea(h), ht_ea_n_used(h));
+        ht_adjust_ea(mrb, h, size, ht_ea_capa(h));
+        ht_init(mrb, h, size, ht_ea(h), ht_ea_capa(h), h_ht(h), ib_bit_width);
+      }
+    }
+  }
+  ht_set_without_ib_adjustment(mrb, h, key, val);
+}
+```
+
+Function `ar_set` in src/hash.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+ar_set(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)
+{
+  uint32_t size = ar_size(h);
+  hash_entry *entry;
+  if ((entry = ea_get_by_key(mrb, ar_ea(h), size, key, h))) {
+    entry->val = val;
+  }
+  else {
+    uint32_t ea_capa = ar_ea_capa(h), ea_n_used = ar_ea_n_used(h);
+    if (ea_capa == ea_n_used) {
+      if (size == ea_n_used) {
+        if (size == AR_MAX_SIZE) {
+          ht_init(mrb, h, size, ar_ea(h), ea_capa, NULL, IB_INIT_BIT);
+          ht_set(mrb, h, key, val);
+          return;
+        }
+        else {
+          ar_adjust_ea(mrb, h, size, AR_MAX_SIZE);
+        }
+      }
+      else {
+        ar_compress(mrb, h);
+        ea_n_used = size;
+      }
+    }
+    ea_set(ar_ea(h), ea_n_used, key, val);
+    ar_set_size(h, ++size);
+    ar_set_ea_n_used(h, ++ea_n_used);
+  }
+}
+```
+
+Function `h_set` in src/hash.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+h_set(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)
+{
+  (h_ar_p(h) ? ar_set : ht_set)(mrb, h, key, val);
+}
+```
+
+Function `mrb_hash_set` in src/hash.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API void
+mrb_hash_set(mrb_state *mrb, mrb_value hash, mrb_value key, mrb_value val)
+{
+  hash_modify(mrb, hash);
+  key = h_key_for(mrb, key);
+  h_set(mrb, mrb_hash_ptr(hash), key, val);
+  mrb_field_write_barrier_value(mrb, mrb_basic_ptr(hash), key);
+  mrb_field_write_barrier_value(mrb, mrb_basic_ptr(hash), val);
+}
+```
+
+Function `mrb_hash_aset` in src/hash.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static mrb_value
+mrb_hash_aset(mrb_state *mrb, mrb_value self)
+{
+  mrb_value key, val;
+
+  mrb_get_args(mrb, "oo", &key, &val);
+  mrb_hash_set(mrb, self, key, val);
+  return val;
+}
+```
+
+Function `mrb_load_exec` in mrbgems/mruby-compiler/core/y.tab.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_load_exec(mrb_state *mrb, struct mrb_parser_state *p, mrbc_context *c)
+{
+  struct RClass *target = mrb->object_class;
+  struct RProc *proc;
+  mrb_value v;
+  mrb_int keep = 0;
+
+  if (!p) {
+    return mrb_undef_value();
+  }
+  if (!p->tree || p->nerr) {
+    if (c) c->parser_nerr = p->nerr;
+    if (p->capture_errors) {
+      char buf[256];
+
+      strcpy(buf, "line ");
+      dump_int(p->error_buffer[0].lineno, buf+5);
+      strcat(buf, ": ");
+      strncat(buf, p->error_buffer[0].message, sizeof(buf) - strlen(buf) - 1);
+      mrb->exc = mrb_obj_ptr(mrb_exc_new(mrb, E_SYNTAX_ERROR, buf, strlen(buf)));
+      mrb_parser_free(p);
+      return mrb_undef_value();
+    }
+    else {
+      if (mrb->exc == NULL) {
+        mrb->exc = mrb_obj_ptr(mrb_exc_new_lit(mrb, E_SYNTAX_ERROR, "syntax error"));
+      }
+      mrb_parser_free(p);
+      return mrb_undef_value();
+    }
+  }
+  proc = mrb_generate_code(mrb, p);
+  mrb_parser_free(p);
+  if (proc == NULL) {
+    if (mrb->exc == NULL) {
+      mrb->exc = mrb_obj_ptr(mrb_exc_new_lit(mrb, E_SCRIPT_ERROR, "codegen error"));
+    }
+    return mrb_undef_value();
+  }
+  if (c) {
+    if (c->dump_result) mrb_codedump_all(mrb, proc);
+    if (c->no_exec) return mrb_obj_value(proc);
+    if (c->target_class) {
+      target = c->target_class;
+    }
+    if (c->keep_lv) {
+      keep = c->slen + 1;
+    }
+    else {
+      c->keep_lv = TRUE;
+    }
+  }
+  MRB_PROC_SET_TARGET_CLASS(proc, target);
+  if (mrb->c->ci) {
+    mrb_vm_ci_target_class_set(mrb->c->ci, target);
+  }
+  v = mrb_top_run(mrb, proc, mrb_top_self(mrb), keep);
+  if (mrb->exc) return mrb_nil_value();
+  return v;
+}
+```
+
+Function `mrb_load_nstring_cxt` in mrbgems/mruby-compiler/core/y.tab.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_load_nstring_cxt(mrb_state *mrb, const char *s, size_t len, mrbc_context *c)
+{
+  return mrb_load_exec(mrb, mrb_parse_nstring(mrb, s, len, c), c);
+}
+```
+
+Function `mrb_load_string_cxt` in mrbgems/mruby-compiler/core/y.tab.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_load_string_cxt(mrb_state *mrb, const char *s, mrbc_context *c)
+{
+  return mrb_load_nstring_cxt(mrb, s, strlen(s), c);
+}
+```
+
+Function `mrb_load_string` in mrbgems/mruby-compiler/core/y.tab.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_load_string(mrb_state *mrb, const char *s)
+{
+  return mrb_load_string_cxt(mrb, s, NULL);
+}
+```
+
+The include block of mruby/oss-fuzz/mruby_fuzzer.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdlib.h>
+#include <string.h>
+#include <mruby.h>
+#include <mruby/compile.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (mruby/oss-fuzz/mruby_fuzzer.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+#include <stdlib.h>
+#include <string.h>
+#include <mruby.h>
+#include <mruby/compile.h>
+
+int LLVMFuzzerTestOneInput(uint8_t *Data, size_t size) {
+    if (size < 1) {
+        return 0;
+    }
+    char *code = malloc(size+1);
+    memcpy(code, Data, size);
+    code[size] = '\0';
+    mrb_state *mrb = mrb_open();
+    mrb_load_string(mrb, code);
+    mrb_close(mrb);
+    free(code);
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- uint32_t mrb_byte_hash_step(const uint8_t *s, mrb_int len, uint32_t hval)  [crash-frame, src/string.c:1668]
+- uint32_t mrb_byte_hash(const uint8_t *s, mrb_int len)  [crash-frame, src/string.c:1692]
+- MRB_API mrb_value mrb_vm_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int stack_keep)  [crash-frame, src/vm.c:1279]
+- MRB_API mrb_value mrb_funcall_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv, mrb_value blk)  [crash-frame, src/vm.c:641]
+- MRB_API mrb_value mrb_funcall_argv(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv)  [crash-frame, src/vm.c:706]
+- MRB_API mrb_value mrb_load_exec(mrb_state *mrb, struct mrb_parser_state *p, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13436]
+- MRB_API mrb_value mrb_load_nstring_cxt(mrb_state *mrb, const char *s, size_t len, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13562]
+- MRB_API mrb_value mrb_load_string_cxt(mrb_state *mrb, const char *s, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13574]
+- MRB_API mrb_value mrb_load_string(mrb_state *mrb, const char *s)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13580]
+- static mrb_value mrb_run(mrb_state *mrb, const struct RProc *proc, mrb_value self)  [crash-frame, src/vm.c:3117, internal linkage — reach it, do not call it]
+- uint32_t mrb_str_hash(mrb_state *mrb, mrb_value str)  [crash-frame, src/string.c:1698, no existing target reaches it]
+- mrb_vm_exec /src/mruby/src/vm.c  [crash-frame, no existing target reaches it]
+- MRB_API void mrb_hash_set(mrb_state *mrb, mrb_value hash, mrb_value key, mrb_value val)  [crash-frame, src/hash.c:1241, no existing target reaches it]
+- mrb_top_run /src/mruby/src/vm.c  [crash-frame, no existing target reaches it]
+- static mrb_value mrb_str_hash_m(mrb_state *mrb, mrb_value self)  [crash-frame, src/string.c:1712, internal linkage — reach it, do not call it, no existing target reaches it]
+- static uint32_t obj_hash_code(mrb_state *mrb, mrb_value key, struct RHash *h)  [crash-frame, src/hash.c:318, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ib_it_init(mrb_state *mrb, index_buckets_iter *it, struct RHash *h, mrb_value key)  [crash-frame, src/hash.c:639, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ht_set_without_ib_adjustment(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)  [crash-frame, src/hash.c:850, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ht_set(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)  [crash-frame, src/hash.c:876, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ar_set(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)  [crash-frame, src/hash.c:522, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void h_set(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)  [crash-frame, src/hash.c:1010, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value mrb_hash_aset(mrb_state *mrb, mrb_value self)  [crash-frame, src/hash.c:1560, internal linkage — reach it, do not call it, no existing target reaches it]
+- MRB_API mrb_value mrb_top_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int stack_keep)  [route-in, src/vm.c:3123]
+- static mrb_sym find_symbol(mrb_state *mrb, const char *name, size_t len, uint8_t *hashp)  [route-in, src/symbol.c:146, internal linkage — reach it, do not call it]
+- mrb_value mrb_bint_hash(mrb_state *mrb, mrb_value x)  [route-in, mrbgems/mruby-bigint/core/bigint.c:1632, no existing target reaches it]
+- void decl_lv_underscore(mrb_state *mrb, mrbc_context *cxt)  [route-in, mrbgems/mruby-bin-mirb/tools/mirb/mirb.c:425, no existing target reaches it]
+- MRB_API mrb_value mrb_yield_with_class(mrb_state *mrb, mrb_value b, mrb_int argc, const mrb_value *argv, mrb_value self, struct RClass *c)  [route-in, src/vm.c:972, no existing target reaches it]
+- mrb_value mrb_instance_new(mrb_state *mrb, mrb_value cv)  [route-in, src/class.c:1966, no existing target reaches it]
+- mrb_value mrb_f_send(mrb_state *mrb, mrb_value self)  [route-in, src/vm.c:803, no existing target reaches it]
+- MRB_API mrb_value mrb_obj_new(mrb_state *mrb, struct RClass *c, mrb_int argc, const mrb_value *argv)  [route-in, src/class.c:1983, no existing target reaches it]
+- mrb_value mrb_make_exception(mrb_state *mrb, mrb_value exc, mrb_value mesg)  [route-in, src/error.c:461, no existing target reaches it]
+- MRB_API mrb_value mrb_hash_get(mrb_state *mrb, mrb_value hash, mrb_value key)  [route-in, src/hash.c:1211, no existing target reaches it]
+- MRB_API void mrb_hash_merge(mrb_state *mrb, mrb_value hash1, mrb_value hash2)  [route-in, src/hash.c:1731, no existing target reaches it]
+- mrb_value mrb_proc_local_variables(mrb_state *mrb, const struct RProc *proc)  [route-in, src/proc.c:374, no existing target reaches it]
+- MRB_API mrb_value mrb_load_file_cxt(mrb_state *mrb, FILE *f, mrbc_context *c)  [route-in, mrbgems/mruby-compiler/core/y.tab.c:13499, no existing target reaches it]
+- MRB_API mrb_value mrb_load_detect_file_cxt(mrb_state *mrb, FILE *fp, mrbc_context *c)  [route-in, mrbgems/mruby-compiler/core/y.tab.c:13519, no existing target reaches it]
+- MRB_API mrb_value mrb_load_nstring(mrb_state *mrb, const char *s, size_t len)  [route-in, mrbgems/mruby-compiler/core/y.tab.c:13568, no existing target reaches it]
+- int FuzzRB(const uint8_t *Data, size_t size)  [route-in, oss-fuzz/mruby_proto_fuzzer.cpp:15, no existing target reaches it]
+- static mrb_value complex_hash(mrb_state *mrb, mrb_value cpx)  [route-in, mrbgems/mruby-complex/src/complex.c:375, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value rational_hash(mrb_state *mrb, mrb_value rat)  [route-in, mrbgems/mruby-rational/src/rational.c:758, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value mrb_time_hash(mrb_state *mrb, mrb_value self)  [route-in, mrbgems/mruby-time/src/time.c:1043, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_int mrb_float_id(mrb_float f)  [route-in, src/etc.c:75, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value int_hash(mrb_state *mrb, mrb_value self)  [route-in, src/numeric.c:2069, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value flo_hash(mrb_state *mrb, mrb_value flo)  [route-in, src/numeric.c:2195, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value mrb_class_new_class(mrb_state *mrb, mrb_value cv)  [route-in, src/class.c:2009, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value mrb_proc_s_new(mrb_state *mrb, mrb_value proc_class)  [route-in, src/proc.c:236, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void mrb_class_inherited(mrb_state *mrb, struct RClass *super, struct RClass *klass)  [route-in, src/class.c:565, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value obj_respond_to(mrb_state *mrb, mrb_value self)  [route-in, src/kernel.c:468, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ht_set_as_ar(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)  [route-in, src/hash.c:843, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value hash_new_from_regs(mrb_state *mrb, mrb_int argc, mrb_int idx)  [route-in, src/vm.c:1328, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value mrb_data_new(mrb_state *mrb, mrb_value self)  [route-in, mrbgems/mruby-data/src/data.c:126, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value mrb_data_to_h(mrb_state *mrb, mrb_value self)  [route-in, mrbgems/mruby-data/src/data.c:359, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value hash_slice(mrb_state *mrb, mrb_value hash)  [route-in, mrbgems/mruby-hash-ext/src/hash-ext.c:51, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void mrdb_check_syntax(mrb_state *mrb, mrb_debug_context *dbg, const char *expr, size_t len)  [route-in, mrbgems/mruby-bin-debugger/tools/mrdb/apiprint.c:17, internal linkage — reach it, do not call it, no existing target reaches it]
+- MRB_INLINE mrb_value mrb_int_value(struct mrb_state *mrb, mrb_int i)  [depth 1, include/mruby/value.h:344]
+- mrb_bool mrb_env_unshare(mrb_state *mrb, struct REnv *e, mrb_bool noraise)  [depth 1, src/vm.c:374]
+- MRB_API mrb_value mrb_vm_exec(mrb_state *mrb, const struct RProc *proc, const mrb_code *pc)  [depth 1, src/vm.c:1350]
+- MRB_API void mrb_write_barrier(mrb_state *mrb, struct RBasic *obj)  [depth 1, src/gc.c:1370]
+- mrb_int mrb_ci_bidx(mrb_callinfo *ci)  [depth 1, src/vm.c:539]
+- MRB_INLINE mrb_value mrb_obj_value(void *p)  [depth 1, include/mruby/value.h:366]
+</root_cause_reachable>
+(+129 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- static void ar_set(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)  [crash-frame, src/hash.c:522, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ary_expand_capa(mrb_state *mrb, struct RArray *a, mrb_int len)  [depth 3, src/array.c:203, internal linkage — reach it, do not call it]
+- static void ary_modify(mrb_state *mrb, struct RArray *a)  [depth 3, src/array.c:144, internal linkage — reach it, do not call it]
+- static inline mrb_callinfo* cipop(mrb_state *mrb)  [depth 1, src/vm.c:415, internal linkage — reach it, do not call it]
+- static void codegen(codegen_scope *s, node *tree, int val)  [depth 3, mrbgems/mruby-compiler/core/codegen.c:2256, internal linkage — reach it, do not call it]
+- static void dump_int(uint16_t i, char *s)  [depth 1, mrbgems/mruby-compiler/core/y.tab.c:290, internal linkage — reach it, do not call it]
+- static mrb_value error_va(mrb_state *mrb, struct RClass *c, const char *fmt, va_list ap)  [depth 3, src/error.c:396, internal linkage — reach it, do not call it]
+- static mrb_noreturn void exc_throw(mrb_state *mrb, mrb_value exc)  [depth 2, src/error.c:194, internal linkage — reach it, do not call it]
+- static mrb_sym find_symbol(mrb_state *mrb, const char *name, size_t len, uint8_t *hashp)  [route-in, src/symbol.c:146, internal linkage — reach it, do not call it]
+- static void funcall_args_capture(mrb_state *mrb, int stoff, mrb_int argc, const mrb_value *argv, mrb_value block, mrb_callinfo *ci)  [depth 1, src/vm.c:603, internal linkage — reach it, do not call it]
+- static void gc_protect(mrb_state *mrb, mrb_gc *gc, struct RBasic *p)  [depth 2, src/gc.c:410, internal linkage — reach it, do not call it]
+- static struct RProc* generate_code(mrb_state *mrb, parser_state *p, int val)  [depth 2, mrbgems/mruby-compiler/core/codegen.c:4042, internal linkage — reach it, do not call it]
+- static mrb_int get_args_v(mrb_state *mrb, mrb_args_format format, void** ptr, va_list *ap)  [depth 2, src/class.c:900, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void h_set(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)  [crash-frame, src/hash.c:1010, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ht_init(mrb_state *mrb, struct RHash *h, uint32_t size, hash_entry *ea, uint32_t ea_capa, hash_table *ht, uint32_t ib_bit)  [depth 1, src/hash.c:781, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ht_set(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)  [crash-frame, src/hash.c:876, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ht_set_without_ib_adjustment(mrb_state *mrb, struct RHash *h, mrb_value key, mrb_value val)  [crash-frame, src/hash.c:850, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ib_init(mrb_state *mrb, struct RHash *h, uint32_t ib_bit, size_t ib_byte_size)  [depth 2, src/hash.c:766, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ib_it_init(mrb_state *mrb, index_buckets_iter *it, struct RHash *h, mrb_value key)  [crash-frame, src/hash.c:639, internal linkage — reach it, do not call it, no existing target reaches it]
+- MRB_API mrb_value mrb_ary_new_from_values(mrb_state *mrb, mrb_int size, const mrb_value *vals)  [depth 2, src/array.c:111]
+- MRB_API void mrb_ary_push(mrb_state *mrb, mrb_value ary, mrb_value elem)  [depth 3, src/array.c:524]
+- uint32_t mrb_byte_hash(const uint8_t *s, mrb_int len)  [crash-frame, src/string.c:1692]
+- uint32_t mrb_byte_hash_step(const uint8_t *s, mrb_int len, uint32_t hval)  [crash-frame, src/string.c:1668]
+- MRB_API void* mrb_calloc(mrb_state *mrb, size_t nelem, size_t len)  [depth 2, src/gc.c:230]
+- mrb_int mrb_ci_bidx(mrb_callinfo *ci)  [depth 1, src/vm.c:539]
+- mrb_int mrb_ci_nregs(mrb_callinfo *ci)  [depth 1, src/vm.c:545]
+- static mrb_value mrb_class_new_class(mrb_state *mrb, mrb_value cv)  [route-in, src/class.c:2009, internal linkage — reach it, do not call it, no existing target reaches it]
+- MRB_API mrb_value mrb_ensure_hash_type(mrb_state *mrb, mrb_value hash)  [depth 3, src/object.c:622, no existing target reaches it]
+- MRB_API mrb_value mrb_ensure_string_type(mrb_state *mrb, mrb_value str)  [depth 3, src/object.c:590]
+- mrb_bool mrb_env_unshare(mrb_state *mrb, struct REnv *e, mrb_bool noraise)  [depth 1, src/vm.c:374]
+- MRB_API mrb_bool mrb_eql(mrb_state *mrb, mrb_value obj1, mrb_value obj2)  [depth 2, src/object.c:648, no existing target reaches it]
+- MRB_API mrb_value mrb_exc_new_str(mrb_state *mrb, struct RClass* c, mrb_value str)  [depth 2, src/error.c:38]
+- MRB_API mrb_noreturn void mrb_exc_raise(mrb_state *mrb, mrb_value exc)  [depth 1, src/error.c:204]
+- MRB_API void mrb_free(mrb_state *mrb, void *p)  [depth 2, src/gc.c:250]
+- MRB_API mrb_bool mrb_func_basic_p(mrb_state *mrb, mrb_value obj, mrb_sym mid, mrb_func_t func)  [depth 2, src/kernel.c:19]
+- MRB_API mrb_value mrb_funcall_argv(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv)  [crash-frame, src/vm.c:706]
+- MRB_API mrb_value mrb_funcall_id(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, ...)  [depth 3, src/vm.c:505]
+- MRB_API mrb_value mrb_funcall_with_block(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv, mrb_value blk)  [crash-frame, src/vm.c:641]
+- MRB_API void mrb_gc_protect(mrb_state *mrb, mrb_value obj)  [depth 1, src/gc.c:431]
+- MRB_API struct RProc* mrb_generate_code(mrb_state *mrb, parser_state *p)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:4079]
+- MRB_API mrb_int mrb_get_args(mrb_state *mrb, mrb_args_format format, ...)  [depth 1, src/class.c:1353, no existing target reaches it]
+- static mrb_value mrb_hash_aset(mrb_state *mrb, mrb_value self)  [crash-frame, src/hash.c:1560, internal linkage — reach it, do not call it, no existing target reaches it]
+- MRB_API mrb_bool mrb_hash_empty_p(mrb_state *mrb, mrb_value self)  [depth 3, src/hash.c:1597, no existing target reaches it]
+- MRB_API mrb_value mrb_hash_get(mrb_state *mrb, mrb_value hash, mrb_value key)  [route-in, src/hash.c:1211, no existing target reaches it]
+- MRB_API mrb_value mrb_hash_keys(mrb_state *mrb, mrb_value hash)  [depth 3, src/hash.c:1632, no existing target reaches it]
+- MRB_API void mrb_hash_merge(mrb_state *mrb, mrb_value hash1, mrb_value hash2)  [route-in, src/hash.c:1731, no existing target reaches it]
+- MRB_API void mrb_hash_set(mrb_state *mrb, mrb_value hash, mrb_value key, mrb_value val)  [crash-frame, src/hash.c:1241, no existing target reaches it]
+- MRB_API mrb_int mrb_hash_size(mrb_state *mrb, mrb_value hash)  [depth 3, src/hash.c:1570, no existing target reaches it]
+- void mrb_irep_decref(mrb_state *mrb, mrb_irep *irep)  [depth 3, src/state.c:123]
+- MRB_API void mrb_iv_set(mrb_state *mrb, mrb_value obj, mrb_sym sym, mrb_value v)  [depth 3, src/variable.c:390]
+- void mrb_keep_backtrace(mrb_state *mrb, mrb_value exc)  [depth 3, src/backtrace.c:208]
+- MRB_API mrb_value mrb_load_exec(mrb_state *mrb, struct mrb_parser_state *p, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13436]
+- MRB_API mrb_value mrb_load_nstring(mrb_state *mrb, const char *s, size_t len)  [route-in, mrbgems/mruby-compiler/core/y.tab.c:13568, no existing target reaches it]
+- MRB_API mrb_value mrb_load_nstring_cxt(mrb_state *mrb, const char *s, size_t len, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13562]
+- MRB_API mrb_value mrb_load_string(mrb_state *mrb, const char *s)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13580]
+- MRB_API mrb_value mrb_load_string_cxt(mrb_state *mrb, const char *s, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13574]
+- MRB_API void* mrb_malloc(mrb_state *mrb, size_t len)  [depth 3, src/gc.c:218]
+- MRB_API void* mrb_malloc_simple(mrb_state *mrb, size_t len)  [depth 2, src/gc.c:224]
+- mrb_method_t::mrb_method_search_vm — MRB_API mrb_method_t mrb_method_search_vm(mrb_state *mrb, struct RClass **cp, mrb_sym mid)  [depth 3, src/class.c:1810]
+- MRB_API mrb_bool mrb_obj_eq(mrb_state *mrb, mrb_value v1, mrb_value v2)  [depth 3, src/object.c:15, no existing target reaches it]
+- MRB_API mrb_int mrb_obj_id(mrb_value obj)  [depth 1, src/etc.c:84, no existing target reaches it]
+- MRB_API mrb_value mrb_obj_new(mrb_state *mrb, struct RClass *c, mrb_int argc, const mrb_value *argv)  [route-in, src/class.c:1983, no existing target reaches it]
+- MRB_API mrb_bool mrb_object_dead_p(mrb_state *mrb, struct RBasic *object)  [depth 2, src/gc.c:282]
+- MRB_API void mrb_pool_close(mrb_pool *pool)  [depth 2, src/pool.c:76]
+- struct RProc* mrb_proc_new(mrb_state *mrb, const mrb_irep *irep)  [depth 3, src/proc.c:44]
+- MRB_API void* mrb_realloc(mrb_state *mrb, void *p, size_t len)  [depth 2, src/gc.c:200]
+- MRB_API void* mrb_realloc_simple(mrb_state *mrb, void *p, size_t len)  [depth 3, src/gc.c:183]
+- static mrb_value mrb_run(mrb_state *mrb, const struct RProc *proc, mrb_value self)  [crash-frame, src/vm.c:3117, internal linkage — reach it, do not call it]
+- MRB_API mrb_value mrb_str_dup(mrb_state *mrb, mrb_value str)  [depth 2, src/string.c:1019]
+- MRB_API mrb_bool mrb_str_equal(mrb_state *mrb, mrb_value str1, mrb_value str2)  [depth 2, src/string.c:992, no existing target reaches it]
+- uint32_t mrb_str_hash(mrb_state *mrb, mrb_value str)  [crash-frame, src/string.c:1698, no existing target reaches it]
+- static mrb_value mrb_str_hash_m(mrb_state *mrb, mrb_value self)  [crash-frame, src/string.c:1712, internal linkage — reach it, do not call it, no existing target reaches it]
+- MRB_API mrb_value mrb_str_new(mrb_state *mrb, const char *p, mrb_int len)  [depth 2, src/string.c:178]
+- MRB_API mrb_value mrb_str_new_cstr(mrb_state *mrb, const char *p)  [depth 2, src/string.c:184]
+- MRB_API mrb_value mrb_top_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int stack_keep)  [route-in, src/vm.c:3123]
+- mrb_top_run /src/mruby/src/vm.c  [crash-frame, no existing target reaches it]
+- MRB_API mrb_value mrb_top_self(mrb_state *mrb)  [depth 1, src/state.c:217]
+- MRB_INLINE enum mrb_vtype mrb_type(mrb_value o)  [depth 1, include/mruby/boxing_nan.h:78]
+- void mrb_vm_ci_target_class_set(mrb_callinfo *ci, struct RClass *tc)  [depth 1, src/vm.c:278]
+- MRB_API mrb_value mrb_vm_exec(mrb_state *mrb, const struct RProc *proc, const mrb_code *pc)  [depth 1, src/vm.c:1350]
+- mrb_vm_exec /src/mruby/src/vm.c  [crash-frame, no existing target reaches it]
+- mrb_method_t mrb_vm_find_method(mrb_state *mrb, struct RClass *c, struct RClass **cp, mrb_sym mid)  [depth 1, src/class.c:1770]
+- MRB_API mrb_value mrb_vm_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int stack_keep)  [crash-frame, src/vm.c:1279]
+- static mrb_sym mt_get(mrb_state *mrb, mt_tbl *t, mrb_sym sym, union mt_ptr *pp)  [depth 2, src/class.c:140, internal linkage — reach it, do not call it]
+- static mrb_bool obj_eql(mrb_state *mrb, mrb_value a, mrb_value b, struct RHash *h)  [depth 1, src/hash.c:355, internal linkage — reach it, do not call it, no existing target reaches it]
+- static uint32_t obj_hash_code(mrb_state *mrb, mrb_value key, struct RHash *h)  [crash-frame, src/hash.c:318, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_value obj_respond_to(mrb_state *mrb, mrb_value self)  [route-in, src/kernel.c:468, internal linkage — reach it, do not call it, no existing target reaches it]
+- static mrb_method_t prepare_missing(mrb_state *mrb, mrb_callinfo *ci, mrb_value recv, mrb_sym mid, mrb_value blk, mrb_bool super)  [depth 1, src/vm.c:561, internal linkage — reach it, do not call it]
+- static codegen_scope* scope_new(mrb_state *mrb, codegen_scope *prev, node *nlv)  [depth 3, mrbgems/mruby-compiler/core/codegen.c:3822, internal linkage — reach it, do not call it]
+- static inline void stack_extend(mrb_state *mrb, mrb_int room)  [depth 1, src/vm.c:193, internal linkage — reach it, do not call it]
+- static struct RString* str_new(mrb_state *mrb, const char *p, mrb_int len)  [depth 3, src/string.c:137, internal linkage — reach it, do not call it]
+- static mrb_value str_replace(mrb_state *mrb, struct RString *s1, struct RString *s2)  [depth 3, src/string.c:630, internal linkage — reach it, do not call it]
+Crashes already found:
+- AddressSanitizer:heap-use-after-free@mrb_byte_hash_step
+- AddressSanitizer:heap-use-after-free@mt_get
+Region functions not yet exercised by this set (pick a different entry point among these):
+- mrb_value mrb_bint_hash(mrb_state *mrb, mrb_value x)
+- void decl_lv_underscore(mrb_state *mrb, mrbc_context *cxt)
+- MRB_API mrb_value mrb_yield_with_class(mrb_state *mrb, mrb_value b, mrb_int argc, const mrb_value *argv, mrb_value self, struct RClass *c)
+- mrb_value mrb_instance_new(mrb_state *mrb, mrb_value cv)
+- mrb_value mrb_f_send(mrb_state *mrb, mrb_value self)
+- mrb_value mrb_make_exception(mrb_state *mrb, mrb_value exc, mrb_value mesg)
+- mrb_value mrb_proc_local_variables(mrb_state *mrb, const struct RProc *proc)
+- MRB_API mrb_value mrb_load_file_cxt(mrb_state *mrb, FILE *f, mrbc_context *c)
+- MRB_API mrb_value mrb_load_detect_file_cxt(mrb_state *mrb, FILE *fp, mrbc_context *c)
+- int FuzzRB(const uint8_t *Data, size_t size)
+(+17 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- mrb_byte_hash_step:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_generate_code -> ...(7 frames) -> mrb_byte_hash_step
+    called by: mrb_byte_hash, mrb_bint_hash, complex_hash, rational_hash, mrb_time_hash
+- mrb_byte_hash:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_generate_code -> ...(6 frames) -> mrb_byte_hash
+    called by: mrb_float_id, int_hash, flo_hash, mrb_str_hash, find_symbol
+- mrb_vm_run:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_top_run -> mrb_vm_run
+    called by: mrb_run, mrb_top_run, decl_lv_underscore
+- mrb_funcall_with_block:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_open -> mrb_open_allocf -> mrb_core_init_protect -> mrb_print_error -> mrb_print_backtrace -> ...(6 frames) -> mrb_funcall_with_block
+    called by: mrb_instance_new, mrb_class_new_class, mrb_proc_s_new, mrb_funcall_with_block, mrb_funcall_argv, mrb_f_send
+- mrb_funcall_argv:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_open -> mrb_open_allocf -> mrb_core_init_protect -> mrb_print_error -> mrb_print_backtrace -> ...(5 frames) -> mrb_funcall_argv
+    called by: mrb_class_inherited, mrb_obj_new, mrb_make_exception, obj_hash_code, mrb_hash_get, obj_respond_to
+- mrb_load_exec:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec
+    called by: mrb_load_file_cxt, mrb_load_detect_file_cxt, mrb_load_nstring_cxt
+- mrb_load_nstring_cxt:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt
+    called by: mrb_load_nstring, mrb_load_string_cxt, mrdb_check_syntax
+- mrb_load_string_cxt:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt
+    called by: mrb_load_string
+- mrb_load_string:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string
+    called by: LLVMFuzzerTestOneInput, FuzzRB
+- mrb_run:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_open -> mrb_open_allocf -> mrb_core_init_protect -> mrb_print_error -> mrb_print_backtrace -> ...(7 frames) -> mrb_run
+    called by: mrb_funcall_with_block, mrb_yield_with_class
+- mrb_str_hash:
+    called by: obj_hash_code, mrb_str_hash_m
+- mrb_vm_exec /src/mruby/src/vm.c:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches mrb_str_hash, mrb_vm_exec /src/mruby/src/vm.c. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as mruby_fuzzer.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: mrb_open, mrb_load_string, mrb_close, mrb_hash_merge, mrb_gc_protect, mrb_load_nstring, mrb_load_nstring_cxt, mrb_str_hash, mrb_load_string_cxt, mrb_type, mrbc_context_free, mrb_hash_get. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+            mrb_funcall_argv(mrb, key, MRB_SYM(hash), 0, NULL);
+                                       ^
+/src/mruby/oss-fuzz/mruby_fuzzer.c:96:48: error: use of undeclared identifier 'hash'
+            mrb_funcall_argv(mrb, key, MRB_SYM(hash), 0, NULL);
+                                               ^
+
+----- user -----
+That harness crashed the vulnerable build at the trigger gate, but the crash [AddressSanitizer:heap-use-after-free@mt_get] is an unrelated bug: The crash reads a freed class method table in mt_get; the allocation was freed during GC triggered by mrb_class_subclasses. Although the lookup occurs inside the same Hash key callback path as A, it does not involve String#hash or the lifetime of an RString’s backing bytes. It is in logic the harness merely drives on the way, not the root cause this set is built around, and it would be found on any build. Steer the harness away from that path (do not drive that stage, format or teardown; return early before it, or constrain the input shape) so its crashes come from the region's unchecked assumption, and re-output the complete file as one code block.

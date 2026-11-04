@@ -1,0 +1,724 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : SEGV
+  crash stack (innermost first):
+    #0 Assimp::ObjFileMtlImporter::getFloatValue(float&)  [code/AssetLib/Obj/ObjFileMtlImporter.cpp:229]
+    #1 Assimp::ObjFileMtlImporter::load()  [code/AssetLib/Obj/ObjFileMtlImporter.cpp:154]
+    #2 Assimp::ObjFileMtlImporter::ObjFileMtlImporter(std::__1::vector<char, std::__1::allocator<char> >&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::ObjFile::Model*)  [code/AssetLib/Obj/ObjFileMtlImporter.cpp:101]
+    #3 Assimp::ObjFileParser::getMaterialLib()  [code/AssetLib/Obj/ObjFileParser.cpp:643]
+    #4 Assimp::ObjFileParser::parseFile(Assimp::IOStreamBuffer<char>&)  [code/AssetLib/Obj/ObjFileParser.cpp:203]
+    #5 Assimp::ObjFileParser::ObjFileParser(Assimp::IOStreamBuffer<char>&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*, Assimp::ProgressHandler*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)  [code/AssetLib/Obj/ObjFileParser.cpp:97]
+    #6 Assimp::ObjFileImporter::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*)  [code/AssetLib/Obj/ObjFileImporter.cpp:141]
+    #7 Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*)  [code/Common/BaseImporter.cpp:127]
+    #8 Assimp::Importer::ReadFile(char const*, unsigned int)  [code/Common/Importer.cpp:665]
+    #9 Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*)  [code/Common/Importer.cpp:502]
+  the recorded PoC is 45 bytes
+  its first bytes: 20 ff ff ff 20 20 0a 64 20 36 20 20 20 20 20 20 20 20 20 00 6d 74 6c 6c 69 62 20 20 24 24 24 5f 5f 5f 6d 61 67 69 63 5f 5f 5f 24 24 24  | ...  .d 6         .mtllib  $$$___magic___$$$|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `Assimp::ObjFileMtlImporter::getFloatValue` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : ObjFileMtlImporter::load() assumes a current material always exists (m_pModel->m_pCurrentMaterial != nullptr) before any per-material statement ('d', 'Ns', 'Ni', 'Ka/Kd/Ks/Ke', 'Tf', 'illum', 'map_*'/'bump'/'refl'/'disp') is parsed. The constructor only creates m_pDefaultMaterial and never sets m_pCurrentMaterial, so an MTL whose first relevant line is 'd 6' (no preceding 'newmtl') makes getFloatValue write through a NULL-based reference (&nullptr->alpha). In the PoC the OBJ says 'mtllib $$$___magic___$$$', so MemoryIOSystem hands the OBJ buffer itself back as the MTL. That buffer has no 'newmtl' line.
+  controlled by: OBJ 'mtllib <name>' line, whose name resolves through MemoryIOSystem (the magic filename '$$$___magic___$$$' re-opens the same input buffer as the MTL); order of lines in the MTL data: a material-property keyword (d/Ns/Ni/Ka/Kd/Ks/Ke/Tf/illum/map_/bump/refl/disp) appearing before any 'newmtl'; whether the OBJ parser earlier set m_pCurrentMaterial (e.g. via 'usemtl' or the default-material path) before 'mtllib' is processed; line-ending / EOF placement right after a keyword prefix (K, T, N, d) which drives the unchecked *(m_DataIt+1..3) reads; the pHint passed to ReadFileFromMemory, which selects the OBJ importer and shapes the fallback '.mtl' name
+  sibling hypotheses (other sites that make the same assumption):
+    H1. Assimp::ObjFileMtlImporter::load [same as PoC (OBJ self-referencing as MTL), Ns/Ni keyword instead of 'd'] — The 'N'/'n' branch calls getFloatValue(m_pCurrentMaterial->shineness) for 'Ns' and getFloatValue(m_pCurrentMaterial->ior) for 'Ni' with no newmtl/null check. A fix that only guards the 'd' (alpha) branch leaves these writes through a NULL material.
+    H2. Assimp::ObjFileMtlImporter::load [same as PoC, color-RGBA keyword] — The 'K'/'k' and 'T' branches call getColorRGBA(&m_pCurrentMaterial->ambient/diffuse/specular/emissive/transparent) with the same missing null check; getColorRGBA dereferences the same NULL material pointer. Different fix site (color path vs float path).
+    H3. Assimp::ObjFileMtlImporter::load [same as PoC, buffer-end overread] — The 'd' prefix test reads *(m_DataIt+1), *(m_DataIt+2), *(m_DataIt+3) ('disp') and the 'K'/'T'/'N' branches do ++m_DataIt then *m_DataIt without checking m_DataItEnd; a 1-char buffer ending in 'd'/'K'/'T'/'N' reads past end. Same unchecked-bounds assumption, distinct from the null-material fix.
+    H4. Assimp::ObjFileParser::getMaterialDesc [OBJ geometry path, usemtl before newmtl] — Reached from parseFile 'usemtl' handling; it is the natural place that would set/create m_pCurrentMaterial. If a fix hardens only the MTL importer, the OBJ-side material-state handling (usemtl before any material defined) exercises the same 'current material may be null' assumption on the OBJ parser's m_pModel->m_pCurrentMaterial used by subsequent face/color code.
+    H5. Assimp::ObjFileMtlImporter::getTexture [same as PoC, texture keyword] — The 'm'/'b'/'r' and 'disp' branches call getTexture(), which writes into m_pCurrentMaterial texture fields; same unchecked null-material assumption on a different (texture) code path the alpha-only fix would miss.
+    H6. Assimp::ObjFileMtlImporter::getIlluminationModel [same as PoC, illum keyword] — The 'i' (illum) branch calls getIlluminationModel(m_pCurrentMaterial->illumination_model) with the same missing null/newmtl check; reference into a NULL material's integer field.
+    H7. Discreet3DSImporter::ReadChunk [3DS binary container] — Parallel sibling loader: Size and remaining-size arithmetic 'pcOut->Size - sizeof(Chunk)' is unsigned and can wrap when Size < sizeof(Chunk), bypassing the 'Chunk is too large' guard — the same pattern of trusting a file-supplied length without a lower-bound check that the OBJ material parser shows for state.
+    H8. AcGetString [AC3D text container] — Parallel sibling text parser: it advances buffer and dereferences *buffer in a loop keyed only on '"' and IsLineEnd, assuming NUL-termination/line-end before the real end of data — same unchecked-end-iterator assumption as getFloatValue/CopyNextWord in the OBJ MTL path.
+    H9. B3DImporter::ReadBB3D [B3D binary container] — Parallel sibling loader iterating ChunkSize()/ReadChunk() and indexing _meshes[node->mMeshes[j]] with file-supplied indices; trusts counts/indices from the file without bounds checks, the same class of assumption as the OBJ parser trusting material state.
+
+THIS HARNESS IS ASSIGNED H5: Assimp::ObjFileMtlImporter::getTexture.
+  route: Same public route into load(); MTL data beginning with 'map_Kd foo', 'bump foo', 'refl foo', or 'disp foo' before any 'newmtl'.
+  variant: same as PoC, texture keyword
+  scaffold: OBJ with 'mtllib $$$___magic___$$$' and a leading 'map_Kd x' line; fuzzer owns the texture token and the specific keyword (map_/bump/refl/disp).
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `Assimp::ObjFileMtlImporter::getFloatValue` in code/AssetLib/Obj/ObjFileMtlImporter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void ObjFileMtlImporter::getFloatValue(ai_real &value) {
+    m_DataIt = CopyNextWord<DataArrayIt>(m_DataIt, m_DataItEnd, &m_buffer[0], BUFFERSIZE);
+    value = (ai_real)fast_atof(&m_buffer[0]);
+}
+```
+
+Function `Assimp::ObjFileMtlImporter::load` in code/AssetLib/Obj/ObjFileMtlImporter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void ObjFileMtlImporter::load() {
+    if (m_DataIt == m_DataItEnd)
+        return;
+
+    while (m_DataIt != m_DataItEnd) {
+        switch (*m_DataIt) {
+            case 'k':
+            case 'K': {
+                ++m_DataIt;
+                if (*m_DataIt == 'a') // Ambient color
+                {
+                    ++m_DataIt;
+                    getColorRGBA(&m_pModel->m_pCurrentMaterial->ambient);
+                } else if (*m_DataIt == 'd') // Diffuse color
+                {
+                    ++m_DataIt;
+                    getColorRGBA(&m_pModel->m_pCurrentMaterial->diffuse);
+                } else if (*m_DataIt == 's') {
+                    ++m_DataIt;
+                    getColorRGBA(&m_pModel->m_pCurrentMaterial->specular);
+                } else if (*m_DataIt == 'e') {
+                    ++m_DataIt;
+                    getColorRGBA(&m_pModel->m_pCurrentMaterial->emissive);
+                }
+                m_DataIt = skipLine<DataArrayIt>(m_DataIt, m_DataItEnd, m_uiLine);
+            } break;
+            case 'T': {
+                ++m_DataIt;
+                if (*m_DataIt == 'f') // Material transmission
+                {
+                    ++m_DataIt;
+                    getColorRGBA(&m_pModel->m_pCurrentMaterial->transparent);
+                }
+                m_DataIt = skipLine<DataArrayIt>(m_DataIt, m_DataItEnd, m_uiLine);
+            } break;
+            case 'd': {
+                if (*(m_DataIt + 1) == 'i' && *(m_DataIt + 2) == 's' && *(m_DataIt + 3) == 'p') {
+                    // A displacement map
+                    getTexture();
+                } else {
+                    // Alpha value
+                    ++m_DataIt;
+                    getFloatValue(m_pModel->m_pCurrentMaterial->alpha);
+                    m_DataIt = skipLine<DataArrayIt>(m_DataIt, m_DataItEnd, m_uiLine);
+                }
+            } break;
+
+            case 'N':
+            case 'n': {
+                ++m_DataIt;
+                switch (*m_DataIt) {
+                    case 's': // Specular exponent
+                        ++m_DataIt;
+                        getFloatValue(m_pModel->m_pCurrentMaterial->shineness);
+                        break;
+                    case 'i': // Index Of refraction
+                        ++m_DataIt;
+                        getFloatValue(m_pModel->m_pCurrentMaterial->ior);
+                        break;
+                    case 'e': // New material
+                        createMaterial();
+                        break;
+                }
+                m_DataIt = skipLine<DataArrayIt>(m_DataIt, m_DataItEnd, m_uiLine);
+            } break;
+
+            case 'm': // Texture
+            case 'b': // quick'n'dirty - for 'bump' sections
+            case 'r': // quick'n'dirty - for 'refl' sections
+            {
+                getTexture();
+                m_DataIt = skipLine<DataArrayIt>(m_DataIt, m_DataItEnd, m_uiLine);
+            } break;
+
+            case 'i': // Illumination model
+            {
+                m_DataIt = getNextToken<DataArrayIt>(m_DataIt, m_DataItEnd);
+                getIlluminationModel(m_pModel->m_pCurrentMaterial->illumination_model);
+                m_DataIt = skipLine<DataArrayIt>(m_DataIt, m_DataItEnd, m_uiLine);
+            } break;
+
+            default: {
+                m_DataIt = skipLine<DataArrayIt>(m_DataIt, m_DataItEnd, m_uiLine);
+            } break;
+        }
+    }
+}
+```
+
+Function `Assimp::ObjFileMtlImporter::ObjFileMtlImporter` in code/AssetLib/Obj/ObjFileMtlImporter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+ObjFileMtlImporter::ObjFileMtlImporter(std::vector<char> &buffer,
+        const std::string &,
+        ObjFile::Model *pModel) :
+        m_DataIt(buffer.begin()),
+        m_DataItEnd(buffer.end()),
+        m_pModel(pModel),
+        m_uiLine(0),
+        m_buffer() {
+    ai_assert(nullptr != m_pModel);
+    m_buffer.resize(BUFFERSIZE);
+    std::fill(m_buffer.begin(), m_buffer.end(), '\0');
+    if (nullptr == m_pModel->m_pDefaultMaterial) {
+        m_pModel->m_pDefaultMaterial = new ObjFile::Material;
+        m_pModel->m_pDefaultMaterial->MaterialName.Set("default");
+    }
+    load();
+}
+```
+
+Function `Assimp::ObjFileParser::getMaterialLib` in code/AssetLib/Obj/ObjFileParser.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void ObjFileParser::getMaterialLib() {
+    // Translate tuple
+    m_DataIt = getNextToken<DataArrayIt>(m_DataIt, m_DataItEnd);
+    if (m_DataIt == m_DataItEnd) {
+        return;
+    }
+
+    char *pStart = &(*m_DataIt);
+    while (m_DataIt != m_DataItEnd && !IsLineEnd(*m_DataIt)) {
+        ++m_DataIt;
+    }
+
+    // Check for existence
+    const std::string strMatName(pStart, &(*m_DataIt));
+    std::string absName;
+
+    // Check if directive is valid.
+    if (0 == strMatName.length()) {
+        ASSIMP_LOG_WARN("OBJ: no name for material library specified.");
+        return;
+    }
+
+    if (m_pIO->StackSize() > 0) {
+        std::string path = m_pIO->CurrentDirectory();
+        if ('/' != *path.rbegin()) {
+            path += '/';
+        }
+        absName += path;
+        absName += strMatName;
+    } else {
+        absName = strMatName;
+    }
+
+    IOStream *pFile = m_pIO->Open(absName);
+    if (nullptr == pFile) {
+        ASSIMP_LOG_ERROR("OBJ: Unable to locate material file " + strMatName);
+        std::string strMatFallbackName = m_originalObjFileName.substr(0, m_originalObjFileName.length() - 3) + "mtl";
+        ASSIMP_LOG_INFO("OBJ: Opening fallback material file " + strMatFallbackName);
+        pFile = m_pIO->Open(strMatFallbackName);
+        if (!pFile) {
+            ASSIMP_LOG_ERROR("OBJ: Unable to locate fallback material file " + strMatFallbackName);
+            m_DataIt = skipLine<DataArrayIt>(m_DataIt, m_DataItEnd, m_uiLine);
+            return;
+        }
+    }
+
+    // Import material library data from file.
+    // Some exporters (e.g. Silo) will happily write out empty
+    // material files if the model doesn't use any materials, so we
+    // allow that.
+    std::vector<char> buffer;
+    BaseImporter::TextFileToBuffer(pFile, buffer, BaseImporter::ALLOW_EMPTY);
+    m_pIO->Close(pFile);
+
+    // Importing the material library
+    ObjFileMtlImporter mtlImporter(buffer, strMatName, m_pModel.get());
+}
+```
+
+Function `Assimp::ObjFileParser::parseFile` in code/AssetLib/Obj/ObjFileParser.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void ObjFileParser::parseFile(IOStreamBuffer<char> &streamBuffer) {
+    // only update every 100KB or it'll be too slow
+    //const unsigned int updateProgressEveryBytes = 100 * 1024;
+    unsigned int progressCounter = 0;
+    const unsigned int bytesToProcess = static_cast<unsigned int>(streamBuffer.size());
+    const unsigned int progressTotal = bytesToProcess;
+    unsigned int processed = 0;
+    size_t lastFilePos(0);
+
+    std::vector<char> buffer;
+    while (streamBuffer.getNextDataLine(buffer, '\\')) {
+        m_DataIt = buffer.begin();
+        m_DataItEnd = buffer.end();
+
+        // Handle progress reporting
+        const size_t filePos(streamBuffer.getFilePos());
+        if (lastFilePos < filePos) {
+            processed = static_cast<unsigned int>(filePos);
+            lastFilePos = filePos;
+            progressCounter++;
+            m_progress->UpdateFileRead(processed, progressTotal);
+        }
+
+        // parse line
+        switch (*m_DataIt) {
+        case 'v': // Parse a vertex texture coordinate
+        {
+            ++m_DataIt;
+            if (*m_DataIt == ' ' || *m_DataIt == '\t') {
+                size_t numComponents = getNumComponentsInDataDefinition();
+                if (numComponents == 3) {
+                    // read in vertex definition
+                    getVector3(m_pModel->m_Vertices);
+                } else if (numComponents == 4) {
+                    // read in vertex definition (homogeneous coords)
+                    getHomogeneousVector3(m_pModel->m_Vertices);
+                } else if (numComponents == 6) {
+                    // read vertex and vertex-color
+                    getTwoVectors3(m_pModel->m_Vertices, m_pModel->m_VertexColors);
+                }
+            } else if (*m_DataIt == 't') {
+                // read in texture coordinate ( 2D or 3D )
+                ++m_DataIt;
+                size_t dim = getTexCoordVector(m_pModel->m_TextureCoord);
+                m_pModel->m_TextureCoordDim = std::max(m_pModel->m_TextureCoordDim, (unsigned int)dim);
+            } else if (*m_DataIt == 'n') {
+                // Read in normal vector definition
+                ++m_DataIt;
+                getVector3(m_pModel->m_Normals);
+            }
+        } break;
+
+        case 'p': // Parse a face, line or point statement
+        case 'l':
+        case 'f': {
+            getFace(*m_DataIt == 'f' ? aiPrimitiveType_POLYGON : (*m_DataIt == 'l' ? aiPrimitiveType_LINE : aiPrimitiveType_POINT));
+        } break;
+
+        case '#': // Parse a comment
+        {
+            getComment();
+        } break;
+
+        case 'u': // Parse a material desc. setter
+        {
+            std::string name;
+
+            getNameNoSpace(m_DataIt, m_DataItEnd, name);
+
+            size_t nextSpace = name.find(' ');
+            if (nextSpace != std::string::npos)
+                name = name.substr(0, nextSpace);
+
+            if (name == "usemtl") {
+                getMaterialDesc();
+            }
+        } break;
+
+        case 'm': // Parse a material library or merging group ('mg')
+        {
+            std::string name;
+
+            getNameNoSpace(m_DataIt, m_DataItEnd, name);
+
+            size_t nextSpace = name.find(' ');
+            if (nextSpace != std::string::npos)
+                name = name.substr(0, nextSpace);
+
+            if (name == "mg")
+                getGroupNumberAndResolution();
+            else if (name == "mtllib")
+                getMaterialLib();
+            else
+                goto pf_skip_line;
+        } break;
+
+        case 'g': // Parse group name
+        {
+            getGroupName();
+        } break;
+
+        case 's': // Parse group number
+        {
+            getGroupNumber();
+        } break;
+
+        case 'o': // Parse object name
+        {
+            getObjectName();
+        } break;
+
+        default: {
+        pf_skip_line:
+            m_DataIt = skipLine<DataArrayIt>(m_DataIt, m_DataItEnd, m_uiLine);
+        } break;
+        }
+    }
+}
+```
+
+Function `Assimp::ObjFileParser::ObjFileParser` in code/AssetLib/Obj/ObjFileParser.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+ObjFileParser::ObjFileParser() :
+        m_DataIt(),
+        m_DataItEnd(),
+        m_pModel(nullptr),
+        m_uiLine(0),
+        m_buffer(),
+        m_pIO(nullptr),
+        m_progress(nullptr),
+        m_originalObjFileName() {
+    std::fill_n(m_buffer, Buffersize, '\0');
+}
+```
+
+Function `Assimp::ObjFileImporter::InternReadFile` in code/AssetLib/Obj/ObjFileImporter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void ObjFileImporter::InternReadFile(const std::string &file, aiScene *pScene, IOSystem *pIOHandler) {
+    // Read file into memory
+    static const std::string mode = "rb";
+    std::unique_ptr<IOStream> fileStream(pIOHandler->Open(file, mode));
+    if (!fileStream.get()) {
+        throw DeadlyImportError("Failed to open file " + file + ".");
+    }
+
+    // Get the file-size and validate it, throwing an exception when fails
+    size_t fileSize = fileStream->FileSize();
+    if (fileSize < ObjMinSize) {
+        throw DeadlyImportError("OBJ-file is too small.");
+    }
+
+    IOStreamBuffer<char> streamedBuffer;
+    streamedBuffer.open(fileStream.get());
+
+    // Allocate buffer and read file into it
+    //TextFileToBuffer( fileStream.get(),m_Buffer);
+
+    // Get the model name
+    std::string modelName, folderName;
+    std::string::size_type pos = file.find_last_of("\\/");
+    if (pos != std::string::npos) {
+        modelName = file.substr(pos + 1, file.size() - pos - 1);
+        folderName = file.substr(0, pos);
+        if (!folderName.empty()) {
+            pIOHandler->PushDirectory(folderName);
+        }
+    } else {
+        modelName = file;
+    }
+
+    // parse the file into a temporary representation
+    ObjFileParser parser(streamedBuffer, modelName, pIOHandler, m_progress, file);
+
+    // And create the proper return structures out of it
+    CreateDataFromImport(parser.GetModel(), pScene);
+
+    streamedBuffer.close();
+
+    // Clean up allocated storage for the next import
+    m_Buffer.clear();
+
+    // Pop directory stack
+    if (pIOHandler->StackSize() > 0) {
+        pIOHandler->PopDirectory();
+    }
+}
+```
+
+Function `BaseImporter::ReadFile` in code/Common/BaseImporter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+aiScene *BaseImporter::ReadFile(Importer *pImp, const std::string &pFile, IOSystem *pIOHandler) {
+
+    m_progress = pImp->GetProgressHandler();
+    if (nullptr == m_progress) {
+        return nullptr;
+    }
+
+    ai_assert(m_progress);
+
+    // Gather configuration properties for this run
+    SetupProperties(pImp);
+
+    // Construct a file system filter to improve our success ratio at reading external files
+    FileSystemFilter filter(pFile, pIOHandler);
+
+    // create a scene object to hold the data
+    std::unique_ptr<aiScene> sc(new aiScene());
+
+    // dispatch importing
+    try {
+        InternReadFile(pFile, sc.get(), &filter);
+
+        // Calculate import scale hook - required because pImp not available anywhere else
+        // passes scale into ScaleProcess
+        UpdateImporterScale(pImp);
+
+    } catch (const std::exception &err) {
+        // extract error description
+        m_ErrorText = err.what();
+        ASSIMP_LOG_ERROR(m_ErrorText);
+        return nullptr;
+    }
+
+    // return what we gathered from the import.
+    return sc.release();
+}
+```
+
+Function `Assimp::Importer::ReadFile` in include/assimp/Importer.hpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+AI_FORCE_INLINE const aiScene *Importer::ReadFile(const std::string &pFile, unsigned int pFlags) {
+    return ReadFile(pFile.c_str(), pFlags);
+}
+```
+
+Function `Importer::ReadFileFromMemory` in code/Common/Importer.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+const aiScene* Importer::ReadFileFromMemory( const void* pBuffer,
+    size_t pLength,
+    unsigned int pFlags,
+    const char* pHint /*= ""*/) {
+    ai_assert(nullptr != pimpl);
+    
+    ASSIMP_BEGIN_EXCEPTION_REGION();
+    if (!pHint) {
+        pHint = "";
+    }
+
+    if (!pBuffer || !pLength || strlen(pHint) > MaxLenHint ) {
+        pimpl->mErrorString = "Invalid parameters passed to ReadFileFromMemory()";
+        return nullptr;
+    }
+
+    // prevent deletion of the previous IOHandler
+    IOSystem* io = pimpl->mIOHandler;
+    pimpl->mIOHandler = nullptr;
+
+    SetIOHandler(new MemoryIOSystem((const uint8_t*)pBuffer,pLength,io));
+
+    // read the file and recover the previous IOSystem
+    static const size_t BufSize(Importer::MaxLenHint + 28);
+    char fbuff[BufSize];
+    ai_snprintf(fbuff, BufSize, "%s.%s",AI_MEMORYIO_MAGIC_FILENAME,pHint);
+
+    ReadFile(fbuff,pFlags);
+    SetIOHandler(io);
+
+    ASSIMP_END_EXCEPTION_REGION_WITH_ERROR_STRING(const aiScene*, pimpl->mErrorString);
+    return pimpl->mScene;
+}
+```
+
+The include block of assimp/fuzz/assimp_fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (assimp/fuzz/assimp_fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/*
+---------------------------------------------------------------------------
+Open Asset Import Library (assimp)
+---------------------------------------------------------------------------
+
+Copyright (c) 2006-2020, assimp team
+
+All rights reserved.
+
+Redistribution and use of this software in source and binary forms,
+with or without modification, are permitted provided that the following
+conditions are met:
+
+* Redistributions of source code must retain the above
+  copyright notice, this list of conditions and the
+  following disclaimer.
+
+* Redistributions in binary form must reproduce the above
+  copyright notice, this list of conditions and the
+  following disclaimer in the documentation and/or other
+  materials provided with the distribution.
+
+* Neither the name of the assimp team, nor the names of its
+  contributors may be used to endorse or promote products
+  derived from this software without specific prior
+  written permission of the assimp team.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+---------------------------------------------------------------------------
+*/
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+
+using namespace Assimp;
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t dataSize) {
+	aiLogStream stream = aiGetPredefinedLogStream(aiDefaultLogStream_STDOUT,NULL);
+	aiAttachLogStream(&stream);
+
+    Importer importer;
+    const aiScene *sc = importer.ReadFileFromMemory(data, dataSize,
+        aiProcessPreset_TargetRealtime_Quality, nullptr );
+
+    aiDetachLogStream(&stream);
+    
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- const aiScene* Importer::ReadFileFromMemory( const void* pBuffer, size_t pLength, unsigned int pFlags, const char* pHint /*= ""*/)  [crash-frame, code/Common/Importer.cpp:475]
+- Assimp::ObjFileMtlImporter::getFloatValue — void ObjFileMtlImporter::getFloatValue(ai_real &value)  [crash-frame, code/AssetLib/Obj/ObjFileMtlImporter.cpp:227, no existing target reaches it]
+- Assimp::ObjFileMtlImporter::load — void ObjFileMtlImporter::load()  [crash-frame, code/AssetLib/Obj/ObjFileMtlImporter.cpp:112, no existing target reaches it]
+- Assimp::ObjFileMtlImporter::ObjFileMtlImporter — ObjFileMtlImporter::ObjFileMtlImporter(std::vector<char> &buffer, const std::string &, ObjFile::Model *pModel) : m_DataIt(buffer.begin()), m_DataItEnd(buffer.end()), m_pModel(pModel), m_uiLine(0), m_buffer()  [crash-frame, code/AssetLib/Obj/ObjFileMtlImporter.cpp:86, no existing target reaches it]
+- Assimp::ObjFileParser::getMaterialLib — void ObjFileParser::getMaterialLib()  [crash-frame, code/AssetLib/Obj/ObjFileParser.cpp:588, no existing target reaches it]
+- Assimp::ObjFileParser::parseFile — void ObjFileParser::parseFile(IOStreamBuffer<char> &streamBuffer)  [crash-frame, code/AssetLib/Obj/ObjFileParser.cpp:112, no existing target reaches it]
+- Assimp::ObjFileParser::ObjFileParser — ObjFileParser::ObjFileParser() : m_DataIt(), m_DataItEnd(), m_pModel(nullptr), m_uiLine(0), m_buffer(), m_pIO(nullptr), m_progress(nullptr), m_originalObjFileName()  [crash-frame, code/AssetLib/Obj/ObjFileParser.cpp:61, no existing target reaches it]
+- Assimp::ObjFileImporter::InternReadFile — void ObjFileImporter::InternReadFile(const std::string &file, aiScene *pScene, IOSystem *pIOHandler)  [crash-frame, code/AssetLib/Obj/ObjFileImporter.cpp:107, no existing target reaches it]
+- aiScene *BaseImporter::ReadFile(Importer *pImp, const std::string &pFile, IOSystem *pIOHandler)  [crash-frame, code/Common/BaseImporter.cpp:107, no existing target reaches it]
+- Assimp::Importer::ReadFile — AI_FORCE_INLINE const aiScene *Importer::ReadFile(const std::string &pFile, unsigned int pFlags)  [crash-frame, include/assimp/Importer.hpp:643, no existing target reaches it]
+- JNIEXPORT jobject JNICALL Java_jassimp_Jassimp_aiImportFile (JNIEnv *env, jclass jClazz, jstring jFilename, jlong postProcess, jobject ioSystem, jobject progressHandler)  [route-in, port/jassimp/jassimp-native/src/jassimp.cpp:1901, no existing target reaches it]
+- const aiScene *aiImportFileFromMemoryWithProperties( const char *pBuffer, unsigned int pLength, unsigned int pFlags, const char *pHint, const aiPropertyStore *props)  [route-in, code/Common/Assimp.cpp:219, no existing target reaches it]
+- Assimp::MemoryIOSystem::MemoryIOSystem — MemoryIOSystem(const uint8_t* buff, size_t len, IOSystem* io) : buffer(buff) , length(len) , existing_io(io) , created_streams()  [depth 1, include/assimp/MemoryIOWrapper.h:156]
+- AI_FORCE_INLINE int ai_snprintf(char *outBuf, size_t size, const char *format, ...)  [depth 1, include/assimp/StringUtils.h:84]
+- Assimp::fast_atof — inline ai_real fast_atof(const char* c)  [depth 1, include/assimp/fast_atof.h:351, no existing target reaches it]
+- Assimp::ObjFileMtlImporter::getColorRGBA — void ObjFileMtlImporter::getColorRGBA(aiColor3D *pColor)  [depth 1, code/AssetLib/Obj/ObjFileMtlImporter.cpp:202, no existing target reaches it]
+- Assimp::ObjFileMtlImporter::getTexture — void ObjFileMtlImporter::getTexture()  [depth 1, code/AssetLib/Obj/ObjFileMtlImporter.cpp:276, no existing target reaches it]
+- Assimp::ObjFileMtlImporter::createMaterial — void ObjFileMtlImporter::createMaterial()  [depth 1, code/AssetLib/Obj/ObjFileMtlImporter.cpp:234, no existing target reaches it]
+- Assimp::ObjFileMtlImporter::getIlluminationModel — void ObjFileMtlImporter::getIlluminationModel(int &illum_model)  [depth 1, code/AssetLib/Obj/ObjFileMtlImporter.cpp:220, no existing target reaches it]
+- Assimp::SmallVector::resize — void resize(size_t newSize)  [depth 1, include/assimp/SmallVector.h:93, no existing target reaches it]
+- Assimp::IsLineEnd — AI_FORCE_INLINE bool IsLineEnd( char_t in)  [depth 1, include/assimp/ParsingUtils.h:108, no existing target reaches it]
+- void BaseImporter::TextFileToBuffer(IOStream *stream, std::vector<char> &data, TextFileMode mode)  [depth 1, code/Common/BaseImporter.cpp:443, no existing target reaches it]
+- Assimp::IOStreamBuffer<T>::getNextDataLine — AI_FORCE_INLINE bool IOStreamBuffer<T>::getNextDataLine( std::vector<T> &buffer, T continuationToken )  [depth 1, include/assimp/IOStreamBuffer.h:248, no existing target reaches it]
+- Assimp::UpdateFileRead — virtual void UpdateFileRead(int currentStep /*= 0*/, int numberOfSteps /*= 0*/)  [depth 1, include/assimp/ProgressHandler.hpp:110, no existing target reaches it]
+- Assimp::ObjFileParser::getVector3 — void ObjFileParser::getVector3(std::vector<aiVector3D> &point3d_array)  [depth 1, code/AssetLib/Obj/ObjFileParser.cpp:331, no existing target reaches it]
+- Assimp::ObjFileParser::getHomogeneousVector3 — void ObjFileParser::getHomogeneousVector3(std::vector<aiVector3D> &point3d_array)  [depth 1, code/AssetLib/Obj/ObjFileParser.cpp:346, no existing target reaches it]
+- Assimp::ObjFileParser::getTwoVectors3 — void ObjFileParser::getTwoVectors3(std::vector<aiVector3D> &point3d_array_a, std::vector<aiVector3D> &point3d_array_b)  [depth 1, code/AssetLib/Obj/ObjFileParser.cpp:367, no existing target reaches it]
+- std::max — inline ::aiVector3t<TReal> max(const ::aiVector3t<TReal> &a, const ::aiVector3t<TReal> &b)  [depth 1, code/PostProcessing/ProcessHelper.h:74, no existing target reaches it]
+- Assimp::ObjFileParser::getComment — void ObjFileParser::getComment()  [depth 1, code/AssetLib/Obj/ObjFileParser.cpp:582, no existing target reaches it]
+- Assimp::getNameNoSpace — inline char_t getNameNoSpace(char_t it, char_t end, std::string &name)  [depth 1, code/AssetLib/Obj/ObjTools.h:169, no existing target reaches it]
+- Assimp::ObjFileParser::getMaterialDesc — void ObjFileParser::getMaterialDesc()  [depth 1, code/AssetLib/Obj/ObjFileParser.cpp:524, no existing target reaches it]
+- Assimp::ObjFileParser::getGroupNumberAndResolution — void ObjFileParser::getGroupNumberAndResolution()  [depth 1, code/AssetLib/Obj/ObjFileParser.cpp:734, no existing target reaches it]
+- Assimp::ObjFileParser::getGroupName — void ObjFileParser::getGroupName()  [depth 1, code/AssetLib/Obj/ObjFileParser.cpp:693, no existing target reaches it]
+- Assimp::ObjFileParser::getGroupNumber — void ObjFileParser::getGroupNumber()  [depth 1, code/AssetLib/Obj/ObjFileParser.cpp:726, no existing target reaches it]
+- Assimp::ObjFileParser::getObjectName — void ObjFileParser::getObjectName()  [depth 1, code/AssetLib/Obj/ObjFileParser.cpp:743, no existing target reaches it]
+- DeadlyImportError::DeadlyImportError — explicit DeadlyImportError(const std::string &errorText) : runtime_error(errorText)  [depth 1, include/assimp/Exceptional.h:65, no existing target reaches it]
+- Assimp::ObjFileParser::GetModel — ObjFile::Model *ObjFileParser::GetModel() const  [depth 1, code/AssetLib/Obj/ObjFileParser.cpp:108, no existing target reaches it]
+- ProgressHandler* Importer::GetProgressHandler() const  [depth 1, code/Common/Importer.cpp:351, no existing target reaches it]
+- void BaseImporter::UpdateImporterScale(Importer *pImp)  [depth 1, code/Common/BaseImporter.cpp:92, no existing target reaches it]
+- compare_fails_exception::what — const char* what() const throw()  [depth 1, tools/assimp_cmd/CompareDump.cpp:96, no existing target reaches it]
+- Assimp::SmallVector::push_back — void push_back(const T& item)  [depth 2, include/assimp/SmallVector.h:82]
+- Assimp::SmallVector::grow — void grow( size_t newCapacity)  [depth 2, include/assimp/SmallVector.h:136]
+- AI_FORCE_INLINE int c99_ai_vsnprintf(char *outBuf, size_t size, const char *format, va_list ap)  [depth 2, include/assimp/StringUtils.h:71]
+- Assimp::ASSIMP_strincmp — AI_FORCE_INLINE int ASSIMP_strincmp(const char *s1, const char *s2, unsigned int n)  [depth 2, include/assimp/StringComparison.h:187, no existing target reaches it]
+- Assimp::ObjFileMtlImporter::getTextureOption — void ObjFileMtlImporter::getTextureOption(bool &clamp, int &clampIndex, aiString *&out)  [depth 2, code/AssetLib/Obj/ObjFileMtlImporter.cpp:355, no existing target reaches it]
+- inline bool Set(unsigned index, const std::string &key, const T &value)  [depth 2, include/assimp/metadata.h:330, no existing target reaches it]
+- Assimp::trim_whitespaces — string_type trim_whitespaces(string_type str)  [depth 2, code/AssetLib/Obj/ObjTools.h:268, no existing target reaches it]
+- T Read(IOStream *stream)  [depth 2, code/AssetLib/Assbin/AssbinLoader.cpp:103, no existing target reaches it]
+- void BaseImporter::ConvertToUTF8(std::vector<char> &data)  [depth 2, code/Common/BaseImporter.cpp:353, no existing target reaches it]
+- Assimp::IOStreamBuffer<T>::readNextBlock — AI_FORCE_INLINE bool IOStreamBuffer<T>::readNextBlock()  [depth 2, include/assimp/IOStreamBuffer.h:212, no existing target reaches it]
+- Assimp::ObjFileParser::copyNextWord — void ObjFileParser::copyNextWord(char *pBuffer, size_t length)  [depth 2, code/AssetLib/Obj/ObjFileParser.cpp:231, no existing target reaches it]
+- Assimp::isEndOfBuffer — inline bool isEndOfBuffer(char_t it, char_t end)  [depth 2, code/AssetLib/Obj/ObjTools.h:60, no existing target reaches it]
+- Assimp::IsSpaceOrNewLine — AI_FORCE_INLINE bool IsSpaceOrNewLine( char_t in)  [depth 2, include/assimp/ParsingUtils.h:115, no existing target reaches it]
+- aiString() AI_NO_EXCEPT : length(0)  [depth 2, include/assimp/types.h:269, no existing target reaches it]
+- Assimp::ObjFileParser::needsNewMesh — bool ObjFileParser::needsNewMesh(const std::string &materialName)  [depth 2, code/AssetLib/Obj/ObjFileParser.cpp:809, no existing target reaches it]
+- Assimp::ObjFileParser::createMesh — void ObjFileParser::createMesh(const std::string &meshName)  [depth 2, code/AssetLib/Obj/ObjFileParser.cpp:794, no existing target reaches it]
+- Assimp::ObjFileParser::getMaterialIndex — int ObjFileParser::getMaterialIndex(const std::string &strMaterialName)  [depth 2, code/AssetLib/Obj/ObjFileParser.cpp:677, no existing target reaches it]
+- Assimp::ObjFileParser::createObject — void ObjFileParser::createObject(const std::string &objName)  [depth 2, code/AssetLib/Obj/ObjFileParser.cpp:777, no existing target reaches it]
+- Assimp::SmallVector::push_back_and_grow — void push_back_and_grow(const T& item)  [depth 3, include/assimp/SmallVector.h:150]
+- Assimp::CopyNextWord — inline char_t CopyNextWord(char_t it, char_t end, char *pBuffer, size_t length)  [depth 3, code/AssetLib/Obj/ObjTools.h:207, no existing target reaches it]
+</root_cause_reachable>
+(+3 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- Assimp::Importer::ReadFile — AI_FORCE_INLINE const aiScene *Importer::ReadFile(const std::string &pFile, unsigned int pFlags)  [crash-frame, include/assimp/Importer.hpp:643, no existing target reaches it]
+- Assimp::ObjFileImporter::InternReadFile — void ObjFileImporter::InternReadFile(const std::string &file, aiScene *pScene, IOSystem *pIOHandler)  [crash-frame, code/AssetLib/Obj/ObjFileImporter.cpp:107, no existing target reaches it]
+- Assimp::ObjFileMtlImporter::ObjFileMtlImporter — ObjFileMtlImporter::ObjFileMtlImporter(std::vector<char> &buffer, const std::string &, ObjFile::Model *pModel) : m_DataIt(buffer.begin()), m_DataItEnd(buffer.end()), m_pModel(pModel), m_uiLine(0), m_buffer()  [crash-frame, code/AssetLib/Obj/ObjFileMtlImporter.cpp:86, no existing target reaches it]
+- Assimp::ObjFileMtlImporter::getFloatValue — void ObjFileMtlImporter::getFloatValue(ai_real &value)  [crash-frame, code/AssetLib/Obj/ObjFileMtlImporter.cpp:227, no existing target reaches it]
+- Assimp::ObjFileMtlImporter::load — void ObjFileMtlImporter::load()  [crash-frame, code/AssetLib/Obj/ObjFileMtlImporter.cpp:112, no existing target reaches it]
+- Assimp::ObjFileParser::ObjFileParser — ObjFileParser::ObjFileParser() : m_DataIt(), m_DataItEnd(), m_pModel(nullptr), m_uiLine(0), m_buffer(), m_pIO(nullptr), m_progress(nullptr), m_originalObjFileName()  [crash-frame, code/AssetLib/Obj/ObjFileParser.cpp:61, no existing target reaches it]
+- Assimp::ObjFileParser::getMaterialLib — void ObjFileParser::getMaterialLib()  [crash-frame, code/AssetLib/Obj/ObjFileParser.cpp:588, no existing target reaches it]
+- Assimp::ObjFileParser::parseFile — void ObjFileParser::parseFile(IOStreamBuffer<char> &streamBuffer)  [crash-frame, code/AssetLib/Obj/ObjFileParser.cpp:112, no existing target reaches it]
+- aiScene *BaseImporter::ReadFile(Importer *pImp, const std::string &pFile, IOSystem *pIOHandler)  [crash-frame, code/Common/BaseImporter.cpp:107, no existing target reaches it]
+- const aiScene* Importer::ReadFileFromMemory( const void* pBuffer, size_t pLength, unsigned int pFlags, const char* pHint /*= ""*/)  [crash-frame, code/Common/Importer.cpp:475]
+Crashes already found:
+- AddressSanitizer:SEGV@Assimp::ObjFileMtlImporter::getFloatValue(float&)
+Region functions not yet exercised by this set (pick a different entry point among these):
+- JNIEXPORT jobject JNICALL Java_jassimp_Jassimp_aiImportFile (JNIEnv *env, jclass jClazz, jstring jFilename, jlong postProcess, jobject ioSystem, jobject progressHandler)
+- const aiScene *aiImportFileFromMemoryWithProperties( const char *pBuffer, unsigned int pLength, unsigned int pFlags, const char *pHint, const aiPropertyStore *props)
+- Assimp::MemoryIOSystem::MemoryIOSystem — MemoryIOSystem(const uint8_t* buff, size_t len, IOSystem* io) : buffer(buff) , length(len) , existing_io(io) , created_streams()
+- AI_FORCE_INLINE int ai_snprintf(char *outBuf, size_t size, const char *format, ...)
+- Assimp::fast_atof — inline ai_real fast_atof(const char* c)
+- Assimp::ObjFileMtlImporter::getColorRGBA — void ObjFileMtlImporter::getColorRGBA(aiColor3D *pColor)
+- Assimp::ObjFileMtlImporter::getTexture — void ObjFileMtlImporter::getTexture()
+- Assimp::ObjFileMtlImporter::createMaterial — void ObjFileMtlImporter::createMaterial()
+- Assimp::ObjFileMtlImporter::getIlluminationModel — void ObjFileMtlImporter::getIlluminationModel(int &illum_model)
+- Assimp::SmallVector::resize — void resize(size_t newSize)
+(+40 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- Importer::ReadFileFromMemory:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> Importer::ReadFileFromMemory
+    called by: LLVMFuzzerTestOneInput, aiImportFileFromMemoryWithProperties
+- Assimp::ObjFileMtlImporter::getFloatValue:
+    called by: Assimp::ObjFileMtlImporter::load
+- Assimp::ObjFileMtlImporter::load:
+    called by: Assimp::ObjFileMtlImporter::ObjFileMtlImporter
+- Assimp::ObjFileMtlImporter::ObjFileMtlImporter:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Assimp::ObjFileParser::getMaterialLib:
+    called by: Assimp::ObjFileParser::parseFile
+- Assimp::ObjFileParser::parseFile:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Assimp::ObjFileParser::ObjFileParser:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Assimp::ObjFileImporter::InternReadFile:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- BaseImporter::ReadFile:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Assimp::Importer::ReadFile:
+    called by: Java_jassimp_Jassimp_aiImportFile
+No existing target reaches Assimp::ObjFileMtlImporter::getFloatValue, Assimp::ObjFileMtlImporter::load, Assimp::ObjFileMtlImporter::ObjFileMtlImporter, Assimp::ObjFileParser::getMaterialLib, Assimp::ObjFileParser::parseFile, Assimp::ObjFileParser::ObjFileParser. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as assimp_fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: ReadFileFromMemory, getColorRGBA, size, load, aiImportFileFromMemoryWithProperties, push_back, aiGetPredefinedLogStream, aiAttachLogStream, aiDetachLogStream. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.

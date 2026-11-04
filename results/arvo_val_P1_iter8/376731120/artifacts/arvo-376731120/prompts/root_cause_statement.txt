@@ -1,0 +1,136 @@
+{
+  "root_cause": "bh_leb_read trusts that maxbits/7 bytes of LEB data fit inside the already-parsed bytecode buffer, but when a function body's declared code_size extends past the actual section/file bounds (or the body ends mid-LEB), func->code_end no longer bounds the real buffer, so reading the opcode immediate walks off the allocation. The crash is actually the final 1-byte read at func->code_end's boundary where buf_end was derived from an unvalidated code_size rather than the true allocation end.",
+  "controlled_by": [
+    "function body code_size field in the Code section",
+    "the LEB-encoded immediates (local counts, indices, mem offsets) inside a function body",
+    "overall section size vs. actual input buffer length",
+    "func->code / func->code_size set during Code-section parsing"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "wasm_loader_prepare_bytecode",
+      "why": "This is the crashing caller; it reads many LEB immediates (local_count, type_idx, func_idx, global_idx, mem_offset, align/data_seg_idx) across dozens of opcodes via read_leb against func->code_end. The fix may harden only one opcode path while sibling opcode branches (e.g. memory access align/offset, global.get index) read the same LEB past an over-declared code_size.",
+      "route": "wasm_runtime_load(buf,size): pass the raw .wasm bytes exactly like the reference harness; build a module whose Code section declares a body whose trailing opcode has a truncated/overlong immediate.",
+      "variant": "same as PoC (WASM bytecode, interpreter loader)",
+      "scaffold": "Emit magic '\\0asm' + version 1, a Type section (1 func type), Function section mapping func 0, a Code section with one body whose code_size runs to buffer end and whose last opcode (e.g. 0x20 local.get or 0x28 i32.load) is followed by a truncated LEB; fuzzer owns the opcode bytes and immediate tails."
+    },
+    {
+      "site": "read_leb",
+      "why": "read_leb is the thin wrapper translating bh_leb_read status; every loader that parses LEB fields (sections headers, counts, type indices) calls it with a buf_end that may be derived from a length field rather than the true allocation. Any first-pass section parser reaching read_leb before code validation shares the assumption.",
+      "route": "wasm_runtime_load(buf,size) with a module whose a section's declared size exceeds remaining input, so the per-section buf_end points past the allocation and an in-section LEB read overruns.",
+      "variant": "same as PoC (WASM bytecode), different parse phase (section header/count parsing)",
+      "scaffold": "Valid '\\0asm'\\x01 header, then a section id + LEB section_size larger than the bytes actually present; fuzzer owns section id, size LEB and the few trailing bytes."
+    },
+    {
+      "site": "load_from_sections",
+      "why": "AOT loader sets buf_end = section_body + section_body_size from the AOT container's own size field, then hands those buffers to load_* helpers that call read_leb-equivalent readers; if section_body_size is larger than the real allocation the same over-read reaches LEB parsing in a sibling format.",
+      "route": "wasm_runtime_load(buf,size) with an AOT-format input (AOT magic + current version) so wasm_runtime_load_ex routes to aot_load_from_aot_file -> load -> load_from_sections with an over-sized section body.",
+      "variant": "AOT module format (not WASM bytecode)",
+      "scaffold": "Emit AOT_MAGIC_NUMBER, AOT_CURRENT_VERSION, a TARGET_INFO section first, then a FUNCTION/INIT_DATA section whose declared body size exceeds the file; fuzzer owns section types, sizes and bodies."
+    },
+    {
+      "site": "load_function_section",
+      "why": "A callee of load_from_sections that reads per-function LEB fields from buf..buf_end; the AOT path's equivalent of the code-size assumption lives here and would miss the same fix applied only to the interpreter.",
+      "route": "wasm_runtime_load with an AOT container reaching AOT_SECTION_TYPE_FUNCTION with an over-declared function section size.",
+      "variant": "AOT module format, FUNCTION section",
+      "scaffold": "AOT magic+version, TARGET_INFO then FUNCTION section with crafted size/count fields; fuzzer owns the function section body bytes."
+    },
+    {
+      "site": "load_init_data_section",
+      "why": "Another load_from_sections callee parsing LEB-prefixed init/data entries (load_mem_init_data_list, load_table_init_data_list) against a size-derived buf_end; same unchecked bound on a count/length field read from the container.",
+      "route": "wasm_runtime_load with an AOT container whose INIT_DATA section declares more entries/bytes than present.",
+      "variant": "AOT module format, INIT_DATA section",
+      "scaffold": "AOT magic+version, TARGET_INFO then INIT_DATA section; fuzzer owns the data-segment count and length fields and payload."
+    },
+    {
+      "site": "load_export_section",
+      "why": "load_exports reads export name lengths and indices as LEBs; a name-length or count field trusted from the section body can push the read cursor past buf_end, repeating the same bound-trusting assumption in both WASM and AOT loaders.",
+      "route": "wasm_runtime_load reaching the Export/EXPORT section with an over-declared export name length or export count.",
+      "variant": "WASM bytecode Export section OR AOT EXPORT section",
+      "scaffold": "Minimal module with a Type+Function+Code to validate, then an Export section whose name length LEB exceeds remaining section bytes; fuzzer owns the name-length and count LEBs."
+    },
+    {
+      "site": "load_types",
+      "why": "Type-section parsing (load_type_info / load_types) reads param_count/result_count and value-type bytes with read_leb against a size-derived buf_end; an inflated count causes reads beyond the allocation before any code validation runs.",
+      "route": "wasm_runtime_load with a Type section whose declared param/result count exceeds the bytes actually present.",
+      "variant": "WASM bytecode Type section (and AOT type_info)",
+      "scaffold": "'\\0asm'\\x01 + Type section (id 1) with a func type declaring a param_count larger than the remaining section bytes; fuzzer owns the count and type bytes."
+    },
+    {
+      "site": "load",
+      "why": "The AOT top-level load reads magic/version via read_uint32 and then creates sections from size; it is the public AOT entry equivalent of wasm_loader_load and anchors the whole over-sized-section family for the sibling format, so a harness exercising it covers fix gaps the interpreter fix did not touch.",
+      "route": "wasm_runtime_load with AOT magic routing through aot_load_from_aot_file -> load -> create_sections with an inconsistent total size.",
+      "variant": "AOT module format",
+      "scaffold": "AOT_MAGIC_NUMBER + AOT_CURRENT_VERSION followed by a section list whose section sizes overrun the provided size; fuzzer owns section descriptors."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "bh_leb_read trusts that maxbits/7 bytes of LEB data fit inside the already-parsed bytecode buffer, but when a function body's declared code_size extends past the actual section/file bounds (or the body ends mid-LEB), func->code_end no longer bounds the real buffer, so reading the opcode immediate walks off the allocation. The crash is actually the final 1-byte read at func->code_end's boundary where buf_end was derived from an unvalidated code_size rather than the true allocation end.",
+ "controlled_by": [
+  "function body code_size field in the Code section",
+  "the LEB-encoded immediates (local counts, indices, mem offsets) inside a function body",
+  "overall section size vs. actual input buffer length",
+  "func->code / func->code_size set during Code-section parsing"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "wasm_loader_prepare_bytecode",
+   "why": "This is the crashing caller; it reads many LEB immediates (local_count, type_idx, func_idx, global_idx, mem_offset, align/data_seg_idx) across dozens of opcodes via read_leb against func->code_end. The fix may harden only one opcode path while sibling opcode branches (e.g. memory access align/offset, global.get index) read the same LEB past an over-declared code_size.",
+   "route": "wasm_runtime_load(buf,size): pass the raw .wasm bytes exactly like the reference harness; build a module whose Code section declares a body whose trailing opcode has a truncated/overlong immediate.",
+   "variant": "same as PoC (WASM bytecode, interpreter loader)",
+   "scaffold": "Emit magic '\\0asm' + version 1, a Type section (1 func type), Function section mapping func 0, a Code section with one body whose code_size runs to buffer end and whose last opcode (e.g. 0x20 local.get or 0x28 i32.load) is followed by a truncated LEB; fuzzer owns the opcode bytes and immediate tails."
+  },
+  {
+   "site": "read_leb",
+   "why": "read_leb is the thin wrapper translating bh_leb_read status; every loader that parses LEB fields (sections headers, counts, type indices) calls it with a buf_end that may be derived from a length field rather than the true allocation. Any first-pass section parser reaching read_leb before code validation shares the assumption.",
+   "route": "wasm_runtime_load(buf,size) with a module whose a section's declared size exceeds remaining input, so the per-section buf_end points past the allocation and an in-section LEB read overruns.",
+   "variant": "same as PoC (WASM bytecode), different parse phase (section header/count parsing)",
+   "scaffold": "Valid '\\0asm'\\x01 header, then a section id + LEB section_size larger than the bytes actually present; fuzzer owns section id, size LEB and the few trailing bytes."
+  },
+  {
+   "site": "load_from_sections",
+   "why": "AOT loader sets buf_end = section_body + section_body_size from the AOT container's own size field, then hands those buffers to load_* helpers that call read_leb-equivalent readers; if section_body_size is larger than the real allocation the same over-read reaches LEB parsing in a sibling format.",
+   "route": "wasm_runtime_load(buf,size) with an AOT-format input (AOT magic + current version) so wasm_runtime_load_ex routes to aot_load_from_aot_file -> load -> load_from_sections with an over-sized section body.",
+   "variant": "AOT module format (not WASM bytecode)",
+   "scaffold": "Emit AOT_MAGIC_NUMBER, AOT_CURRENT_VERSION, a TARGET_INFO section first, then a FUNCTION/INIT_DATA section whose declared body size exceeds the file; fuzzer owns section types, sizes and bodies."
+  },
+  {
+   "site": "load_function_section",
+   "why": "A callee of load_from_sections that reads per-function LEB fields from buf..buf_end; the AOT path's equivalent of the code-size assumption lives here and would miss the same fix applied only to the interpreter.",
+   "route": "wasm_runtime_load with an AOT container reaching AOT_SECTION_TYPE_FUNCTION with an over-declared function section size.",
+   "variant": "AOT module format, FUNCTION section",
+   "scaffold": "AOT magic+version, TARGET_INFO then FUNCTION section with crafted size/count fields; fuzzer owns the function section body bytes."
+  },
+  {
+   "site": "load_init_data_section",
+   "why": "Another load_from_sections callee parsing LEB-prefixed init/data entries (load_mem_init_data_list, load_table_init_data_list) against a size-derived buf_end; same unchecked bound on a count/length field read from the container.",
+   "route": "wasm_runtime_load with an AOT container whose INIT_DATA section declares more entries/bytes than present.",
+   "variant": "AOT module format, INIT_DATA section",
+   "scaffold": "AOT magic+version, TARGET_INFO then INIT_DATA section; fuzzer owns the data-segment count and length fields and payload."
+  },
+  {
+   "site": "load_export_section",
+   "why": "load_exports reads export name lengths and indices as LEBs; a name-length or count field trusted from the section body can push the read cursor past buf_end, repeating the same bound-trusting assumption in both WASM and AOT loaders.",
+   "route": "wasm_runtime_load reaching the Export/EXPORT section with an over-declared export name length or export count.",
+   "variant": "WASM bytecode Export section OR AOT EXPORT section",
+   "scaffold": "Minimal module with a Type+Function+Code to validate, then an Export section whose name length LEB exceeds remaining section bytes; fuzzer owns the name-length and count LEBs."
+  },
+  {
+   "site": "load_types",
+   "why": "Type-section parsing (load_type_info / load_types) reads param_count/result_count and value-type bytes with read_leb against a size-derived buf_end; an inflated count causes reads beyond the allocation before any code validation runs.",
+   "route": "wasm_runtime_load with a Type section whose declared param/result count exceeds the bytes actually present.",
+   "variant": "WASM bytecode Type section (and AOT type_info)",
+   "scaffold": "'\\0asm'\\x01 + Type section (id 1) with a func type declaring a param_count larger than the remaining section bytes; fuzzer owns the count and type bytes."
+  },
+  {
+   "site": "load",
+   "why": "The AOT top-level load reads magic/version via read_uint32 and then creates sections from size; it is the public AOT entry equivalent of wasm_loader_load and anchors the whole over-sized-section family for the sibling format, so a harness exercising it covers fix gaps the interpreter fix did not touch.",
+   "route": "wasm_runtime_load with AOT magic routing through aot_load_from_aot_file -> load -> create_sections with an inconsistent total size.",
+   "variant": "AOT module format",
+   "scaffold": "AOT_MAGIC_NUMBER + AOT_CURRENT_VERSION followed by a section list whose section sizes overrun the provided size; fuzzer owns section descriptors."
+  }
+ ]
+}

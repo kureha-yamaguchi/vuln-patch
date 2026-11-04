@@ -1,0 +1,138 @@
+{
+  "root_cause": "When a Hash's index table is rebuilt (ht_init or ea_compress, reached from ar_set at the AR_MAX_SIZE conversion or from ht_set growth/compaction), the code assumes the existing entry keys stay reachable for the whole rebuild. But each key is re-hashed through obj_hash_code. For any non-immediate, non-String key that calls a user-defined #hash (and #eql? via obj_eql) through mrb_funcall_argv. That Ruby code can run incremental GC steps while the table is half-built. Keys not yet re-inserted (or not yet write-barriered) are swept. Sweeping sets the freed RString's tt to FREE, so obj_hash_code takes the default branch and dispatches String#hash (mrb_str_hash_m) on the dead object. mrb_byte_hash_step then reads its freed buffer.",
+  "controlled_by": [
+    "number of entries inserted into one Hash, crossing AR_MAX_SIZE (array-to-hashtable conversion) or ib_upper_bound_for thresholds (index-bucket growth)",
+    "deleted entries leaving holes (size != ea_n_used), which forces ea_compress plus ht_init",
+    "keys that are user objects or String keys whose class defines Ruby-level #hash / #eql?, so obj_hash_code and obj_eql call into the VM",
+    "allocation volume inside those user methods (string building, GC.start, GC.step) driving incremental GC sweep while the rebuild is in progress",
+    "heap-allocated (non-embedded) String keys, whose buffers are freed by str_decref on sweep"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "ar_set",
+      "why": "When size reaches AR_MAX_SIZE, ar_set calls ht_init(... ar_ea(h) ...) and then ht_set, which re-inserts every existing entry via obj_hash_code. A user #hash on any key can trigger GC while the remaining ea keys are not covered by the marker. This is the AR-to-HT conversion branch, distinct from steady-state ht growth.",
+      "route": "LLVMFuzzerTestOneInput -> mrb_load_string(NUL-terminated copy of data) -> Hash#[]= (mrb_hash_aset) inserting enough keys to cross AR_MAX_SIZE, with a class whose `def hash; GC.start; 'x'*100; super; end`.",
+      "variant": "same as PoC (Ruby source); array-mode hash converting to table mode",
+      "scaffold": "Pass the fuzz bytes as Ruby source, unchanged and NUL-terminated, to mrb_load_string on a fresh mrb_open state; the script text, number of keys and #hash body are fuzzer-owned."
+    },
+    {
+      "site": "ht_set",
+      "why": "The 'compress' path (ea_compress + ht_adjust_ea + ht_init) and the growth path (++ib_bit_width) both rebuild the index while hashing keys through user code. Deletions with Hash#delete or #shift make size != ea_n_used and select the compress branch, a different fix site from plain growth.",
+      "route": "mrb_load_string with a script that fills a table-mode hash, deletes many keys (Hash#delete / shift), then inserts more keys whose #hash allocates or calls GC.",
+      "variant": "table-mode hash with holes (comp_action path), Ruby source",
+      "scaffold": "Same string-to-mrb_load_string anchor; the fuzzer controls insert/delete interleaving and #hash body."
+    },
+    {
+      "site": "ht_set_without_ib_adjustment",
+      "why": "This is the direct faulting caller: ib_it_init -> obj_hash_code re-enters the VM for every probe. The obj_eql check inside it also dereferences ib_it_entry(it)->key, another freed-key read. Reaching it via Hash#store (an alias) rather than []= exercises the same helper through a different method object.",
+      "route": "mrb_load_string of a script using Hash#store with user keys whose #hash/#eql? run GC during insertion into an already-table hash.",
+      "variant": "same as PoC; Hash#store entry point",
+      "scaffold": "String anchor to mrb_load_string; fuzzer owns store calls and user method bodies."
+    },
+    {
+      "site": "obj_hash_code",
+      "why": "The MRB_TT_STRING fast path calls mrb_str_hash directly on the key with no liveness check, assuming the key RString is live. A String key whose buffer was freed by a concurrent sweep (large string, GC pressure) hits mrb_byte_hash_step on freed memory even without a user #hash method.",
+      "route": "mrb_load_string of a script inserting large heap-allocated String keys into a growing hash while forcing GC, so sweep frees a key buffer mid-rehash.",
+      "variant": "same as PoC; String-key fast path (no default/funcall branch)",
+      "scaffold": "String anchor; fuzzer controls key sizes, hash size and GC.start placement."
+    },
+    {
+      "site": "mrb_hash_set",
+      "why": "mrb_hash_set field-write-barriers the key only AFTER h_set returns. During the rebuild inside h_set the key is not yet barriered, so an incremental GC inside obj_hash_code can collect a key that the caller still holds. This is the public API where the barrier ordering assumption lives.",
+      "route": "Reached from any Ruby []=/store; also reachable from C via os_count_objects (ObjectSpace.count_objects(h)) which calls mrb_hash_set repeatedly with symbol/fixnum keys — fuzz a script that mixes those while under GC pressure.",
+      "variant": "same as PoC; also ObjectSpace gem path",
+      "scaffold": "String anchor to mrb_load_string; include `ObjectSpace.count_objects(h)` and heavy allocation in the script, fuzzer-owned."
+    },
+    {
+      "site": "obj_hash_code",
+      "why": "The default branch builds hash_code from mrb_integer(hash_code_obj) after h_check_modified. A Bignum/Rational/Complex/Time key (parallel callers mrb_bint_hash, complex_hash, rational_hash, mrb_time_hash of mrb_byte_hash_step) routes through the same funcall-then-read pattern; those _hash helpers also read object-owned buffers that GC inside the funcall can free.",
+      "route": "mrb_load_string of a script inserting Bignum or Complex keys (requires MRB_USE_BIGINT / mruby-complex gems built in) into a hash while allocating heavily; keys re-hashed on table rebuild.",
+      "variant": "Bignum/Complex/Rational key dialect (different type branch of obj_hash_code)",
+      "scaffold": "String anchor; script uses big-integer or complex literals as keys; fuzzer owns the numeric literals and GC calls (requires the relevant gems compiled in)."
+    },
+    {
+      "site": "const_get",
+      "why": "const_get calls mrb_funcall_argv(const_missing) which can allocate and insert into internal constant/hash tables and run GC; it is a parallel caller of the same funcall-into-VM-during-table-mutation pattern reachable from constant resolution rather than Hash#[]=.",
+      "route": "mrb_load_string of a script referencing undefined constants inside a const_missing that mutates a hash and forces GC.",
+      "variant": "same as PoC; constant-resolution path into mrb_funcall_argv",
+      "scaffold": "String anchor; fuzzer owns the const_missing override and the referenced constant names."
+    },
+    {
+      "site": "mrb_obj_ceqq",
+      "why": "mrb_obj_ceqq repeatedly calls mrb_funcall_argv on array elements inside a === loop; a sibling caller of the re-entrant VM dispatch where an element can be collected between dispatches. It reaches the same mrb_funcall_with_block -> mrb_run -> hash machinery if === triggers hashing.",
+      "route": "mrb_load_string of a `case x when SomeArray` script whose element === methods build/insert into hashes while allocating.",
+      "variant": "same as PoC; case/when (===) dispatch path",
+      "scaffold": "String anchor; fuzzer owns the case/when structure and the custom === methods."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "When a Hash's index table is rebuilt (ht_init or ea_compress, reached from ar_set at the AR_MAX_SIZE conversion or from ht_set growth/compaction), the code assumes the existing entry keys stay reachable for the whole rebuild. But each key is re-hashed through obj_hash_code. For any non-immediate, non-String key that calls a user-defined #hash (and #eql? via obj_eql) through mrb_funcall_argv. That Ruby code can run incremental GC steps while the table is half-built. Keys not yet re-inserted (or not yet write-barriered) are swept. Sweeping sets the freed RString's tt to FREE, so obj_hash_code takes the default branch and dispatches String#hash (mrb_str_hash_m) on the dead object. mrb_byte_hash_step then reads its freed buffer.",
+ "controlled_by": [
+  "number of entries inserted into one Hash, crossing AR_MAX_SIZE (array-to-hashtable conversion) or ib_upper_bound_for thresholds (index-bucket growth)",
+  "deleted entries leaving holes (size != ea_n_used), which forces ea_compress plus ht_init",
+  "keys that are user objects or String keys whose class defines Ruby-level #hash / #eql?, so obj_hash_code and obj_eql call into the VM",
+  "allocation volume inside those user methods (string building, GC.start, GC.step) driving incremental GC sweep while the rebuild is in progress",
+  "heap-allocated (non-embedded) String keys, whose buffers are freed by str_decref on sweep"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "ar_set",
+   "why": "When size reaches AR_MAX_SIZE, ar_set calls ht_init(... ar_ea(h) ...) and then ht_set, which re-inserts every existing entry via obj_hash_code. A user #hash on any key can trigger GC while the remaining ea keys are not covered by the marker. This is the AR-to-HT conversion branch, distinct from steady-state ht growth.",
+   "route": "LLVMFuzzerTestOneInput -> mrb_load_string(NUL-terminated copy of data) -> Hash#[]= (mrb_hash_aset) inserting enough keys to cross AR_MAX_SIZE, with a class whose `def hash; GC.start; 'x'*100; super; end`.",
+   "variant": "same as PoC (Ruby source); array-mode hash converting to table mode",
+   "scaffold": "Pass the fuzz bytes as Ruby source, unchanged and NUL-terminated, to mrb_load_string on a fresh mrb_open state; the script text, number of keys and #hash body are fuzzer-owned."
+  },
+  {
+   "site": "ht_set",
+   "why": "The 'compress' path (ea_compress + ht_adjust_ea + ht_init) and the growth path (++ib_bit_width) both rebuild the index while hashing keys through user code. Deletions with Hash#delete or #shift make size != ea_n_used and select the compress branch, a different fix site from plain growth.",
+   "route": "mrb_load_string with a script that fills a table-mode hash, deletes many keys (Hash#delete / shift), then inserts more keys whose #hash allocates or calls GC.",
+   "variant": "table-mode hash with holes (comp_action path), Ruby source",
+   "scaffold": "Same string-to-mrb_load_string anchor; the fuzzer controls insert/delete interleaving and #hash body."
+  },
+  {
+   "site": "ht_set_without_ib_adjustment",
+   "why": "This is the direct faulting caller: ib_it_init -> obj_hash_code re-enters the VM for every probe. The obj_eql check inside it also dereferences ib_it_entry(it)->key, another freed-key read. Reaching it via Hash#store (an alias) rather than []= exercises the same helper through a different method object.",
+   "route": "mrb_load_string of a script using Hash#store with user keys whose #hash/#eql? run GC during insertion into an already-table hash.",
+   "variant": "same as PoC; Hash#store entry point",
+   "scaffold": "String anchor to mrb_load_string; fuzzer owns store calls and user method bodies."
+  },
+  {
+   "site": "obj_hash_code",
+   "why": "The MRB_TT_STRING fast path calls mrb_str_hash directly on the key with no liveness check, assuming the key RString is live. A String key whose buffer was freed by a concurrent sweep (large string, GC pressure) hits mrb_byte_hash_step on freed memory even without a user #hash method.",
+   "route": "mrb_load_string of a script inserting large heap-allocated String keys into a growing hash while forcing GC, so sweep frees a key buffer mid-rehash.",
+   "variant": "same as PoC; String-key fast path (no default/funcall branch)",
+   "scaffold": "String anchor; fuzzer controls key sizes, hash size and GC.start placement."
+  },
+  {
+   "site": "mrb_hash_set",
+   "why": "mrb_hash_set field-write-barriers the key only AFTER h_set returns. During the rebuild inside h_set the key is not yet barriered, so an incremental GC inside obj_hash_code can collect a key that the caller still holds. This is the public API where the barrier ordering assumption lives.",
+   "route": "Reached from any Ruby []=/store; also reachable from C via os_count_objects (ObjectSpace.count_objects(h)) which calls mrb_hash_set repeatedly with symbol/fixnum keys \u2014 fuzz a script that mixes those while under GC pressure.",
+   "variant": "same as PoC; also ObjectSpace gem path",
+   "scaffold": "String anchor to mrb_load_string; include `ObjectSpace.count_objects(h)` and heavy allocation in the script, fuzzer-owned."
+  },
+  {
+   "site": "obj_hash_code",
+   "why": "The default branch builds hash_code from mrb_integer(hash_code_obj) after h_check_modified. A Bignum/Rational/Complex/Time key (parallel callers mrb_bint_hash, complex_hash, rational_hash, mrb_time_hash of mrb_byte_hash_step) routes through the same funcall-then-read pattern; those _hash helpers also read object-owned buffers that GC inside the funcall can free.",
+   "route": "mrb_load_string of a script inserting Bignum or Complex keys (requires MRB_USE_BIGINT / mruby-complex gems built in) into a hash while allocating heavily; keys re-hashed on table rebuild.",
+   "variant": "Bignum/Complex/Rational key dialect (different type branch of obj_hash_code)",
+   "scaffold": "String anchor; script uses big-integer or complex literals as keys; fuzzer owns the numeric literals and GC calls (requires the relevant gems compiled in)."
+  },
+  {
+   "site": "const_get",
+   "why": "const_get calls mrb_funcall_argv(const_missing) which can allocate and insert into internal constant/hash tables and run GC; it is a parallel caller of the same funcall-into-VM-during-table-mutation pattern reachable from constant resolution rather than Hash#[]=.",
+   "route": "mrb_load_string of a script referencing undefined constants inside a const_missing that mutates a hash and forces GC.",
+   "variant": "same as PoC; constant-resolution path into mrb_funcall_argv",
+   "scaffold": "String anchor; fuzzer owns the const_missing override and the referenced constant names."
+  },
+  {
+   "site": "mrb_obj_ceqq",
+   "why": "mrb_obj_ceqq repeatedly calls mrb_funcall_argv on array elements inside a === loop; a sibling caller of the re-entrant VM dispatch where an element can be collected between dispatches. It reaches the same mrb_funcall_with_block -> mrb_run -> hash machinery if === triggers hashing.",
+   "route": "mrb_load_string of a `case x when SomeArray` script whose element === methods build/insert into hashes while allocating.",
+   "variant": "same as PoC; case/when (===) dispatch path",
+   "scaffold": "String anchor; fuzzer owns the case/when structure and the custom === methods."
+  }
+ ]
+}

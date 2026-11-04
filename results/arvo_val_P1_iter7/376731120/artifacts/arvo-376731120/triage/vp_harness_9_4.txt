@@ -1,0 +1,292 @@
+## Bug A
+
+Project: wamr  (original fuzz target wasm_mutator_fuzz_loader)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 bh_leb_read  /src/wamr/core/shared/utils/bh_leb128.c:27
+  #1 read_leb  /src/wamr/core/iwasm/common/wasm_loader_common.c:141
+  #2 wasm_loader_prepare_bytecode  /src/wamr/core/iwasm/interpreter/wasm_loader.c:12722
+  #3 load_from_sections  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6026
+  #4 load  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6435
+  #5 wasm_loader_load  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6612
+  #6 wasm_runtime_load_ex  /src/wamr/core/iwasm/common/wasm_runtime_common.c:1457
+  #7 wasm_runtime_load  /src/wamr/core/iwasm/common/wasm_runtime_common.c:1510
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x50600000017c at pc 0x559c889e5a5d bp 0x7ffbc814a870 sp 0x7ffbc814a868
+READ of size 1 at 0x50600000017c thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x559c889e5a5c in bh_leb_read /src/wamr/core/shared/utils/bh_leb128.c:27:16
+    #1 0x559c88983ff1 in read_leb /src/wamr/core/iwasm/common/wasm_loader_common.c:141:9
+    #2 0x559c889b4526 in wasm_loader_prepare_bytecode /src/wamr/core/iwasm/interpreter/wasm_loader.c:12722:17
+    #3 0x559c889acacf in load_from_sections /src/wamr/core/iwasm/interpreter/wasm_loader.c:6026:14
+    #4 0x559c889b0122 in load /src/wamr/core/iwasm/interpreter/wasm_loader.c:6435:13
+    #5 0x559c889b0122 in wasm_loader_load /src/wamr/core/iwasm/interpreter/wasm_loader.c:6612:10
+    #6 0x559c88916d36 in wasm_runtime_load_ex /src/wamr/core/iwasm/common/wasm_runtime_common.c:1457:33
+    #7 0x559c889172d6 in wasm_runtime_load /src/wamr/core/iwasm/common/wasm_runtime_common.c:1510:12
+    #8 0x559c88914da3 in LLVMFuzzerTestOneInput /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:34:9
+    #9 0x559c887c7670 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #10 0x559c887b1e04 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #11 0x559c887b789a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #12 0x559c887e3c92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7fd74e36a082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 5792732f783158c66fb4f3756458ca24e46e827d)
+    #14 0x559c887a88dd in _start (/out/wasm_mutator_fuzz_loader+0xa48dd)
+
+DEDUP_TOKEN: bh_leb_read--read_leb--wasm_loader_prepare_bytecode
+0x50600000017c is located 0 bytes after 60-byte region [0x506000000140,0x50600000017c)
+allocated by thread T0 here:
+    #0 0x559c8891299d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:95:3
+    #1 0x559c8891519d in void* std::__1::__libcpp_operator_new[abi:v180000]<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:268:10
+    #2 0x559c8891519d in std::__1::__libcpp_allocate[abi:v180000](unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:294:10
+    #3 0x559c889
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): When the loader parses a function body's local declarations (load_function_section), it assumes they fit inside the declared body size. Some reads (local-decl count, run count, or value type) are bounded by the code-section end (buf_end) rather than the body end (buf_code_end). The PoC declares body size 1, so the run (count 0x20, type 0x7f) is read past that end. func->code_size = buf_code_end - p_code then wraps to a huge uint32. wasm_loader_prepare_bytecode trusts func->code + code_size as p_end, so read_leb/bh_leb_read get a buf_end far beyond the 60-byte heap buffer and read past the end of the module.
+  H1: load_function_section — The second pass of load_function_section re-walks the local declarations to fill func->local_types. If only the first (counting) pass was rebounded to buf_code_end, the second loop can still read coun
+  H2: load_function_section — In the GC/reference-types build, a local can be a ref type (0x6c/0x6b...) requiring an extra heap-type LEB; that extra read_leb is bounded by the code-section buf_end, not the per-function body end, s
+  H3: wasm_loader_prepare_bytecode — This is the frame where bh_leb_read overflowed: it sets p_end = func->code + func->code_size and trusts code_size. Any opcode-immediate read_leb (local.get/global.get index, br_table targets, memory o
+  H4: load_from_sections — The AOT loader is a parallel implementation (aot_loader.c) of the same section-dispatch pattern; load_function_section/load_init_data_section there read LEB-encoded counts bounded by section_body_size
+  H5: aot_load_from_sections — A second public caller of load_from_sections (sections supplied directly rather than created from a file buffer); it skips the file-buffer size framing, so the same count-vs-body trust bug is reachabl
+  H6: wasm_loader_load_from_sections — Sibling caller of load_from_sections for the interpreter's section-list entry point; shares the assumption that LEB reads inside a section stay within section bounds and that function code_size is tru
+  H7: wasm_module_validate — Alternate public entry that calls wasm_runtime_load; reaches the identical parse path, so a harness built around validate (instead of load+instantiate) exercises the same unchecked code_size via a dif
+  H8: wasm_module_new_ex — The C-API module constructor calls wasm_runtime_load_ex with its own LoadArgs (notably wasm_binary_freeable), which flips is_load_from_file_buf and can change which bounds pointer the parser uses; the
+
+## Harness (vp_harness_9)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "wasm_runtime_common.h"
+#include "wasm_export.h"
+#include "bh_read_file.h"
+
+/*
+ * H6: drive the interpreter's pre-split section-list loader
+ *     wasm_loader_load_from_sections() -> load_from_sections ->
+ *     load_function_section -> wasm_loader_prepare_bytecode -> read_leb ->
+ *     bh_leb_read.
+ *
+ * This is a DIFFERENT public entry into the touched region than
+ * wasm_runtime_load(): the reference harness and all accepted harnesses go
+ * through wasm_runtime_load / wasm_module_validate / aot_load_from_sections.
+ * None of them call wasm_loader_load_from_sections(). We split a fuzzed WASM
+ * module into its own WASMSection list and feed that list directly, exercising
+ * the section-list code path with is_load_from_file_buf == false. The same
+ * trust-the-count / body-size overread assumption lives here too.
+ *
+ * The section carving mirrors how the loader itself frames sections (one id
+ * byte + a ULEB length + that many body bytes), so the PoC (a full .wasm file)
+ * maps naturally: we walk it and build a WASMSection node per section.
+ */
+
+/* Public entry point implemented by the interpreter loader. */
+extern "C" WASMModule *
+wasm_loader_load_from_sections(WASMSection *section_list, char *error_buf,
+                               uint32 error_buf_size);
+
+extern "C" void
+wasm_loader_unload(WASMModule *module);
+
+/* Read an unsigned LEB128 from buf..end; returns bytes consumed or 0 on error. */
+static uint32
+read_uleb(const uint8_t *buf, const uint8_t *end, uint32 *out)
+{
+    uint64_t result = 0;
+    uint32 shift = 0;
+    uint32 n = 0;
+    while (buf + n < end && n < 5) {
+        uint8_t b = buf[n];
+        result |= (uint64_t)(b & 0x7f) << shift;
+        n++;
+        if (!(b & 0x80)) {
+            *out = (uint32)result;
+            return n;
+        }
+        shift += 7;
+    }
+    return 0;
+}
+
+extern "C" int
+LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    static bool inited = false;
+    if (!inited) {
+        if (!wasm_runtime_init())
+            return 0;
+        inited = true;
+    }
+
+    /* Need at least the 8-byte wasm header to have anything to split. */
+    if (size < 8)
+        return 0;
+
+    /* Copy so the library may treat the buffer as mutable/owned-for-read. */
+    uint8_t *buf = (uint8_t *)malloc(size);
+    if (!buf)
+        return 0;
+    memcpy(buf, data, size);
+
+    const uint8_t *p = buf + 8;        /* skip magic + version */
+    const uint8_t *end = buf + size;
+
+    /* Build a linked list of WASMSection nodes pointing into `buf`. */
+    WASMSection *head = nullptr;
+    WASMSection *tail = nullptr;
+
+    /* Cap the number of sections to keep per-input work bounded. */
+    int section_budget = 64;
+
+    while (p < end && section_budget-- > 0) {
+        uint8 section_type = *p;
+        p++;
+
+        uint32 section_size = 0;
+        uint32 consumed = read_uleb(p, end, &section_size);
+        if (consumed == 0) {
+            /* Malformed length LEB: hand the remainder as the body so the
+             * loader itself sees the truncation. Use whatever is left. */
+            section_size = (uint32)(end - p);
+        }
+        else {
+            p += consumed;
+        }
+
+        const uint8_t *body = p;
+        /* Deliberately do NOT clamp section_size to the available bytes:
+         * the whole point is to let the fuzzer drive section_body_size past
+         * the real buffer end so the inner LEB readers overread. But we must
+         * still advance `p` by a bounded amount to make progress. */
+        uint32 avail = (uint32)(end - body);
+        uint32 advance = (consumed && section_size <= avail) ? section_size
+                                                             : avail;
+        p = body + advance;
+
+        WASMSection *node = (WASMSection *)calloc(1, sizeof(WASMSection));
+        if (!node)
+            break;
+        node->section_type = (int)section_type;
+        node->section_body = (uint8 *)body;
+        node->section_body_size = section_size;
+        node->next = nullptr;
+
+        if (!head)
+            head = node;
+        else
+            tail->next = node;
+        tail = node;
+
+        if (advance == 0)
+            break; /* no forward progress, avoid infinite loop */
+    }
+
+    if (head) {
+        char err[128];
+        err[0] = '\0';
+        WASMModule *module =
+            wasm_loader_load_from_sections(head, err, (uint32)sizeof(err));
+        if (module) {
+            wasm_loader_unload(module);
+        }
+    }
+
+    /* Free our section nodes (not their bodies, which alias `buf`). */
+    WASMSection *cur = head;
+    while (cur) {
+        WASMSection *nxt = cur->next;
+        free(cur);
+        cur = nxt;
+    }
+
+    free(buf);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 3s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@load_type_section
+Stack (project frames, innermost first):
+  load_type_section  /src/wamr/core/iwasm/interpreter/wasm_loader.c:1921
+  load_from_sections  /src/wamr/core/iwasm/interpreter/wasm_loader.c:5727
+  wasm_loader_load_from_sections  /src/wamr/core/iwasm/interpreter/wasm_loader.c:6259
+
+Sanitizer report:
+```
+==4094==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x504000000131 at pc 0x562d6418dc7e bp 0x7fb61f3caff0 sp 0x7fb61f3cafe8
+READ of size 1 at 0x504000000131 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x562d6418dc7d in load_type_section /src/wamr/core/iwasm/interpreter/wasm_loader.c:1921:48
+    #1 0x562d6418dc7d in load_from_sections /src/wamr/core/iwasm/interpreter/wasm_loader.c:5727:22
+    #2 0x562d64182175 in wasm_loader_load_from_sections /src/wamr/core/iwasm/interpreter/wasm_loader.c:6259:10
+    #3 0x562d6416d14e in LLVMFuzzerTestOneInput /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:135:13
+    #4 0x562d6401f600 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #5 0x562d64009d94 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #6 0x562d6400f82a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #7 0x562d6403bc22 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f11229af082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 5792732f783158c66fb4f3756458ca24e46e827d)
+    #9 0x562d6400086d in _start (/out/wasm_mutator_fuzz_loader+0x9d86d)
+
+DEDUP_TOKEN: load_type_section--load_from_sections--wasm_loader_load_from_sections
+0x504000000131 is located 0 bytes after 33-byte region [0x504000000110,0x504000000131)
+allocated by thread T0 here:
+    #0 0x562d6412db9e in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x562d6416cd2f in LLVMFuzzerTestOneInput /src/wamr/tests/fuzz/wasm-mutator-fuzz/wasm_mutator_fuzz.cc:73:31
+    #2 0x562d6401f600 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #3 0x562d64009d94 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #4 0x562d6400f82a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #5 0x562d6403bc22 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #6 0x7f11229af082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 5792732f783158c66fb4f3756458ca24e46e827d)
+
+DEDUP_TOKEN: __interceptor_malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/wamr/core/iwasm/interpreter/wasm_loader.c:1921:48 in load_type_section
+Shadow bytes around the buggy address:
+  0x503ffffffe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x503fffffff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x503fffffff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x504000000000: fa fa 00 00 00 00 00 00 fa fa 00 00 00 00 00 00
+  0x504000000080: fa fa 00 00 00 00 01 fa fa fa 00 00 00 00 01 fa
+=>0x504000000100: fa fa 00 00 00 00[01]fa fa fa 00 00 00 00 00 fa
+  0x504000000180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x504000000200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x504000000280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x504000000300: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x504000000380: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned b
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+The harness deliberately sets `section_body_size` past the real buffer end (it explicitly refuses to clamp). It hands the library a `WASMSection` struct it hand-built with a bogus size, so the loader's bounds (derived from `section_body_size`) extend beyond the allocation. The overread is caused by the harness lying about the section size, not by a library defect.
+
+{"relation": "harness_fault", "confidence": 0.85, "reason": "The harness hand-builds WASMSection nodes and intentionally sets section_body_size larger than the actual buffer (explicitly not clamping), so the loader trusts a harness-supplied size that exceeds the allocation; the overread in load_type_section stems from the harness violating the section-list API contract rather than a library bug."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.85,
+ "reason": "The harness hand-builds WASMSection nodes and intentionally sets section_body_size larger than the actual buffer (explicitly not clamping), so the loader trusts a harness-supplied size that exceeds the allocation; the overread in load_type_section stems from the harness violating the section-list API contract rather than a library bug.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@load_type_section",
+ "harness": "vp_harness_9",
+ "how": "found by fuzzing, 3s into a 90s fork-mode screen run"
+}

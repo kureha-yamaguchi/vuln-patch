@@ -1,0 +1,156 @@
+{
+  "root_cause": "AffixMgr::compound_check assumes every split index `i` it computes (from setcminmax/cpdmin, the UTF-8 continuation-byte skip, and the CHECKCOMPOUNDPATTERN replacement that recomputes `len`/`cmax` from the rewritten `st`) is still a valid index into the candidate `word`, and that neighbours such as `word[i+1]` / `st[i]` exist. With a .aff that makes `cmax` reach or exceed `word.size()` (COMPOUNDMIN <= 0 or odd values, UTF-8 words ending in continuation bytes, or replacement patterns that make `st` longer than `word`), the code reads one byte past the heap copy of the suggestion candidate made in SuggestMgr::suggest/swapchar.",
+  "controlled_by": [
+    "word length byte (data[0]) and the word bytes themselves (candidate length, trailing 0x80-0xBF UTF-8 continuation bytes)",
+    "aff COMPOUNDMIN value (cpdmin, which drives cmin/cmax)",
+    "aff SET UTF-8 vs 8-bit (the utf8 branch in setcminmax and in the char-boundary loop)",
+    "aff CHECKCOMPOUNDPATTERN entries with replacement (pattern/pattern2/pattern3 lengths change len and cmax)",
+    "aff CHECKCOMPOUNDTRIPLE / CHECKCOMPOUNDCASE / CHECKCOMPOUNDREP / SIMPLIFIEDTRIPLE options (the checks that index word[i-1], word[i], word[i+1])",
+    "aff COMPOUNDFLAG / COMPOUNDBEGIN / COMPOUNDRULE plus dic stems carrying those flags (needed so the first-word lookup succeeds and execution goes deeper)",
+    "cpdsuggest==1 pass in SuggestMgr::suggest (only reached when the non-compound pass produced no suggestions)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "HunspellImpl::checkword (-> AffixMgr::compound_check, is_sug=0)",
+      "why": "spell() calls compound_check directly with the cleaned word and words==NULL. The same cmin/cmax/word[i±1] assumptions hold there, and this path has no suggestion mutation. A fix applied only in SuggestMgr (e.g. clamping candidates or skipping cpdsuggest) would not cover it.",
+      "route": "Same aff/dic/word split as the reference fuzzer. Call Hunspell::spell(word) before or instead of suggest, and also spell() each suggestion that is returned.",
+      "variant": "same as PoC (spell mode instead of suggest)",
+      "scaffold": "Keep the reference harness's byte mapping: data[0]=word length, then word, then aff/dic text. The fuzzer owns all bytes. The harness only adds the spell() call."
+    },
+    {
+      "site": "SuggestMgr::swapchar_utf -> testsug -> checkword -> AffixMgr::compound_check",
+      "why": "In UTF-8 mode, candidates are rebuilt from w_char and re-encoded. setcminmax walks continuation bytes, and the `for (; (st[i]&0xc0)==0x80; i++)` skip can push i to len before the `i>=cmax` test. This is a different branch of setcminmax from the 8-bit PoC, if the PoC is 8-bit.",
+      "route": "Hunspell::suggest(word) where the aff contains `SET UTF-8`, COMPOUNDFLAG/COMPOUNDMIN and compound stems in the dic, and the word has multibyte characters.",
+      "variant": "UTF-8 dictionary (SET UTF-8)",
+      "scaffold": "Aff text begins with the `SET UTF-8` line followed by the COMPOUNDFLAG line. COMPOUNDMIN and the remaining aff lines, the dic, and the word are fuzz-owned. Use the same length-prefixed word layout."
+    },
+    {
+      "site": "SuggestMgr::longswapchar / extrachar / forgotchar / movechar / badcharkey (-> testsug -> checkword cpdsuggest=1)",
+      "why": "Every edit-distance generator in the same SuggestMgr::suggest pass feeds freshly allocated candidate strings of differing lengths (forgotchar gives +1, extrachar gives -1) into the same compound_check. A fix gated on swapchar-shaped candidates or exact lengths misses these.",
+      "route": "Hunspell::suggest(word) with no non-compound suggestion, so the cpdsuggest=1 pass runs all generators.",
+      "variant": "same as PoC, but different candidate lengths",
+      "scaffold": "Reference fuzzer layout. The fuzzer mutates word length so that len-1 and len+1 candidates hit the boundary."
+    },
+    {
+      "site": "SuggestMgr::twowords / replchars / mapchars (checkword on split substrings)",
+      "why": "These call checkword with substrings or replaced strings (REP and MAP tables), so compound_check receives words whose length is set by .aff REP/MAP entries rather than the input word. The same cmax-vs-size assumption applies.",
+      "route": "Hunspell::suggest(word) with an aff containing REP and/or MAP entries plus compounding.",
+      "variant": "aff with REP/MAP tables",
+      "scaffold": "Aff includes `REP n` / `MAP n` headers with fuzz-owned entries, plus COMPOUNDFLAG. Dic and word are fuzz-owned."
+    },
+    {
+      "site": "AffixMgr::compound_check (CHECKCOMPOUNDPATTERN replacement branch, scpd>0)",
+      "why": "After st.replace with pattern/pattern2, `len` and `cmax = len - cpdmin + 1` are recomputed from `st`, but later code still indexes the original `word` with the same `i`. When the replacement is longer than pattern3, i exceeds word.size(). If the fix only clamped setcminmax/cpdmin, this branch still overflows.",
+      "route": "Hunspell::spell or suggest with an aff using `CHECKCOMPOUNDPATTERN n` lines in the three-field `a/f b/f c` form, where the replacement is longer than the pattern.",
+      "variant": "aff with simplified CHECKCOMPOUNDPATTERN replacements",
+      "scaffold": "Aff includes the `CHECKCOMPOUNDPATTERN 1` header and the COMPOUNDFLAG line. The pattern line content, the dic and the word are fuzz-owned."
+    },
+    {
+      "site": "AffixMgr::compound_check_morph (via Hunspell::analyze / stem)",
+      "why": "The morphological twin of compound_check has the same setcminmax and split loop and the same neighbour indexing. It is a separate implementation that a fix in compound_check or the suggest path would not touch.",
+      "route": "Hunspell::analyze(word) and Hunspell::stem(word) on the same aff/dic/word.",
+      "variant": "morphological analysis mode",
+      "scaffold": "Same reference layout. The harness adds the analyze/stem calls on the word and on each returned suggestion."
+    },
+    {
+      "site": "HunspellImpl::spellml -> suggest/analyze",
+      "why": "The XML simplified API re-extracts the word from `<word>` and dispatches to suggest/analyze. The word reaching compound_check comes through a different string construction, possibly unclean, which can carry trailing UTF-8 fragments.",
+      "route": "Hunspell::suggest(\"<?xml?><query type=\\\"suggest\\\"><word>\" + fuzzword + \"</word></query>\")",
+      "variant": "SPELLML XML query",
+      "scaffold": "Fixed XML prefix and suffix around the fuzz-owned word. Aff and dic are as in the reference layout."
+    },
+    {
+      "site": "TextParser::change_token",
+      "why": "This is a parallel string-rewrite site. It assumes the stored `token`/`head` offsets are still within line[actual] after earlier edits, which is the same kind of stale-index assumption as compound_check's i vs word.size().",
+      "route": "Link libparsers. Call TextParser::put_line(fuzz line), loop next_token(), then change_token() with a suggestion obtained from Hunspell::suggest(token).",
+      "variant": "text tokenizer (hunspell CLI parser library)",
+      "scaffold": "Construct the TextParser with a wordchars string. The fuzzer owns the line text and the aff/dic used to produce the replacement words."
+    },
+    {
+      "site": "XMLParser::get_word2",
+      "why": "A parallel site that erases [pos, endpos+len) using find offsets on a token. Indices taken from one string state are reused after mutation, mirroring the compound_check pattern/replacement bug.",
+      "route": "Link libparsers. Call XMLParser::put_line(fuzz XML), then next_token / get_word, then change_token with suggestions.",
+      "variant": "XML/ODF parser",
+      "scaffold": "Fixed `<?xml` prefix with the fuzz-owned body. Words pass through Hunspell::suggest built from the fuzz aff/dic."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "AffixMgr::compound_check assumes every split index `i` it computes (from setcminmax/cpdmin, the UTF-8 continuation-byte skip, and the CHECKCOMPOUNDPATTERN replacement that recomputes `len`/`cmax` from the rewritten `st`) is still a valid index into the candidate `word`, and that neighbours such as `word[i+1]` / `st[i]` exist. With a .aff that makes `cmax` reach or exceed `word.size()` (COMPOUNDMIN <= 0 or odd values, UTF-8 words ending in continuation bytes, or replacement patterns that make `st` longer than `word`), the code reads one byte past the heap copy of the suggestion candidate made in SuggestMgr::suggest/swapchar.",
+ "controlled_by": [
+  "word length byte (data[0]) and the word bytes themselves (candidate length, trailing 0x80-0xBF UTF-8 continuation bytes)",
+  "aff COMPOUNDMIN value (cpdmin, which drives cmin/cmax)",
+  "aff SET UTF-8 vs 8-bit (the utf8 branch in setcminmax and in the char-boundary loop)",
+  "aff CHECKCOMPOUNDPATTERN entries with replacement (pattern/pattern2/pattern3 lengths change len and cmax)",
+  "aff CHECKCOMPOUNDTRIPLE / CHECKCOMPOUNDCASE / CHECKCOMPOUNDREP / SIMPLIFIEDTRIPLE options (the checks that index word[i-1], word[i], word[i+1])",
+  "aff COMPOUNDFLAG / COMPOUNDBEGIN / COMPOUNDRULE plus dic stems carrying those flags (needed so the first-word lookup succeeds and execution goes deeper)",
+  "cpdsuggest==1 pass in SuggestMgr::suggest (only reached when the non-compound pass produced no suggestions)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "HunspellImpl::checkword (-> AffixMgr::compound_check, is_sug=0)",
+   "why": "spell() calls compound_check directly with the cleaned word and words==NULL. The same cmin/cmax/word[i\u00b11] assumptions hold there, and this path has no suggestion mutation. A fix applied only in SuggestMgr (e.g. clamping candidates or skipping cpdsuggest) would not cover it.",
+   "route": "Same aff/dic/word split as the reference fuzzer. Call Hunspell::spell(word) before or instead of suggest, and also spell() each suggestion that is returned.",
+   "variant": "same as PoC (spell mode instead of suggest)",
+   "scaffold": "Keep the reference harness's byte mapping: data[0]=word length, then word, then aff/dic text. The fuzzer owns all bytes. The harness only adds the spell() call."
+  },
+  {
+   "site": "SuggestMgr::swapchar_utf -> testsug -> checkword -> AffixMgr::compound_check",
+   "why": "In UTF-8 mode, candidates are rebuilt from w_char and re-encoded. setcminmax walks continuation bytes, and the `for (; (st[i]&0xc0)==0x80; i++)` skip can push i to len before the `i>=cmax` test. This is a different branch of setcminmax from the 8-bit PoC, if the PoC is 8-bit.",
+   "route": "Hunspell::suggest(word) where the aff contains `SET UTF-8`, COMPOUNDFLAG/COMPOUNDMIN and compound stems in the dic, and the word has multibyte characters.",
+   "variant": "UTF-8 dictionary (SET UTF-8)",
+   "scaffold": "Aff text begins with the `SET UTF-8` line followed by the COMPOUNDFLAG line. COMPOUNDMIN and the remaining aff lines, the dic, and the word are fuzz-owned. Use the same length-prefixed word layout."
+  },
+  {
+   "site": "SuggestMgr::longswapchar / extrachar / forgotchar / movechar / badcharkey (-> testsug -> checkword cpdsuggest=1)",
+   "why": "Every edit-distance generator in the same SuggestMgr::suggest pass feeds freshly allocated candidate strings of differing lengths (forgotchar gives +1, extrachar gives -1) into the same compound_check. A fix gated on swapchar-shaped candidates or exact lengths misses these.",
+   "route": "Hunspell::suggest(word) with no non-compound suggestion, so the cpdsuggest=1 pass runs all generators.",
+   "variant": "same as PoC, but different candidate lengths",
+   "scaffold": "Reference fuzzer layout. The fuzzer mutates word length so that len-1 and len+1 candidates hit the boundary."
+  },
+  {
+   "site": "SuggestMgr::twowords / replchars / mapchars (checkword on split substrings)",
+   "why": "These call checkword with substrings or replaced strings (REP and MAP tables), so compound_check receives words whose length is set by .aff REP/MAP entries rather than the input word. The same cmax-vs-size assumption applies.",
+   "route": "Hunspell::suggest(word) with an aff containing REP and/or MAP entries plus compounding.",
+   "variant": "aff with REP/MAP tables",
+   "scaffold": "Aff includes `REP n` / `MAP n` headers with fuzz-owned entries, plus COMPOUNDFLAG. Dic and word are fuzz-owned."
+  },
+  {
+   "site": "AffixMgr::compound_check (CHECKCOMPOUNDPATTERN replacement branch, scpd>0)",
+   "why": "After st.replace with pattern/pattern2, `len` and `cmax = len - cpdmin + 1` are recomputed from `st`, but later code still indexes the original `word` with the same `i`. When the replacement is longer than pattern3, i exceeds word.size(). If the fix only clamped setcminmax/cpdmin, this branch still overflows.",
+   "route": "Hunspell::spell or suggest with an aff using `CHECKCOMPOUNDPATTERN n` lines in the three-field `a/f b/f c` form, where the replacement is longer than the pattern.",
+   "variant": "aff with simplified CHECKCOMPOUNDPATTERN replacements",
+   "scaffold": "Aff includes the `CHECKCOMPOUNDPATTERN 1` header and the COMPOUNDFLAG line. The pattern line content, the dic and the word are fuzz-owned."
+  },
+  {
+   "site": "AffixMgr::compound_check_morph (via Hunspell::analyze / stem)",
+   "why": "The morphological twin of compound_check has the same setcminmax and split loop and the same neighbour indexing. It is a separate implementation that a fix in compound_check or the suggest path would not touch.",
+   "route": "Hunspell::analyze(word) and Hunspell::stem(word) on the same aff/dic/word.",
+   "variant": "morphological analysis mode",
+   "scaffold": "Same reference layout. The harness adds the analyze/stem calls on the word and on each returned suggestion."
+  },
+  {
+   "site": "HunspellImpl::spellml -> suggest/analyze",
+   "why": "The XML simplified API re-extracts the word from `<word>` and dispatches to suggest/analyze. The word reaching compound_check comes through a different string construction, possibly unclean, which can carry trailing UTF-8 fragments.",
+   "route": "Hunspell::suggest(\"<?xml?><query type=\\\"suggest\\\"><word>\" + fuzzword + \"</word></query>\")",
+   "variant": "SPELLML XML query",
+   "scaffold": "Fixed XML prefix and suffix around the fuzz-owned word. Aff and dic are as in the reference layout."
+  },
+  {
+   "site": "TextParser::change_token",
+   "why": "This is a parallel string-rewrite site. It assumes the stored `token`/`head` offsets are still within line[actual] after earlier edits, which is the same kind of stale-index assumption as compound_check's i vs word.size().",
+   "route": "Link libparsers. Call TextParser::put_line(fuzz line), loop next_token(), then change_token() with a suggestion obtained from Hunspell::suggest(token).",
+   "variant": "text tokenizer (hunspell CLI parser library)",
+   "scaffold": "Construct the TextParser with a wordchars string. The fuzzer owns the line text and the aff/dic used to produce the replacement words."
+  },
+  {
+   "site": "XMLParser::get_word2",
+   "why": "A parallel site that erases [pos, endpos+len) using find offsets on a token. Indices taken from one string state are reused after mutation, mirroring the compound_check pattern/replacement bug.",
+   "route": "Link libparsers. Call XMLParser::put_line(fuzz XML), then next_token / get_word, then change_token with suggestions.",
+   "variant": "XML/ODF parser",
+   "scaffold": "Fixed `<?xml` prefix with the fuzz-owned body. Words pass through Hunspell::suggest built from the fuzz aff/dic."
+  }
+ ]
+}

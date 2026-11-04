@@ -1,0 +1,366 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : attempting free
+  crash stack (innermost first):
+    #0 mosquitto__free  [src/../lib/memory_mosq.c:80]
+    #1 config__bridge_cleanup  [src/conf.c:442]
+    #2 config__cleanup  [src/conf.c:414]
+    #3 mosquitto_fuzz_main /src/mosquitto/src/mosquitto.c
+    #4 run_broker(char*)  [fuzzing/broker/broker_fuzz_test_config.cpp:42]
+  the memory involved was allocated/freed at:
+    #0 mosquitto__free  [src/../lib/memory_mosq.c:80]
+    #1 config__read_file  [src/conf.c:2501]
+    #2 config__read /src/mosquitto/src/conf.c
+    #3 config__parse_args  [src/conf.c:516]
+    #4 mosquitto_fuzz_main  [src/mosquitto.c:357]
+    #5 run_broker(char*)  [fuzzing/broker/broker_fuzz_test_config.cpp:42]
+  the recorded PoC is 186 bytes
+  its first bytes: 6c 69 73 74 65 6e 65 72 20 31 38 39 32 0a 61 6c 6c 6f 77 5f 61 6e 6f 6e 79 6d 6f 75 73 20 74 72 75 65 0a 0a 63 6f 6e 6e 65 63 74 69 6f 6e 20 62 72 69 64 67 65 5f 73 61 6d 70 6c 65 0a 61 64 64  |listener 1892.allow_anonymous true..connection bridge_sample.add|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `mosquitto__free` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `mosquitto__free` in lib/memory_mosq.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void mosquitto__free(void *mem)
+{
+#ifdef REAL_WITH_MEMORY_TRACKING
+	if(!mem){
+		return;
+	}
+	memcount -= malloc_usable_size(mem);
+#endif
+	free(mem);
+}
+```
+
+Function `config__bridge_cleanup` in src/conf.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void config__bridge_cleanup(struct mosquitto__bridge *bridge)
+{
+	int i;
+	struct mosquitto__bridge_topic *cur_topic, *topic_tmp;
+
+	if(bridge == NULL) return;
+
+	mosquitto__FREE(bridge->name);
+	if(bridge->addresses){
+		for(i=0; i<bridge->address_count; i++){
+			mosquitto__FREE(bridge->addresses[i].address);
+		}
+		mosquitto__FREE(bridge->addresses);
+	}
+	mosquitto__FREE(bridge->bind_address);
+	mosquitto__FREE(bridge->remote_clientid);
+	mosquitto__FREE(bridge->remote_username);
+	mosquitto__FREE(bridge->remote_password);
+	mosquitto__FREE(bridge->local_clientid);
+	mosquitto__FREE(bridge->local_username);
+	mosquitto__FREE(bridge->local_password);
+	if(bridge->topics){
+		LL_FOREACH_SAFE(bridge->topics, cur_topic, topic_tmp){
+			mosquitto__FREE(cur_topic->topic);
+			mosquitto__FREE(cur_topic->local_prefix);
+			mosquitto__FREE(cur_topic->remote_prefix);
+			mosquitto__FREE(cur_topic->local_topic);
+			mosquitto__FREE(cur_topic->remote_topic);
+			LL_DELETE(bridge->topics, cur_topic);
+			mosquitto__FREE(cur_topic);
+		}
+		mosquitto__FREE(bridge->topics);
+	}
+	mosquitto__FREE(bridge->notification_topic);
+#ifdef WITH_TLS
+	mosquitto__FREE(bridge->tls_certfile);
+	mosquitto__FREE(bridge->tls_keyfile);
+	mosquitto__FREE(bridge->tls_version);
+	mosquitto__FREE(bridge->tls_cafile);
+	mosquitto__FREE(bridge->tls_capath);
+	mosquitto__FREE(bridge->tls_alpn);
+	mosquitto__FREE(bridge->tls_ciphers);
+	mosquitto__FREE(bridge->tls_13_ciphers);
+#ifdef FINAL_WITH_TLS_PSK
+	mosquitto__FREE(bridge->tls_psk_identity);
+	mosquitto__FREE(bridge->tls_psk);
+#endif
+#endif
+	mosquitto__FREE(bridge);
+}
+```
+
+Function `config__cleanup` in src/conf.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void config__cleanup(struct mosquitto__config *config)
+{
+	int i;
+#ifdef WITH_WEBSOCKETS
+	int j;
+#endif
+
+	mosquitto__FREE(config->clientid_prefixes);
+	mosquitto__FREE(config->persistence_location);
+	mosquitto__FREE(config->persistence_file);
+	mosquitto__FREE(config->persistence_filepath);
+	mosquitto__FREE(config->security_options.auto_id_prefix);
+	mosquitto__FREE(config->security_options.acl_file);
+	mosquitto__FREE(config->security_options.password_file);
+	mosquitto__FREE(config->security_options.psk_file);
+	mosquitto__FREE(config->security_options.plugins);
+	mosquitto__FREE(config->pid_file);
+	mosquitto__FREE(config->user);
+	mosquitto__FREE(config->log_timestamp_format);
+	if(config->listeners){
+		for(i=0; i<config->listener_count; i++){
+			mosquitto__FREE(config->listeners[i].host);
+			mosquitto__FREE(config->listeners[i].bind_interface);
+			mosquitto__FREE(config->listeners[i].mount_point);
+			mosquitto__FREE(config->listeners[i].socks);
+			mosquitto__FREE(config->listeners[i].security_options->auto_id_prefix);
+			mosquitto__FREE(config->listeners[i].security_options->acl_file);
+			mosquitto__FREE(config->listeners[i].security_options->password_file);
+			mosquitto__FREE(config->listeners[i].security_options->psk_file);
+			mosquitto__FREE(config->listeners[i].security_options->plugins);
+			mosquitto__FREE(config->listeners[i].security_options);
+#ifdef WITH_TLS
+			mosquitto__FREE(config->listeners[i].cafile);
+			mosquitto__FREE(config->listeners[i].capath);
+			mosquitto__FREE(config->listeners[i].certfile);
+			mosquitto__FREE(config->listeners[i].keyfile);
+			mosquitto__FREE(config->listeners[i].ciphers);
+			mosquitto__FREE(config->listeners[i].ciphers_tls13);
+			mosquitto__FREE(config->listeners[i].psk_hint);
+			mosquitto__FREE(config->listeners[i].crlfile);
+			mosquitto__FREE(config->listeners[i].dhparamfile);
+			mosquitto__FREE(config->listeners[i].tls_version);
+			mosquitto__FREE(config->listeners[i].tls_engine);
+			mosquitto__FREE(config->listeners[i].tls_engine_kpass_sha1);
+#if defined(WITH_WEBSOCKETS) && WITH_WEBSOCKETS == WS_IS_LWS
+			if(!config->listeners[i].ws_context) /* libwebsockets frees its own SSL_CTX */
+#endif
+			{
+				SSL_CTX_free(config->listeners[i].ssl_ctx);
+				config->listeners[i].ssl_ctx = NULL;
+			}
+#endif
+#ifdef WITH_WEBSOCKETS
+#  if WITH_WEBSOCKETS == WS_IS_LWS
+			mosquitto__FREE(config->listeners[i].http_dir);
+#  endif
+			for(j=0; j<config->listeners[i].ws_origin_count; j++){
+				mosquitto__FREE(config->listeners[i].ws_origins[j]);
+			}
+			mosquitto__FREE(config->listeners[i].ws_origins);
+#endif
+#ifdef WITH_UNIX_SOCKETS
+			mosquitto__FREE(config->listeners[i].unix_socket_path);
+#endif
+		}
+		mosquitto__FREE(config->listeners);
+	}
+#ifdef WITH_BRIDGE
+	if(config->bridges){
+		for(i=0; i<config->bridge_count; i++){
+			config__bridge_cleanup(config->bridges[i]);
+		}
+		mosquitto__FREE(config->bridges);
+	}
+#endif
+	config__cleanup_plugins();
+
+	if(config->log_fptr){
+		fclose(config->log_fptr);
+		config->log_fptr = NULL;
+	}
+	if(config->log_file){
+		mosquitto__FREE(config->log_file);
+		config->log_file = NULL;
+	}
+}
+```
+
+The include block of mosquitto/fuzzing/broker/broker_fuzz_test_config.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (mosquitto/fuzzing/broker/broker_fuzz_test_config.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/*
+Copyright (c) 2023 Cedalo GmbH
+
+All rights reserved. This program and the accompanying materials
+are made available under the terms of the Eclipse Public License 2.0
+and Eclipse Distribution License v1.0 which accompany this distribution.
+
+The Eclipse Public License is available at
+   https://www.eclipse.org/legal/epl-2.0/
+and the Eclipse Distribution License is available at
+  http://www.eclipse.org/org/documents/edl-v10.php.
+
+SPDX-License-Identifier: EPL-2.0 OR BSD-3-Clause
+
+Contributors:
+   Roger Light - initial implementation and documentation.
+*/
+
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+
+/*
+ * Broker check of config only, the config isn't used
+ */
+
+/* The broker fuzz-only main function. */
+extern "C" int mosquitto_fuzz_main(int argc, char *argv[]);
+
+void run_broker(char *filename)
+{
+	char *argv[4];
+	int argc = 4;
+
+	argv[0] = strdup("mosquitto");
+	argv[1] = strdup("--test-config");
+	argv[2] = strdup("-c");
+	argv[3] = strdup(filename);
+
+	mosquitto_fuzz_main(argc, argv);
+
+	for(int i=0; i<argc; i++){
+		free(argv[i]);
+	}
+}
+
+
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+	char filename[100];
+	FILE *fptr;
+
+	snprintf(filename, sizeof(filename), "/tmp/mosquitto_%d.conf", getpid());
+	fptr = fopen(filename, "wb");
+	if(!fptr) return 1;
+	fwrite(data, 1, size, fptr);
+	fclose(fptr);
+
+	run_broker(filename);
+
+	unlink(filename);
+
+	return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- void mosquitto__free(void *mem)  [crash-frame, lib/memory_mosq.c:72, no existing target reaches it]
+- void config__bridge_cleanup(struct mosquitto__bridge *bridge)  [crash-frame, src/conf.c:432, no existing target reaches it]
+- void config__cleanup(struct mosquitto__config *config)  [crash-frame, src/conf.c:344, no existing target reaches it]
+- mosquitto_fuzz_main /src/mosquitto/src/mosquitto.c  [crash-frame, no existing target reaches it]
+- run_broker  [crash-frame, no existing target reaches it]
+- int send__publish(struct mosquitto *mosq, uint16_t mid, const char *topic, uint32_t payloadlen, const void *payload, uint8_t qos, bool retain, bool dup, uint32_t subscription_identifier, const mosquitto_property *store_props, uint32_t expiry_interval)  [route-in, lib/send_publish.c:43, no existing target reaches it]
+- BROKER_EXPORT void mosquitto_free(void *mem)  [route-in, src/memory_public.c:28, no existing target reaches it]
+- BROKER_EXPORT int mosquitto_set_clientid(struct mosquitto *client, const char *clientid)  [route-in, src/plugin_public.c:322, no existing target reaches it]
+- BROKER_EXPORT int mosquitto_persist_retain_msg_set(const char *topic, uint64_t base_msg_id)  [route-in, src/retain.c:66, no existing target reaches it]
+- void bridge__cleanup(struct mosquitto *context)  [route-in, src/bridge.c:790, no existing target reaches it]
+- static int plugin__handle_subscribe_single(struct mosquitto__security_options *opts, struct mosquitto *context, struct mosquitto_subscription *sub)  [route-in, src/plugin_subscribe.c:27, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int plugin__handle_unsubscribe_single(struct mosquitto__security_options *opts, struct mosquitto *context, struct mosquitto_subscription *sub)  [route-in, src/plugin_unsubscribe.c:27, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void config__copy(struct mosquitto__config *src, struct mosquitto__config *dest)  [route-in, src/conf.c:601, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void config__cleanup_plugins(void)  [depth 1, src/conf.c:328, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void config__cleanup_plugin_config(mosquitto_plugin_id_t *plugin)  [depth 2, src/conf.c:310, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- void config__bridge_cleanup(struct mosquitto__bridge *bridge)  [crash-frame, src/conf.c:432, no existing target reaches it]
+- void config__cleanup(struct mosquitto__config *config)  [crash-frame, src/conf.c:344, no existing target reaches it]
+- void mosquitto__free(void *mem)  [crash-frame, lib/memory_mosq.c:72, no existing target reaches it]
+- mosquitto_fuzz_main /src/mosquitto/src/mosquitto.c  [crash-frame, no existing target reaches it]
+- run_broker  [crash-frame, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:attempting free@__interceptor_free
+Uncovered functions to steer toward:
+- int send__publish(struct mosquitto *mosq, uint16_t mid, const char *topic, uint32_t payloadlen, const void *payload, uint8_t qos, bool retain, bool dup, uint32_t subscription_identifier, const mosquitto_property *store_props, uint32_t expiry_interval)  [route-in, lib/send_publish.c:43, no existing target reaches it]
+- BROKER_EXPORT void mosquitto_free(void *mem)  [route-in, src/memory_public.c:28, no existing target reaches it]
+- BROKER_EXPORT int mosquitto_set_clientid(struct mosquitto *client, const char *clientid)  [route-in, src/plugin_public.c:322, no existing target reaches it]
+- BROKER_EXPORT int mosquitto_persist_retain_msg_set(const char *topic, uint64_t base_msg_id)  [route-in, src/retain.c:66, no existing target reaches it]
+- void bridge__cleanup(struct mosquitto *context)  [route-in, src/bridge.c:790, no existing target reaches it]
+- static int plugin__handle_subscribe_single(struct mosquitto__security_options *opts, struct mosquitto *context, struct mosquitto_subscription *sub)  [route-in, src/plugin_subscribe.c:27, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int plugin__handle_unsubscribe_single(struct mosquitto__security_options *opts, struct mosquitto *context, struct mosquitto_subscription *sub)  [route-in, src/plugin_unsubscribe.c:27, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void config__copy(struct mosquitto__config *src, struct mosquitto__config *dest)  [route-in, src/conf.c:601, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void config__cleanup_plugins(void)  [depth 1, src/conf.c:328, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void config__cleanup_plugin_config(mosquitto_plugin_id_t *plugin)  [depth 2, src/conf.c:310, internal linkage — reach it, do not call it, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- mosquitto__free:
+    called by: send__publish, mosquitto_free, mosquitto_set_clientid, plugin__handle_subscribe_single, plugin__handle_unsubscribe_single, mosquitto_persist_retain_msg_set
+- config__bridge_cleanup:
+    called by: bridge__cleanup, config__copy, config__cleanup
+- config__cleanup:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- mosquitto_fuzz_main /src/mosquitto/src/mosquitto.c:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- run_broker:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches mosquitto__free, config__bridge_cleanup, config__cleanup, mosquitto_fuzz_main /src/mosquitto/src/mosquitto.c, run_broker. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as broker_fuzz_test_config.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: config__read_file, mosquitto__free, config__bridge_cleanup. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:attempting free@__interceptor_free` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (config__read_file, mosquitto__free, config__bridge_cleanup), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:attempting free@__interceptor_free` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (config__read_file, mosquitto__free, config__bridge_cleanup), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.

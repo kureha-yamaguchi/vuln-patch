@@ -1,0 +1,320 @@
+## Bug A
+
+Project: ndpi  (original fuzz target fuzz_process_packet)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 get16  /src/ndpi/src/lib/protocols/dns.c:40
+  #1 search_valid_dns  /src/ndpi/src/lib/protocols/dns.c:171
+  #2 ndpi_search_dns  /src/ndpi/src/lib/protocols/dns.c:257
+  #3 check_ndpi_tcp_flow_func  /src/ndpi/src/lib/ndpi_main.c:4117
+  #4 ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4879
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x604000000218 at pc 0x00000059fb57 bp 0x7fc4eebb7260 sp 0x7fc4eebb7258
+READ of size 2 at 0x604000000218 thread T0
+SCARINESS: 24 (2-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x59fb56 in get16 /src/ndpi/src/lib/protocols/dns.c:40:17
+    #1 0x59edae in search_valid_dns /src/ndpi/src/lib/protocols/dns.c:171:15
+    #2 0x59d449 in ndpi_search_dns /src/ndpi/src/lib/protocols/dns.c:257:19
+    #3 0x564795 in check_ndpi_tcp_flow_func /src/ndpi/src/lib/ndpi_main.c:4117:2
+    #4 0x56a384 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4879:3
+    #5 0x55453a in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:24:3
+    #6 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #7 0x45b605 in fuzzer::Fuzzer::TryDetectingAMemoryLeak(unsigned char const*, unsigned long, bool) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:632:3
+    #8 0x444b49 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:293:6
+    #9 0x44a7ee in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #10 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #11 0x7fad920f682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #12 0x41dfa8 in _start (/out/fuzz_process_packet+0x41dfa8)
+
+DEDUP_TOKEN: get16--search_valid_dns--ndpi_search_dns
+Address 0x604000000218 is a wild pointer.
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/ndpi/src/lib/protocols/dns.c:40:17 in get16
+Shadow bytes around the buggy address:
+  0x0c087fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff8000: fa fa 00 00 00 00 00 00 fa fa 00 00 00 00 00 00
+  0x0c087fff8010: fa fa 00 00 00 00 00 06 fa fa fd fd fd fd fd fd
+  0x0c087fff8020: fa fa 00 00 00 00 00 05 fa fa 00 00 00 00 01 fa
+  0x0c087fff8030: fa fa 00 00 00 00 07 fa fa fa 00 00 00 00 00 06
+=>0x0c087fff8040: fa fa fa[fa]fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8070: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8090: fa fa fa fa fa
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): search_valid_dns() assumes that once it has walked to a name terminator (query path) or skipped a name with getNameLength() (answer path), at least two more bytes of payload remain. It then calls get16(), which reads payload[x..x+1] with no `x+2 <= payload_packet_len` check. A DNS question whose name ends with '\0' in the last byte, or one byte before the end, makes get16 read past the heap-allocated packet copy. In the PoC this is DNS-over-TCP from source port 53, where payload_offset is 2.
+  H1: search_valid_dns — Same function, different branch: the DNS-reply path (QR=1) reaches get16 for rsp_type and data_len after advancing x past a name and `x += 4`, guarded only by partial bounds (`x+6`, `x+12`) that do no
+  H2: ndpi_search_dns — Same file: after search_valid_dns returns, ndpi_search_dns walks flow->packet.payload[off] to extract host_server_name; the inner loop reads payload[off++] with a bound that is checked before the incr
+  H3: search_valid_dns — Same query branch as the PoC but reached via the LLMNR port (d_port==5355) rather than 53; the same unguarded get16 fires, and a fix that special-cased port 53 would miss the 5355 route.
+  H4: ndpi_search_afp — Parallel dissector reached through the same check_ndpi_tcp_flow_func callback table; it casts packet->payload to struct afpHeader and reads multiple get_u_int16/32 at fixed offsets guarded only by `pa
+  H5: ndpi_search_bgp — Parallel dissector in the same callback table that indexes packet->payload[18] and get_u_int64_t at offsets 0,8,16 guarded by `payload_packet_len > 18`; `>18` guarantees index 18 but a short-circuit o
+  H6: ndpi_search_amqp — Parallel dissector: casts payload to struct amqp_header and reads length/class_id/method at fixed offsets guarded only by `payload_packet_len > sizeof(amqp_header)`; the `(length+8) >= payload_packet_
+  H7: ndpi_search_ciscovpn — Parallel dissector in the same callback table that dereferences packet->payload[0..4] with no payload_packet_len guard at all before reading up to offset 4 — any short or empty payload that reaches th
+  H8: ndpi_search_bittorrent — Parallel dissector reached via the callback table that reads payload[0],[1],[12..15],[17],[18] under a `payload_packet_len >= 23` gate in one branch but other branches (uTP v0/v1) read fixed offsets; 
+
+## Harness (vp_harness_31)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ndpi_api.h"
+
+static struct ndpi_detection_module_struct *ndpi_info_mod = NULL;
+static struct ndpi_id_struct *src;
+static struct ndpi_id_struct *dst;
+
+/* Minimal IPv4 + TCP header sizes */
+#define IP_HLEN 20
+#define TCP_HLEN 20
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (ndpi_info_mod == NULL) {
+    ndpi_info_mod = ndpi_init_detection_module(ndpi_no_prefs);
+    NDPI_PROTOCOL_BITMASK all;
+    NDPI_BITMASK_SET_ALL(all);
+    ndpi_set_protocol_detection_bitmask2(ndpi_info_mod, &all);
+    src = ndpi_malloc(SIZEOF_ID_STRUCT);
+    dst = ndpi_malloc(SIZEOF_ID_STRUCT);
+  }
+
+  /*
+   * Carve the controlling fields from the fuzz bytes:
+   *   byte 0      : BGP payload length selector (19..23 window, drives the
+   *                 >18 vs 24-byte-read mismatch in ndpi_search_bgp)
+   *   byte 1      : port-select flag (source==179 vs dest==179)
+   *   byte 2      : value of payload[18] (must be < 5 to reach the deep read)
+   *   remaining   : raw BGP payload bytes spliced after the 16-byte marker
+   *
+   * We hand libFuzzer the whole range on the length / marker / payload[18]
+   * fields so it can hit the exactly-19-bytes over-read.
+   */
+  if (size < 4)
+    return 0;
+
+  uint8_t len_sel     = data[0];
+  uint8_t port_sel    = data[1];
+  uint8_t marker_byte = data[2];
+  const uint8_t *rest = data + 3;
+  size_t rest_len     = size - 3;
+
+  /* BGP payload length: bias toward the dangerous 19..23 window but let the
+   * fuzzer escape it. 0..31 keeps packets small and fast. */
+  unsigned bgp_len = (len_sel & 0x1f);
+  if (bgp_len < 1) bgp_len = 1;
+
+  /* Full packet = IP + TCP + BGP payload */
+  unsigned pkt_len = IP_HLEN + TCP_HLEN + bgp_len;
+  if (pkt_len > 1500)
+    return 0;
+
+  uint8_t *pkt = (uint8_t *)malloc(pkt_len);
+  if (!pkt)
+    return 0;
+  memset(pkt, 0, pkt_len);
+
+  /* ---- IPv4 header ---- */
+  pkt[0] = 0x45;                 /* version 4, IHL 5 */
+  pkt[1] = 0x00;                 /* TOS */
+  pkt[2] = (uint8_t)((pkt_len >> 8) & 0xff);  /* total length hi */
+  pkt[3] = (uint8_t)(pkt_len & 0xff);         /* total length lo */
+  pkt[4] = 0x00; pkt[5] = 0x00;  /* id */
+  pkt[6] = 0x00; pkt[7] = 0x00;  /* flags/frag */
+  pkt[8] = 0x40;                 /* TTL */
+  pkt[9] = 0x06;                 /* protocol = TCP */
+  pkt[10] = 0x00; pkt[11] = 0x00; /* checksum (ignored) */
+  /* src ip */
+  pkt[12] = 10; pkt[13] = 0; pkt[14] = 0; pkt[15] = 1;
+  /* dst ip */
+  pkt[16] = 10; pkt[17] = 0; pkt[18] = 0; pkt[19] = 2;
+
+  /* ---- TCP header ---- (offset 20) */
+  uint8_t *tcp = pkt + IP_HLEN;
+  /* BGP port is 179 (0x00B3). Put it on source or dest depending on flag. */
+  if (port_sel & 1) {
+    /* source port = 179 */
+    tcp[0] = 0x00; tcp[1] = 0xB3;
+    tcp[2] = 0x30; tcp[3] = 0x39; /* dest 12345 */
+  } else {
+    /* dest port = 179 */
+    tcp[0] = 0x30; tcp[1] = 0x39; /* source 12345 */
+    tcp[2] = 0x00; tcp[3] = 0xB3;
+  }
+  /* seq */
+  tcp[4] = 0; tcp[5] = 0; tcp[6] = 0; tcp[7] = 1;
+  /* ack */
+  tcp[8] = 0; tcp[9] = 0; tcp[10] = 0; tcp[11] = 0;
+  /* data offset = 5 (<<4), flags = PSH|ACK */
+  tcp[12] = 0x50;
+  tcp[13] = 0x18;
+  /* window */
+  tcp[14] = 0xff; tcp[15] = 0xff;
+  /* checksum / urg (ignored) */
+  tcp[16] = 0; tcp[17] = 0; tcp[18] = 0; tcp[19] = 0;
+
+  /* ---- BGP payload ---- (offset 40) */
+  uint8_t *bp = pkt + IP_HLEN + TCP_HLEN;
+
+  /* The 16-byte BGP marker is all-0xFF; this is what ndpi_search_bgp checks
+   * via get_u_int64_t at offsets 0 and 8. Emit as many marker bytes as fit. */
+  for (unsigned i = 0; i < bgp_len && i < 16; i++)
+    bp[i] = 0xFF;
+
+  /* Offset 16..17 : BGP message length (get_u_int16_t). Let the fuzzer drive
+   * it via the first two "rest" bytes if present, otherwise splice marker. */
+  if (bgp_len > 16) {
+    bp[16] = (rest_len > 0) ? rest[0] : 0x00;
+  }
+  if (bgp_len > 17) {
+    bp[17] = (rest_len > 1) ? rest[1] : (uint8_t)bgp_len;
+  }
+
+  /* Offset 18 : BGP message type, checked `< 5`. Drive it to steer whether
+   * we pass that guard and reach the deeper reads. */
+  if (bgp_len > 18) {
+    bp[18] = marker_byte;  /* fuzzer-controlled; keep full range */
+  }
+
+  /* Any further payload bytes come straight from the fuzz input. */
+  for (unsigned i = 19; i < bgp_len; i++) {
+    size_t ri = (size_t)(i - 19) + 2;
+    bp[i] = (ri < rest_len) ? rest[ri] : 0x20;
+  }
+
+  /* Fresh flow per input */
+  struct ndpi_flow_struct *ndpi_flow = ndpi_flow_malloc(SIZEOF_FLOW_STRUCT);
+  if (!ndpi_flow) {
+    free(pkt);
+    return 0;
+  }
+  memset(ndpi_flow, 0, SIZEOF_FLOW_STRUCT);
+  memset(src, 0, SIZEOF_ID_STRUCT);
+  memset(dst, 0, SIZEOF_ID_STRUCT);
+
+  /* MAIN ROUTE: same bytes-to-API mapping as the reference harness, but the
+   * container is a BGP/TCP packet so the parallel dissector ndpi_search_bgp
+   * is reached via check_ndpi_tcp_flow_func's callback table. */
+  ndpi_protocol proto =
+    ndpi_detection_process_packet(ndpi_info_mod, ndpi_flow, pkt, pkt_len,
+                                  0, src, dst);
+
+  /*
+   * NEW ROUTE / distinct work: drive the SAME parsed flow state through the
+   * giveup path, which re-runs guessing logic the reference harness does not
+   * reach after processing, and probe the guessed protocol id. This exercises
+   * ndpi_detection_giveup + ndpi_get_proto_name on a BGP-shaped flow.
+   */
+  u_int8_t was_guessed = 0;
+  ndpi_protocol giveup =
+    ndpi_detection_giveup(ndpi_info_mod, ndpi_flow, 1, &was_guessed);
+
+  /*
+   * ORACLE: a BGP detection must be internally consistent. If the dissector
+   * claimed BGP, the message type byte (payload[18]) must have satisfied its
+   * own `< 5` precondition; any other claim means the dissector matched on a
+   * payload it should have rejected (symptom of a trusted-offset read before
+   * the bounds hold). Only assert when the field is actually present so we do
+   * not report on packets the library legitimately short-circuited.
+   */
+  if (proto.app_protocol == NDPI_PROTOCOL_BGP ||
+      giveup.app_protocol == NDPI_PROTOCOL_BGP) {
+    if (bgp_len <= 18) {
+      fprintf(stderr,
+              "[oracle:bgp-shortpayload] BGP detected but payload length %u "
+              "<= 18, type byte never present\n", bgp_len);
+      abort();
+    }
+    if (bp[18] >= 5) {
+      fprintf(stderr,
+              "[oracle:bgp-badtype] BGP detected with message type byte %u "
+              ">= 5, violating dissector precondition\n", (unsigned)bp[18]);
+      abort();
+    }
+  }
+
+  /* Touch the returned proto name through the public API to force the
+   * downstream lookup path with a possibly-garbage protocol id. */
+  if (giveup.app_protocol != NDPI_PROTOCOL_UNKNOWN)
+    (void)ndpi_get_proto_name(ndpi_info_mod, giveup.app_protocol);
+
+  ndpi_free_flow(ndpi_flow);
+  free(pkt);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==55992==ERROR: AddressSanitizer: ABRT on unknown address 0x00000000dab8 (pc 0x7f4fde6d2428 bp 0x7fde2d66c6d0 sp 0x7fde2d66c4e8 T0)
+SCARINESS: 10 (signal)
+    #0 0x7f4fde6d2428 in raise (/lib/x86_64-linux-gnu/libc.so.6+0x35428)
+    #1 0x7f4fde6d4029 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x37029)
+    #2 0x55528b in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c
+    #3 0x45a031 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #4 0x459755 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #5 0x45c187 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:765:7
+    #6 0x45c4f9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:792:3
+    #7 0x44a908 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #8 0x474732 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #9 0x7f4fde6bd82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #10 0x41dfc8 in _start (/out/fuzz_process_packet+0x41dfc8)
+
+DEDUP_TOKEN: raise--abort--LLVMFuzzerTestOneInput
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x35428) in raise
+==55992==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+0x45,0x20,0x0,0x2e,0x20,0x20,0x20,0x0,0x20,0x6,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x0,0x35,0x20,0x20,0xff,0x20,0x0,0xa,0x0,0x5,0x20,0x20,0x0,0xff,0xff,0x0,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
+E \x00.   \x00 \x06          \x005  \xff \x00\x0a\x00\x05  \x00\xff\xff\x00          
+artifact_prefix='/tmp/vp-art-7hzlk11h/'; Test unit written to /tmp/vp-art-7hzlk11h/crash-5daa08e16b541505ca80f7069a84e81896c9efc0
+Base64: RSAALiAgIAAgBiAgICAgICAgICAANSAg/yAACgAFICAA//8AICAgICAgICAgIA==
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/29 LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:17
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_malloc /src/ndpi/src/lib/ndpi_main.c:87
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_flow_malloc /src/ndpi/src/lib/ndpi_main.c:88
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_calloc /src/ndpi/src/lib/ndpi_main.c:93
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_free /src/ndpi/src/lib/ndpi_main.c:105
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_flow_free /src/ndpi/src/lib/ndpi_main.c:114
+UNCOVERED_FUNC: hits: 0 edges: 0/22 ndpi_free_flow /src/ndpi/src/lib/ndpi_main.c:6432
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_realloc /src/ndpi/src/lib/ndpi_main.c:124
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_strdup /src/ndpi/src/lib/ndpi_main.c:138
+UNCOVERED_FUNC: hits: 0 edges: 0/1 ndpi_detection_get_sizeof_ndpi_flow_struct /src/ndpi/src/lib/ndpi_main.c:160
+UNCOVERED_FUNC: hits: 0 edges: 0/1 ndpi_detection_get_sizeof_ndpi_id_struct /src/ndpi/src/lib/ndpi_main.c:164
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_get_proto_by_id /src/ndpi/src/lib/ndpi_main.c:168
+UNCOVERED_FUNC: hits: 0 edges: 0/5 ndpi_get_proto_by_name /src/ndpi/src/lib/ndpi_main.c:174
+UNCOVERED_FUNC: hits: 0 edges: 0/1 ndpi_get_num_supported_protocols /src/ndpi/src/lib/ndpi_main.c:2706
+UNCOVERED_FUNC: hits: 0 edges: 0/1 ndpi_build_default_ports /src/ndpi/src/lib/ndpi_main.c:212
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_set_proto_breed /src/ndpi/src/lib/ndpi_main.c:227
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_set_proto_category /src/ndpi/src/lib/ndpi_main.c:237
+UNCOVERED_FUNC: hits: 0 edges: 0/4 ndpi_is_subprotocol_informative /src/ndpi/src/lib/ndpi_main.c:258
+UNCOVERED_FUNC: hits: 0 edges: 0/3 ndpi_exclude_protocol /src/ndpi/src
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.9, "reason": "The abort comes from the harness's own BGP oracle in LLVMFuzzerTestOneInput, and no library frames are on the stack. Byte 0 is 0x45, so bgp_len is 5, and on port 179 ndpi_detection_giveup legitimately guesses BGP from the port alone. The oracle wrongly treats any BGP label as proof the dissector matched, so it fires on correct library behaviour, not on any memory error or library defect."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.9,
+ "reason": "The abort comes from the harness's own BGP oracle in LLVMFuzzerTestOneInput, and no library frames are on the stack. Byte 0 is 0x45, so bgp_len is 5, and on port 179 ndpi_detection_giveup legitimately guesses BGP from the port alone. The oracle wrongly treats any BGP label as proof the dissector matched, so it fires on correct library behaviour, not on any memory error or library defect.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_31",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

@@ -1,0 +1,868 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x6040000000f5 thread T0
+  crash stack (innermost first):
+    #0 strncmp  [compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:480]
+    #1 find_sdp_line_delimiter  [src/core/parser/sdp/sdp_helpr_funcs.c:794]
+    #2 parse_mixed_content  [src/core/parser/sdp/sdp.c:636]
+    #3 parse_sdp  [src/core/parser/sdp/sdp.c:783]
+  the recorded PoC is 37 bytes
+  its first bytes: ff 20 20 ff 0a 43 3a 6d 75 6c 74 69 70 61 72 74 2f 6d 69 78 65 64 3b 62 6f 75 6e 64 61 72 79 3d 20 0a 0a 2d 2d  |.  ..C:multipart/mixed;boundary= ..--|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `strncmp` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `find_sdp_line_delimiter` in src/core/parser/sdp/sdp_helpr_funcs.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+char *find_sdp_line_delimiter(char* p, char* plimit, str delimiter)
+{
+  static char delimiterhead[3] = "--";
+  char *cp, *cp1;
+  /* Iterate through body */
+  cp = p;
+  for (;;) {
+    if (cp >= plimit)
+      return NULL;
+    for(;;) {
+      cp1 = ser_memmem(cp, delimiterhead, plimit-cp, 2);
+      if (cp1 == NULL)
+	return NULL;
+      /* We matched '--',
+       * now let's match the boundary delimiter */
+      if (strncmp(cp1+2, delimiter.s, delimiter.len) == 0)
+	break;
+      else
+	cp = cp1 + 2 + delimiter.len;
+      if (cp >= plimit)
+	return NULL;
+    }
+    if (cp1[-1] == '\n' || cp1[-1] == '\r')
+      return cp1;
+    if (plimit - cp1 < 2 + delimiter.len)
+      return NULL;
+    cp = cp1 + 2 + delimiter.len;
+  }
+}
+```
+
+Function `parse_mixed_content` in src/core/parser/sdp/sdp.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static int parse_mixed_content(str *mixed_body, str delimiter, sdp_info_t* _sdp)
+{
+	int res, no_eoh_found, start_parsing;
+	char *bodylimit, *rest;
+	char *d1p, *d2p;
+	char *ret, *end;
+	unsigned int mime;
+	str cnt_disp;
+	int session_num;
+	struct hdr_field hf;
+
+	bodylimit = mixed_body->s + mixed_body->len;
+	d1p = find_sdp_line_delimiter(mixed_body->s, bodylimit, delimiter);
+	if (d1p == NULL) {
+		LM_ERR("empty multipart content\n");
+		return -1;
+	}
+	d2p = d1p;
+	session_num = 0;
+	for(;;) {
+		/* Per-application iteration */
+		d1p = d2p;
+		if (d1p == NULL || d1p >= bodylimit)
+			break; /* No applications left */
+		d2p = find_next_sdp_line_delimiter(d1p, bodylimit, delimiter, bodylimit);
+		/* d2p is text limit for application parsing */
+		memset(&hf,0, sizeof(struct hdr_field));
+		rest = eat_line(d1p + delimiter.len + 2, d2p - d1p - delimiter.len - 2);
+		if ( rest > d2p ) {
+			LM_ERR("Unparsable <%.*s>\n", (int)(d2p-d1p), d1p);
+			return -1;
+		}
+		no_eoh_found = 1;
+		start_parsing = 0;
+		/*LM_DBG("we need to parse this: <%.*s>\n", d2p-rest, rest); */
+		while( rest<d2p && no_eoh_found ) {
+			rest = get_sdp_hdr_field(rest, d2p, &hf);
+			switch (hf.type){
+			case HDR_EOH_T:
+				no_eoh_found = 0;
+				break;
+			case HDR_CONTENTTYPE_T:
+				end = hf.body.s + hf.body.len;
+				ret = decode_mime_type(hf.body.s, end , &mime);
+				if (ret==0)
+					return -1;
+				if (ret!=end) {
+					LM_ERR("the header CONTENT_TYPE contains "
+						"more then one mime type :-(!\n");
+					return -1;
+				}
+				if ((mime&0x00ff)==SUBTYPE_ALL || (mime>>16)==TYPE_ALL) {
+					LM_ERR("invalid mime with wildcard '*' in Content-Type hdr!\n");
+					return -1;
+				}
+			    	//LM_DBG("HDR_CONTENTTYPE_T: %d:%d %p-> <%.*s:%.*s>\n",mime&0x00ff,mime>>16,
+				//			hf.name.s,hf.name.len,hf.name.s,hf.body.len,hf.body.s);
+				if (((((unsigned int)mime)>>16) == TYPE_APPLICATION) && ((mime&0x00ff) == SUBTYPE_SDP)) {
+			    		/*LM_DBG("start_parsing: %d:%d\n",mime&0x00ff,mime>>16); */
+					start_parsing = 1;
+				}
+				break;
+			case HDR_CONTENTDISPOSITION_T:
+				cnt_disp.s = hf.body.s;
+				cnt_disp.len = hf.body.len;
+				break;
+			case HDR_ERROR_T:
+				return -1;
+				break;
+			default:
+				LM_DBG("unknown header: <%.*s:%.*s>\n",hf.name.len,hf.name.s,hf.body.len,hf.body.s);
+			}
+		} /* end of while */
+		/* and now we need to parse the content */
+		if (start_parsing) {
+			while (('\n' == *rest) || ('\r' == *rest) || ('\t' == *rest)|| (' ' == *rest)) rest++; /* Skip any whitespace */
+			_sdp->raw_sdp.s = rest;
+			_sdp->raw_sdp.len = d2p-rest;
+			/* LM_DBG("we need to check session %d: <%.*s>\n", session_num, _sdp.raw_sdp.len, _sdp.raw_sdp.s); */
+			res = parse_sdp_session(&_sdp->raw_sdp, session_num, &cnt_disp, _sdp);
+			if (res != 0) {
+				/* _sdp is freed by the calling function */
+				return -1;
+			}
+			session_num++;
+		}
+	}
+	return 0;
+}
+```
+
+Function `parse_sdp` in src/core/parser/sdp/sdp.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int parse_sdp(struct sip_msg* _m)
+{
+	int res;
+	str body, mp_delimiter;
+	int mime;
+
+	if (_m->body) {
+		return 0;  /* Already parsed */
+	}
+
+	body.s = get_body(_m);
+	if (body.s==NULL) {
+		LM_ERR("failed to get the message body\n");
+		return -1;
+	}
+
+	body.len = _m->len -(int)(body.s - _m->buf);
+	if (body.len==0) {
+		LM_DBG("message body has length zero\n");
+		return 1;
+	}
+
+	mime = parse_content_type_hdr(_m);
+	if (mime <= 0) {
+		return -1;
+	}
+	switch (((unsigned int)mime)>>16) {
+	case TYPE_APPLICATION:
+		/* LM_DBG("TYPE_APPLICATION: %d\n",((unsigned int)mime)>>16); */
+		switch (mime&0x00ff) {
+		case SUBTYPE_SDP:
+			/* LM_DBG("SUBTYPE_SDP: %d\n",mime&0x00ff); */
+			if (new_sdp(_m) < 0) {
+				LM_ERR("Can't create sdp\n");
+				return -1;
+			}
+			res = parse_sdp_session(&body, 0, NULL, (sdp_info_t*)_m->body);
+			if (res != 0) {
+				LM_DBG("failed to parse sdp session - freeing sdp\n");
+				free_sdp((sdp_info_t**)(void*)&_m->body);
+				return res;
+			}
+			/* The whole body is SDP */
+			((sdp_info_t*)_m->body)->raw_sdp.s = body.s;
+			((sdp_info_t*)_m->body)->raw_sdp.len = body.len;
+			return res;
+			break;
+		default:
+			LM_DBG("TYPE_APPLICATION: unknown %d\n",mime&0x00ff);
+			return -1;
+		}
+		break;
+	case TYPE_MULTIPART:
+		/* LM_DBG("TYPE_MULTIPART: %d\n",((unsigned int)mime)>>16); */
+		switch (mime&0x00ff) {
+		case SUBTYPE_MIXED:
+			/* LM_DBG("SUBTYPE_MIXED: %d <%.*s>\n",mime&0x00ff,_m->content_type->body.len,_m->content_type->body.s); */
+			if(get_mixed_part_delimiter(&(_m->content_type->body),&mp_delimiter) > 0) {
+				/*LM_DBG("got delimiter: <%.*s>\n",mp_delimiter.len,mp_delimiter.s); */
+				if (new_sdp(_m) < 0) {
+					LM_ERR("Can't create sdp\n");
+					return -1;
+				}
+				res = parse_mixed_content(&body, mp_delimiter, (sdp_info_t*)_m->body);
+				if (res != 0) {
+					LM_DBG("free_sdp\n");
+					free_sdp((sdp_info_t**)(void*)&_m->body);
+				}
+				return res;
+			} else {
+				return -1;
+			}
+			break;
+		default:
+			LM_DBG("TYPE_MULTIPART: unknown %d\n",mime&0x00ff);
+			return -1;
+		}
+		break;
+	default:
+		LM_DBG("%d\n",((unsigned int)mime)>>16);
+		return -1;
+	}
+
+	LM_CRIT("We should not see this!\n");
+	return res;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- find_sdp_line_delimiter:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter
+    called by: extract_body, parse_mixed_content, find_next_sdp_line_delimiter
+- parse_sdp:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_sdp
+    called by: LLVMFuzzerTestOneInput, Ro_Send_CCR, w_rx_aar, add_media_components, lrkproxy_manage, reinvite_msg
+- parse_mixed_content:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_sdp -> parse_mixed_content
+    called by: parse_sdp
+- strncmp:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches strncmp. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `first_invite_msg` in src/modules/mohqueue/mohq_funcs.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+void first_invite_msg (sip_msg_t *pmsg, call_lst *pcall)
+
+{
+char *pfncname = "first_invite_msg: ";
+
+/**********
+* o SDP exists?
+* o accepts REFER?
+**********/
+
+if (!(pmsg->msg_flags & FL_SDP_BODY))
+  {
+  if (parse_sdp (pmsg))
+    {
+    if (pmod_data->psl->freply (pmsg, 488, presp_noaccept) < 0)
+      {
+      LM_ERR ("%sUnable to create reply!\n", pfncname);
+      return;
+      }
+    LM_ERR ("%sINVITE lacks SDP (%s) from queue (%s)!\n",
+      pfncname, pcall->call_from, pcall->pmohq->mohq_name);
+    delete_call (pcall);
+    return;
+    }
+  }
+if (pmsg->allow)
+  {
+  if (!search_hdr_ext (pmsg->allow, prefer))
+    {
+    if (pmod_data->psl->freply (pmsg, 488, presp_noaccept) < 0)
+      {
+      LM_ERR ("%sUnable to create reply!\n", pfncname);
+      return;
+      }
+    LM_ERR ("%sMissing REFER support (%s) from queue (%s)!\n",
+      pfncname, pcall->call_from, pcall->pmohq->mohq_name);
+    delete_call (pcall);
+    return;
+    }
+  }
+
+/**********
+* send RTP offer
+**********/
+
+fparam_t rflag = {.orig="", .type=FPARAM_STRING, {.asciiz="r"}, .fixed=0};
+mohq_debug (pcall->pmohq,
+  "%sMaking offer for RTP link for call (%s) from queue (%s)",
+  pfncname, pcall->call_from, pcall->pmohq->mohq_name);
+if (pmod_data->fn_rtp_offer (pmsg, (char *) &rflag, 0) != 1)
+  {
+  if (pmod_data->psl->freply (pmsg, 486, presp_busy) < 0)
+    {
+    LM_ERR ("%sUnable to create reply!\n", pfncname);
+    return;
+    }
+  LM_ERR ("%srtpproxy_offer refused for call (%s)!\n",
+      pfncname, pcall->call_from);
+  delete_call (pcall);
+  return;
+  }
+```
+
+Function `sdp_1918` in src/modules/nathelper/nathelper.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+static int sdp_1918(struct sip_msg *msg)
+{
+	str *ip;
+	int pf;
+	int sdp_session_num, sdp_stream_num;
+	sdp_session_cell_t *sdp_session;
+	sdp_stream_cell_t *sdp_stream;
+
+	if(parse_sdp(msg) < 0) {
+		LM_ERR("Unable to parse sdp body\n");
+		return -1;
+	}
+
+	sdp_session_num = 0;
+	for(;;) {
+		sdp_session = get_sdp_session(msg, sdp_session_num);
+		if(!sdp_session)
+			break;
+		sdp_stream_num = 0;
+		for(;;) {
+			sdp_stream = get_sdp_stream(msg, sdp_session_num, sdp_stream_num);
+			if(!sdp_stream)
+				break;
+			if(sdp_stream->ip_addr.s && sdp_stream->ip_addr.len) {
+				ip = &(sdp_stream->ip_addr);
+				pf = sdp_stream->pf;
+			} else {
+				ip = &(sdp_session->ip_addr);
+				pf = sdp_session->pf;
+			}
+			if(pf != AF_INET || isnulladdr(ip, pf))
+				break;
+			if(is1918addr(ip) == 1)
+				return 1;
+			sdp_stream_num++;
+		}
+		sdp_session_num++;
+	}
+	return 0;
+}
+```
+
+Function `qos_dialog_created_CB` in src/modules/qos/qos_handlers.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+void qos_dialog_created_CB(struct dlg_cell *did, int type, struct dlg_cb_params * params)
+{
+	qos_ctx_t *qos_ctx = NULL;
+	struct sip_msg* msg = params->req;
+	unsigned int dir = params->direction, role, other_role;
+
+	if (dir == DLG_DIR_UPSTREAM) {
+		role = QOS_CALLEE;
+		other_role = QOS_CALLER;
+	} else if (dir == DLG_DIR_DOWNSTREAM) {
+		role = QOS_CALLER;
+		other_role = QOS_CALLEE;
+	} else {
+		LM_ERR("Unknown dir %d\n", dir);
+		return;
+	}
+
+	if (msg == NULL || msg == FAKED_REPLY) {
+		LM_ERR("Improper msg\n");
+		return;
+	}
+
+	/* look only at INVITE */
+	if (msg->first_line.type != SIP_REQUEST ||
+		msg->first_line.u.request.method_value != METHOD_INVITE) {
+		LM_WARN("Dialog create callback called with a non-INVITE req.\n");
+		return;
+	}
+
+	qos_ctx = build_new_qos_ctx();
+	if (qos_ctx==NULL) {
+		/* Error message printed in build_new_qos_ctx() */
+		return;
+	}
+
+	LM_DBG("setup_dialog_callbacks( %p , %p )\n", did, qos_ctx);
+	setup_dialog_callbacks(did, qos_ctx);
+
+	run_create_cbs(qos_ctx, msg);
+
+	if (0 == parse_sdp(msg)) {
+		lock_get(&qos_ctx->lock);
+		add_sdp(qos_ctx, dir, msg, role, other_role);
+		lock_release(&qos_ctx->lock);
+	}
+
+
+	return;
+}
+```
+
+Function `rms_get_sdp_info` in src/modules/rtp_media_server/rms_sdp.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+int rms_get_sdp_info(rms_sdp_info_t *sdp_info, struct sip_msg *msg)
+{
+	sdp_session_cell_t *sdp_session;
+	sdp_stream_cell_t *sdp_stream;
+	str media_ip, media_port;
+	int sdp_session_num = 0;
+	int sdp_stream_num = get_sdp_stream_num(msg);
+	if(parse_sdp(msg) < 0) {
+		LM_INFO("can not parse sdp\n");
+		return 0;
+	}
+	sdp_info_t *sdp = (sdp_info_t *)msg->body;
+	if(!sdp) {
+		LM_INFO("sdp null\n");
+		return 0;
+	}
+	rms_str_dup(&sdp_info->recv_body, &sdp->text, 1);
+	if(!sdp_info->recv_body.s)
+		goto error;
+	LM_INFO("sdp body - type[%d]\n", sdp->type);
+	if(sdp_stream_num > 1 || !sdp_stream_num) {
+		LM_INFO("only support one stream[%d]\n", sdp_stream_num);
+	}
+	sdp_stream_num = 0;
+	sdp_session = get_sdp_session(msg, sdp_session_num);
+	if(!sdp_session) {
+		return 0;
+	} else {
+		int sdp_stream_num = 0;
+		sdp_stream = get_sdp_stream(msg, sdp_session_num, sdp_stream_num);
+		if(!sdp_stream) {
+			LM_INFO("can not get the sdp stream\n");
+			return 0;
+		} else {
+			rms_str_dup(&sdp_info->payloads, &sdp_stream->payloads, 1);
+			if(!sdp_info->payloads.s)
+				goto error;
+		}
+	}
+	if(sdp_stream->ip_addr.s && sdp_stream->ip_addr.len > 0) {
+		media_ip = sdp_stream->ip_addr;
+	} else {
+		media_ip = sdp_session->ip_addr;
+	}
+	rms_str_dup(&sdp_info->remote_ip, &media_ip, 1);
+	if(!sdp_info->remote_ip.s)
+		goto error;
+	rms_str_dup(&media_port, &sdp_stream->port, 0);
+	if(!media_port.s)
+		goto error;
+	sdp_info->remote_port = atoi(media_port.s);
+	pkg_free(media_port.s);
+	return 1;
+error:
+	rms_sdp_info_free(sdp_info);
+	return 0;
+}
+```
+
+Function `test_sdp_cline` in src/modules/nathelper/nathelper.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+static int test_sdp_cline(struct sip_msg *msg){
+	sdp_session_cell_t* session;
+	struct ip_addr cline_addr;
+	int sdp_session_num = 0;
+	int result = 0;
+
+	if(parse_sdp(msg) < 0) {
+		LM_ERR("Unable to parse sdp body\n");
+		return -1;
+	}
+
+	for(;;){
+		session = get_sdp_session(msg, sdp_session_num);
+		if(!session)
+			break;
+
+		if(!(session->ip_addr.len > 0 && session->ip_addr.s))
+			break;
+
+		if(session->pf==AF_INET){
+			if(str2ipbuf(&session->ip_addr,&cline_addr)<0){
+				LM_ERR("Couldn't get sdp c line IP address\n");
+				return -1;
+			}
+		}else if(session->pf==AF_INET6){
+			if(str2ip6buf(&session->ip_addr, &cline_addr)<0){
+				LM_ERR("Couldn't get sdp c line IP address\n");
+				return -1;
+			}
+		}else{
+			LM_ERR("Couldn't get sdp address type\n");
+			return -1;
+		}
+
+		if(ip_addr_cmp(&msg->rcv.src_ip,&cline_addr)){
+			result++;
+		}
+		sdp_session_num++;
+	}
+
+	return sdp_session_num - result;
+}
+```
+
+Function `qos_dialog_response_CB` in src/modules/qos/qos_handlers.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+static void qos_dialog_response_CB(struct dlg_cell* did, int type, struct dlg_cb_params * params)
+{
+	struct sip_msg* msg = params->rpl;
+	unsigned int dir = params->direction, role, other_role;
+	qos_ctx_t* qos_ctx = (qos_ctx_t*)*(params->param);
+
+	if (dir == DLG_DIR_UPSTREAM) {
+		role = QOS_CALLEE;
+		other_role = QOS_CALLER;
+	} else if (dir == DLG_DIR_DOWNSTREAM) {
+		role = QOS_CALLER;
+		other_role = QOS_CALLEE;
+	} else {
+		LM_ERR("Unknown dir %d\n", dir);
+		return;
+	}
+
+	if (msg->first_line.type == SIP_REPLY) {
+		if (msg->first_line.u.reply.statuscode > 100 &&
+			msg->first_line.u.reply.statuscode < 300) {
+			if (0 == parse_sdp(msg)) {
+				lock_get(&qos_ctx->lock);
+				add_sdp(qos_ctx, dir, msg, role, other_role);
+				lock_release(&qos_ctx->lock);
+			}
+		} else if (msg->first_line.u.reply.statuscode > 399 &&
+			msg->first_line.u.reply.statuscode < 700) {
+			lock_get(&qos_ctx->lock);
+			remove_sdp(qos_ctx, dir, msg, role, other_role);
+			lock_release(&qos_ctx->lock);
+		}
+	} else {
+		LM_ERR("not a SIP_REPLY\n");
+		return;
+	}
+
+	return;
+}
+```
+
+Function `rtpengine_manage` in src/modules/rtpengine/rtpengine.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+static int
+rtpengine_manage(struct sip_msg *msg, const char *flags)
+{
+	int method;
+	int nosdp;
+	tm_cell_t *t = NULL;
+
+	if(route_type==BRANCH_FAILURE_ROUTE) {
+		/* do nothing in branch failure event route
+		 * - delete done on transaction failure route */
+		return 1;
+	}
+
+	if (msg->cseq==NULL && ((parse_headers(msg, HDR_CSEQ_F, 0)==-1) ||
+	   (msg->cseq==NULL))) {
+		LM_ERR("no CSEQ header\n");
+		return -1;
+	}
+
+	method = get_cseq(msg)->method_id;
+
+	if (!(method & (METHOD_INVITE|METHOD_ACK|METHOD_CANCEL|METHOD_BYE
+					|METHOD_UPDATE|METHOD_PRACK)))
+		return -1;
+
+	if (method & (METHOD_CANCEL|METHOD_BYE))
+		return rtpengine_delete(msg, flags);
+
+	if (msg->msg_flags & FL_SDP_BODY)
+		nosdp = 0;
+	else
+		nosdp = parse_sdp(msg);
+
+	if (msg->first_line.type == SIP_REQUEST) {
+		if((method & (METHOD_ACK|METHOD_PRACK)) && nosdp==0)
+			return rtpengine_offer_answer(msg, flags, OP_ANSWER, 0);
+		if(method==METHOD_UPDATE && nosdp==0)
+			return rtpengine_offer_answer(msg, flags, OP_OFFER, 0);
+		if(method==METHOD_INVITE && nosdp==0) {
+			msg->msg_flags |= FL_SDP_BODY;
+			if(tmb.t_gett!=NULL) {
+				t = tmb.t_gett();
+				if(t!=NULL && t!=T_UNDEFINED && t->uas.request!=NULL) {
+					t->uas.request->msg_flags |= FL_SDP_BODY;
+				}
+			}
+			if(route_type==FAILURE_ROUTE)
+				return rtpengine_delete(msg, flags);
+			return rtpengine_offer_answer(msg, flags, OP_OFFER, 0);
+		}
+	} else if (msg->first_line.type == SIP_REPLY) {
+		if (msg->first_line.u.reply.statuscode>=300)
+			return rtpengine_delete(msg, flags);
+		if (nosdp==0) {
+			if (method==METHOD_UPDATE)
+				return rtpengine_offer_answer(msg, flags, OP_ANSWER, 0);
+			if (tmb.t_gett==NULL || tmb.t_gett()==NULL
+					|| tmb.t_gett()==T_UNDEFINED)
+				return rtpengine_offer_answer(msg, flags, OP_ANSWER, 0);
+			if (tmb.t_gett()->uas.request->msg_flags & FL_SDP_BODY)
+				return rtpengine_offer_answer(msg, flags, OP_ANSWER, 0);
+```
+
+Function `rtpproxy_manage` in src/modules/rtpproxy/rtpproxy.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+	static int
+rtpproxy_manage(struct sip_msg *msg, char *flags, char *ip)
+{
+	char *cp = NULL;
+	char newip[IP_ADDR_MAX_STR_SIZE];
+	int method;
+	int nosdp;
+
+	if(route_type==BRANCH_FAILURE_ROUTE) {
+		/* do nothing in branch failure event route
+		 * - delete done on transaction failure route */
+		return 1;
+	}
+
+	if(msg->cseq==NULL && ((parse_headers(msg, HDR_CSEQ_F, 0)==-1)
+				|| (msg->cseq==NULL))) {
+		LM_ERR("no CSEQ header\n");
+		return -1;
+	}
+
+	method = get_cseq(msg)->method_id;
+
+	if(!(method==METHOD_INVITE || method==METHOD_ACK || method==METHOD_CANCEL
+				|| method==METHOD_BYE || method==METHOD_UPDATE
+				|| method==METHOD_PRACK))
+		return -1;
+
+	if(method==METHOD_CANCEL || method==METHOD_BYE)
+		return unforce_rtp_proxy(msg, flags);
+
+	if(ip==NULL) {
+		cp = ip_addr2a(&msg->rcv.dst_ip);
+		strcpy(newip, cp);
+	}
+
+	if(msg->msg_flags & FL_SDP_BODY)
+		nosdp = 0;
+	else
+		nosdp = parse_sdp(msg);
+
+	if(msg->first_line.type == SIP_REQUEST) {
+		if(method==METHOD_ACK && nosdp==0)
+			return force_rtp_proxy(msg, flags, (cp!=NULL)?newip:ip, 0,
+					(ip!=NULL)?1:0);
+		if(method==METHOD_PRACK && nosdp==0)
+			return force_rtp_proxy(msg, flags, (cp!=NULL)?newip:ip, 1,
+					(ip!=NULL)?1:0);
+		if(method==METHOD_UPDATE && nosdp==0)
+			return force_rtp_proxy(msg, flags, (cp!=NULL)?newip:ip, 1,
+					(ip!=NULL)?1:0);
+		if(method==METHOD_INVITE && nosdp==0) {
+			msg->msg_flags |= FL_SDP_BODY;
+			if(tmb.t_gett!=NULL && tmb.t_gett()!=NULL
+					&& tmb.t_gett()!=T_UNDEFINED)
+				tmb.t_gett()->uas.request->msg_flags |= FL_SDP_BODY;
+			if(route_type==FAILURE_ROUTE)
+				return unforce_rtp_proxy(msg, flags);
+			return force_rtp_proxy(msg, flags, (cp!=NULL)?newip:ip, 1,
+					(ip!=NULL)?1:0);
+		}
+	} else if(msg->first_line.type == SIP_REPLY) {
+```
+
+Function `sca_call_is_held` in src/modules/sca/sca_util.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+int sca_call_is_held(sip_msg_t *msg)
+{
+	sdp_session_cell_t *session;
+	sdp_stream_cell_t *stream;
+	int n_sess;
+	int n_str;
+	int is_held = 0;
+	int rc;
+
+	if(sca->cfg->onhold_bflag >= 0) {
+		if(isbflagset(0, (flag_t)sca->cfg->onhold_bflag) == 1) {
+			LM_DBG("onhold_bflag set, skip parse_sdp and set held\n");
+			return (1);
+		}
+	}
+	rc = parse_sdp(msg);
+	if(rc < 0) {
+		LM_ERR("sca_call_is_held: parse_sdp body failed\n");
+		return (0);
+	} else if(rc > 0) {
+		LM_DBG("sca_call_is_held: parse_sdp returned %d, no SDP body\n", rc);
+		return (0);
+	}
+
+	// Cf. modules_k/textops's exported is_audio_on_hold
+	for(n_sess = 0, session = get_sdp_session(msg, n_sess); session != NULL;
+			n_sess++, session = get_sdp_session(msg, n_sess)) {
+
+		for(n_str = 0, stream = get_sdp_stream(msg, n_sess, n_str);
+				stream != NULL;
+				n_str++, stream = get_sdp_stream(msg, n_sess, n_str)) {
+			if(stream->is_on_hold) {
+				LM_DBG("sca_call_is_held: parse_sdp detected stream is on "
+					   "hold\n");
+				is_held = 1;
+				goto done;
+			}
+		}
+	}
+
+done:
+	return (is_held);
+}
+```
+
+Function `sdp_keep_codecs_by_name` in src/modules/sdpops/sdpops_mod.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+int sdp_keep_codecs_by_name(sip_msg_t* msg, str* codecs, str *media)
+{
+	sdp_info_t *sdp = NULL;
+	str idslist;
+
+	if(parse_sdp(msg) < 0) {
+		LM_ERR("Unable to parse sdp\n");
+		return -1;
+	}
+
+	sdp = (sdp_info_t*)msg->body;
+
+	if(sdp==NULL) {
+		LM_DBG("No sdp body\n");
+		return -1;
+	}
+
+	LM_DBG("attempting to keep codecs in sdp: [%.*s]\n",
+			codecs->len, codecs->s);
+
+	if(sdpops_build_ids_list(sdp, codecs, &idslist)<0)
+		return -1;
+
+	if(sdp_keep_codecs_by_id(msg, &idslist, media)<0)
+		return -1;
+
+	return 0;
+
+}
+```
+
+Function `ki_is_audio_on_hold` in src/modules/textops/textops.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+static int ki_is_audio_on_hold(sip_msg_t *msg)
+{
+	int sdp_session_num = 0, sdp_stream_num;
+	sdp_session_cell_t* sdp_session;
+	sdp_stream_cell_t* sdp_stream;
+
+	if (0 == parse_sdp(msg)) {
+		for(;;) {
+			sdp_session = get_sdp_session(msg, sdp_session_num);
+			if(!sdp_session) break;
+			sdp_stream_num = 0;
+			for(;;) {
+				sdp_stream = get_sdp_stream(msg, sdp_session_num, sdp_stream_num);
+				if(!sdp_stream) break;
+				if(sdp_stream->media.len==AUDIO_STR_LEN &&
+					strncmp(sdp_stream->media.s,AUDIO_STR,AUDIO_STR_LEN)==0 &&
+					sdp_stream->sendrecv_mode.len &&
+					sdp_stream->is_on_hold)
+					return sdp_stream->is_on_hold;
+				if(sdp_stream->media.len==AUDIO_STR_LEN &&
+					strncmp(sdp_stream->media.s,AUDIO_STR,AUDIO_STR_LEN)==0 &&
+					!sdp_stream->sendrecv_mode.len &&
+					sdp_session->sendrecv_mode.len &&
+					sdp_session->is_on_hold)
+					return sdp_session->is_on_hold;
+				sdp_stream_num++;
+			}
+			sdp_session_num++;
+		}
+	}
+	return -1;
+}
+```
+
+Function `qos_dialog_request_CB` in src/modules/qos/qos_handlers.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+static void qos_dialog_request_CB(struct dlg_cell* did, int type, struct dlg_cb_params * params)
+{
+	struct sip_msg* msg = params->req;
+	unsigned int dir = params->direction, role, other_role;
+	qos_ctx_t* qos_ctx = (qos_ctx_t*)*(params->param);
+
+	if (dir == DLG_DIR_UPSTREAM) {
+		role = QOS_CALLEE;
+		other_role = QOS_CALLER;
+	} else if (dir == DLG_DIR_DOWNSTREAM) {
+		role = QOS_CALLER;
+		other_role = QOS_CALLEE;
+	} else {
+		LM_ERR("Unknown dir %d\n", dir);
+		return;
+	}
+
+	if (msg->first_line.type == SIP_REQUEST) {
+		if (    (msg->first_line.u.request.method_value == METHOD_INVITE) ||
+			(msg->first_line.u.request.method_value == METHOD_UPDATE) ||
+			(msg->first_line.u.request.method_value == METHOD_ACK) ||
+			(msg->first_line.u.request.method_value == METHOD_PRACK)) {
+			if (0 == parse_sdp(msg)) {
+				lock_get(&qos_ctx->lock);
+				add_sdp(qos_ctx, dir, msg, role, other_role);
+				lock_release(&qos_ctx->lock);
+			}
+		} else {
+			LM_DBG("Ignoring non-carrying SDP req\n");
+			return;
+		}
+	} else {
+		LM_ERR("not a SIP_REQUEST\n");
+		return;
+	}
+
+	return;
+}
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

@@ -1,0 +1,260 @@
+## Bug A
+
+Project: htslib  (original fuzz target hts_open_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 hts_md5_update /src/htslib/md5.c
+  #1 cram_decode_slice  /src/htslib/cram/cram_decode.c:2292
+  #2 cram_decode_slice_mt  /src/htslib/cram/cram_decode.c:2786
+  #3 cram_next_slice  /src/htslib/cram/cram_decode.c:3172
+  #4 cram_get_seq  /src/htslib/cram/cram_decode.c:3269
+  #5 cram_get_bam_seq  /src/htslib/cram/cram_decode.c:3331
+  #6 sam_read1  /src/htslib/sam.c:2895
+  #7 view_sam  /src/htslib/test/fuzz/hts_open_fuzzer.c:73
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6040000008b3 at pc 0x00000051e9b7 bp 0x7f834b5c51f0 sp 0x7f834b5c49b8
+READ of size 36 at 0x6040000008b3 thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x51e9b6 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x6b80ff in hts_md5_update /src/htslib/md5.c
+    #2 0x611d54 in cram_decode_slice /src/htslib/cram/cram_decode.c:2292:17
+    #3 0x61c0d0 in cram_decode_slice_mt /src/htslib/cram/cram_decode.c:2786:16
+    #4 0x61cceb in cram_next_slice /src/htslib/cram/cram_decode.c:3172:13
+    #5 0x61c442 in cram_get_seq /src/htslib/cram/cram_decode.c:3269:23
+    #6 0x61e14c in cram_get_bam_seq /src/htslib/cram/cram_decode.c:3331:16
+    #7 0x5af3c0 in sam_read1 /src/htslib/sam.c:2895:19
+    #8 0x551c7d in view_sam /src/htslib/test/fuzz/hts_open_fuzzer.c:73:12
+    #9 0x551b66 in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:141:13
+    #10 0x459e91 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #11 0x4451f2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #12 0x44b287 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:776:9
+    #13 0x4738d2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #14 0x7ff9615c382f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #15 0x41f808 in _start (/out/hts_open_fuzzer+0x41f808)
+
+DEDUP_TOKEN: __asan_memcpy--hts_md5_update--cram_decode_slice
+0x6040000008b3 is located 0 bytes to the right of 35-byte region [0x604000000890,0x6040000008b3)
+allocated by thread T0 here:
+    #0 0x51f54d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x652359 in cram_read_block /src/htslib/cram/cram_io.c:951:25
+    #2 0x663d08 in cram_read_slice /src/htslib/cram/cram_io.c:3838:29
+    #3 0x61d4a2 in cram_next_slice /src/htslib/cram/cram_decode.c:3129:44
+    #4 0x61c442 in cram_get_seq /src/htslib/cram/cram_decode.c:3269:23
+    #5 0x61e14c in cram_get_bam_seq /src/htslib/cram/cram_decode.c:3331:16
+    #6 0x5af3c0 in sam_read1 /src/htslib/sam.c:2895:19
+    #7 0x551c7d in view_sam /src/htslib/test/fuzz/hts_open_fuzzer.c:73:12
+    #8 0x551b66 in LLVMFuzzerTestOneInput 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): cram_decode_slice computes an MD5 over the reference region (ref_start..ref_end) using the length from the slice header (ref_seq_start/ref_seq_span) without validating that this span lies within the bounds of the block that supplies the reference bytes. When an embedded (or externally fetched) reference block is smaller than the declared span, hts_md5_update reads past the end of the heap-allocated block.
+  H1: cram_decode_slice — The faulting MD5 digest path at cram_decode.c:2292 trusts ref_seq_span to size the hashed region; the embedded-ref branch only checks (ref_end-ref_start > b->uncomp_size) AFTER setting s->ref, and the
+  H2: cram_decode_slice — The external/no_ref branch (cram_get_ref path) also sets s->ref_start/ref_end from ref_seq_start+ref_seq_span and then hashes that span; cram_get_ref may return a shorter buffer or NULL region while t
+  H3: cram_decode_slice_thread — The multi-threaded dispatch path runs the identical cram_decode_slice body in a worker thread; a fix applied only to the single-thread call site would leave the span-vs-block-size overflow reachable w
+  H4: cram_index_build_multiref — Listed as another caller of cram_decode_slice; the multi-ref index builder decodes a slice (ref_seq_id==-2) and walks per-record reference spans, making the same ref_seq_start/span assumptions while i
+  H5: cram_decode_estimate_sizes — Called at the top of cram_decode_slice to preallocate seqs/qual/name blocks from qsize/nsize derived from untrusted RL/read-length series; an underestimate relative to records later decoded produces e
+  H6: cram_byte_array_stop_decode_block — Parallel codec path that copies from a reference/external block up to a stop byte, bounding its copy on b->uncomp_size and out->alloc; a mismatched content block size (same 'trust the block length' as
+  H7: cram_copy_slice — Sibling implementation in cram_external.c that reads slice headers and per-slice blocks via cram_read_block using a num_blocks count from the slice header; it trusts num_slice/num_blocks without valid
+  H8: cram_transcode_rg — Sibling in cram_external.c that parses the compression header with safe_itf8_get and advances pointers by decoded i32 lengths (cp += i32) against endp; a length exceeding the remaining block bytes wal
+
+## Harness (vp_harness_17)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "htslib/hfile.h"
+#include "htslib/hts.h"
+#include "htslib/sam.h"
+
+/* New route into the CRAM slice-decode region:
+ *   - anchor: open the fuzzed bytes as a CRAM/SAM/BAM file via hts_hopen and
+ *     drive sam_read1() (reaches cram_get_bam_seq -> cram_decode_slice ->
+ *     hts_md5_update, the recorded crash chain).
+ *   - new entry point not exercised by earlier harnesses: build an index over
+ *     the same opened file with sam_index_build3(), whose internal sam_index()
+ *     path calls sam_read1() over every slice through a DIFFERENT caller chain
+ *     (sam_index -> sam_read1), exercising the same unchecked ref_seq_span MD5
+ *     logic along a route the fix may not have hardened.
+ *
+ * Everything is done through public API only; no low-level cram_* writer or
+ * cram_copy_slice misuse, no NULL filenames.
+ */
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 4)
+        return 0;
+
+    /* ---- Route A: direct decode via sam_read1 over an in-memory file ---- */
+    {
+        uint8_t *copy = (uint8_t *)malloc(size ? size : 1);
+        if (!copy)
+            return 0;
+        memcpy(copy, data, size);
+
+        /* hopen does not take ownership of copy; hts_hopen does on success. */
+        hFILE *memfile = hopen("mem:", "rb:", copy, size);
+        if (!memfile) {
+            free(copy);
+            return 0;
+        }
+
+        htsFile *in = hts_hopen(memfile, "data", "rb");
+        if (!in) {
+            /* hts_hopen failed: it did not take ownership, close memfile. */
+            hclose(memfile);
+            free(copy);
+            return 0;
+        }
+
+        /* Only drive sequence data through the CRAM/SAM decode path. */
+        if (in->format.category == sequence_data) {
+            sam_hdr_t *hdr = sam_hdr_read(in);
+            if (hdr) {
+                /* Force header parsing (populates hrecs, as reference does). */
+                (void) sam_hdr_count_lines(hdr, "SQ");
+
+                bam1_t *b = bam_init1();
+                if (b) {
+                    int ret;
+                    long guard = 0;
+                    /* Decode records: this pushes the fuzzed slice through
+                     * cram_decode_slice and the ref_seq_span MD5 path. */
+                    while ((ret = sam_read1(in, hdr, b)) >= 0) {
+                        if (++guard > 100000)
+                            break;
+                    }
+                    bam_destroy1(b);
+                }
+                sam_hdr_destroy(hdr);
+            }
+        }
+
+        hts_close(in);   /* also frees the memfile/copy it owns */
+    }
+
+    /* ---- Route B (NEW): index-build entry point over the same bytes ----
+     * sam_index_build3() internally calls sam_index() -> sam_read1(), a
+     * distinct caller of the faulting region. We must give it a real,
+     * seekable file, so write the fuzzed bytes to a mem: file and reopen.
+     * All arguments are valid, non-NULL filenames to avoid harness misuse.
+     */
+    {
+        /* Materialise the fuzzed bytes into a seekable in-memory file that
+         * carries a real "filename" hts_open can resolve and that supports
+         * seeking (indexing needs seeks). We use a backing mem: hFILE and
+         * reopen it read-only through hts_hopen so hts_open-style indexing
+         * operates on an owned, seekable stream. */
+        uint8_t *copy2 = (uint8_t *)malloc(size ? size : 1);
+        if (!copy2)
+            return 0;
+        memcpy(copy2, data, size);
+
+        hFILE *memfile2 = hopen("mem:", "rb:", copy2, size);
+        if (!memfile2) {
+            free(copy2);
+            return 0;
+        }
+
+        htsFile *in2 = hts_hopen(memfile2, "cram_index_probe", "rb");
+        if (!in2) {
+            hclose(memfile2);
+            free(copy2);
+            return 0;
+        }
+
+        if (in2->format.category == sequence_data) {
+            /* Read the header first (sam_index requires a valid header, and
+             * populates hrecs as the real tooling does). */
+            sam_hdr_t *hdr2 = sam_hdr_read(in2);
+            if (hdr2) {
+                (void) sam_hdr_count_lines(hdr2, "SQ");
+
+                /* Carve a min_shift landmark from the fuzz bytes: 0 selects a
+                 * BAI/CSI-style index, >0 selects CSI; let the fuzzer explore
+                 * both. This is the in-file-driven field for this route. */
+                int min_shift = (int)(data[0] & 0x1f); /* 0..31 */
+
+                /* Drive the index path. sam_index_build3 walks the records via
+                 * sam_index -> sam_read1, exercising the same slice decode and
+                 * ref_seq_span MD5 logic through a different caller. Index is
+                 * written to a throwaway path; return value ignored. */
+                (void) sam_index_build3(in2, "/dev/null", min_shift, 0);
+
+                sam_hdr_destroy(hdr2);
+            }
+        }
+
+        hts_close(in2);
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 5s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:attempting double-free on 0x602000004bb0 in thread T0@free
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==18829==ERROR: AddressSanitizer: attempting double-free on 0x602000004bb0 in thread T0:
+SCARINESS: 42 (double-free)
+    #0 0x51f2bd in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:123:3
+    #1 0x551cea in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:47:13
+    #2 0x459e81 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #3 0x4451e2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #4 0x44b277 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:776:9
+    #5 0x4738c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #6 0x7f73ca34a82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #7 0x41f7f8 in _start (/out/hts_open_fuzzer+0x41f7f8)
+
+DEDUP_TOKEN: free--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+0x602000004bb0 is located 0 bytes inside of 4-byte region [0x602000004bb0,0x602000004bb4)
+freed by thread T0 here:
+    #0 0x51f2bd in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:123:3
+    #1 0x568fa5 in hfile_destroy /src/htslib/hfile.c:156:13
+    #2 0x56b3c9 in hclose /src/htslib/hfile.c:486:5
+    #3 0x551ce2 in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:46:13
+    #4 0x459e81 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #5 0x4451e2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #6 0x44b277 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:776:9
+    #7 0x4738c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #8 0x7f73ca34a82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: free--hfile_destroy--hclose
+previously allocated by thread T0 here:
+    #0 0x51f53d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x551aa5 in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:31:36
+    #2 0x459e81 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #3 0x4451e2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #4 0x44b277 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:776:9
+    #5 0x4738c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #6 0x7f73ca34a82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: double-free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:123:3 in free
+==18829==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.97, "reason": "The double-free is entirely in harness code. hopen(\"mem:\", ...) hands ownership of `copy` to the hFILE, so the failure path's hclose(memfile) already frees the buffer in hfile_destroy, and the harness's own free(copy) right after (line 46→47) frees it a second time. No CRAM decode or MD5 frames are involved, so this is unrelated to A's ref_seq_span overflow."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.97,
+ "reason": "The double-free is entirely in harness code. hopen(\"mem:\", ...) hands ownership of `copy` to the hFILE, so the failure path's hclose(memfile) already frees the buffer in hfile_destroy, and the harness's own free(copy) right after (line 46\u219247) frees it a second time. No CRAM decode or MD5 frames are involved, so this is unrelated to A's ref_seq_span overflow.",
+ "signature": "AddressSanitizer:attempting double-free on 0x602000004bb0 in thread T0@free",
+ "harness": "vp_harness_17",
+ "how": "found by fuzzing, 5s into a 90s fork-mode screen run"
+}

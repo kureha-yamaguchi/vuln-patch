@@ -1,0 +1,209 @@
+## Bug A
+
+Project: lcms  (original fuzz target cms_profile_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 WriteSeqID  /src/lcms/src/cmstypes.c:3506
+  #1 WritePositionTable  /src/lcms/src/cmstypes.c:309
+  #2 Type_ProfileSequenceId_Write  /src/lcms/src/cmstypes.c:3526
+  #3 SaveTags  /src/lcms/src/cmsio0.c:1305
+  #4 cmsSaveProfileToIOhandler  /src/lcms/src/cmsio0.c:1378
+  #5 cmsSaveProfileToFile  /src/lcms/src/cmsio0.c:1419
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x607000000108 at pc 0x0000005b295b bp 0x7f3ffe778350 sp 0x7f3ffe778348
+READ of size 8 at 0x607000000108 thread T0
+SCARINESS: 33 (8-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x5b295a in WriteSeqID /src/lcms/src/cmstypes.c:3506:49
+    #1 0x5b19e1 in WritePositionTable /src/lcms/src/cmstypes.c:309:14
+    #2 0x5a59a8 in Type_ProfileSequenceId_Write /src/lcms/src/cmstypes.c:3526:10
+    #3 0x564597 in SaveTags /src/lcms/src/cmsio0.c:1305:18
+    #4 0x563517 in cmsSaveProfileToIOhandler /src/lcms/src/cmsio0.c:1378:10
+    #5 0x564aea in cmsSaveProfileToFile /src/lcms/src/cmsio0.c:1419:11
+    #6 0x55d131 in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:45:5
+    #7 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #9 0x44676c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #10 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7efe0d41f082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082)
+    #12 0x41f74d in _start (/out/cms_profile_fuzzer+0x41f74d)
+
+DEDUP_TOKEN: WriteSeqID--WritePositionTable--Type_ProfileSequenceId_Write
+0x607000000108 is located 48 bytes to the right of 72-byte region [0x607000000090,0x6070000000d8)
+allocated by thread T0 here:
+    #0 0x523b7d in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:129:3
+    #1 0x5c8cbc in _cmsMallocDefaultFn /src/lcms/src/cmserr.c:97:20
+    #2 0x5c8d27 in _cmsMalloc /src/lcms/src/cmserr.c:267:12
+    #3 0x5c8d27 in _cmsMallocZeroDefaultFn /src/lcms/src/cmserr.c:106:16
+    #4 0x5c988b in _cmsMallocZero /src/lcms/src/cmserr.c:274:12
+    #5 0x5f47ad in cmsPipelineAlloc /src/lcms/src/cmslut.c:1376:32
+    #6 0x598e58 in Type_LUT8_Read /src/lcms/src/cmstypes.c:1824:14
+    #7 0x565b0c in cmsReadTag /src/lcms/src/cmsio0.c:1637:25
+    #8 0x55d124 in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:42:5
+    #9 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #10 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsi
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): WriteSeqID indexes Seq->seq[n] for n in [0, Seq->n), assuming the sequence count field Seq->n matches the number of actually-allocated/initialized seq[] entries; a crafted profile makes the written count larger than the allocated array, so the index runs off the heap buffer.
+  H1: Type_ProfileSequenceId_Write — It passes Seq->n directly as the Count to WritePositionTable without validating that seq[] has that many entries; the same unchecked count drives WriteSeqID's out-of-bounds index.
+  H2: WritePositionTable — It loops i<Count calling ElementFn for each, trusting Count from the caller; any ElementFn (not just WriteSeqID) that dereferences a per-index array with the same count overruns it.
+  H3: Type_MPEcurve_Write — It is the other caller of WritePositionTable and passes its own curve count as Count; if that count can exceed the allocated curve array the same overrun occurs in a different element callback.
+  H4: Type_LUT8_Read — The crashing buffer was allocated here (cmsPipelineAlloc inside Type_LUT8_Read); the read side may set up a structure whose stored count later diverges from allocation, and the read path's own bounds 
+  H5: SaveDescription — Called from WriteSeqID with Seq->seq[n].Description; reached once the out-of-bounds seq[n] is formed, and it itself may dereference an MLU pointer assumed valid — a second unchecked assumption along t
+  H6: SaveTags — It calls LocalTypeHandler.WritePtr with TagDescriptor->ElemCount, trusting the handler/descriptor element count against the tag data; a mismatch between declared ElemCount and parsed data reaches ever
+  H7: cmsSaveProfileToMem — Alternate public entry (parallel to cmsSaveProfileToFile) into cmsSaveProfileToIOhandler -> SaveTags, reaching the same unvalidated re-serialization without touching the filesystem; ideal anchor for t
+  H8: cmsSaveProfileToStream — Third public caller of cmsSaveProfileToIOhandler; same SaveTags path, a distinct fix site if hardening was only added to the file/mem wrappers.
+
+## Harness (vp_harness_34)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "lcms2.h"
+
+static int g_init = 0;
+
+static void quiet_handler(cmsContext ContextID, cmsUInt32Number ErrorCode, const char *Text) {
+    (void)ContextID; (void)ErrorCode; (void)Text;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size == 0)
+        return 0;
+
+    if (!g_init) {
+        cmsSetLogErrorHandler(quiet_handler);
+        g_init = 1;
+    }
+
+    /* Keep the reference harness's byte-to-API mapping: the whole (data,size)
+       buffer is the ICC profile, opened directly from memory. */
+    cmsHPROFILE hProfile = cmsOpenProfileFromMem((const void*)data, (cmsUInt32Number)size);
+    if (!hProfile)
+        return 0;
+
+    /* Exercise the same read-side touches the reference harness does, so the
+       parsed tag state is realized before we re-serialize it. */
+    {
+        char tagBuffer[4];
+        cmsReadRawTag(hProfile, cmsSigGreenColorantTag, tagBuffer, 4);
+        cmsReadTag(hProfile, cmsSigGamutTag);
+        cmsReadTag(hProfile, cmsSigProfileSequenceIdTag);
+    }
+
+    /* NEW ROUTE (H6 / H7): drive the SaveTags re-serialization path through the
+       in-memory save entry point rather than the file path the reference uses.
+       This reaches cmsSaveProfileToIOhandler -> SaveTags -> each Write handler
+       with TagDescriptor->ElemCount against the parsed tag data, without any
+       temp files and without the stream double-free ownership hazard.
+
+       Pass #1: query required size (MemPtr == NULL). This alone runs
+       _cmsWriteHeader + SaveTags fully on the NULL IO handler, which is exactly
+       where WriteSeqID / WritePositionTable dereference Seq->seq[n]. */
+    cmsUInt32Number bytesNeeded = 0;
+    if (cmsSaveProfileToMem(hProfile, NULL, &bytesNeeded) && bytesNeeded > 0) {
+
+        /* Pass #2: actually serialize into a heap buffer we own. This runs
+           SaveTags a second time against a real IO handler. The buffer is
+           ours to free; the library does not retain it. */
+        void *mem = malloc(bytesNeeded);
+        if (mem) {
+            cmsUInt32Number outSize = bytesNeeded;
+            cmsSaveProfileToMem(hProfile, mem, &outSize);
+            free(mem);
+        }
+    }
+
+    cmsCloseProfile(hProfile);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 84s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@_cmsWriteXYZNumber
+Stack (project frames, innermost first):
+  _cmsWriteXYZNumber  /src/lcms/src/cmsplugin.c:357
+  Type_ViewingConditions_Write  /src/lcms/src/cmstypes.c:3942
+  SaveTags  /src/lcms/src/cmsio0.c:1305
+  cmsSaveProfileToIOhandler  /src/lcms/src/cmsio0.c:1378
+  cmsSaveProfileToMem  /src/lcms/src/cmsio0.c:1456
+
+Sanitizer report:
+```
+==7110==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x603000000208 at pc 0x00000056eeca bp 0x7f42e650b390 sp 0x7f42e650b388
+READ of size 8 at 0x603000000208 thread T0
+SCARINESS: 23 (8-byte-read-heap-buffer-overflow)
+    #0 0x56eec9 in _cmsWriteXYZNumber /src/lcms/src/cmsplugin.c:357:102
+    #1 0x5a7c71 in Type_ViewingConditions_Write /src/lcms/src/cmstypes.c:3942:10
+    #2 0x566f17 in SaveTags /src/lcms/src/cmsio0.c:1305:18
+    #3 0x565e97 in cmsSaveProfileToIOhandler /src/lcms/src/cmsio0.c:1378:10
+    #4 0x56794b in cmsSaveProfileToMem /src/lcms/src/cmsio0.c:1456:28
+    #5 0x55d0d1 in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:49:9
+    #6 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #7 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #8 0x44676c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #9 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7fb6e88c5082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082)
+    #11 0x41f74d in _start (/out/cms_profile_fuzzer+0x41f74d)
+
+DEDUP_TOKEN: _cmsWriteXYZNumber--Type_ViewingConditions_Write--SaveTags
+0x603000000208 is located 0 bytes to the right of 24-byte region [0x6030000001f0,0x603000000208)
+allocated by thread T0 here:
+    #0 0x523b7d in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:129:3
+    #1 0x55d56c in _cmsMallocDefaultFn /src/lcms/src/cmserr.c:97:20
+    #2 0x55d5d7 in _cmsMalloc /src/lcms/src/cmserr.c:267:12
+    #3 0x55d5d7 in _cmsMallocZeroDefaultFn /src/lcms/src/cmserr.c:106:16
+    #4 0x55e13b in _cmsMallocZero /src/lcms/src/cmserr.c:274:12
+    #5 0x594e72 in cmsAllocProfileSequenceDescription /src/lcms/src/cmsnamed.c:784:21
+    #6 0x5a80f1 in Type_ProfileSequenceId_Read /src/lcms/src/cmstypes.c:3475:14
+    #7 0x56848c in cmsReadTag /src/lcms/src/cmsio0.c:1637:25
+    #8 0x55d092 in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:36:9
+    #9 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #10 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #11 0x44676c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #12 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7fb6e88c5082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082)
+
+DEDUP_TOKEN: __interceptor_malloc--_cmsMallocDefaultFn--_cmsMalloc
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/lcms/src/cmsplugin.c:357:102 in _cmsWriteXYZNumber
+Shadow bytes around the buggy address:
+  0x0c067fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c067fff8000: fa fa 00 00 00 00 fa fa 00 00 00 00 fa fa 00 00
+  0x0c067fff8010: 00 fa fa fa 00 00 00 00 fa fa 00 00 00 fa fa fa
+  0x0c067fff8020: 00 00 00 fa fa fa 00 00 00 00 fa fa 00 00 01 fa
+  0x0c067fff8030: fa fa 00 00 04 fa fa fa 00 00 00 fa fa fa 00 00
+=>0x0c067fff8040: 00[fa]fa fa fd fd fd fd fa fa fa fa fa fa fa fa
+  0x0c067fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c067fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c067fff8070: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c067fff8080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c067fff8090: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:   
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.8, "reason": "In A, a pipeline object allocated by Type_LUT8_Read was serialized by the ProfileSequenceId writer. Here, a 24-byte cmsSEQ allocated by Type_ProfileSequenceId_Read is serialized by Type_ViewingConditions_Write, which reads past the end. Both are the same SaveTags type confusion, where the write handler is chosen without checking that it matches the type of the in-memory tag object, reached through the same save path (cmsSaveProfileToMem is only an alternate entry, and the harness is not misusing the API)."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.8,
+ "reason": "In A, a pipeline object allocated by Type_LUT8_Read was serialized by the ProfileSequenceId writer. Here, a 24-byte cmsSEQ allocated by Type_ProfileSequenceId_Read is serialized by Type_ViewingConditions_Write, which reads past the end. Both are the same SaveTags type confusion, where the write handler is chosen without checking that it matches the type of the in-memory tag object, reached through the same save path (cmsSaveProfileToMem is only an alternate entry, and the harness is not misusing the API).",
+ "signature": "AddressSanitizer:heap-buffer-overflow@_cmsWriteXYZNumber",
+ "harness": "vp_harness_34",
+ "how": "found by fuzzing, 84s into a 90s fork-mode screen run"
+}

@@ -1,0 +1,212 @@
+## Bug A
+
+Project: libexif  (original fuzz target exif_from_data_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 exif_mnote_data_apple_load  /src/libexif/libexif/apple/exif-mnote-data-apple.c:142
+  #1 exif_mnote_data_load  /src/libexif/libexif/exif-mnote-data.c:84
+  #2 interpret_maker_note  /src/libexif/libexif/exif-data.c:835
+  #3 exif_data_load_data  /src/libexif/libexif/exif-data.c:1010
+  #4 exif_data_new_from_data  /src/libexif/libexif/exif-data.c:159
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: SEGV on unknown address 0x6111000000bc (pc 0x7fe846b81ad2 bp 0x7f0eace363c0 sp 0x7f0eace35b78 T0)
+==11==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x7fe846b81ad2  (/lib/x86_64-linux-gnu/libc.so.6+0x14dad2)
+    #1 0x51fa91 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #2 0x56e624 in exif_mnote_data_apple_load /src/libexif/libexif/apple/exif-mnote-data-apple.c:142:9
+    #3 0x56af67 in exif_mnote_data_load /src/libexif/libexif/exif-mnote-data.c:84:2
+    #4 0x557d97 in interpret_maker_note /src/libexif/libexif/exif-data.c:835:3
+    #5 0x5566e6 in exif_data_load_data /src/libexif/libexif/exif-data.c:1010:2
+    #6 0x555bcd in exif_data_new_from_data /src/libexif/libexif/exif-data.c:159:2
+    #7 0x553682 in LLVMFuzzerTestOneInput /src/exif_from_data_fuzzer.cc:51:16
+    #8 0x457cb3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/exif_from_data_fuzzer+0x457cb3)
+    #9 0x443582 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #10 0x44918e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/exif_from_data_fuzzer+0x44918e)
+    #11 0x472922 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7fe846a5483f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #13 0x41e828 in _start (/out/exif_from_data_fuzzer+0x41e828)
+
+DEDUP_TOKEN: __asan_memcpy--exif_mnote_data_apple_load
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (/lib/x86_64-linux-gnu/libc.so.6+0x14dad2) 
+==11==ABORTING
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The Apple MakerNote loader assumes that its declared tags and referenced values fit in the supplied EXIF buffer after a preliminary size check. That check allows only six bytes per twelve-byte tag entry and does not account for the MakerNote's position; the later offset-plus-size check can also overflow.
+  H1: exif_mnote_data_apple_load — The Motorola-byte-order branch reads the same count and tag fields, but the loader's directory and value bounds checks are not byte-order-specific.
+  H2: exif_mnote_data_canon_load — It bounds each twelve-byte directory entry, but the entry's format, component count, and referenced value require separate validation against the actual buffer. Its value-loading path is a distinct pl
+  H3: exif_mnote_data_fuji_load — The Fuji loader adds a file-supplied IFD displacement to its base position before using it, then parses tags with independently supplied sizes and offsets. Those calculations need bounds checks at thi
+  H4: exif_mnote_data_olympus_load — Its Olympus/Sanyo/Epson v1 branch reads a tag count after a vendor-specific header and advances through tag records. The initial header check alone does not establish that every declared record and va
+  H5: exif_mnote_data_pentax_load — The AOC branch accepts a bounded header and a file-supplied count, then parses records whose value locations must be validated separately. Its vendor-specific base-offset calculation is a separate fix
+  H6: exif_data_load_data — On its JPEG APP1 path, the declared segment length replaces the available input length. A mismatch could make downstream MakerNote bounds checks rely on a length larger than the supplied allocation.
+  H7: exif_loader_get_data — The streaming entry point assembles an input length before invoking the same EXIF and MakerNote parsers. It is a separate place to test whether the supplied length still matches the assembled bytes.
+  H8: exif_mnote_data_canon_save — Saving recomputes each value size from format and component count; it assumes that the parsed entry actually owns that many data bytes. That is a distinct read of potentially inconsistent MakerNote st
+
+## Harness (vp_harness_10)
+
+```c
+#include <libexif/exif-data.h>
+#include <libexif/exif-loader.h>
+#include <stddef.h>
+#include <stdlib.h>
+
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+static void put16(std::vector<unsigned char> &buf, size_t at,
+                  unsigned int value) {
+    buf[at] = static_cast<unsigned char>(value >> 8);
+    buf[at + 1] = static_cast<unsigned char>(value);
+}
+
+static void put32(std::vector<unsigned char> &buf, size_t at,
+                  unsigned int value) {
+    buf[at] = static_cast<unsigned char>(value >> 24);
+    buf[at + 1] = static_cast<unsigned char>(value >> 16);
+    buf[at + 2] = static_cast<unsigned char>(value >> 8);
+    buf[at + 3] = static_cast<unsigned char>(value);
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // Test the Motorola branch before the unchanged PoC route: the latter
+    // crashes during parsing on the vulnerable build.
+    if (size >= 50 && size <= 4096) {
+        // The seed's Apple count is at bytes 48-49 in Intel order. Preserve
+        // that full 16-bit value while encoding it for the MM MakerNote.
+        const unsigned int count =
+            static_cast<unsigned int>(data[48]) |
+            (static_cast<unsigned int>(data[49]) << 8);
+        const size_t padding = data[0];
+        const size_t note_at = 50 + padding;
+        const size_t note_size = 16 + size - 50;
+        std::vector<unsigned char> exif(note_at + note_size, 0);
+
+        std::memcpy(exif.data(), "Exif\0\0", 6);
+        exif[6] = 'M';
+        exif[7] = 'M';
+        put16(exif, 8, 42);
+        put32(exif, 10, 8);             // IFD0, relative to TIFF start
+
+        put16(exif, 14, 1);
+        put16(exif, 16, 0x8769);        // EXIF IFD pointer
+        put16(exif, 18, 4);             // LONG
+        put32(exif, 20, 1);
+        put32(exif, 24, 26);            // EXIF IFD at byte 32
+        put32(exif, 28, 0);
+
+        put16(exif, 32, 1);
+        put16(exif, 34, 0x927c);        // MakerNote
+        put16(exif, 36, 7);             // UNDEFINED
+        put32(exif, 38, static_cast<unsigned int>(note_size));
+        put32(exif, 42, static_cast<unsigned int>(note_at - 6));
+        put32(exif, 46, 0);
+
+        std::memcpy(exif.data() + note_at, "Apple iOS   ", 12);
+        exif[note_at + 12] = 'M';
+        exif[note_at + 13] = 'M';
+        put16(exif, note_at + 14, count);
+
+        // The remaining input supplies complete, unmodified MM directory
+        // bytes: tags, formats, component counts, value offsets and payload.
+        // Its length also determines the available MakerNote buffer length.
+        std::memcpy(exif.data() + note_at + 16, data + 50, size - 50);
+
+        ExifData *mm = exif_data_new_from_data(
+            exif.data(), static_cast<unsigned int>(exif.size()));
+        if (mm) {
+            if (exif_data_get_byte_order(mm) == EXIF_BYTE_ORDER_MOTOROLA) {
+                ExifEntry *entry = exif_data_get_entry(mm, EXIF_TAG_MAKER_NOTE);
+                if (entry) {
+                    char value[256];
+                    exif_entry_get_value(entry, value, sizeof(value));
+                }
+            }
+            exif_data_unref(mm);
+        }
+    }
+
+    // Keep the recorded PoC's bytes-to-API mapping exactly unchanged.
+    ExifData *original = exif_data_new_from_data(data, size);
+    if (original)
+        exif_data_unref(original);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 5s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@exif_get_slong
+Stack (project frames, innermost first):
+  exif_get_slong  /src/libexif/libexif/exif-utils.c:135
+  exif_get_long  /src/libexif/libexif/exif-utils.c:167
+  exif_mnote_data_apple_load  /src/libexif/libexif/apple/exif-mnote-data-apple.c:117
+  exif_mnote_data_load  /src/libexif/libexif/exif-mnote-data.c:84
+  interpret_maker_note  /src/libexif/libexif/exif-data.c:835
+  exif_data_load_data  /src/libexif/libexif/exif-data.c:1010
+  exif_data_new_from_data  /src/libexif/libexif/exif-data.c:159
+
+Sanitizer report:
+```
+==9492==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x61b000000630 at pc 0x00000056f45f bp 0x7f9841e32330 sp 0x7f9841e32328
+READ of size 1 at 0x61b000000630 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x56f45e in exif_get_slong /src/libexif/libexif/exif-utils.c:135:109
+    #1 0x56f130 in exif_get_long /src/libexif/libexif/exif-utils.c:167:17
+    #2 0x570593 in exif_mnote_data_apple_load /src/libexif/libexif/apple/exif-mnote-data-apple.c:117:36
+    #3 0x56d177 in exif_mnote_data_load /src/libexif/libexif/exif-mnote-data.c:84:2
+    #4 0x559fa7 in interpret_maker_note /src/libexif/libexif/exif-data.c:835:3
+    #5 0x5588f6 in exif_data_load_data /src/libexif/libexif/exif-data.c:1010:2
+    #6 0x557ddd in exif_data_new_from_data /src/libexif/libexif/exif-data.c:159:2
+    #7 0x553d10 in LLVMFuzzerTestOneInput /src/exif_from_data_fuzzer.cc:68:24
+    #8 0x457fb3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/exif_from_data_fuzzer+0x457fb3)
+    #9 0x443882 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #10 0x44948e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/exif_from_data_fuzzer+0x44948e)
+    #11 0x472c22 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7fde2d9d383f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #13 0x41eb28 in _start (/out/exif_from_data_fuzzer+0x41eb28)
+
+DEDUP_TOKEN: exif_get_slong--exif_get_long--exif_mnote_data_apple_load
+0x61b000000630 is located 0 bytes to the right of 1456-byte region [0x61b000000080,0x61b000000630)
+allocated by thread T0 here:
+    #0 0x5512cd in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:99:3
+    #1 0x5553b0 in void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:235:10
+    #2 0x555330 in std::__1::__libcpp_allocate(unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:261:10
+    #3 0x55526d in std::__1::allocator<unsigned char>::allocate(unsigned long) /usr/local/bin/../include/c++/v1/memory:840:38
+    #4 0x554e40 in std::__1::allocator_traits<std::__1::allocator<unsigned char> >::allocate(std::__1::allocator<unsigned char>&, unsigned long) /usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:260:20
+    #5 0x55475c in std::__1::vector<unsigned char, std::__1::allocator<unsigned char> >::__vallocate(unsigned long) /usr/local/bin/../include/c++/v1/vector:993:37
+    #6 0x55424c in std::__1::vector<unsigned char, std::__1::allocator<unsigned char> >::vector(unsigned long, unsigned char const&) /usr/local/bin/../include/c++/v1/vector:1155:9
+    #7 0x553adf in LLVMFuzzerTestOneInput /src/exif_from_data_fuzzer.cc:36:36
+    #8 0x457fb3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/exif_from_data_fuzzer+0x457fb3)
+    #9 0x443882 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #10 0x44948e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/exif_from_data_fuzzer+0x44948e)
+    #11 0x472c22 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7fde2d9d383f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+
+DEDUP_TOKEN: operator new(unsigned long)--void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long)--std::__1::__libcpp_allocate(unsigned long, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/libexif/libexif/exif-utils.c:135:109 in exif_get_slong
+Shadow bytes around the buggy address:
+  0x0c367fff8070: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c367fff8080: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c367fff8090: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c367fff80a0: 00 00 00 00 00 00 00 0
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"same_root_cause","confidence":0.99,"reason":"The crash follows A’s stack into the same Apple MakerNote loader. It reads a tag field past the supplied buffer before A’s memcpy, consistent with the same inadequate bounds check on declared tag entries."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.99,
+ "reason": "The crash follows A\u2019s stack into the same Apple MakerNote loader. It reads a tag field past the supplied buffer before A\u2019s memcpy, consistent with the same inadequate bounds check on declared tag entries.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@exif_get_slong",
+ "harness": "vp_harness_10",
+ "how": "found by fuzzing, 5s into a 90s fork-mode screen run"
+}

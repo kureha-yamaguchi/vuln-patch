@@ -1,0 +1,479 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that exercises the code region a security fix touched, to discover a SIBLING bug the fix may have missed. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+The security fix under analysis (unified diff):
+```diff
+diff --git a/src/NetworkInterface.cpp b/src/NetworkInterface.cpp
+index be4ea5d09b2b..938361cd2fa5 100644
+--- a/src/NetworkInterface.cpp
++++ b/src/NetworkInterface.cpp
+@@ -2402,7 +2402,7 @@ bool NetworkInterface::dissectPacket(u_int32_t bridge_iface_idx,
+   struct ndpi_ethhdr *ethernet = NULL, dummy_ethernet;
+   u_int64_t time;
+   u_int16_t eth_type, ip_offset = 0, vlan_id = 0, eth_offset = 0,
+-                      encapsulation_overhead = 0;
++    encapsulation_overhead = 0;
+   u_int32_t null_type;
+   int pcap_datalink_type = get_datalink();
+   bool pass_verdict = true;
+@@ -2420,7 +2420,9 @@ bool NetworkInterface::dissectPacket(u_int32_t bridge_iface_idx,
+   if (getIfType() == interface_type_NETFILTER)
+     len_on_wire += sizeof(struct ndpi_ethhdr);
+ 
+-  if (h->len > ifMTU) {
++  if (h->len == 0) {
++    return (false);
++  } else if (h->len > ifMTU) {
+     if (!mtuWarningShown) {
+ #ifdef __linux__
+       ntop->getTrace()->traceEvent(
+@@ -2455,6 +2457,9 @@ bool NetworkInterface::dissectPacket(u_int32_t bridge_iface_idx,
+ 
+ datalink_check:
+   if (pcap_datalink_type == DLT_NULL) {
++    if (h->caplen < sizeof(u_int32_t))
++      return (false);
++
+     memcpy(&null_type, &packet[eth_offset], sizeof(u_int32_t));
+ 
+     switch (null_type) {
+@@ -2476,19 +2481,26 @@ bool NetworkInterface::dissectPacket(u_int32_t bridge_iface_idx,
+     if (sender_mac) memcpy(&dummy_ethernet.h_source, sender_mac, 6);
+     ip_offset = 4 + eth_offset;
+   } else if (pcap_datalink_type == DLT_EN10MB) {
++    if (h->caplen < sizeof(ndpi_ethhdr))
++      return (false);
++
+     ethernet = (struct ndpi_ethhdr *)&packet[eth_offset];
+     ip_offset = sizeof(struct ndpi_ethhdr) + eth_offset;
+     eth_type = ntohs(ethernet->h_proto);
+   } else if (pcap_datalink_type == 113 /* Linux Cooked Capture */) {
++    if (h->caplen < 16)
++      return (false);
++
+     ethernet = (struct ndpi_ethhdr *)&dummy_ethernet;
+     if (sender_mac) memcpy(&dummy_ethernet.h_source, sender_mac, 6);
+     eth_type = (packet[eth_offset + 14] << 8) + packet[eth_offset + 15];
+     ip_offset = 16 + eth_offset;
+ #ifdef DLT_RAW
+-  } else if (pcap_datalink_type ==
+-                 DLT_RAW /* Linux TUN/TAP device in TUN mode; Raw IP capture */
+-             || pcap_datalink_type ==
+-                    14 /* raw IP DLT_RAW on OpenBSD captures */) {
++  } else if (pcap_datalink_type == DLT_RAW /* Linux TUN/TAP device in TUN mode; Raw IP capture */
++             || pcap_datalink_type == 14 /* raw IP DLT_RAW on OpenBSD captures */) {
++    if (h->caplen < sizeof(u_int32_t))
++      return (false);
++
+     switch ((packet[eth_offset] & 0xf0) >> 4) {
+       case 4:
+         eth_type = ETHERTYPE_IP;
+
+```
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 4 at 0x6020002a26f3 thread T0
+  crash stack (innermost first):
+    #0 NetworkInterface::dissectPacket(unsigned int, bool, unsigned char*, pcap_pkthdr const*, unsigned char const*, unsigned short*, Host**, Host**, Flow**)  [src/NetworkInterface.cpp:2445]
+  the memory involved was allocated/freed at:
+    #0 pcap_check_header  [./sf-pcap.c:405]
+  the recorded PoC is 164 bytes
+  its first bytes: d4 c3 b2 a1 02 00 04 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |................................................................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `NetworkInterface::dissectPacket` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `end` in src/NetworkInterface.cpp (vulnerable version, the fix sits inside it):
+```cpp
+       it != flowHashing.end(); ++it)
+    it->second->purgeIdle(when, force_idle, full_scan);
+
+  checkHostsToRestore();
+
+#if defined(NTOPNG_PRO)
+  if (pMap) pMap->purgeIdle(when);
+  if (sMap) sMap->purgeIdle(when);
+#endif
+
+  if (gw_macs_reload_requested) reloadGwMacs();
+}
+
+/* ****************************************************** */
+
+u_int16_t NetworkInterface::guessEthType(const u_char *p, u_int len,
+                                         u_int8_t *is_ethernet) {
+```
+
+Function `NetworkInterface::dissectPacket` in src/NetworkInterface.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+bool NetworkInterface::dissectPacket(u_int32_t bridge_iface_idx,
+                                     bool ingressPacket, u_int8_t *sender_mac,
+                                     const struct pcap_pkthdr *h,
+                                     const u_char *packet,
+                                     u_int16_t *ndpiProtocol, Host **srcHost,
+                                     Host **dstHost, Flow **flow) {
+  struct ndpi_ethhdr *ethernet = NULL, dummy_ethernet;
+  u_int64_t time;
+  u_int16_t eth_type, ip_offset = 0, vlan_id = 0, eth_offset = 0,
+                      encapsulation_overhead = 0;
+  u_int32_t null_type;
+  int pcap_datalink_type = get_datalink();
+  bool pass_verdict = true;
+  u_int32_t len_on_wire = h->len * getScalingFactor();
+  *flow = NULL;
+
+  /* Note summy ethernet is always 0 unless sender_mac is set (Netfilter only)
+   */
+  memset(&dummy_ethernet, 0, sizeof(dummy_ethernet));
+
+  pollQueuedeCompanionEvents();
+  bcast_domains->reloadBroadcastDomains();
+
+  /* Netfilter interfaces don't report MAC addresses on packets */
+  if (getIfType() == interface_type_NETFILTER)
+    len_on_wire += sizeof(struct ndpi_ethhdr);
+
+  if (h->len > ifMTU) {
+    if (!mtuWarningShown) {
+#ifdef __linux__
+      ntop->getTrace()->traceEvent(
+          TRACE_NORMAL,
+          "Packets exceeding the expected max size have been received "
+          "[len: %u][max len: %u].",
+          h->len, ifMTU);
+
+      if (!read_from_pcap_dump()) {
+        ntop->getTrace()->traceEvent(
+            TRACE_WARNING,
+            "If TSO/GRO is enabled, please disable it for best accuracy");
+        if (strchr(ifname, ':') ==
+            NULL) /* print ethtool command for standard interfaces only */
+          ntop->getTrace()->traceEvent(
+              TRACE_WARNING,
+              "using: sudo ethtool -K %s gro off gso off tso off", ifname);
+      }
+#endif
+      mtuWarningShown = true;
+    }
+  }
+
+  setTimeLastPktRcvd(h->ts.tv_sec);
+
+  if (last_purge_idle != (u_int32_t)h->ts.tv_sec) {
+    if (!read_from_pcap_dump()) purgeIdle(h->ts.tv_sec);
+    last_purge_idle = h->ts.tv_sec;
+  }
+
+  time = ((uint64_t)h->ts.tv_sec) * 1000 + h->ts.tv_usec / 1000;
+
+datalink_check:
+  if (pcap_datalink_type == DLT_NULL) {
+    memcpy(&null_type, &packet[eth_offset], sizeof(u_int32_t));
+
+    switch (null_type) {
+      case BSD_AF_INET:
+        eth_type = ETHERTYPE_IP;
+        break;
+      case BSD_AF_INET6_BSD:
+      case BSD_AF_INET6_FREEBSD:
+      case BSD_AF_INET6_DARWIN:
+        eth_type = ETHERTYPE_IPV6;
+        break;
+      default:
+        incStats(ingressPacket, h->ts.tv_sec, 0, NDPI_PROTOCOL_UNKNOWN,
+                 NDPI_PROTOCOL_CATEGORY_UNSPECIFIED, 0, len_on_wire, 1);
+        goto dissect_packet_end; /* Any other non IP protocol */
+    }
+
+    ethernet = (struct ndpi_ethhdr *)&dummy_ethernet;
+    if (sender_mac) memcpy(&dummy_ethernet.h_source, sender_mac, 6);
+    ip_offset = 4 + eth_offset;
+  } else if (pcap_datalink_type == DLT_EN10MB) {
+    ethernet = (struct ndpi_ethhdr *)&packet[eth_offset];
+    ip_offset = sizeof(struct ndpi_ethhdr) + eth_offset;
+    eth_type = ntohs(ethernet->h_proto);
+  } else if (pcap_datalink_type == 113 /* Linux Cooked Capture */) {
+    ethernet = (struct ndpi_ethhdr *)&dummy_ethernet;
+    if (sender_mac) memcpy(&dummy_ethernet.h_source, sender_mac, 6);
+    eth_type = (packet[eth_offset + 14] << 8) + packet[eth_offset + 15];
+    ip_offset = 16 + eth_offset;
+#ifdef DLT_RAW
+  } else if (pcap_datalink_type ==
+                 DLT_RAW /* Linux TUN/TAP device in TUN mode; Raw IP capture */
+             || pcap_datalink_type ==
+                    14 /* raw IP DLT_RAW on OpenBSD captures */) {
+    switch ((packet[eth_offset] & 0xf0) >> 4) {
+      case 4:
+        eth_type = ETHERTYPE_IP;
+        break;
+      case 6:
+        eth_type = ETHERTYPE_IPV6;
+        break;
+      default:
+        incStats(ingressPacket, h->ts.tv_sec, 0, NDPI_PROTOCOL_UNKNOWN,
+                 NDPI_PROTOCOL_CATEGORY_UNSPECIFIED, 0, len_on_wire, 1);
+        goto dissect_packe
+/*...*/
+```
+
+The include block of ntopng/fuzz/fuzz_dissect_packet.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <bits/types/struct_timeval.h>
+#include <src/libfuzzer/libfuzzer_macro.h>
+#include <sys/time.h>
+#include "proto/pcap.pb.h"
+#include <unistd.h>
+#include "ntop_includes.h"
+#include "onefile.cpp"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (ntopng/fuzz/fuzz_dissect_packet.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/*
+ *
+ * (C) 2013-23 - ntop.org
+ *
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software Foundation,
+ * Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+ *
+ */
+
+#ifdef FUZZ_WITH_PROTOBUF
+#include <bits/types/struct_timeval.h>
+#include <src/libfuzzer/libfuzzer_macro.h>
+#include <sys/time.h>
+
+#include "proto/pcap.pb.h"
+#endif
+
+#include <unistd.h>
+
+#include "ntop_includes.h"
+
+#ifdef INCLUDE_ONEFILE
+#include "onefile.cpp"
+#endif
+
+AfterShutdownAction afterShutdownAction = after_shutdown_nop;
+NetworkInterface *iface;
+
+constexpr const char *PROG_NAME = "ntopng";
+
+static void cleanup() {
+    if (iface) delete iface;
+    if (ntop) delete ntop;
+}
+
+/**
+ * Set the CLI args for prefs.
+ *
+ * The function must be called like this:
+ * setCLIArgs(Prefs *prefs, int params, const char * ...)
+ */
+static void setCLIArgs(Prefs *prefs, int params...) {
+    if (params == 0) return;
+
+    va_list args;
+    va_start(args, params);
+
+    // Get path of the binary itself. This is needed to get the absolute path of
+    // the required directories
+    char exePath[MAX_PATH + 1];
+    ssize_t pathLen = readlink("/proc/self/exe", exePath, MAX_PATH);
+    if (pathLen != -1) {
+        exePath[pathLen] = '\0';
+        ssize_t len = pathLen;
+        while (len > 0 && exePath[len] != '/') len--;
+        if (len == 0) {
+            std::cerr << "Error while crafting the command line. Relative path "
+                         "have been used."
+                      << std::endl;
+            exit(1);
+        }
+        exePath[len] = '\0';
+        pathLen = len;
+    } else {
+        std::cerr << "Error while crafting the command line. Failed to "
+                     "retrieve the absolute path of the executable."
+                  << std::endl;
+        exit(1);
+    }
+
+    // Create the new argv
+    char *new_argv[params];
+    for (int i = 0; i < params; ++i) {
+        const char *opt = va_arg(args, const char *);
+
+        if (!strstr(opt, "_PATH_")) {
+            new_argv[i] = strdup(opt);
+        } else {
+            // size = pathLen + / + opt - _PATH_ + \0
+            size_t size = pathLen + 1 + strlen(opt) - 6 + 1;
+            new_argv[i] = (char *)malloc(size);
+            int len = snprintf(new_argv[i], size, "%s/%s", exePath, opt + 6);
+            if (len <= 0) {
+                std::cerr << "Error while crafting the command line. Wrong "
+                             "buffer size."
+                          << std::endl;
+                exit(1);
+            }
+        }
+    }
+
+    prefs->loadFromCLI(params, new_argv);  // = true;
+
+    // Free arguments
+    for (int k = 0; k < params; ++k) free(new_argv[k]);
+
+    va_end(args);
+}
+
+extern "C" int LLVMFuzzerInitialize(int *argc, char ***argv) {
+    // Final cleanup
+    atexit(cleanup);
+
+    Prefs *prefs = NULL;
+
+    if ((ntop = new (std::nothrow) Ntop(PROG_NAME)) == NULL) _exit(1);
+    if ((prefs = new (std::nothrow) Prefs(ntop)) == NULL) _exit(1);
+
+    ntop->getTrace()->set_trace_level(1);
+
+    setCLIArgs(prefs, 11, PROG_NAME, "-1", "_PATH_docs", "-2", "_PATH_scripts",
+               "-3", "_PATH_scripts/callbacks", "-d", "_PATH_data-dir", "-t",
+               "_PATH_install");
+
+    ntop->registerPrefs(prefs, false);
+
+    ntop->loadGeolocation();
+
+    iface = new NetworkInterface("custom");
+    iface->allocateStructures();
+
+    return 0;
+}
+
+#ifdef FUZZ_WITH_PROTOBUF
+
+template <class Proto>
+using PostProcessor =
+    protobuf_mutato
+/* ...truncated */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- bool NetworkInterface::dissectPacket(u_int32_t bridge_iface_idx, bool ingressPacket, u_int8_t *sender_mac, const struct pcap_pkthdr *h, const u_char *packet, u_int16_t *ndpiProtocol, Host **srcHost, Host **dstHost, Flow **flow)  [crash-frame, src/NetworkInterface.cpp:2383]
+- end  [touched, no existing target reaches it]
+- void PF_RINGInterface::singlePacketPollLoop()  [route-in, src/PF_RINGInterface.cpp:196, no existing target reaches it]
+- void PF_RINGInterface::multiPacketPollLoop()  [route-in, src/PF_RINGInterface.cpp:236, no existing target reaches it]
+- static void* divertPacketPollLoop(void* ptr)  [route-in, attic/DivertInterface.cpp:30, internal linkage — reach it, do not call it, no existing target reaches it]
+- NetworkInterface::getScalingFactor — inline u_int32_t getScalingFactor() const  [depth 1, include/NetworkInterface.h:1089]
+- void NetworkInterface::pollQueuedeCompanionEvents()  [depth 1, src/NetworkInterface.cpp:3053]
+- void BroadcastDomains::reloadBroadcastDomains(bool force_immediate_reload)  [depth 1, src/BroadcastDomains.cpp:132]
+- NetworkInterface::setTimeLastPktRcvd — inline void setTimeLastPktRcvd(time_t t)  [depth 1, include/NetworkInterface.h:542]
+- u_int16_t NetworkInterface::guessEthType(const u_char *p, u_int len, u_int8_t *is_ethernet)  [depth 1, src/NetworkInterface.cpp:2347]
+- NetworkInterface::isTrafficMirrored — inline bool isTrafficMirrored() const  [depth 1, include/NetworkInterface.h:688]
+- NetworkInterface::isGwMac — inline bool isGwMac(u_int8_t a[6]) const  [depth 1, include/NetworkInterface.h:1151]
+- NetworkInterface::isInterfaceMac — inline bool isInterfaceMac(u_int8_t a[6]) const  [depth 1, include/NetworkInterface.h:1154]
+- Ntop::getGlobals — inline NtopGlobals *getGlobals()  [depth 1, include/Ntop.h:452]
+- Ntop::getPrefs — inline Prefs *getPrefs()  [depth 1, include/Ntop.h:462]
+- void NetworkInterface::updateBroadcastDomains(u_int16_t vlan_id, const u_int8_t *src_mac, const u_int8_t *dst_mac, u_int32_t src, u_int32_t dst)  [depth 1, src/NetworkInterface.cpp:9171]
+- bool Mac::isNull() const  [depth 1, src/Mac.cpp:193]
+- NetworkInterface::setSeenMacAddresses — inline void setSeenMacAddresses()  [depth 1, include/NetworkInterface.h:577]
+- Mac::setSourceMac — inline void setSourceMac()  [depth 1, include/Mac.h:78]
+- void NetworkInterface::checkMacIPAssociation(bool triggerEvent, u_char *_mac, u_int32_t ipv4, Mac *host_mac)  [depth 1, src/NetworkInterface.cpp:9108]
+- void NetworkInterface::deliverLiveCapture(const struct pcap_pkthdr *const h, const u_char *const packet, Flow *const f)  [depth 1, src/NetworkInterface.cpp:9399]
+- void NetworkInterface::checkHostsToRestore()  [depth 1, src/NetworkInterface.cpp:10411, no existing target reaches it]
+- void NetworkInterface::reloadGwMacs()  [depth 1, src/NetworkInterface.cpp:8401, no existing target reaches it]
+- bool NetworkInterface::dequeueFlowFromCompanion(ParsedFlow **f)  [depth 2, src/NetworkInterface.cpp:10007]
+- ParsedFlow::getAdditionalFieldsJSON — inline json_object *getAdditionalFieldsJSON()  [depth 2, include/ParsedFlow.h:69]
+- void Flow::setJSONInfo(json_object *json)  [depth 2, src/Flow.cpp:1306]
+- struct json_object *json_tokener_parse_verbose(const char *str, enum json_tokener_error *error)  [depth 2, third-party/json-c/json_tokener.c:181]
+- void Flow::setExternalAlert(json_object *a)  [depth 2, src/Flow.cpp:7794]
+- void Flow::setParsedeBPFInfo(const ParsedeBPF *const _ebpf, bool swap_directions)  [depth 2, src/Flow.cpp:6413]
+- AddressTree::AddressTree(bool handleIPv6, ndpi_void_fn_t data_free_func)  [depth 2, src/AddressTree.cpp:32]
+- NetworkInterface::isGwMacConfigured — inline bool isGwMacConfigured() const  [depth 2, include/NetworkInterface.h:1148]
+- IpAddress::set — inline void set(u_int32_t _ipv4)  [depth 2, include/IpAddress.h:84]
+- char *Utils::intoaV4(unsigned int addr, char *buf, u_short bufLen)  [depth 2, src/Utils.cpp:3028]
+- NetworkInterface::are_ip_reassignment_alerts_enabled — inline bool are_ip_reassignment_alerts_enabled()  [depth 2, include/NetworkInterface.h:483]
+- u_int64_t Utils::mac2int(const u_int8_t *mac)  [depth 2, src/Utils.cpp:4120]
+- u_int8_t *Utils::int2mac(u_int64_t mac, u_int8_t *buf)  [depth 2, src/Utils.cpp:4129]
+- void Utils::init_pcap_header(struct pcap_file_header *const h, int linktype, int snaplen, bool nsec)  [depth 2, src/Utils.cpp:4137]
+- NetworkInterface::get_datalink — inline int get_datalink()  [depth 2, include/NetworkInterface.h:683]
+- int mg_write_async(struct mg_connection *conn, const void *buf, size_t len)  [depth 2, third-party/mongoose/mongoose.c:1710]
+- bool NetworkInterface::matchLiveCapture(struct ntopngLuaContext *const luactx, const struct pcap_pkthdr *const h, const u_char *const packet, Flow *const f)  [depth 2, src/NetworkInterface.cpp:9377]
+- bool NetworkInterface::deregisterLiveCapture( struct ntopngLuaContext *const luactx)  [depth 2, src/NetworkInterface.cpp:9353]
+- static time_t time(time_t *ptime)  [depth 2, third-party/mongoose/mongoose.c:1133, internal linkage — reach it, do not call it]
+- int json_object_put(struct json_object *jso)  [depth 3, third-party/json-c/json_object.c:205]
+- struct json_object *json_object_get(struct json_object *jso)  [depth 3, third-party/json-c/json_object.c:188]
+- struct json_tokener *json_tokener_new(void)  [depth 3, third-party/json-c/json_tokener.c:137]
+- struct json_object *json_tokener_parse_ex(struct json_tokener *tok, const char *str, int len)  [depth 3, third-party/json-c/json_tokener.c:245]
+- void json_tokener_free(struct json_tokener *tok)  [depth 3, third-party/json-c/json_tokener.c:142]
+- NetworkInterface::hasSeenExternalAlerts — inline bool hasSeenExternalAlerts() const  [depth 3, include/NetworkInterface.h:584]
+- NetworkInterface::setSeenExternalAlerts — inline void setSeenExternalAlerts()  [depth 3, include/NetworkInterface.h:585]
+- json_bool json_object_object_get_ex(const struct json_object *jso, const char *key, struct json_object **value)  [depth 3, third-party/json-c/json_object.c:537]
+- const char *json_object_get_string(struct json_object *jso)  [depth 3, third-party/json-c/json_object.c:1192]
+- NetworkInterface::hasSeenEBPFEvents — inline bool hasSeenEBPFEvents() const  [depth 3, include/NetworkInterface.h:574]
+- NetworkInterface::setSeenEBPFEvents — inline void setSeenEBPFEvents()  [depth 3, include/NetworkInterface.h:575]
+- ParsedeBPF::ParsedeBPF()  [depth 3, src/ParsedeBPF.cpp:26]
+- NetworkInterface::hasSeenContainers — inline bool hasSeenContainers() const  [depth 3, include/NetworkInterface.h:582]
+- NetworkInterface::setSeenContainers — inline void setSeenContainers()  [depth 3, include/NetworkInterface.h:583]
+- NetworkInterface::hasSeenPods — inline bool hasSeenPods() const  [depth 3, include/NetworkInterface.h:580]
+- NetworkInterface::setSeenPods — inline void setSeenPods()  [depth 3, include/NetworkInterface.h:581]
+- void Flow::updateCliJA3()  [depth 3, src/Flow.cpp:6461]
+- void Flow::updateSrvJA3()  [depth 3, src/Flow.cpp:6472]
+</root_cause_reachable>
+(+5 more reachable functions omitted.)
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- NetworkInterface::dissectPacket:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> NetworkInterface::dissectPacket
+    called by: divertPacketPollLoop, DEFINE_PROTO_FUZZER, LLVMFuzzerTestOneInput, PF_RINGInterface::singlePacketPollLoop, PF_RINGInterface::multiPacketPollLoop
+- end:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches end. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_dissect_packet.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```

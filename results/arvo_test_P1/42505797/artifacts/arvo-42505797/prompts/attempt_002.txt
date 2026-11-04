@@ -1,0 +1,470 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x6040000000f5 thread T0
+  crash stack (innermost first):
+    #0 strncmp  [compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:480]
+    #1 find_sdp_line_delimiter  [src/core/parser/sdp/sdp_helpr_funcs.c:794]
+    #2 parse_mixed_content  [src/core/parser/sdp/sdp.c:636]
+    #3 parse_sdp  [src/core/parser/sdp/sdp.c:783]
+  the recorded PoC is 37 bytes
+  its first bytes: ff 20 20 ff 0a 43 3a 6d 75 6c 74 69 70 61 72 74 2f 6d 69 78 65 64 3b 62 6f 75 6e 64 61 72 79 3d 20 0a 0a 2d 2d  |.  ..C:multipart/mixed;boundary= ..--|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `strncmp` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `find_sdp_line_delimiter` in src/core/parser/sdp/sdp_helpr_funcs.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+char *find_sdp_line_delimiter(char* p, char* plimit, str delimiter)
+{
+  static char delimiterhead[3] = "--";
+  char *cp, *cp1;
+  /* Iterate through body */
+  cp = p;
+  for (;;) {
+    if (cp >= plimit)
+      return NULL;
+    for(;;) {
+      cp1 = ser_memmem(cp, delimiterhead, plimit-cp, 2);
+      if (cp1 == NULL)
+	return NULL;
+      /* We matched '--',
+       * now let's match the boundary delimiter */
+      if (strncmp(cp1+2, delimiter.s, delimiter.len) == 0)
+	break;
+      else
+	cp = cp1 + 2 + delimiter.len;
+      if (cp >= plimit)
+	return NULL;
+    }
+    if (cp1[-1] == '\n' || cp1[-1] == '\r')
+      return cp1;
+    if (plimit - cp1 < 2 + delimiter.len)
+      return NULL;
+    cp = cp1 + 2 + delimiter.len;
+  }
+}
+```
+
+Function `parse_mixed_content` in src/core/parser/sdp/sdp.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static int parse_mixed_content(str *mixed_body, str delimiter, sdp_info_t* _sdp)
+{
+	int res, no_eoh_found, start_parsing;
+	char *bodylimit, *rest;
+	char *d1p, *d2p;
+	char *ret, *end;
+	unsigned int mime;
+	str cnt_disp;
+	int session_num;
+	struct hdr_field hf;
+
+	bodylimit = mixed_body->s + mixed_body->len;
+	d1p = find_sdp_line_delimiter(mixed_body->s, bodylimit, delimiter);
+	if (d1p == NULL) {
+		LM_ERR("empty multipart content\n");
+		return -1;
+	}
+	d2p = d1p;
+	session_num = 0;
+	for(;;) {
+		/* Per-application iteration */
+		d1p = d2p;
+		if (d1p == NULL || d1p >= bodylimit)
+			break; /* No applications left */
+		d2p = find_next_sdp_line_delimiter(d1p, bodylimit, delimiter, bodylimit);
+		/* d2p is text limit for application parsing */
+		memset(&hf,0, sizeof(struct hdr_field));
+		rest = eat_line(d1p + delimiter.len + 2, d2p - d1p - delimiter.len - 2);
+		if ( rest > d2p ) {
+			LM_ERR("Unparsable <%.*s>\n", (int)(d2p-d1p), d1p);
+			return -1;
+		}
+		no_eoh_found = 1;
+		start_parsing = 0;
+		/*LM_DBG("we need to parse this: <%.*s>\n", d2p-rest, rest); */
+		while( rest<d2p && no_eoh_found ) {
+			rest = get_sdp_hdr_field(rest, d2p, &hf);
+			switch (hf.type){
+			case HDR_EOH_T:
+				no_eoh_found = 0;
+				break;
+			case HDR_CONTENTTYPE_T:
+				end = hf.body.s + hf.body.len;
+				ret = decode_mime_type(hf.body.s, end , &mime);
+				if (ret==0)
+					return -1;
+				if (ret!=end) {
+					LM_ERR("the header CONTENT_TYPE contains "
+						"more then one mime type :-(!\n");
+					return -1;
+				}
+				if ((mime&0x00ff)==SUBTYPE_ALL || (mime>>16)==TYPE_ALL) {
+					LM_ERR("invalid mime with wildcard '*' in Content-Type hdr!\n");
+					return -1;
+				}
+			    	//LM_DBG("HDR_CONTENTTYPE_T: %d:%d %p-> <%.*s:%.*s>\n",mime&0x00ff,mime>>16,
+				//			hf.name.s,hf.name.len,hf.name.s,hf.body.len,hf.body.s);
+				if (((((unsigned int)mime)>>16) == TYPE_APPLICATION) && ((mime&0x00ff) == SUBTYPE_SDP)) {
+			    		/*LM_DBG("start_parsing: %d:%d\n",mime&0x00ff,mime>>16); */
+					start_parsing = 1;
+				}
+				break;
+			case HDR_CONTENTDISPOSITION_T:
+				cnt_disp.s = hf.body.s;
+				cnt_disp.len = hf.body.len;
+				break;
+			case HDR_ERROR_T:
+				return -1;
+				break;
+			default:
+				LM_DBG("unknown header: <%.*s:%.*s>\n",hf.name.len,hf.name.s,hf.body.len,hf.body.s);
+			}
+		} /* end of while */
+		/* and now we need to parse the content */
+		if (start_parsing) {
+			while (('\n' == *rest) || ('\r' == *rest) || ('\t' == *rest)|| (' ' == *rest)) rest++; /* Skip any whitespace */
+			_sdp->raw_sdp.s = rest;
+			_sdp->raw_sdp.len = d2p-rest;
+			/* LM_DBG("we need to check session %d: <%.*s>\n", session_num, _sdp.raw_sdp.len, _sdp.raw_sdp.s); */
+			res = parse_sdp_session(&_sdp->raw_sdp, session_num, &cnt_disp, _sdp);
+			if (res != 0) {
+				/* _sdp is freed by the calling function */
+				return -1;
+			}
+			session_num++;
+		}
+	}
+	return 0;
+}
+```
+
+Function `parse_sdp` in src/core/parser/sdp/sdp.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int parse_sdp(struct sip_msg* _m)
+{
+	int res;
+	str body, mp_delimiter;
+	int mime;
+
+	if (_m->body) {
+		return 0;  /* Already parsed */
+	}
+
+	body.s = get_body(_m);
+	if (body.s==NULL) {
+		LM_ERR("failed to get the message body\n");
+		return -1;
+	}
+
+	body.len = _m->len -(int)(body.s - _m->buf);
+	if (body.len==0) {
+		LM_DBG("message body has length zero\n");
+		return 1;
+	}
+
+	mime = parse_content_type_hdr(_m);
+	if (mime <= 0) {
+		return -1;
+	}
+	switch (((unsigned int)mime)>>16) {
+	case TYPE_APPLICATION:
+		/* LM_DBG("TYPE_APPLICATION: %d\n",((unsigned int)mime)>>16); */
+		switch (mime&0x00ff) {
+		case SUBTYPE_SDP:
+			/* LM_DBG("SUBTYPE_SDP: %d\n",mime&0x00ff); */
+			if (new_sdp(_m) < 0) {
+				LM_ERR("Can't create sdp\n");
+				return -1;
+			}
+			res = parse_sdp_session(&body, 0, NULL, (sdp_info_t*)_m->body);
+			if (res != 0) {
+				LM_DBG("failed to parse sdp session - freeing sdp\n");
+				free_sdp((sdp_info_t**)(void*)&_m->body);
+				return res;
+			}
+			/* The whole body is SDP */
+			((sdp_info_t*)_m->body)->raw_sdp.s = body.s;
+			((sdp_info_t*)_m->body)->raw_sdp.len = body.len;
+			return res;
+			break;
+		default:
+			LM_DBG("TYPE_APPLICATION: unknown %d\n",mime&0x00ff);
+			return -1;
+		}
+		break;
+	case TYPE_MULTIPART:
+		/* LM_DBG("TYPE_MULTIPART: %d\n",((unsigned int)mime)>>16); */
+		switch (mime&0x00ff) {
+		case SUBTYPE_MIXED:
+			/* LM_DBG("SUBTYPE_MIXED: %d <%.*s>\n",mime&0x00ff,_m->content_type->body.len,_m->content_type->body.s); */
+			if(get_mixed_part_delimiter(&(_m->content_type->body),&mp_delimiter) > 0) {
+				/*LM_DBG("got delimiter: <%.*s>\n",mp_delimiter.len,mp_delimiter.s); */
+				if (new_sdp(_m) < 0) {
+					LM_ERR("Can't create sdp\n");
+					return -1;
+				}
+				res = parse_mixed_content(&body, mp_delimiter, (sdp_info_t*)_m->body);
+				if (res != 0) {
+					LM_DBG("free_sdp\n");
+					free_sdp((sdp_info_t**)(void*)&_m->body);
+				}
+				return res;
+			} else {
+				return -1;
+			}
+			break;
+		default:
+			LM_DBG("TYPE_MULTIPART: unknown %d\n",mime&0x00ff);
+			return -1;
+		}
+		break;
+	default:
+		LM_DBG("%d\n",((unsigned int)mime)>>16);
+		return -1;
+	}
+
+	LM_CRIT("We should not see this!\n");
+	return res;
+}
+```
+
+The include block of kamailio/misc/fuzz/fuzz_parse_msg.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include "../parser/sdp/sdp.h"
+#include "../parser/parse_uri.c"
+#include "../parser/parse_hname2.h"
+#include "../parser/contact/parse_contact.h"
+#include "../parser/parse_refer_to.h"
+#include "../parser/parse_ppi_pai.h"
+#include "../parser/parse_privacy.h"
+#include "../parser/parse_diversion.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (kamailio/misc/fuzz/fuzz_parse_msg.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+#include "../parser/sdp/sdp.h"
+#include "../parser/parse_uri.c"
+#include "../parser/parse_hname2.h"
+#include "../parser/contact/parse_contact.h"
+#include "../parser/parse_refer_to.h"
+#include "../parser/parse_ppi_pai.h"
+#include "../parser/parse_privacy.h"
+#include "../parser/parse_diversion.h"
+
+int LLVMFuzzerInitialize(int *argc, char ***argv) {
+    ksr_hname_init_index();
+    return 0;
+}
+
+int
+LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    sip_msg_t orig_inv = { };
+    orig_inv.buf = (char*)data;
+    orig_inv.len = size;
+    if (parse_msg(orig_inv.buf, orig_inv.len, &orig_inv) < 0) {
+        goto cleanup;
+    }
+  
+    parse_sdp(&orig_inv);
+
+    parse_headers(&orig_inv, HDR_TO_F, 0);
+
+    parse_contact_header(&orig_inv);
+
+    parse_refer_to_header(&orig_inv);
+
+    parse_to_header(&orig_inv);
+
+    parse_pai_header(&orig_inv);
+    
+    parse_diversion_header(&orig_inv);
+
+    parse_privacy(&orig_inv);
+
+cleanup:
+    free_sip_msg(&orig_inv);
+
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- char *find_sdp_line_delimiter(char* p, char* plimit, str delimiter)  [crash-frame, src/core/parser/sdp/sdp_helpr_funcs.c:779]
+- int parse_sdp(struct sip_msg* _m)  [crash-frame, src/core/parser/sdp/sdp.c:720]
+- static int parse_mixed_content(str *mixed_body, str delimiter, sdp_info_t* _sdp)  [crash-frame, src/core/parser/sdp/sdp.c:624, internal linkage — reach it, do not call it]
+- strncmp  [crash-frame, no existing target reaches it]
+- char *find_next_sdp_line_delimiter(char* p, char* plimit, str delimiter, char* defptr)  [route-in, src/core/parser/sdp/sdp_helpr_funcs.c:813]
+- int extract_body(struct sip_msg *msg, str *body )  [route-in, src/modules/lrkproxy/lrkproxy_funcs.c:165, no existing target reaches it]
+- int Ro_Send_CCR(struct sip_msg *msg, struct dlg_cell *dlg, int dir, int reservation_units, str* incoming_trunk_id, str* outgoing_trunk_id, str* pani, cfg_action_t* action, unsigned int tindex, unsigned int tlabel)  [route-in, src/modules/ims_charging/ims_ro.c:1079, no existing target reaches it]
+- int add_media_components(AAAMessage* aar, struct sip_msg *req, struct sip_msg *rpl, enum dialog_direction direction, AAASession* auth)  [route-in, src/modules/ims_qos/rx_aar.c:432, no existing target reaches it]
+- void first_invite_msg (sip_msg_t *pmsg, call_lst *pcall)  [route-in, src/modules/mohqueue/mohq_funcs.c:1033, no existing target reaches it]
+- static int w_rx_aar(struct sip_msg *msg, char *route, char* dir, char *c_id, int id_type)  [route-in, src/modules/ims_qos/ims_qos_mod.c:664, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int lrkproxy_manage(struct sip_msg *msg, char *flags, char *ip)  [route-in, src/modules/lrkproxy/lrkproxy.c:1384, internal linkage — reach it, do not call it, no existing target reaches it]
+- void * ser_memmem(const void *b1, const void *b2, size_t len1, size_t len2)  [depth 1, src/core/ut.c:400]
+- char* eat_line(char* buffer, unsigned int len)  [depth 1, src/core/parser/parser_f.c:35]
+- char* get_sdp_hdr_field(char* buf, char* end, struct hdr_field* hdr)  [depth 1, src/core/parser/sdp/sdp_helpr_funcs.c:723]
+- char* decode_mime_type(char* const start, const char* const end, unsigned int* const mime_type)  [depth 1, src/core/parser/parse_content.c:257]
+- char* get_body(sip_msg_t* const msg)  [depth 1, src/core/parser/msg_parser.c:1336]
+- int parse_content_type_hdr(struct sip_msg* const msg)  [depth 1, src/core/parser/parse_content.c:384]
+- void free_sdp(sdp_info_t** _sdp)  [depth 1, src/core/parser/sdp/sdp.c:811]
+- int get_mixed_part_delimiter(str* body, str *mp_delimiter)  [depth 1, src/core/parser/sdp/sdp_helpr_funcs.c:70]
+- static int parse_sdp_session(str *sdp_body, int session_num, str *cnt_disp, sdp_info_t* _sdp)  [depth 1, src/core/parser/sdp/sdp.c:359, internal linkage — reach it, do not call it]
+- static inline int new_sdp(struct sip_msg* _m)  [depth 1, src/core/parser/sdp/sdp.c:47, internal linkage — reach it, do not call it]
+- char* parse_hname2(char* const begin, const char* const end, struct hdr_field* const hdr)  [depth 2, src/core/parser/parse_hname2.c:307]
+- char *find_sdp_line(char* p, char* plimit, char linechar)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:667]
+- int extract_sess_version(str* oline, str* sess_version)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:593]
+- int extract_mediaip(str *body, str *mediaip, int *pf, char *line)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:442]
+- int extract_bwidth(str *body, str *bwtype, str *bwwitdth)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:406]
+- char * find_first_sdp_line(char* pstart, char* plimit, char linechar, char* defptr)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:710]
+- int extract_sendrecv_mode(str *body, str *sendrecv_mode, int *is_on_hold)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:380]
+- char * find_next_sdp_line(char* p, char* plimit, char linechar, char* defptr)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:699]
+- int extract_media_attr(str *body, str *mediamedia, str *mediaport, str *mediatransport, str *mediapayload, int *is_rtp)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:508]
+- int extract_ptime(str *body, str *ptime)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:344]
+- int extract_rtpmap(str *body, str *rtpmap_payload, str *rtpmap_encoding, str *rtpmap_clockrate, str *rtpmap_parmas)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:149]
+- sdp_payload_attr_t* get_sdp_payload4payload(sdp_stream_cell_t *stream, str *rtp_payload)  [depth 2, src/core/parser/sdp/sdp.c:312]
+- void set_sdp_payload_attr(sdp_payload_attr_t *payload_attr, str *rtp_enc, str *rtp_clock, str *rtp_params)  [depth 2, src/core/parser/sdp/sdp.c:213]
+- int extract_rtcp(str *body, str *rtcp)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:374]
+- int extract_fmtp( str *body, str *fmtp_payload, str *fmtp_string )  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:211]
+- void set_sdp_payload_fmtp(sdp_payload_attr_t *payload_attr, str *fmtp_string )  [depth 2, src/core/parser/sdp/sdp.c:229]
+- int extract_candidate(str *body, sdp_stream_cell_t *stream)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:280]
+- int extract_field(str *body, str *value, str field)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:328]
+- int extract_accept_types(str *body, str *accept_types)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:350]
+- int extract_accept_wrapped_types(str *body, str *accept_wrapped_types)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:356]
+- int extract_max_size(str *body, str *max_size)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:362]
+- int extract_path(str *body, str *path)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:368]
+- int parse_headers(struct sip_msg* const msg, const hdr_flags_t flags, const int next)  [depth 2, src/core/parser/msg_parser.c:305]
+- static inline char* q_memchr(char* p, int c, unsigned int size)  [depth 2, src/core/ut.h:416, internal linkage — reach it, do not call it]
+- inline static char* eat_lws_end(const char* p, const char* pend)  [depth 2, src/core/parser/parser_f.h:48, internal linkage — reach it, do not call it]
+- static inline sdp_session_cell_t *add_sdp_session(sdp_info_t* _sdp, int session_num, str* cnt_disp)  [depth 2, src/core/parser/sdp/sdp.c:67, internal linkage — reach it, do not call it]
+- static inline sdp_stream_cell_t *add_sdp_stream(sdp_session_cell_t* _session, int stream_num, str* media, str* port, str* transport, str* payloads, int is_rtp, int pf, str* sdp_ip)  [depth 2, src/core/parser/sdp/sdp.c:97, internal linkage — reach it, do not call it]
+- inline static char* eat_token_end(const char* p, const char* pend)  [depth 2, src/core/parser/parser_f.h:63, internal linkage — reach it, do not call it]
+- static inline sdp_payload_attr_t *add_sdp_payload(sdp_stream_cell_t* _stream, int payload_num, str* payload)  [depth 2, src/core/parser/sdp/sdp.c:139, internal linkage — reach it, do not call it]
+- inline static char* eat_space_end(const char* p, const char* pend)  [depth 2, src/core/parser/parser_f.h:42, internal linkage — reach it, do not call it]
+- static inline sdp_payload_attr_t** init_p_payload_attr(sdp_stream_cell_t* _stream, int pkg)  [depth 2, src/core/parser/sdp/sdp.c:168, internal linkage — reach it, do not call it]
+- char *parse_sip_header_name(char* const begin, const char* const end, hdr_field_t* const hdr, int emode, int logmode)  [depth 3, src/core/parser/parse_hname2.c:226]
+- void * ser_memrmem(const void *b1, const void *b2, size_t len1, size_t len2)  [depth 3, src/core/ut.c:431]
+- char* get_hdr_field(char* const buf, char* const end, struct hdr_field* const hdr)  [depth 3, src/core/parser/msg_parser.c:73]
+- void clean_hdr_field(struct hdr_field* const hf)  [depth 3, src/core/parser/hf.c:53]
+- static inline sdp_ice_attr_t *add_sdp_ice(sdp_stream_cell_t* _stream)  [depth 3, src/core/parser/sdp/sdp_helpr_funcs.c:258, internal linkage — reach it, do not call it]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- char *find_sdp_line_delimiter(char* p, char* plimit, str delimiter)  [crash-frame, src/core/parser/sdp/sdp_helpr_funcs.c:779]
+- static int parse_mixed_content(str *mixed_body, str delimiter, sdp_info_t* _sdp)  [crash-frame, src/core/parser/sdp/sdp.c:624, internal linkage — reach it, do not call it]
+- int parse_sdp(struct sip_msg* _m)  [crash-frame, src/core/parser/sdp/sdp.c:720]
+- strncmp  [crash-frame, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@strncmp
+Uncovered functions to steer toward:
+- char *find_next_sdp_line_delimiter(char* p, char* plimit, str delimiter, char* defptr)  [route-in, src/core/parser/sdp/sdp_helpr_funcs.c:813]
+- int extract_body(struct sip_msg *msg, str *body )  [route-in, src/modules/lrkproxy/lrkproxy_funcs.c:165, no existing target reaches it]
+- int Ro_Send_CCR(struct sip_msg *msg, struct dlg_cell *dlg, int dir, int reservation_units, str* incoming_trunk_id, str* outgoing_trunk_id, str* pani, cfg_action_t* action, unsigned int tindex, unsigned int tlabel)  [route-in, src/modules/ims_charging/ims_ro.c:1079, no existing target reaches it]
+- int add_media_components(AAAMessage* aar, struct sip_msg *req, struct sip_msg *rpl, enum dialog_direction direction, AAASession* auth)  [route-in, src/modules/ims_qos/rx_aar.c:432, no existing target reaches it]
+- void first_invite_msg (sip_msg_t *pmsg, call_lst *pcall)  [route-in, src/modules/mohqueue/mohq_funcs.c:1033, no existing target reaches it]
+- static int w_rx_aar(struct sip_msg *msg, char *route, char* dir, char *c_id, int id_type)  [route-in, src/modules/ims_qos/ims_qos_mod.c:664, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int lrkproxy_manage(struct sip_msg *msg, char *flags, char *ip)  [route-in, src/modules/lrkproxy/lrkproxy.c:1384, internal linkage — reach it, do not call it, no existing target reaches it]
+- void * ser_memmem(const void *b1, const void *b2, size_t len1, size_t len2)  [depth 1, src/core/ut.c:400]
+- char* eat_line(char* buffer, unsigned int len)  [depth 1, src/core/parser/parser_f.c:35]
+- char* get_sdp_hdr_field(char* buf, char* end, struct hdr_field* hdr)  [depth 1, src/core/parser/sdp/sdp_helpr_funcs.c:723]
+- char* decode_mime_type(char* const start, const char* const end, unsigned int* const mime_type)  [depth 1, src/core/parser/parse_content.c:257]
+- char* get_body(sip_msg_t* const msg)  [depth 1, src/core/parser/msg_parser.c:1336]
+- int parse_content_type_hdr(struct sip_msg* const msg)  [depth 1, src/core/parser/parse_content.c:384]
+- void free_sdp(sdp_info_t** _sdp)  [depth 1, src/core/parser/sdp/sdp.c:811]
+- int get_mixed_part_delimiter(str* body, str *mp_delimiter)  [depth 1, src/core/parser/sdp/sdp_helpr_funcs.c:70]
+- static int parse_sdp_session(str *sdp_body, int session_num, str *cnt_disp, sdp_info_t* _sdp)  [depth 1, src/core/parser/sdp/sdp.c:359, internal linkage — reach it, do not call it]
+- static inline int new_sdp(struct sip_msg* _m)  [depth 1, src/core/parser/sdp/sdp.c:47, internal linkage — reach it, do not call it]
+- char* parse_hname2(char* const begin, const char* const end, struct hdr_field* const hdr)  [depth 2, src/core/parser/parse_hname2.c:307]
+- char *find_sdp_line(char* p, char* plimit, char linechar)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:667]
+- int extract_sess_version(str* oline, str* sess_version)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:593]
+- int extract_mediaip(str *body, str *mediaip, int *pf, char *line)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:442]
+- int extract_bwidth(str *body, str *bwtype, str *bwwitdth)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:406]
+- char * find_first_sdp_line(char* pstart, char* plimit, char linechar, char* defptr)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:710]
+- int extract_sendrecv_mode(str *body, str *sendrecv_mode, int *is_on_hold)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:380]
+- char * find_next_sdp_line(char* p, char* plimit, char linechar, char* defptr)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:699]
+- int extract_media_attr(str *body, str *mediamedia, str *mediaport, str *mediatransport, str *mediapayload, int *is_rtp)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:508]
+- int extract_ptime(str *body, str *ptime)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:344]
+- int extract_rtpmap(str *body, str *rtpmap_payload, str *rtpmap_encoding, str *rtpmap_clockrate, str *rtpmap_parmas)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:149]
+- sdp_payload_attr_t* get_sdp_payload4payload(sdp_stream_cell_t *stream, str *rtp_payload)  [depth 2, src/core/parser/sdp/sdp.c:312]
+- void set_sdp_payload_attr(sdp_payload_attr_t *payload_attr, str *rtp_enc, str *rtp_clock, str *rtp_params)  [depth 2, src/core/parser/sdp/sdp.c:213]
+- int extract_rtcp(str *body, str *rtcp)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:374]
+- int extract_fmtp( str *body, str *fmtp_payload, str *fmtp_string )  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:211]
+- void set_sdp_payload_fmtp(sdp_payload_attr_t *payload_attr, str *fmtp_string )  [depth 2, src/core/parser/sdp/sdp.c:229]
+- int extract_candidate(str *body, sdp_stream_cell_t *stream)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:280]
+- int extract_field(str *body, str *value, str field)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:328]
+- int extract_accept_types(str *body, str *accept_types)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:350]
+- int extract_accept_wrapped_types(str *body, str *accept_wrapped_types)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:356]
+- int extract_max_size(str *body, str *max_size)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:362]
+- int extract_path(str *body, str *path)  [depth 2, src/core/parser/sdp/sdp_helpr_funcs.c:368]
+- int parse_headers(struct sip_msg* const msg, const hdr_flags_t flags, const int next)  [depth 2, src/core/parser/msg_parser.c:305]
+- static inline char* q_memchr(char* p, int c, unsigned int size)  [depth 2, src/core/ut.h:416, internal linkage — reach it, do not call it]
+- inline static char* eat_lws_end(const char* p, const char* pend)  [depth 2, src/core/parser/parser_f.h:48, internal linkage — reach it, do not call it]
+- static inline sdp_session_cell_t *add_sdp_session(sdp_info_t* _sdp, int session_num, str* cnt_disp)  [depth 2, src/core/parser/sdp/sdp.c:67, internal linkage — reach it, do not call it]
+- static inline sdp_stream_cell_t *add_sdp_stream(sdp_session_cell_t* _session, int stream_num, str* media, str* port, str* transport, str* payloads, int is_rtp, int pf, str* sdp_ip)  [depth 2, src/core/parser/sdp/sdp.c:97, internal linkage — reach it, do not call it]
+- inline static char* eat_token_end(const char* p, const char* pend)  [depth 2, src/core/parser/parser_f.h:63, internal linkage — reach it, do not call it]
+- static inline sdp_payload_attr_t *add_sdp_payload(sdp_stream_cell_t* _stream, int payload_num, str* payload)  [depth 2, src/core/parser/sdp/sdp.c:139, internal linkage — reach it, do not call it]
+- inline static char* eat_space_end(const char* p, const char* pend)  [depth 2, src/core/parser/parser_f.h:42, internal linkage — reach it, do not call it]
+- static inline sdp_payload_attr_t** init_p_payload_attr(sdp_stream_cell_t* _stream, int pkg)  [depth 2, src/core/parser/sdp/sdp.c:168, internal linkage — reach it, do not call it]
+- char *parse_sip_header_name(char* const begin, const char* const end, hdr_field_t* const hdr, int emode, int logmode)  [depth 3, src/core/parser/parse_hname2.c:226]
+- void * ser_memrmem(const void *b1, const void *b2, size_t len1, size_t len2)  [depth 3, src/core/ut.c:431]
+- char* get_hdr_field(char* const buf, char* const end, struct hdr_field* const hdr)  [depth 3, src/core/parser/msg_parser.c:73]
+- void clean_hdr_field(struct hdr_field* const hf)  [depth 3, src/core/parser/hf.c:53]
+- static inline sdp_ice_attr_t *add_sdp_ice(sdp_stream_cell_t* _stream)  [depth 3, src/core/parser/sdp/sdp_helpr_funcs.c:258, internal linkage — reach it, do not call it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- find_sdp_line_delimiter:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter
+    called by: extract_body, parse_mixed_content, find_next_sdp_line_delimiter
+- parse_sdp:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_sdp
+    called by: LLVMFuzzerTestOneInput, Ro_Send_CCR, w_rx_aar, add_media_components, lrkproxy_manage, first_invite_msg
+- parse_mixed_content:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_sdp -> parse_mixed_content
+    called by: parse_sdp
+- strncmp:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches strncmp. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_parse_msg.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: ksr_hname_init_index, parse_msg, free_sip_msg, parse_sdp, parse_headers. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.

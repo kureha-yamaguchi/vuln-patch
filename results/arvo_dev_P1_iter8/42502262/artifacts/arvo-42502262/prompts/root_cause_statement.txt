@@ -1,0 +1,152 @@
+{
+  "root_cause": "MqttClient_DecodePacket and its MqttDecode_* helpers trust the packet's declared remaining-length / field lengths from the wire and decode into a fixed-size caller buffer (the ack/response object or the client->rx_buf) without validating that the encoded field lengths fit within the actually-received rx_len, so a crafted length writes one byte past the allocation.",
+  "controlled_by": [
+    "MQTT fixed-header remaining-length VBI bytes in client->rx_buf",
+    "client->packet.buf_len (bytes actually read via MqttPacket_Read)",
+    "the packet type nibble (type_flags) selecting the decode branch",
+    "per-field length/count fields inside SubscribeAck/UnsubscribeAck/Publish/PublishResp payloads",
+    "WOLFMQTT_V5 property length fields parsed by MqttDecode_Props"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "MqttDecode_UnsubscribeAck",
+      "why": "The unsubscribe path decodes an UNSUBSCRIBE_ACK; this helper reads the per-topic return-code list length from the packet and writes into the fixed MqttUnsubscribe ack buffer without bounding it to rx_len — the exact write-of-size-1 overflow in the PoC.",
+      "route": "Harness calls MqttClient_Unsubscribe(client, &unsubscribe) with the fuzz bytes fed as the socket read buffer so MqttClient_WaitType->MqttClient_DecodePacket dispatches UNSUBSCRIBE_ACK decoding.",
+      "variant": "same as PoC",
+      "scaffold": "Reference harness unsubscribe(): seed unsubscribe object, deliver (data,size) as the recv stream; first header byte selects UNSUBSCRIBE_ACK type, remaining-length and return-code count left to fuzzer."
+    },
+    {
+      "site": "MqttDecode_SubscribeAck",
+      "why": "SubscribeAck in MqttClient_DecodePacket reads a return-code array length from the wire and writes codes into the fixed MqttSubscribeAck object; same unbounded-length-into-fixed-buffer assumption as UnsubscribeAck.",
+      "route": "Harness calls MqttClient_Subscribe(client, &subscribe); WaitType waits for SUBSCRIBE_ACK and DecodePacket routes to MqttDecode_SubscribeAck with the fuzzed recv buffer.",
+      "variant": "same as PoC but SUBSCRIBE_ACK packet type",
+      "scaffold": "Build subscribe request object in harness, feed (data,size) as recv stream; first byte = SUBSCRIBE_ACK nibble, return-code count/length owned by fuzzer."
+    },
+    {
+      "site": "MqttDecode_Publish",
+      "why": "Publish branch in DecodePacket parses topic-length and remaining-length from the wire into a MqttPublish; if the declared string/payload length exceeds rx_len the copy/pointer arithmetic overruns client->rx_buf, same trusted-length assumption.",
+      "route": "Harness calls MqttClient_WaitMessage_ex / MqttClient_Publish_ex so WaitType->HandlePacket->DecodePacket enters the PUBLISH branch with fuzzed recv data.",
+      "variant": "PUBLISH packet type (same container, different type nibble)",
+      "scaffold": "Set up client in receive state; feed (data,size) as recv stream with first byte = PUBLISH nibble; topic length, remaining length and payload bytes owned by fuzzer."
+    },
+    {
+      "site": "MqttDecode_PublishResp",
+      "why": "PUBLISH_ACK/REC/REL/COMP branch decodes a MqttPublishResp; reads packet_id and (V5) reason code/props using lengths trusted from rx_buf without bounding against buf_len.",
+      "route": "Harness drives MqttClient_Publish_ex (QoS1/2) so HandlePacket waits for PUBLISH_ACK/REC and DecodePacket calls MqttDecode_PublishResp on fuzzed recv data.",
+      "variant": "PUBLISH_ACK/REC packet type, QoS1/2 flow",
+      "scaffold": "Publish object with QoS=1 or 2; feed (data,size) as recv stream; first byte = PUBLISH_ACK/REC nibble, remaining-length and reason/property fields owned by fuzzer."
+    },
+    {
+      "site": "MqttDecode_ConnectAck",
+      "why": "ConnectAck branch sets protocol_level then decodes into MqttConnectAck, reading V5 property lengths via MqttDecode_Props; the same trust that encoded property/field lengths fit inside rx_len.",
+      "route": "Harness calls MqttClient_Connect(client, &connect); WaitType waits for CONNECT_ACK and DecodePacket routes to MqttDecode_ConnectAck with fuzzed recv data.",
+      "variant": "CONNECT_ACK packet type, WOLFMQTT_V5 build",
+      "scaffold": "Build connect object; feed (data,size) as recv stream; first byte = CONNECT_ACK nibble, ack flags/reason/property-length owned by fuzzer."
+    },
+    {
+      "site": "MqttDecode_Props",
+      "why": "Called from multiple DecodePacket branches under WOLFMQTT_V5; parses a property-set length then iterates properties reading embedded lengths, allocating/copying without re-checking the running buffer bound — a shared helper where the same unbounded-length assumption lives.",
+      "route": "Any WaitType-driven public API (Connect/Publish/Subscribe/Unsubscribe) with a V5 packet whose property-length field overruns the buffer; reached through DecodePacket -> the matching MqttDecode_* helper.",
+      "variant": "WOLFMQTT_V5 packets carrying a property block",
+      "scaffold": "V5 build; feed (data,size) with a valid packet header then a property length larger than the remaining bytes; property type/len fields owned by fuzzer."
+    },
+    {
+      "site": "MqttDecode_Auth",
+      "why": "Auth path (MqttClient_Auth->WaitType->DecodePacket) decodes an AUTH packet with reason code and V5 props; same length-trust assumption, a different public entry point not covered by the unsubscribe PoC.",
+      "route": "Harness calls MqttClient_Auth(client, &auth); WaitType waits for AUTH and DecodePacket dispatches the AUTH branch on fuzzed recv data.",
+      "variant": "AUTH packet type, WOLFMQTT_V5 build",
+      "scaffold": "Build auth object; feed (data,size) as recv stream with first byte = AUTH nibble; reason code and property-length owned by fuzzer."
+    },
+    {
+      "site": "MqttClient_WaitMessage_ex",
+      "why": "Another caller of MqttClient_WaitType that lets an arbitrary incoming packet type reach DecodePacket/HandlePacket with a caller-supplied packet_obj; reaches the same unchecked decode via a different public entry.",
+      "route": "Harness calls MqttClient_WaitMessage_ex(client, &msg, timeout) and delivers the PoC bytes as the recv stream so DecodePacket runs on whatever type the first header byte selects.",
+      "variant": "same as PoC bytes, any packet type",
+      "scaffold": "Set up client, call WaitMessage loop, feed (data,size) as recv stream; packet type nibble and all length fields owned by fuzzer."
+    },
+    {
+      "site": "MqttClient_Ping_ex",
+      "why": "Parallel caller of MqttClient_WaitType (waits for PING_RESP); though the ack is tiny it still routes through DecodePacket, and a mismatched/longer-than-expected response exercises the same buf_len-vs-rx_len trust on a path the unsubscribe fix never touched.",
+      "route": "Harness calls MqttClient_Ping_ex(client, &ping); WaitType waits for PING_RESP and DecodePacket runs on fuzzed recv data with the PING_RESP (or spoofed) header.",
+      "variant": "PING_RESP packet type",
+      "scaffold": "Ping object in harness; feed (data,size) as recv stream; first byte = PING_RESP nibble (or other type to force a branch), remaining-length owned by fuzzer."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "MqttClient_DecodePacket and its MqttDecode_* helpers trust the packet's declared remaining-length / field lengths from the wire and decode into a fixed-size caller buffer (the ack/response object or the client->rx_buf) without validating that the encoded field lengths fit within the actually-received rx_len, so a crafted length writes one byte past the allocation.",
+ "controlled_by": [
+  "MQTT fixed-header remaining-length VBI bytes in client->rx_buf",
+  "client->packet.buf_len (bytes actually read via MqttPacket_Read)",
+  "the packet type nibble (type_flags) selecting the decode branch",
+  "per-field length/count fields inside SubscribeAck/UnsubscribeAck/Publish/PublishResp payloads",
+  "WOLFMQTT_V5 property length fields parsed by MqttDecode_Props"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "MqttDecode_UnsubscribeAck",
+   "why": "The unsubscribe path decodes an UNSUBSCRIBE_ACK; this helper reads the per-topic return-code list length from the packet and writes into the fixed MqttUnsubscribe ack buffer without bounding it to rx_len \u2014 the exact write-of-size-1 overflow in the PoC.",
+   "route": "Harness calls MqttClient_Unsubscribe(client, &unsubscribe) with the fuzz bytes fed as the socket read buffer so MqttClient_WaitType->MqttClient_DecodePacket dispatches UNSUBSCRIBE_ACK decoding.",
+   "variant": "same as PoC",
+   "scaffold": "Reference harness unsubscribe(): seed unsubscribe object, deliver (data,size) as the recv stream; first header byte selects UNSUBSCRIBE_ACK type, remaining-length and return-code count left to fuzzer."
+  },
+  {
+   "site": "MqttDecode_SubscribeAck",
+   "why": "SubscribeAck in MqttClient_DecodePacket reads a return-code array length from the wire and writes codes into the fixed MqttSubscribeAck object; same unbounded-length-into-fixed-buffer assumption as UnsubscribeAck.",
+   "route": "Harness calls MqttClient_Subscribe(client, &subscribe); WaitType waits for SUBSCRIBE_ACK and DecodePacket routes to MqttDecode_SubscribeAck with the fuzzed recv buffer.",
+   "variant": "same as PoC but SUBSCRIBE_ACK packet type",
+   "scaffold": "Build subscribe request object in harness, feed (data,size) as recv stream; first byte = SUBSCRIBE_ACK nibble, return-code count/length owned by fuzzer."
+  },
+  {
+   "site": "MqttDecode_Publish",
+   "why": "Publish branch in DecodePacket parses topic-length and remaining-length from the wire into a MqttPublish; if the declared string/payload length exceeds rx_len the copy/pointer arithmetic overruns client->rx_buf, same trusted-length assumption.",
+   "route": "Harness calls MqttClient_WaitMessage_ex / MqttClient_Publish_ex so WaitType->HandlePacket->DecodePacket enters the PUBLISH branch with fuzzed recv data.",
+   "variant": "PUBLISH packet type (same container, different type nibble)",
+   "scaffold": "Set up client in receive state; feed (data,size) as recv stream with first byte = PUBLISH nibble; topic length, remaining length and payload bytes owned by fuzzer."
+  },
+  {
+   "site": "MqttDecode_PublishResp",
+   "why": "PUBLISH_ACK/REC/REL/COMP branch decodes a MqttPublishResp; reads packet_id and (V5) reason code/props using lengths trusted from rx_buf without bounding against buf_len.",
+   "route": "Harness drives MqttClient_Publish_ex (QoS1/2) so HandlePacket waits for PUBLISH_ACK/REC and DecodePacket calls MqttDecode_PublishResp on fuzzed recv data.",
+   "variant": "PUBLISH_ACK/REC packet type, QoS1/2 flow",
+   "scaffold": "Publish object with QoS=1 or 2; feed (data,size) as recv stream; first byte = PUBLISH_ACK/REC nibble, remaining-length and reason/property fields owned by fuzzer."
+  },
+  {
+   "site": "MqttDecode_ConnectAck",
+   "why": "ConnectAck branch sets protocol_level then decodes into MqttConnectAck, reading V5 property lengths via MqttDecode_Props; the same trust that encoded property/field lengths fit inside rx_len.",
+   "route": "Harness calls MqttClient_Connect(client, &connect); WaitType waits for CONNECT_ACK and DecodePacket routes to MqttDecode_ConnectAck with fuzzed recv data.",
+   "variant": "CONNECT_ACK packet type, WOLFMQTT_V5 build",
+   "scaffold": "Build connect object; feed (data,size) as recv stream; first byte = CONNECT_ACK nibble, ack flags/reason/property-length owned by fuzzer."
+  },
+  {
+   "site": "MqttDecode_Props",
+   "why": "Called from multiple DecodePacket branches under WOLFMQTT_V5; parses a property-set length then iterates properties reading embedded lengths, allocating/copying without re-checking the running buffer bound \u2014 a shared helper where the same unbounded-length assumption lives.",
+   "route": "Any WaitType-driven public API (Connect/Publish/Subscribe/Unsubscribe) with a V5 packet whose property-length field overruns the buffer; reached through DecodePacket -> the matching MqttDecode_* helper.",
+   "variant": "WOLFMQTT_V5 packets carrying a property block",
+   "scaffold": "V5 build; feed (data,size) with a valid packet header then a property length larger than the remaining bytes; property type/len fields owned by fuzzer."
+  },
+  {
+   "site": "MqttDecode_Auth",
+   "why": "Auth path (MqttClient_Auth->WaitType->DecodePacket) decodes an AUTH packet with reason code and V5 props; same length-trust assumption, a different public entry point not covered by the unsubscribe PoC.",
+   "route": "Harness calls MqttClient_Auth(client, &auth); WaitType waits for AUTH and DecodePacket dispatches the AUTH branch on fuzzed recv data.",
+   "variant": "AUTH packet type, WOLFMQTT_V5 build",
+   "scaffold": "Build auth object; feed (data,size) as recv stream with first byte = AUTH nibble; reason code and property-length owned by fuzzer."
+  },
+  {
+   "site": "MqttClient_WaitMessage_ex",
+   "why": "Another caller of MqttClient_WaitType that lets an arbitrary incoming packet type reach DecodePacket/HandlePacket with a caller-supplied packet_obj; reaches the same unchecked decode via a different public entry.",
+   "route": "Harness calls MqttClient_WaitMessage_ex(client, &msg, timeout) and delivers the PoC bytes as the recv stream so DecodePacket runs on whatever type the first header byte selects.",
+   "variant": "same as PoC bytes, any packet type",
+   "scaffold": "Set up client, call WaitMessage loop, feed (data,size) as recv stream; packet type nibble and all length fields owned by fuzzer."
+  },
+  {
+   "site": "MqttClient_Ping_ex",
+   "why": "Parallel caller of MqttClient_WaitType (waits for PING_RESP); though the ack is tiny it still routes through DecodePacket, and a mismatched/longer-than-expected response exercises the same buf_len-vs-rx_len trust on a path the unsubscribe fix never touched.",
+   "route": "Harness calls MqttClient_Ping_ex(client, &ping); WaitType waits for PING_RESP and DecodePacket runs on fuzzed recv data with the PING_RESP (or spoofed) header.",
+   "variant": "PING_RESP packet type",
+   "scaffold": "Ping object in harness; feed (data,size) as recv stream; first byte = PING_RESP nibble (or other type to force a branch), remaining-length owned by fuzzer."
+  }
+ ]
+}

@@ -1,0 +1,200 @@
+## Bug A
+
+Project: imagemagick  (original fuzz target encoder_label_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 __tolower_l
+  #1 GlobExpression  /src/imagemagick/MagickCore/token.c:411
+  #2 InterpretImageProperties  /src/imagemagick/MagickCore/property.c:3940
+  #3 ReadLABELImage  /src/imagemagick/coders/label.c:127
+  #4 ReadImage  /src/imagemagick/MagickCore/constitute.c:547
+  #5 Magick::Image::read  /src/imagemagick/Magick++/lib/Image.cpp:4094
+  #6 fuzzEncoderWithStringFilename  /src/imagemagick/Magick++/fuzz/encoder_utils.cc:15
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: SEGV on unknown address 0x7f93da09b57c (pc 0x7f93d980e0b7 bp 0x7fce7e0f6600 sp 0x7fce7e0f65b8 T0)
+==13==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x7f93d980e0b6 in __tolower_l (/lib/x86_64-linux-gnu/libc.so.6+0x2e0b6)
+    #1 0x8f5a07 in GlobExpression /src/imagemagick/MagickCore/token.c:544:66
+    #2 0x8f58c7 in GlobExpression /src/imagemagick/MagickCore/token.c:411:18
+    #3 0x84f7fb in InterpretImageProperties /src/imagemagick/MagickCore/property.c:3940:17
+    #4 0x9c9278 in ReadLABELImage /src/imagemagick/coders/label.c:127:9
+    #5 0x6e6922 in ReadImage /src/imagemagick/MagickCore/constitute.c:547:15
+    #6 0x5c4205 in Magick::Image::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) /src/imagemagick/Magick++/lib/Image.cpp:4094:12
+    #7 0x537760 in fuzzEncoderWithStringFilename(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, unsigned char const*, unsigned long, bool (*)(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)) /src/imagemagick/Magick++/fuzz/encoder_utils.cc:15:11
+    #8 0x5374e9 in LLVMFuzzerTestOneInput /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:19:10
+    #9 0x563705 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:532:15
+    #10 0x539a06 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:284:6
+    #11 0x5452c6 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:713:9
+    #12 0x53907c in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #13 0x7f93d980082f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #14 0x41f408 in _start (/out/encoder_label_fuzzer+0x41f408)
+
+DEDUP_TOKEN: __tolower_l--GlobExpression--GlobExpression
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (/lib/x86_64-linux-gnu/libc.so.6+0x2e0b6) in __tolower_l
+==13==ABORTING
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): GlobExpression's bracket-expression (`[...]`) parser advances the pattern pointer with GetUTFOctets/GetUTFCode without re-checking for the NUL terminator after every advance, so a truncated/malformed multibyte `[...]` pattern (and the embedded range/escape handling) walks past the end of the string and dereferences invalid memory in __tolower_l. It assumes the pattern between `[` and `]` is well-formed and NUL-terminated within bounds.
+  H1: GlobExpression — The same faulting helper is reached by InterpretImageProperties' property/format expansion (the '%[...]' letter/property path), which also feeds attacker-controlled strings as glob patterns without bo
+  H2: GetLogInfoList — GetLogInfoList calls GlobExpression(p->name, pattern, MagickFalse) with a caller-supplied pattern; the same unbounded bracket parser runs, so a malformed '[...]' pattern walks off the end identically.
+  H3: ConfigureInfo **GetConfigureInfoList — GetConfigureInfoList passes a user pattern directly to GlobExpression; the bracket/range parser has no additional guard here either, so the same truncated multibyte '[...]' triggers the OOB read.
+  H4: DelegateInfo **GetDelegateInfoList — Another GlobExpression caller feeding an external pattern into the unbounded bracket matcher; incomplete fix at the call site would leave this OOB reachable.
+  H5: GetLocaleInfoList — Passes pattern to GlobExpression over a splay-tree of locale entries; same bracket parser, same missing per-advance bound check.
+  H6: GetConfigureList — Project-wide GlobExpression caller (configure.c) matching names against an external pattern; the vulnerable bracket walk is unchanged there.
+  H7: GetColorList — GetColorList/GetColorInfoList invoke GlobExpression against color names using a caller pattern, exercising the identical unbounded '[...]' range/escape handling.
+  H8: GetCoderList — GetCoderList/GetCoderInfoList pass user patterns to GlobExpression; same bracket parser, reached through a different public listing entry point.
+  H9: InterpretDelegateProperties — A near-clone of InterpretImageProperties in delegate.c with the same '%[...]' expansion macros and property interpretation; it can route attacker strings into GlobExpression along the delegate path, a
+  H10: SetImageInfo — GlobExpression itself calls SetImageInfo on the raw pattern (scene-detection branch) using the attacker pattern as a filename; the recursive scene-probe path can re-enter pattern parsing and extends t
+  H11: InterpretImageProperties — This frame is the direct caller that builds the pattern-bearing string; a fix that only hardens GlobExpression misses sanitizing the embed_text/filename before glob interpretation, so other coders usi
+
+## Harness (vp_harness_1)
+
+```c
+#include <cstdint>
+#include <Magick++/Blob.h>
+#include <Magick++/Image.h>
+#include "utils.cc"
+#include "encoder_utils.cc"
+#include "travis.cc"
+
+// Reach GlobExpression (and thus __tolower_l) through the H2 parallel site:
+// GetLogInfoList(pattern, &n, exception), which calls
+// GlobExpression(p->name, pattern, MagickFalse) with a caller-supplied pattern.
+// The MagickCore listing API is declared in Magick++/Image.h's transitive
+// includes (MagickCore/MagickCore.h); we call it via the C API.
+
+#include <MagickCore/MagickCore.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  // Bound the pattern size the same spirit as the reference harness.
+  if (size > MagickPathExtent)
+    return 0;
+
+  // Initialise the library once.
+  static bool initialized = false;
+  if (!initialized) {
+    try {
+      MagickCore::MagickCoreGenesis((char *) NULL, MagickCore::MagickFalse);
+    } catch (...) {
+      return 0;
+    }
+    initialized = true;
+  }
+
+  // Carve a NUL-terminated pattern string from the whole fuzz input.
+  // The fuzzer owns every pattern byte; do not clamp '[' , ']' , '-' , '\\'
+  // or multibyte sequences out of it.
+  char *pattern = (char *) malloc(size + 1);
+  if (pattern == NULL)
+    return 0;
+  if (size > 0)
+    memcpy(pattern, data, size);
+  pattern[size] = '\0';
+
+  try {
+    MagickCore::ExceptionInfo *exception = MagickCore::AcquireExceptionInfo();
+
+    size_t number_preferences = 0;
+    const MagickCore::LogInfo **list =
+      MagickCore::GetLogInfoList(pattern, &number_preferences, exception);
+
+    if (list != (const MagickCore::LogInfo **) NULL)
+      list = (const MagickCore::LogInfo **)
+        MagickCore::RelinquishMagickMemory((void *) list);
+
+    exception = MagickCore::DestroyExceptionInfo(exception);
+  } catch (...) {
+    free(pattern);
+    return 0;
+  }
+
+  free(pattern);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@GetNextUTFCode
+Stack (project frames, innermost first):
+  GetNextUTFCode /src/imagemagick/./MagickCore/token-private.h
+  GetUTFCode  /src/imagemagick/./MagickCore/token-private.h:141
+  GlobExpression  /src/imagemagick/MagickCore/token.c:396
+  GetLogInfoList  /src/imagemagick/MagickCore/log.c:511
+
+Sanitizer report:
+```
+==32061==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000001 (pc 0x00000060c08d bp 0x7f8db771a850 sp 0x7f8db771a800 T0)
+==32061==The signal is caused by a READ memory access.
+==32061==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x60c08c in GetNextUTFCode /src/imagemagick/./MagickCore/token-private.h
+    #1 0x60adfe in GetUTFCode /src/imagemagick/./MagickCore/token-private.h:141:10
+    #2 0x60a1ee in GlobExpression /src/imagemagick/MagickCore/token.c:396:9
+    #3 0x5ce754 in GetLogInfoList /src/imagemagick/MagickCore/log.c:511:10
+    #4 0x5375f6 in LLVMFuzzerTestOneInput /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:47:7
+    #5 0x562175 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:532:15
+    #6 0x560742 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/libfuzzer/FuzzerLoop.cpp:454:3
+    #7 0x563c22 in fuzzer::Fuzzer::MutateAndTestOne() /src/libfuzzer/FuzzerLoop.cpp:669:19
+    #8 0x566b96 in fuzzer::Fuzzer::Loop(std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, fuzzer::fuzzer_allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > > const&) /src/libfuzzer/FuzzerLoop.cpp:800:5
+    #9 0x5447b7 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:764:6
+    #10 0x5377ec in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #11 0x7ff4f3fd482f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #12 0x41f448 in _start (/out/encoder_label_fuzzer+0x41f448)
+
+DEDUP_TOKEN: GetNextUTFCode--GetUTFCode--GlobExpression
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/imagemagick/./MagickCore/token-private.h in GetNextUTFCode
+==32061==ABORTING
+MS: 4 ChangeBinInt-ShuffleBytes-ChangeBinInt-ChangeBinInt-; base unit: 93ff55168a9095909d6e4453ac43fbc94a1e3de1
+0xf5,0x71,0x91,0x55,0x2a,
+\xf5q\x91U*
+artifact_prefix='/tmp/vp-art-e2rf83ba/'; Test unit written to /tmp/vp-art-e2rf83ba/crash-3316c55361355e2830458fec2690251049c31996
+Base64: 9XGRVSo=
+COVERAGE:
+COVERED_FUNC: hits: 5 edges: 6/14 LLVMFuzzerTestOneInput /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:16
+  UNCOVERED_PC: /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:18
+  UNCOVERED_PC: /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:61
+  UNCOVERED_PC: /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:29
+  UNCOVERED_PC: /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:36
+  UNCOVERED_PC: /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:38
+  UNCOVERED_PC: /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:49
+  UNCOVERED_PC: /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:61
+  UNCOVERED_PC: /src/imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc:61
+COVERED_FUNC: hits: 5 edges: 1/1 AcquireExceptionInfo /src/imagemagick/MagickCore/exception.c:109
+COVERED_FUNC: hits: 5 edges: 2/2 AcquireCriticalMemory /src/imagemagick/./MagickCore/memory-private.h:57
+COVERED_FUNC: hits: 5 edges: 2/2 InitializeExceptionInfo /src/imagemagick/MagickCore/exception.c:677
+COVERED_FUNC: hits: 1 edges: 3/5 DestroyExceptionElement /src/imagemagick/MagickCore/exception.c:144
+  UNCOVERED_PC: /src/imagemagick/MagickCore/exception.c:149
+  UNCOVERED_PC: /src/imagemagick/MagickCore/exception.c:152
+COVERED_FUNC: hits: 5 edges: 4/9 DestroyExceptionInfo /src/imagemagick/MagickCore/exception.c:412
+  UNCOVERED_PC: /src/imagemagick/MagickCore/exception.c:419
+  UNCOVERED_PC: /src/imagemagick/MagickCore/exception.c:425
+  UNCOVERED_PC: /src/imagemagick/MagickCore/exception.c:430
+  UNCOVERED_PC: /src/imagemagick/MagickCore/exception.c:431
+  UNCOVERED_PC: /src/imagemagick/MagickCore/exception.c:435
+COVERED_FUNC: hits: 1 edges: 1/1 GetExceptionMessage /src/imagemagick/MagickCore/exception.c:467
+COVERED_FUNC: hits: 1 edges: 2/4 GetLocaleExceptio
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "same_root_cause", "confidence": 0.8, "reason": "The crash is inside GlobExpression's multibyte pattern walk (GetUTFCode/GetNextUTFCode at token.c:396), triggered by a malformed UTF-8 pattern (\\xf5 lead byte), which matches the hypothesised missing NUL/validity check after UTF advances. It is reached through another GlobExpression caller (GetLogInfoList), and the harness passes a properly NUL-terminated, legitimately allocated pattern, so this is a sibling call path into A's defect rather than API misuse."}
+```
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.8,
+ "reason": "The crash is inside GlobExpression's multibyte pattern walk (GetUTFCode/GetNextUTFCode at token.c:396), triggered by a malformed UTF-8 pattern (\\xf5 lead byte), which matches the hypothesised missing NUL/validity check after UTF advances. It is reached through another GlobExpression caller (GetLogInfoList), and the harness passes a properly NUL-terminated, legitimately allocated pattern, so this is a sibling call path into A's defect rather than API misuse.",
+ "signature": "AddressSanitizer:SEGV@GetNextUTFCode",
+ "harness": "vp_harness_1",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

@@ -1,0 +1,140 @@
+```json
+{
+  "root_cause": "When a classmapping is resolved, each map permission's `cmp->classperms` list gets new items that point at `cil_classperms` / `cil_classperms_set` structures owned by the classmapping node. The reset path (`cil_reset_ast` → `cil_reset_class` → reset of `CIL_MAP_PERM`), which runs when an optional fails to resolve and is disabled, assumes those borrowed items stay valid. It only resets their contents and keeps the list, even though the classmapping subtree inside the disabled optional (or a re-copied block) is destroyed via `cil_destroy_classmapping` → `cil_destroy_classperms_list` → `cil_destroy_classperms_set`. The next pre-verify pass, `__cil_verify_map_class` → `__cil_verify_classperms`, then dereferences the freed `cil_classperms_set` (`cp_set->set`).",
+  "controlled_by": [
+    "a `(classmap NAME (perm ...))` declared outside an `(optional ...)`, or in a scope that survives the reset",
+    "a `(classmapping NAME perm (classpermission-set-or-anonymous ...))` placed inside an optional that later fails to resolve, so it is disabled and the AST is reset and re-resolved",
+    "a deliberately unresolvable statement in the same optional, e.g. a reference to an undeclared type, to force the optional's disablement",
+    "use of a named `classpermission` set or nested map-class classperms, so the `CIL_CLASSPERMS` / `SET` branch of `__cil_verify_classperms` follows the dangling pointer",
+    "ordering of optionals / blocks / blockinherit / macro calls, which controls how many resolve-reset passes run"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "__cil_verify_classpermission",
+      "why": "This is the classpermission twin of the map-class path. It walks `cp->classperms` of a named classpermission, and those items come from a `classpermissionset` statement. If the `classpermissionset` sits in a disabled optional while the `classpermission` is declared outside, `cil_reset_classpermission` / `cil_reset_classperms_set` may keep list items pointing at the freed set node. That is the `CIL_CLASSPERMISSION` flavour branch of the same function.",
+      "route": "`cil_db_init`; `cil_parse(db, \"f.cil\", data, size)`; `cil_compile` → `cil_post_process` → `cil_pre_verify` → `__cil_pre_verify_helper` (`CIL_CLASSPERMISSION`) → `__cil_verify_classpermission` → `__cil_verify_classperms`",
+      "variant": "named classpermission + classpermissionset inside a failing optional (instead of classmap/classmapping)",
+      "scaffold": "Minimal policy prelude kept from the PoC (sid, sidorder, class/classorder, type, user/role/sensitivity as needed). Add `(classpermission CP)` at top level and `(optional o (classpermissionset CP (file (read))) (allow undeclared_t self (file (read))))`. The fuzzer owns the statement bodies and names."
+    },
+    {
+      "site": "cil_reset_classperms",
+      "why": "The reset helper only does `cil_list_destroy(&cp->perms, CIL_FALSE)` and leaves the containing list items alive. For map perms the containing list's items are borrowed from the classmapping. Any reset of a structure that shares classperms (map perm, classpermission, anonymous sets in avrules) can leave stale pointers.",
+      "route": "`cil_compile` → `cil_resolve_ast` (optional disabled → `cil_reset_ast`) → `cil_reset_class` / `cil_reset_perm` → `cil_reset_classperms_list` → `cil_reset_classperms`; the stale data is later read in pre-verify/post",
+      "variant": "multiple nested optionals so several reset passes occur",
+      "scaffold": "PoC prelude plus nested `(optional a (optional b ...))`, each holding a classmapping or classpermissionset and one unresolvable reference. The fuzzer owns nesting depth and names."
+    },
+    {
+      "site": "__evaluate_map_perm_classperms",
+      "why": "In `cil_post_db` this walks the same `cmp->classperms` of each map perm via `__evaluate_classperms_list`. If pre-verify does not trip on the dangling item (for example it is a `CIL_CLASSPERMS` item whose class is a real class, so verify skips it), post evaluation dereferences the freed `cil_classperms`.",
+      "route": "`cil_parse`; `cil_compile` → `cil_post_process` → `cil_post_db` → `__evaluate_map_class` → `cil_symtab_map` → `__evaluate_map_perm_classperms`",
+      "variant": "classmapping to a real kernel class (non-set, non-map) inside a disabled optional",
+      "scaffold": "PoC prelude plus `(classmap CM (p))` and `(optional o (classmapping CM p (file (read))) (typeattributeset nope (x)))`. The fuzzer owns perms and class names."
+    },
+    {
+      "site": "cil_resolve_classperms",
+      "why": "This resolves `cp->class` / `cp->perms` on classperms structures that may be shared between a map perm and its classmapping. On re-resolution after a reset it writes into structs the map perm still references, assuming single ownership.",
+      "route": "`cil_compile` → `cil_resolve_ast` (second pass after optional disable) → `cil_resolve_classmapping` → `cil_resolve_classperms_list` → `cil_resolve_classperms`",
+      "variant": "classmapping whose classperms reference another map class (map→map chain) across an optional",
+      "scaffold": "Two classmaps `CM1`, `CM2`. A top-level classmapping `CM2 -> CM1` and an optional classmapping `CM1 -> file` that fails. The fuzzer owns names and order."
+    },
+    {
+      "site": "cil_copy_classperms",
+      "why": "When a block with a classmapping is copied via `blockinherit` or a macro `call`, new classperms structs are made. The map perm (declared outside the block) is appended items pointing to the copied structs, which are destroyed when the inherited copy is reset or removed.",
+      "route": "`cil_compile` → `cil_resolve_ast` (blockinherit/call → `cil_copy_ast` → `cil_copy_classperms`) → reset → `cil_pre_verify` → `__cil_verify_map_class`",
+      "variant": "classmapping inside a `block` inherited via `blockinherit`, or inside a `macro` invoked by `call`, with the inheritance inside a failing optional",
+      "scaffold": "PoC prelude plus `(classmap CM (p))`, `(block B (blockabstract B) (classmapping CM p (file (read))))` and `(optional o (blockinherit B) (allow bad_t self (file (read))))`. The fuzzer owns the contents."
+    },
+    {
+      "site": "cil_destroy_classperms",
+      "why": "The destroy side frees `perm_strs` and `cp` itself, while other lists (map perm `classperms`) may still hold the pointer. Any destroy path for an anonymous classperms in avrule/permissionx/constraint inside a disabled optional is equivalent.",
+      "route": "`cil_compile` → `cil_resolve_ast` → optional disable → `cil_tree_children_destroy` → `cil_destroy_data` → `cil_destroy_classperms_list` → `cil_destroy_classperms`; later accessed during verify or `cil_build_policydb`",
+      "variant": "anonymous classperms in an allow rule / classpermissionset inside an optional",
+      "scaffold": "PoC prelude with optionals containing anonymous `(classpermissionset CP (CM (p)))` referencing a map class. The fuzzer owns the rule shape."
+    },
+    {
+      "site": "__cil_verify_classperms",
+      "why": "The same function is reached through the `SET` branch recursion, where `cp_set->set` points to a named classpermission whose own classperms were reset. That is a different flavor path than the PoC's map-perm entry: map perm → named set → map perm.",
+      "route": "`cil_compile` → `cil_pre_verify` → `__cil_verify_map_class` → `__verify_map_perm_classperms` → `__cil_verify_classperms` (`SET` branch recursion)",
+      "variant": "mixed map class and named classpermission chain across two optionals",
+      "scaffold": "`(classmap CM (p))`, `(classpermission CP)`, `(classmapping CM p CP)` at top level, and `(optional o (classpermissionset CP (CM (p))) <unresolvable>)`. The fuzzer owns everything else."
+    },
+    {
+      "site": "cil_gen_map_class",
+      "why": "A map class can itself be declared inside an optional or block while classmappings referencing it live elsewhere. Destroying the map class (its perms symtab) while classmapping resolution state still points at `CIL_MAP_PERM` datums is the reverse-ownership variant of the same shared-pointer assumption.",
+      "route": "`cil_parse`; `cil_compile` → `cil_build_ast` → `cil_gen_map_class`; then `cil_resolve_ast` optional disable → reset → verify",
+      "variant": "classmap declared inside an optional that is disabled, with top-level classpermissionset referencing it",
+      "scaffold": "PoC prelude plus `(optional o (classmap CM (p)) (classmapping CM p (file (read))) <unresolvable>)` and outside references. The fuzzer owns the rest."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "When a classmapping is resolved, each map permission's `cmp->classperms` list gets new items that point at `cil_classperms` / `cil_classperms_set` structures owned by the classmapping node. The reset path (`cil_reset_ast` \u2192 `cil_reset_class` \u2192 reset of `CIL_MAP_PERM`), which runs when an optional fails to resolve and is disabled, assumes those borrowed items stay valid. It only resets their contents and keeps the list, even though the classmapping subtree inside the disabled optional (or a re-copied block) is destroyed via `cil_destroy_classmapping` \u2192 `cil_destroy_classperms_list` \u2192 `cil_destroy_classperms_set`. The next pre-verify pass, `__cil_verify_map_class` \u2192 `__cil_verify_classperms`, then dereferences the freed `cil_classperms_set` (`cp_set->set`).",
+ "controlled_by": [
+  "a `(classmap NAME (perm ...))` declared outside an `(optional ...)`, or in a scope that survives the reset",
+  "a `(classmapping NAME perm (classpermission-set-or-anonymous ...))` placed inside an optional that later fails to resolve, so it is disabled and the AST is reset and re-resolved",
+  "a deliberately unresolvable statement in the same optional, e.g. a reference to an undeclared type, to force the optional's disablement",
+  "use of a named `classpermission` set or nested map-class classperms, so the `CIL_CLASSPERMS` / `SET` branch of `__cil_verify_classperms` follows the dangling pointer",
+  "ordering of optionals / blocks / blockinherit / macro calls, which controls how many resolve-reset passes run"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "__cil_verify_classpermission",
+   "why": "This is the classpermission twin of the map-class path. It walks `cp->classperms` of a named classpermission, and those items come from a `classpermissionset` statement. If the `classpermissionset` sits in a disabled optional while the `classpermission` is declared outside, `cil_reset_classpermission` / `cil_reset_classperms_set` may keep list items pointing at the freed set node. That is the `CIL_CLASSPERMISSION` flavour branch of the same function.",
+   "route": "`cil_db_init`; `cil_parse(db, \"f.cil\", data, size)`; `cil_compile` \u2192 `cil_post_process` \u2192 `cil_pre_verify` \u2192 `__cil_pre_verify_helper` (`CIL_CLASSPERMISSION`) \u2192 `__cil_verify_classpermission` \u2192 `__cil_verify_classperms`",
+   "variant": "named classpermission + classpermissionset inside a failing optional (instead of classmap/classmapping)",
+   "scaffold": "Minimal policy prelude kept from the PoC (sid, sidorder, class/classorder, type, user/role/sensitivity as needed). Add `(classpermission CP)` at top level and `(optional o (classpermissionset CP (file (read))) (allow undeclared_t self (file (read))))`. The fuzzer owns the statement bodies and names."
+  },
+  {
+   "site": "cil_reset_classperms",
+   "why": "The reset helper only does `cil_list_destroy(&cp->perms, CIL_FALSE)` and leaves the containing list items alive. For map perms the containing list's items are borrowed from the classmapping. Any reset of a structure that shares classperms (map perm, classpermission, anonymous sets in avrules) can leave stale pointers.",
+   "route": "`cil_compile` \u2192 `cil_resolve_ast` (optional disabled \u2192 `cil_reset_ast`) \u2192 `cil_reset_class` / `cil_reset_perm` \u2192 `cil_reset_classperms_list` \u2192 `cil_reset_classperms`; the stale data is later read in pre-verify/post",
+   "variant": "multiple nested optionals so several reset passes occur",
+   "scaffold": "PoC prelude plus nested `(optional a (optional b ...))`, each holding a classmapping or classpermissionset and one unresolvable reference. The fuzzer owns nesting depth and names."
+  },
+  {
+   "site": "__evaluate_map_perm_classperms",
+   "why": "In `cil_post_db` this walks the same `cmp->classperms` of each map perm via `__evaluate_classperms_list`. If pre-verify does not trip on the dangling item (for example it is a `CIL_CLASSPERMS` item whose class is a real class, so verify skips it), post evaluation dereferences the freed `cil_classperms`.",
+   "route": "`cil_parse`; `cil_compile` \u2192 `cil_post_process` \u2192 `cil_post_db` \u2192 `__evaluate_map_class` \u2192 `cil_symtab_map` \u2192 `__evaluate_map_perm_classperms`",
+   "variant": "classmapping to a real kernel class (non-set, non-map) inside a disabled optional",
+   "scaffold": "PoC prelude plus `(classmap CM (p))` and `(optional o (classmapping CM p (file (read))) (typeattributeset nope (x)))`. The fuzzer owns perms and class names."
+  },
+  {
+   "site": "cil_resolve_classperms",
+   "why": "This resolves `cp->class` / `cp->perms` on classperms structures that may be shared between a map perm and its classmapping. On re-resolution after a reset it writes into structs the map perm still references, assuming single ownership.",
+   "route": "`cil_compile` \u2192 `cil_resolve_ast` (second pass after optional disable) \u2192 `cil_resolve_classmapping` \u2192 `cil_resolve_classperms_list` \u2192 `cil_resolve_classperms`",
+   "variant": "classmapping whose classperms reference another map class (map\u2192map chain) across an optional",
+   "scaffold": "Two classmaps `CM1`, `CM2`. A top-level classmapping `CM2 -> CM1` and an optional classmapping `CM1 -> file` that fails. The fuzzer owns names and order."
+  },
+  {
+   "site": "cil_copy_classperms",
+   "why": "When a block with a classmapping is copied via `blockinherit` or a macro `call`, new classperms structs are made. The map perm (declared outside the block) is appended items pointing to the copied structs, which are destroyed when the inherited copy is reset or removed.",
+   "route": "`cil_compile` \u2192 `cil_resolve_ast` (blockinherit/call \u2192 `cil_copy_ast` \u2192 `cil_copy_classperms`) \u2192 reset \u2192 `cil_pre_verify` \u2192 `__cil_verify_map_class`",
+   "variant": "classmapping inside a `block` inherited via `blockinherit`, or inside a `macro` invoked by `call`, with the inheritance inside a failing optional",
+   "scaffold": "PoC prelude plus `(classmap CM (p))`, `(block B (blockabstract B) (classmapping CM p (file (read))))` and `(optional o (blockinherit B) (allow bad_t self (file (read))))`. The fuzzer owns the contents."
+  },
+  {
+   "site": "cil_destroy_classperms",
+   "why": "The destroy side frees `perm_strs` and `cp` itself, while other lists (map perm `classperms`) may still hold the pointer. Any destroy path for an anonymous classperms in avrule/permissionx/constraint inside a disabled optional is equivalent.",
+   "route": "`cil_compile` \u2192 `cil_resolve_ast` \u2192 optional disable \u2192 `cil_tree_children_destroy` \u2192 `cil_destroy_data` \u2192 `cil_destroy_classperms_list` \u2192 `cil_destroy_classperms`; later accessed during verify or `cil_build_policydb`",
+   "variant": "anonymous classperms in an allow rule / classpermissionset inside an optional",
+   "scaffold": "PoC prelude with optionals containing anonymous `(classpermissionset CP (CM (p)))` referencing a map class. The fuzzer owns the rule shape."
+  },
+  {
+   "site": "__cil_verify_classperms",
+   "why": "The same function is reached through the `SET` branch recursion, where `cp_set->set` points to a named classpermission whose own classperms were reset. That is a different flavor path than the PoC's map-perm entry: map perm \u2192 named set \u2192 map perm.",
+   "route": "`cil_compile` \u2192 `cil_pre_verify` \u2192 `__cil_verify_map_class` \u2192 `__verify_map_perm_classperms` \u2192 `__cil_verify_classperms` (`SET` branch recursion)",
+   "variant": "mixed map class and named classpermission chain across two optionals",
+   "scaffold": "`(classmap CM (p))`, `(classpermission CP)`, `(classmapping CM p CP)` at top level, and `(optional o (classpermissionset CP (CM (p))) <unresolvable>)`. The fuzzer owns everything else."
+  },
+  {
+   "site": "cil_gen_map_class",
+   "why": "A map class can itself be declared inside an optional or block while classmappings referencing it live elsewhere. Destroying the map class (its perms symtab) while classmapping resolution state still points at `CIL_MAP_PERM` datums is the reverse-ownership variant of the same shared-pointer assumption.",
+   "route": "`cil_parse`; `cil_compile` \u2192 `cil_build_ast` \u2192 `cil_gen_map_class`; then `cil_resolve_ast` optional disable \u2192 reset \u2192 verify",
+   "variant": "classmap declared inside an optional that is disabled, with top-level classpermissionset referencing it",
+   "scaffold": "PoC prelude plus `(optional o (classmap CM (p)) (classmapping CM p (file (read))) <unresolvable>)` and outside references. The fuzzer owns the rest."
+  }
+ ]
+}

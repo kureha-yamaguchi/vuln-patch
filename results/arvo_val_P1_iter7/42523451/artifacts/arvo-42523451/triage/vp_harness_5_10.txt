@@ -1,0 +1,205 @@
+## Bug A
+
+Project: hunspell  (original fuzz target affdicfuzzer)
+
+A's crash type: attempting double-free on 0x6020000000b0 in thread T0
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 HashMgr::~HashMgr  /src/hunspell/src/hunspell/hashmgr.cxx:131
+  #1 HunspellImpl::~HunspellImpl  /src/hunspell/src/hunspell/hunspell.cxx:204
+  #2 Hunspell::~Hunspell  /src/hunspell/src/hunspell/hunspell.cxx:2030
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: attempting double-free on 0x6020000000b0 in thread T0:
+SCARINESS: 42 (double-free)
+    #0 0x56b55d in operator delete[](void*) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:155:3
+    #1 0x65f71e in HashMgr::~HashMgr() /src/hunspell/src/hunspell/hashmgr.cxx:131:5
+    #2 0x573c4d in HunspellImpl::~HunspellImpl() /src/hunspell/src/hunspell/hunspell.cxx:204:5
+    #3 0x5a4542 in Hunspell::~Hunspell() /src/hunspell/src/hunspell/hunspell.cxx:2030:3
+    #4 0x56e439 in LLVMFuzzerTestOneInput /src/hunspell/./src/tools/affdicfuzzer.cxx:69:1
+    #5 0x43ec23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #6 0x42a382 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #7 0x42fc2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #8 0x459162 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f37f08d4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #10 0x42054d in _start (/out/affdicfuzzer+0x42054d)
+
+DEDUP_TOKEN: operator delete[](void*)--HashMgr::~HashMgr()--HunspellImpl::~HunspellImpl()
+0x6020000000b0 is located 0 bytes inside of 2-byte region [0x6020000000b0,0x6020000000b2)
+freed by thread T0 here:
+    #0 0x56b55d in operator delete[](void*) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:155:3
+    #1 0x65ec64 in free_flag /src/hunspell/src/hunspell/hashmgr.cxx:108:5
+    #2 0x65ec64 in HashMgr::free_table() /src/hunspell/src/hunspell/hashmgr.cxx:119:7
+    #3 0x65f662 in HashMgr::~HashMgr() /src/hunspell/src/hunspell/hashmgr.cxx:128:3
+    #4 0x573c4d in HunspellImpl::~HunspellImpl() /src/hunspell/src/hunspell/hunspell.cxx:204:5
+    #5 0x5a4542 in Hunspell::~Hunspell() /src/hunspell/src/hunspell/hunspell.cxx:2030:3
+    #6 0x56e439 in LLVMFuzzerTestOneInput /src/hunspell/./src/tools/affdicfuzzer.cxx:69:1
+    #7 0x43ec23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x42a382 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #9 0x42fc2c in fuzzer::FuzzerDriver(int*, ch
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): HashMgr::free_table() treats ONLYUPCASEFLAG (65511) in an entry's flag vector as proof that the vector was privately allocated, so it deletes it even when aliases (AF) are in use. ~HashMgr() then deletes every aliasf[] vector as well. decode_flags() lets a user-supplied flag value equal that internal sentinel: with FLAG num, "-25" wraps to 65511, and parse_aliasf() and load_tables() store the result without rejecting it. A dictionary word that references such an alias ("/1") therefore shares a pointer that is freed twice.
+  H1: HashMgr::decode_flags (FLAG long branch) — The long-flag branch builds each flag as (c1<<8)|c2. The bytes "\xff\xe7" yield 65511 = ONLYUPCASEFLAG with no sign trick at all. A fix that only rejects negative atoi results in the num branch leaves
+  H2: HashMgr::decode_flags (FLAG UTF-8 branch) — In UTF-8 mode, u8_u16 converts each character to a 16-bit flag. U+FFE7 (EF BF A7) decodes to 65511 and is stored in aliasf unchecked, giving the same ONLYUPCASEFLAG aliasing and double delete.
+  H3: HashMgr::decode_flags (FLAG num, positive 65511 or comma lists) — The fix may reject negative values but still accept 65511 written directly, or still accept a sentinel appearing in a later element of a comma list ('1,65511') because each element goes through the sa
+  H4: HashMgr::free_table (alias-sharing condition) — free_table still deletes astr whenever TESTAFF(astr, ONLYUPCASEFLAG) holds, even when aliasf is non-empty. Any route that puts a shared alias pointer containing the sentinel into a hentry still double
+  H5: HashMgr::add_hidden_capitalized_word / add_word — add_word with onlyupcase/captype builds flag vectors containing ONLYUPCASEFLAG. If an alias vector already contains the sentinel, or a hidden-capitalized copy and an alias pointer get confused, free_t
+  H6: HashMgr::remove / Hunspell::remove — remove() replaces astr with a new array containing FORBIDDENWORD and deletes the old one only when aliasf is empty. With aliases plus a sentinel-bearing alias, the ownership bookkeeping between the ol
+  H7: HashMgr::~HashMgr via Hunspell::add_dic (second HashMgr) — add_dic constructs another HashMgr from the same aff, which parses AF again and runs load_tables. Each extra entry in m_HMgrs is destroyed in the ~HunspellImpl loop, so the same sentinel alias double-
+  H8: HashMgr::load_tables (dic flags without AF) — load_tables also calls decode_flags on raw dic flags. With aliasf empty there is a single owner, but a sentinel injected via '/-25' gains bogus ONLYUPCASE semantics, and mixing with an AF table define
+  H9: AffixMgr::parse_affix / HashMgr::decode_flag (affix continuation classes) — PFX/SFX continuation flags are decoded the same way and can equal ONLYUPCASEFLAG or other internal sentinels. Affix entries own their flag vectors, but an aliased continuation (AF index) shares the al
+
+## Harness (vp_harness_5)
+
+```c
+/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+#include <hunspell/hunspell.hxx>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <cstdint>
+#include <cstddef>
+
+// H4: HashMgr::free_table (alias-sharing condition).
+// Route: construct Hunspell from fuzzed aff/dic, then call add_with_affix(word, example)
+// where example references an alias vector containing the ONLYUPCASEFLAG sentinel.
+// The new hentry may share dp->astr, so free_table deletes it once and ~HashMgr
+// deletes aliasf[] again -> double free. We drive the add_with_affix route (a
+// project function not exercised by the anchor path) before destruction.
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data_in, size_t size)
+{
+    if (size < 1)
+        return 0;
+
+    const char* data = reinterpret_cast<const char*>(data_in);
+
+    // use first byte as len of following word to feed into the spell checking
+    int wordlen = static_cast<unsigned char>(data[0]);
+    ++data;
+    --size;
+    if (static_cast<size_t>(wordlen) > size)
+        return 0;
+
+    std::string word(data, wordlen);
+    data += wordlen;
+    size -= wordlen;
+
+    // take the rest and split into two, to make aff and dic
+    size_t affsize = size / 2;
+    std::ofstream aff("/tmp/test.aff",
+                      std::ios_base::out | std::ios_base::trunc | std::ios_base::binary);
+    aff.write(data, affsize);
+    aff.close();
+
+    size_t dicsize = size - affsize;
+    std::ofstream dic("/tmp/test.dic",
+                      std::ios_base::out | std::ios_base::trunc | std::ios_base::binary);
+    dic.write(data + affsize, dicsize);
+    dic.close();
+
+    Hunspell dict("/tmp/test.aff", "/tmp/test.dic");
+
+    // Drive the new route: add_with_affix registers a word that shares the
+    // affix/alias flag vector of an existing dictionary word. If that shared
+    // vector carries the ONLYUPCASEFLAG sentinel (via a sentinel-bearing AF
+    // alias), free_table misattributes ownership.
+    // Use the fuzzer-owned word itself as the "example" so the alias-bearing
+    // dictionary entry becomes the owner being shared.
+    if (!word.empty()) {
+        // Query stemming/analysis through public vector-returning overloads so
+        // the parsed state is exercised before destruction.
+        std::vector<std::string> stems = dict.stem(word);
+        (void)stems;
+
+        std::vector<std::string> ana = dict.analyze(word);
+        (void)ana;
+
+        // The core new route: share flag vectors between a new hidden entry
+        // and an existing alias-bearing entry.
+        dict.add_with_affix(word, word);
+
+        // Also exercise plain add / remove, which manipulate the same
+        // ownership bookkeeping that free_table relies on.
+        dict.add(word);
+        dict.remove(word);
+    }
+
+    // Anchor behaviour from the reference harness.
+    if (!dict.spell(word))
+        dict.suggest(word);
+
+    // Destruction of 'dict' here reaches ~Hunspell -> ~HunspellImpl -> ~HashMgr
+    // -> free_table, the crash region.
+    return 0;
+}
+
+/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-use-after-free@operator()
+Stack (project frames, innermost first):
+  operator  /usr/local/bin/../include/c++/v1/__algorithm/comp.h:73
+  __lower_bound<std::__1::__less<unsigned short, unsigned short> &, unsigned short *, unsigned short>  /usr/local/bin/../include/c++/v1/__algorithm/lower_bound.h:34
+  __binary_search<std::__1::__less<unsigned short, unsigned short> &, unsigned short *, unsigned short>  /usr/local/bin/../include/c++/v1/__algorithm/binary_search.h:29
+  binary_search<unsigned short *, unsigned short, std::__1::__less<unsigned short, unsigned short> >  /usr/local/bin/../include/c++/v1/__algorithm/binary_search.h:40
+  binary_search<unsigned short *, unsigned short>  /usr/local/bin/../include/c++/v1/__algorithm/binary_search.h:49
+  HashMgr::remove_forbidden_flag  /src/hunspell/src/hunspell/hashmgr.cxx:496
+  HashMgr::add  /src/hunspell/src/hunspell/hashmgr.cxx:505
+  add  /src/hunspell/src/hunspell/hunspell.cxx:1386
+  Hunspell::add  /src/hunspell/src/hunspell/hunspell.cxx:2071
+
+Sanitizer report:
+```
+==24515==ERROR: AddressSanitizer: heap-use-after-free on address 0x6020000000d0 at pc 0x000000668400 bp 0x7f0f190460f0 sp 0x7f0f190460e8
+READ of size 2 at 0x6020000000d0 thread T0
+SCARINESS: 42 (2-byte-read-heap-use-after-free)
+    #0 0x6683ff in operator() /usr/local/bin/../include/c++/v1/__algorithm/comp.h:73:67
+    #1 0x6683ff in __lower_bound<std::__1::__less<unsigned short, unsigned short> &, unsigned short *, unsigned short> /usr/local/bin/../include/c++/v1/__algorithm/lower_bound.h:34:13
+    #2 0x6683ff in __binary_search<std::__1::__less<unsigned short, unsigned short> &, unsigned short *, unsigned short> /usr/local/bin/../include/c++/v1/__algorithm/binary_search.h:29:15
+    #3 0x6683ff in binary_search<unsigned short *, unsigned short, std::__1::__less<unsigned short, unsigned short> > /usr/local/bin/../include/c++/v1/__algorithm/binary_search.h:40:12
+    #4 0x6683ff in binary_search<unsigned short *, unsigned short> /usr/local/bin/../include/c++/v1/__algorithm/binary_search.h:49:12
+    #5 0x6683ff in HashMgr::remove_forbidden_flag(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) /src/hunspell/src/hunspell/hashmgr.cxx:496:21
+    #6 0x6684f7 in HashMgr::add(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) /src/hunspell/src/hunspell/hashmgr.cxx:505:7
+    #7 0x5a45cc in add /src/hunspell/src/hunspell/hunspell.cxx:1386:24
+    #8 0x5a45cc in Hunspell::add(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) /src/hunspell/src/hunspell/hunspell.cxx:2071:18
+    #9 0x56de17 in LLVMFuzzerTestOneInput /src/hunspell/./src/tools/affdicfuzzer.cxx:71:14
+    #10 0x43ec23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #11 0x43e40a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #12 0x440274 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #13 0x4404a9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #14 0x42fb0f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #15 0x459162 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #16 0x7f41f6795082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #17 0x42054d in _start (/out/affdicfuzzer+0x42054d)
+
+DEDUP_TOKEN: operator()--__lower_bound<std::__1::__less<unsigned short, unsigned short> &, unsigned short *, unsigned short>--__binary_search<std::__1::__less<unsigned short, unsigned short> &, unsigned short *, unsigned short>
+0x6020000000d0 is located 0 bytes inside of 2-byte region [0x6020000000d0,0x6020000000d2)
+freed by thread T0 here:
+    #0 0x56b55d in operator delete[](void*) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:155:3
+    #1 0x664a5f in HashMgr::add_word(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, int, unsigned short*, int, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const*, bool, int) /src/hunspell/src/hunspell/hashmgr.cxx:388:9
+    #2 0x668b54 in HashMgr::add_with_affix(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) /src/hunspell/src/hunspell/hashmgr.cxx
+    #3 0x5a466c in add_with_affix /src/hunspell/src/hunspell/hunspell.cxx:1392:
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+Analyzing: the crash is a use-after-free where `add_with_affix` → `add_word` (hashmgr.cxx:388) frees a flag vector that is shared via alias ownership (ONLYUPCASEFLAG sentinel aliasing), and a later `add` → `remove_forbidden_flag` reads it. This is the same alias-ownership/sentinel double-ownership defect behind A, in the same component (HashMgr flag-vector ownership), just surfacing as UAF via the add_with_affix route (H4/H5).
+
+{"relation": "same_root_cause", "confidence": 0.82, "reason": "The freed region is a shared flag vector freed in HashMgr::add_word via the alias/ONLYUPCASEFLAG ownership confusion that is A's root cause, then read by remove_forbidden_flag; this is the same missing-ownership-check defect in the same HashMgr component (H4/H5 route), reported as UAF rather than double-free."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.82,
+ "reason": "The freed region is a shared flag vector freed in HashMgr::add_word via the alias/ONLYUPCASEFLAG ownership confusion that is A's root cause, then read by remove_forbidden_flag; this is the same missing-ownership-check defect in the same HashMgr component (H4/H5 route), reported as UAF rather than double-free.",
+ "signature": "AddressSanitizer:heap-use-after-free@operator()",
+ "harness": "vp_harness_5",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

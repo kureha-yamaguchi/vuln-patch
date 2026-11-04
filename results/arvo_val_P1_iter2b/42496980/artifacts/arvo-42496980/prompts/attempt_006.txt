@@ -1,0 +1,964 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x602000000153 thread T0
+  crash stack (innermost first):
+    #0 string_decoder_getc_utf_8  [src/libespeak-ng/encoding.c:539]
+    #1 text_decoder_getc  [src/libespeak-ng/encoding.c:769]
+    #2 GetC  [src/libespeak-ng/readclause.c:174]
+    #3 ReadClause  [src/libespeak-ng/readclause.c:610]
+    #4 TranslateClause  [src/libespeak-ng/translate.c:2045]
+    #5 SpeakNextClause  [src/libespeak-ng/synthesize.c:1566]
+    #6 Synthesize  [src/libespeak-ng/speech.c:453]
+    #7 sync_espeak_Synth  [src/libespeak-ng/speech.c:566]
+    #8 espeak_ng_Synthesize  [src/libespeak-ng/speech.c:674]
+    #9 espeak_Synth  [src/libespeak-ng/espeak_api.c:90]
+  the recorded PoC is 2 bytes
+  its first bytes: 3c 77  |<w|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `string_decoder_getc_utf_8` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `string_decoder_getc_utf_8` in src/libespeak-ng/encoding.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static uint32_t
+string_decoder_getc_utf_8(espeak_ng_TEXT_DECODER *decoder)
+{
+	uint8_t  c = *decoder->current++;
+	uint32_t ret;
+	switch (c & 0xF0)
+	{
+	// 1-byte UTF-8 sequence
+	case 0x00: case 0x10: case 0x20: case 0x30:
+	case 0x40: case 0x50: case 0x60: case 0x70:
+		return c;
+	// UTF-8 tail byte -- invalid in isolation
+	case 0x80: case 0x90: case 0xA0: case 0xB0:
+		return 0xFFFD;
+	// 2-byte UTF-8 sequence
+	case 0xC0: case 0xD0:
+		if (decoder->current + 1 >= decoder->end) goto eof;
+		ret = c & 0x1F;
+		if (((c = *decoder->current++) & LEADING_2_BITS) != UTF8_TAIL_BITS) goto error;
+		ret = (ret << 6) + (c & 0x3F);
+		return ret;
+	// 3-byte UTF-8 sequence
+	case 0xE0:
+		if (decoder->current + 2 >= decoder->end) goto eof;
+		ret = c & 0x0F;
+		if (((c = *decoder->current++) & LEADING_2_BITS) != UTF8_TAIL_BITS) goto error;
+		ret = (ret << 6) + (c & 0x3F);
+		if (((c = *decoder->current++) & LEADING_2_BITS) != UTF8_TAIL_BITS) goto error;
+		ret = (ret << 6) + (c & 0x3F);
+		return ret;
+	// 4-byte UTF-8 sequence
+	case 0xF0:
+		if (decoder->current + 3 >= decoder->end) goto eof;
+		ret = c & 0x0F;
+		if (((c = *decoder->current++) & LEADING_2_BITS) != UTF8_TAIL_BITS) goto error;
+		ret = (ret << 6) + (c & 0x3F);
+		if (((c = *decoder->current++) & LEADING_2_BITS) != UTF8_TAIL_BITS) goto error;
+		ret = (ret << 6) + (c & 0x3F);
+		if (((c = *decoder->current++) & LEADING_2_BITS) != UTF8_TAIL_BITS) goto error;
+		ret = (ret << 6) + (c & 0x3F);
+		return (ret <= 0x10FFFF) ? ret : 0xFFFD;
+	}
+error:
+	--decoder->current;
+	return 0xFFFD;
+eof:
+	decoder->current = decoder->end;
+	return 0xFFFD;
+}
+```
+
+Function `text_decoder_getc` in src/libespeak-ng/encoding.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+uint32_t
+text_decoder_getc(espeak_ng_TEXT_DECODER *decoder)
+{
+	return decoder->get(decoder);
+}
+```
+
+Function `GetC` in src/libespeak-ng/readclause.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int GetC(void)
+{
+	int c1;
+
+	if ((c1 = ungot_char) != 0) {
+		ungot_char = 0;
+		return c1;
+	}
+
+	count_characters++;
+	return text_decoder_getc(p_decoder);
+}
+```
+
+Function `ReadClause` in src/libespeak-ng/readclause.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int ReadClause(Translator *tr, char *buf, short *charix, int *charix_top, int n_buf, int *tone_type, char *voice_change)
+{
+	/* Find the end of the current clause.
+	    Write the clause into  buf
+
+	    returns: clause type (bits 0-7: pause x10mS, bits 8-11 intonation type)
+
+	    Also checks for blank line (paragraph) as end-of-clause indicator.
+
+	    Does not end clause for:
+	        punctuation immediately followed by alphanumeric  eg.  1.23  !Speak  :path
+	        repeated punctuation, eg.   ...   !!!
+	 */
+
+	int c1 = ' '; // current character
+	int c2; // next character
+	int cprev = ' '; // previous character
+	int cprev2 = ' ';
+	int c_next;
+	int parag;
+	int ix = 0;
+	int j;
+	int nl_count;
+	int linelength = 0;
+	int phoneme_mode = 0;
+	int n_xml_buf;
+	int terminator;
+	bool any_alnum = false;
+	int punct_data = 0;
+	bool is_end_clause;
+	int announced_punctuation = 0;
+	bool stressed_word = false;
+	int end_clause_after_tag = 0;
+	int end_clause_index = 0;
+	wchar_t xml_buf[N_XML_BUF+1];
+
+	#define N_XML_BUF2 20
+	char xml_buf2[N_XML_BUF2+2]; // for &<name> and &<number> sequences
+	static char ungot_string[N_XML_BUF2+4];
+	static int ungot_string_ix = -1;
+
+	if (clear_skipping_text) {
+		skipping_text = false;
+		clear_skipping_text = false;
+	}
+
+	tr->phonemes_repeat_count = 0;
+	tr->clause_upper_count = 0;
+	tr->clause_lower_count = 0;
+	*tone_type = 0;
+
+	if (ungot_char2 != 0)
+		c2 = ungot_char2;
+	else
+		c2 = GetC();
+
+	while (!Eof() || (ungot_char != 0) || (ungot_char2 != 0) || (ungot_string_ix >= 0)) {
+		if (!iswalnum(c1)) {
+			if ((end_character_position > 0) && (count_characters > end_character_position)) {
+				return CLAUSE_EOF;
+			}
+
+			if ((skip_characters > 0) && (count_characters >= skip_characters)) {
+				// reached the specified start position
+				// don't break a word
+				clear_skipping_text = true;
+				skip_characters = 0;
+				UngetC(c2);
+				return CLAUSE_NONE;
+			}
+		}
+
+		cprev2 = cprev;
+		cprev = c1;
+		c1 = c2;
+
+		if (ungot_string_ix >= 0) {
+			if (ungot_string[ungot_string_ix] == 0)
+				ungot_string_ix = -1;
+		}
+
+		if ((ungot_string_ix == 0) && (ungot_char2 == 0))
+			c1 = ungot_string[ungot_string_ix++];
+		if (ungot_string_ix >= 0)
+			c2 = ungot_string[ungot_string_ix++];
+		else {
+			c2 = GetC();
+
+			if (Eof())
+				c2 = ' ';
+		}
+		ungot_char2 = 0;
+
+		if ((option_ssml) && (phoneme_mode == 0)) {
+			if ((c1 == '&') && ((c2 == '#') || ((c2 >= 'a') && (c2 <= 'z')))) {
+				n_xml_buf = 0;
+				c1 = c2;
+				while (!Eof() && (iswalnum(c1) || (c1 == '#')) && (n_xml_buf < N_XML_BUF2)) {
+					xml_buf2[n_xml_buf++] = c1;
+					c1 = GetC();
+				}
+				xml_buf2[n_xml_buf] = 0;
+				c2 = GetC();
+				sprintf(ungot_string, "%s%c%c", &xml_buf2[0], c1, c2);
+
+				int found = -1;
+				if (c1 == ';') {
+					found = ParseSsmlReference(xml_buf2, &c1, &c2);
+				}
+
+				if (found <= 0) {
+					ungot_string_ix = 0;
+					c1 = '&';
+					c2 = ' ';
+				}
+
+				if ((c1 <= 0x20) && ((sayas_mode == SAYAS_SINGLE_CHARS) || (sayas_mode == SAYAS_KEY)))
+					c1 += 0xe000; // move into unicode private usage area
+			} else if (c1 == '<') {
+				if ((c2 == '/') || iswalpha(c2) || c2 == '!' || c2 == '?') {
+					// check for space in the output buffer for embedded commands produced by the SSML tag
+					if (ix > (n_buf - 20)) {
+						// Perhaps not enough room, end the clause before the SSML tag
+						UngetC(c2);
+						ungot_char2 = c1;
+						buf[ix] = ' ';
+						buf[ix+1] = 0;
+						return CLAUSE_NONE;
+					}
+
+					// SSML Tag
+					n_xml_buf = 0;
+					c1 = c2;
+					while (!Eof() && (c1 != '>') && (n_xml_buf < N_XML_BUF)) {
+						xml_buf[n_xml_buf++] = c1;
+						c1 = GetC();
+					}
+					xml_buf[n_xml_buf] = 0;
+					c2 = ' ';
+
+					terminator = ProcessSsmlTag(xml_buf, buf, &ix, n_buf, xmlbase, &audio_text, voice_change, &base_voice, base_voice_variant_name, &ignore_text, &clear_skipping_text, &sayas_mode, &sayas_start, ssml_stack, &n_ssml_stack, &n_param_stack, (int *)speech_parameters);
+
+					if (terminator != 0) {
+						buf[ix] = ' ';
+						buf[ix++] = 0;
+						return terminator;
+				
+/*...*/
+```
+
+Function `TranslateClause` in src/libespeak-ng/translate.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void TranslateClause(Translator *tr, int *tone_out, char **voice_change)
+{
+	int ix;
+	int c;
+	int cc = 0;
+	unsigned int source_index = 0;
+	unsigned int prev_source_index = 0;
+	int source_index_word = 0;
+	int prev_in;
+	int prev_out = ' ';
+	int prev_out2;
+	int prev_in_save = 0;
+	int next_in;
+	int next_in_nbytes;
+	int char_inserted = 0;
+	int clause_pause;
+	int pre_pause_add = 0;
+	int all_upper_case = FLAG_ALL_UPPER;
+	int alpha_count = 0;
+	bool finished = false;
+	bool single_quoted = false;
+	bool phoneme_mode = false;
+	int dict_flags = 0; // returned from dictionary lookup
+	int word_flags; // set here
+	int next_word_flags;
+	bool new_sentence2;
+	int embedded_count = 0;
+	int letter_count = 0;
+	bool space_inserted = false;
+	bool syllable_marked = false;
+	bool decimal_sep_count = false;
+	char *word;
+	char *p;
+	int j, k;
+	int n_digits;
+	int charix_top = 0;
+
+	short charix[N_TR_SOURCE+4];
+	WORD_TAB words[N_CLAUSE_WORDS];
+	static char voice_change_name[40];
+	int word_count = 0; // index into words
+
+	char sbuf[N_TR_SOURCE];
+
+	int terminator;
+	int tone;
+
+	if (tr == NULL)
+		return;
+
+	embedded_ix = 0;
+	embedded_read = 0;
+	pre_pause = 0;
+	any_stressed_words = false;
+
+	if ((clause_start_char = count_characters) < 0)
+		clause_start_char = 0;
+	clause_start_word = count_words + 1;
+
+	for (ix = 0; ix < N_TR_SOURCE; ix++)
+		charix[ix] = 0;
+	terminator = ReadClause(tr, source, charix, &charix_top, N_TR_SOURCE, &tone, voice_change_name);
+
+	if (tone_out != NULL) {
+		if (tone == 0)
+			*tone_out = (terminator & CLAUSE_INTONATION_TYPE) >> 12; // tone type not overridden in ReadClause, use default
+		else
+			*tone_out = tone; // override tone type
+	}
+
+	charix[charix_top+1] = 0;
+	charix[charix_top+2] = 0x7fff;
+	charix[charix_top+3] = 0;
+
+	clause_pause = (terminator & CLAUSE_PAUSE) * 10; // mS
+	if (terminator & CLAUSE_PAUSE_LONG)
+		clause_pause = clause_pause * 32; // pause value is *320mS not *10mS
+
+	for (p = source; *p != 0; p++) {
+		if (!isspace2(*p))
+			break;
+	}
+	if (*p == 0) {
+		// No characters except spaces. This is not a sentence.
+		// Don't add this pause, just make up the previous pause to this value;
+		clause_pause -= max_clause_pause;
+		if (clause_pause < 0)
+			clause_pause = 0;
+
+		if (new_sentence)
+			terminator |= CLAUSE_TYPE_SENTENCE; // carry forward an end-of-sentence indicator
+		max_clause_pause += clause_pause;
+		new_sentence2 = false;
+	} else {
+		max_clause_pause = clause_pause;
+		new_sentence2 = new_sentence;
+	}
+	tr->clause_terminator = terminator;
+
+	if (new_sentence2) {
+		count_sentences++;
+		if (skip_sentences > 0) {
+			skip_sentences--;
+			if (skip_sentences == 0)
+				skipping_text = false;
+		}
+	}
+
+	memset(&ph_list2[0], 0, sizeof(ph_list2[0]));
+	ph_list2[0].phcode = phonPAUSE_SHORT;
+
+	n_ph_list2 = 1;
+	tr->prev_last_stress = 0;
+	tr->prepause_timeout = 0;
+	tr->expect_verb = 0;
+	tr->expect_noun = 0;
+	tr->expect_past = 0;
+	tr->expect_verb_s = 0;
+	tr->phonemes_repeat_count = 0;
+	tr->end_stressed_vowel = 0;
+	tr->prev_dict_flags[0] = 0;
+	tr->prev_dict_flags[1] = 0;
+
+	word_count = 0;
+	word_flags = 0;
+	next_word_flags = 0;
+
+	sbuf[0] = 0;
+	sbuf[1] = ' ';
+	sbuf[2] = ' ';
+	ix = 3;
+	prev_in = ' ';
+
+	words[0].start = ix;
+	words[0].flags = 0;
+
+	for (j = 0; charix[j] <= 0; j++) ;
+	words[0].sourceix = charix[j];
+	k = 0;
+	while (charix[j] != 0) {
+		// count the number of characters (excluding multibyte continuation bytes)
+		if (charix[j++] != -1)
+			k++;
+	}
+	words[0].length = k;
+
+	while (!finished && (ix < (int)sizeof(sbuf) - 1) && (n_ph_list2 < N_PHONEME_LIST-4)) {
+		prev_out2 = prev_out;
+		utf8_in2(&prev_out, &sbuf[ix-1], 1);
+
+		if (tr->langopts.tone_numbers && IsDigit09(prev_out) && IsAlpha(prev_out2)) {
+			// tone numbers can be part of a word, consider them as alphabetic
+			prev_out = 'a';
+		}
+
+		if (prev_in_save != 0) {
+			prev_in = prev_in_save;
+			prev_in_save = 0;
+		} else if (source_index > 0)
+			utf8_in2(&prev_in, &source[source_index-1], 1);
+
+		prev_source_index = source_index;
+
+		if (char_inserted) {
+			c = char_inserted;
+			char_inserted = 
+/*...*/
+```
+
+Function `SpeakNextClause` in src/libespeak-ng/synthesize.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int SpeakNextClause(int control)
+{
+	// Speak text from memory (text_in)
+	// control 0: start
+	//    text_in is set
+
+	// The other calls have text_in = NULL
+	// control 1: speak next text
+	//         2: stop
+
+	int clause_tone;
+	char *voice_change;
+	const char *phon_out;
+
+	if (control == 2) {
+		// stop speaking
+		n_phoneme_list = 0;
+		WcmdqStop();
+
+		return 0;
+	}
+
+	if (text_decoder_eof(p_decoder)) {
+		skipping_text = false;
+		return 0;
+	}
+
+	// read the next clause from the input text file, translate it, and generate
+	// entries in the wavegen command queue
+	TranslateClause(translator, &clause_tone, &voice_change);
+
+	CalcPitches(translator, clause_tone);
+	CalcLengths(translator);
+
+	if ((option_phonemes & 0xf) || (phoneme_callback != NULL)) {
+		phon_out = GetTranslatedPhonemeString(option_phonemes);
+		if (option_phonemes & 0xf)
+			fprintf(f_trans, "%s\n", phon_out);
+		if (phoneme_callback != NULL)
+			phoneme_callback(phon_out);
+	}
+
+	if (skipping_text) {
+		n_phoneme_list = 0;
+		return 1;
+	}
+
+	Generate(phoneme_list, &n_phoneme_list, 0);
+
+	if (voice_change != NULL) {
+		// voice change at the end of the clause (i.e. clause was terminated by a voice change)
+		new_voice = LoadVoiceVariant(voice_change, 0); // add a Voice instruction to wavegen at the end of the clause
+	}
+
+	if (new_voice) {
+		// finished the current clause, now change the voice if there was an embedded
+		// change voice command at the end of it (i.e. clause was broken at the change voice command)
+		DoVoiceChange(voice);
+		new_voice = NULL;
+	}
+
+	return 1;
+}
+```
+
+Function `Synthesize` in src/libespeak-ng/speech.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static espeak_ng_STATUS Synthesize(unsigned int unique_identifier, const void *text, int flags)
+{
+	// Fill the buffer with output sound
+	int length;
+	int finished = 0;
+	int count_buffers = 0;
+
+	if ((outbuf == NULL) || (event_list == NULL))
+		return ENS_NOT_INITIALIZED;
+
+	option_ssml = flags & espeakSSML;
+	option_phoneme_input = flags & espeakPHONEMES;
+	option_endpause = flags & espeakENDPAUSE;
+
+	count_samples = 0;
+
+	espeak_ng_STATUS status;
+	if (translator == NULL) {
+		status = espeak_ng_SetVoiceByName("en");
+		if (status != ENS_OK)
+			return status;
+	}
+
+	if (p_decoder == NULL)
+		p_decoder = create_text_decoder();
+
+	status = text_decoder_decode_string_multibyte(p_decoder, text, translator->encoding, flags);
+	if (status != ENS_OK)
+		return status;
+
+	SpeakNextClause(0);
+
+	for (;;) {
+		out_ptr = outbuf;
+		out_end = &outbuf[outbuf_size];
+		event_list_ix = 0;
+		WavegenFill();
+
+		length = (out_ptr - outbuf)/2;
+		count_samples += length;
+		event_list[event_list_ix].type = espeakEVENT_LIST_TERMINATED; // indicates end of event list
+		event_list[event_list_ix].unique_identifier = unique_identifier;
+		event_list[event_list_ix].user_data = my_user_data;
+
+		count_buffers++;
+		if ((my_mode & ENOUTPUT_MODE_SPEAK_AUDIO) == ENOUTPUT_MODE_SPEAK_AUDIO) {
+			finished = create_events((short *)outbuf, length, event_list);
+			if (finished < 0)
+				return ENS_AUDIO_ERROR;
+		} else if (synth_callback)
+			finished = synth_callback((short *)outbuf, length, event_list);
+		if (finished) {
+			SpeakNextClause(2); // stop
+			return ENS_SPEECH_STOPPED;
+		}
+
+		if (Generate(phoneme_list, &n_phoneme_list, 1) == 0) {
+			if (WcmdqUsed() == 0) {
+				// don't process the next clause until the previous clause has finished generating speech.
+				// This ensures that <audio> tag (which causes end-of-clause) is at a sound buffer boundary
+
+				event_list[0].type = espeakEVENT_LIST_TERMINATED;
+				event_list[0].unique_identifier = my_unique_identifier;
+				event_list[0].user_data = my_user_data;
+
+				if (SpeakNextClause(1) == 0) {
+					finished = 0;
+					if ((my_mode & ENOUTPUT_MODE_SPEAK_AUDIO) == ENOUTPUT_MODE_SPEAK_AUDIO) {
+						if (dispatch_audio(NULL, 0, NULL) < 0)
+							return ENS_AUDIO_ERROR;
+					} else if (synth_callback)
+						finished = synth_callback(NULL, 0, event_list); // NULL buffer ptr indicates end of data
+					if (finished) {
+						SpeakNextClause(2); // stop
+						return ENS_SPEECH_STOPPED;
+					}
+					return ENS_OK;
+				}
+			}
+		}
+	}
+}
+```
+
+Function `sync_espeak_Synth` in src/libespeak-ng/speech.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+espeak_ng_STATUS sync_espeak_Synth(unsigned int unique_identifier, const void *text,
+                                   unsigned int position, espeak_POSITION_TYPE position_type,
+                                   unsigned int end_position, unsigned int flags, void *user_data)
+{
+	InitText(flags);
+	my_unique_identifier = unique_identifier;
+	my_user_data = user_data;
+
+	for (int i = 0; i < N_SPEECH_PARAM; i++)
+		saved_parameters[i] = param_stack[0].parameter[i];
+
+	switch (position_type)
+	{
+	case POS_CHARACTER:
+		skip_characters = position;
+		break;
+	case POS_WORD:
+		skip_words = position;
+		break;
+	case POS_SENTENCE:
+		skip_sentences = position;
+		break;
+
+	}
+	if (skip_characters || skip_words || skip_sentences)
+		skipping_text = true;
+
+	end_character_position = end_position;
+
+	espeak_ng_STATUS aStatus = Synthesize(unique_identifier, text, flags);
+#ifdef HAVE_PCAUDIOLIB_AUDIO_H
+	if ((my_mode & ENOUTPUT_MODE_SPEAK_AUDIO) == ENOUTPUT_MODE_SPEAK_AUDIO) {
+		int error = (aStatus == ENS_SPEECH_STOPPED)
+		          ? audio_object_flush(my_audio)
+		          : audio_object_drain(my_audio);
+		if (error != 0)
+			fprintf(stderr, "error: %s\n", audio_object_strerror(my_audio, error));
+	}
+#endif
+
+	return aStatus;
+}
+```
+
+Function `espeak_ng_STATUS::espeak_ng_Synthesize` in src/libespeak-ng/speech.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+ESPEAK_NG_API espeak_ng_STATUS
+espeak_ng_Synthesize(const void *text, size_t size,
+                     unsigned int position,
+                     espeak_POSITION_TYPE position_type,
+                     unsigned int end_position, unsigned int flags,
+                     unsigned int *unique_identifier, void *user_data)
+{
+	(void)size; // unused in non-async modes
+
+	static unsigned int temp_identifier;
+
+	if (unique_identifier == NULL)
+		unique_identifier = &temp_identifier;
+	*unique_identifier = 0;
+
+	if (my_mode & ENOUTPUT_MODE_SYNCHRONOUS)
+		return sync_espeak_Synth(0, text, position, position_type, end_position, flags, user_data);
+
+#ifdef USE_ASYNC
+	// Create the text command
+	t_espeak_command *c1 = create_espeak_text(text, size, position, position_type, end_position, flags, user_data);
+	if (c1) {
+		// Retrieve the unique identifier
+		*unique_identifier = c1->u.my_text.unique_identifier;
+	}
+
+	// Create the "terminated msg" command (same uid)
+	t_espeak_command *c2 = create_espeak_terminated_msg(*unique_identifier, user_data);
+
+	// Try to add these 2 commands (single transaction)
+	if (c1 && c2) {
+		espeak_ng_STATUS status = fifo_add_commands(c1, c2);
+		if (status != ENS_OK) {
+			delete_espeak_command(c1);
+			delete_espeak_command(c2);
+		}
+		return status;
+	}
+
+	delete_espeak_command(c1);
+	delete_espeak_command(c2);
+	return ENOMEM;
+#else
+	return sync_espeak_Synth(0, text, position, position_type, end_position, flags, user_data);
+#endif
+}
+```
+
+Function `espeak_ERROR::espeak_Synth` in src/libespeak-ng/espeak_api.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+ESPEAK_API espeak_ERROR espeak_Synth(const void *text, size_t size,
+                                     unsigned int position,
+                                     espeak_POSITION_TYPE position_type,
+                                     unsigned int end_position, unsigned int flags,
+                                     unsigned int *unique_identifier, void *user_data)
+{
+	return status_to_espeak_error(espeak_ng_Synthesize(text, size, position, position_type, end_position, flags, unique_identifier, user_data));
+}
+```
+
+The include block of espeak-ng/tests/ssml-fuzzer.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include "config.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <libgen.h>
+#include <espeak-ng/espeak_ng.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (espeak-ng/tests/ssml-fuzzer.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+/*
+ * Copyright (C) 2018 Sascha Brawer
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write see:
+ *             <http://www.gnu.org/licenses/>.
+ */
+
+#include "config.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <libgen.h>
+
+#include <espeak-ng/espeak_ng.h>
+
+static int initialized = 0;
+
+static int SynthCallback(short *wav, int numsamples, espeak_EVENT *events) {
+	/* prevent warning for unused arguments */
+	(void) wav;
+	(void) numsamples;
+	(void) events;
+
+	return 0;
+}
+
+
+/* See http://llvm.org/docs/LibFuzzer.html */
+extern int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
+extern int LLVMFuzzerInitialize(const int* argc, char*** argv);
+
+char *filepath = NULL;
+
+extern int LLVMFuzzerInitialize(const int* argc, char*** argv)
+{
+	filepath = dirname(strdup((*argv)[0]));
+	return 0;
+}
+
+extern int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+	if (!initialized) {
+		setenv("ESPEAK_DATA_PATH",filepath,0);
+		espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS, 0, NULL, 0);
+		espeak_SetSynthCallback(SynthCallback);
+		initialized = 1;
+	}
+
+	int synth_flags = espeakCHARS_UTF8 | espeakPHONEMES | espeakSSML;
+       char *str = malloc(size+1);
+       memcpy(str, data, size);
+       str[size] = 0;
+       espeak_Synth((char*) str, size + 1, 0, POS_CHARACTER, 0,
+	             synth_flags, NULL, NULL);
+       free(str);
+
+	return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- uint32_t text_decoder_getc(espeak_ng_TEXT_DECODER *decoder)  [crash-frame, src/libespeak-ng/encoding.c:766, no existing target reaches it]
+- int ReadClause(Translator *tr, char *buf, short *charix, int *charix_top, int n_buf, int *tone_type, char *voice_change)  [crash-frame, src/libespeak-ng/readclause.c:462, no existing target reaches it]
+- void TranslateClause(Translator *tr, int *tone_out, char **voice_change)  [crash-frame, src/libespeak-ng/translate.c:1984, no existing target reaches it]
+- int SpeakNextClause(int control)  [crash-frame, src/libespeak-ng/synthesize.c:1537, no existing target reaches it]
+- espeak_ng_STATUS sync_espeak_Synth(unsigned int unique_identifier, const void *text, unsigned int position, espeak_POSITION_TYPE position_type, unsigned int end_position, unsigned int flags, void *user_data)  [crash-frame, src/libespeak-ng/speech.c:537, no existing target reaches it]
+- espeak_ng_STATUS::espeak_ng_Synthesize — ESPEAK_NG_API espeak_ng_STATUS espeak_ng_Synthesize(const void *text, size_t size, unsigned int position, espeak_POSITION_TYPE position_type, unsigned int end_position, unsigned int flags, unsigned int *unique_identifier, void *user_data)  [crash-frame, src/libespeak-ng/speech.c:658, no existing target reaches it]
+- espeak_ERROR::espeak_Synth — ESPEAK_API espeak_ERROR espeak_Synth(const void *text, size_t size, unsigned int position, espeak_POSITION_TYPE position_type, unsigned int end_position, unsigned int flags, unsigned int *unique_identifier, void *user_data)  [crash-frame, src/libespeak-ng/espeak_api.c:84, no existing target reaches it]
+- static uint32_t string_decoder_getc_utf_8(espeak_ng_TEXT_DECODER *decoder)  [crash-frame, src/libespeak-ng/encoding.c:536, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int GetC(void)  [crash-frame, src/libespeak-ng/readclause.c:164, internal linkage — reach it, do not call it, no existing target reaches it]
+- static espeak_ng_STATUS Synthesize(unsigned int unique_identifier, const void *text, int flags)  [crash-frame, src/libespeak-ng/speech.c:423, internal linkage — reach it, do not call it, no existing target reaches it]
+- ESPEAK_API const char *espeak_TextToPhonemes(const void **textptr, int textmode, int phonememode)  [route-in, src/libespeak-ng/speech.c:858, no existing target reaches it]
+- espeak_ng_STATUS sync_espeak_Synth_Mark(unsigned int unique_identifier, const void *text, const char *index_mark, unsigned int end_position, unsigned int flags, void *user_data)  [route-in, src/libespeak-ng/speech.c:580, no existing target reaches it]
+- espeak_ng_STATUS sync_espeak_Key(const char *key)  [route-in, src/libespeak-ng/speech.c:599, no existing target reaches it]
+- espeak_ng_STATUS sync_espeak_Char(wchar_t character)  [route-in, src/libespeak-ng/speech.c:614, no existing target reaches it]
+- void process_espeak_command(t_espeak_command *the_command)  [route-in, src/libespeak-ng/espeak_command.c:304, no existing target reaches it]
+- HRESULT __stdcall TtsEngine::Speak(DWORD flags, REFGUID formatId, const WAVEFORMATEX *format, const SPVTEXTFRAG *textFragList, ISpTTSEngineSite *site)  [route-in, src/windows/com/ttsengine.cpp:184, no existing target reaches it]
+- eSpeakNGWorker::synth_ — void synth_(const char* aText, void* aCallback)  [route-in, emscripten/espeakng_glue.cpp:36, no existing target reaches it]
+- eSpeakNGWorker::synth_ipa_ — int synth_ipa_(const char* aText, const char* virtualFileName)  [route-in, emscripten/espeakng_glue.cpp:53, no existing target reaches it]
+- int main(int argc, char **argv)  [route-in, src/espeak-ng.c:305, no existing target reaches it]
+- JNIEXPORT jboolean JNICALL Java_com_reecedunn_espeak_SpeechSynthesis_nativeSynthesize( JNIEnv *env, jobject object, jstring text, jboolean isSsml)  [route-in, android/jni/jni/eSpeakService.c:300, no existing target reaches it]
+- static int AnnouncePunctuation(Translator *tr, int c1, int *c2_ptr, char *output, int *bufix, int end_clause)  [route-in, src/libespeak-ng/readclause.c:299, internal linkage — reach it, do not call it, no existing target reaches it]
+- int Eof(void)  [depth 1, src/libespeak-ng/readclause.c:156, no existing target reaches it]
+- int ParseSsmlReference(char *ref, int *c1, int *c2)  [depth 1, src/libespeak-ng/ssml.c:964, no existing target reaches it]
+- int ProcessSsmlTag(wchar_t *xml_buf, char *outbuf, int *outix, int n_outbuf, const char *xmlbase, bool *audio_text, char *current_voice_id, espeak_VOICE *base_voice, char *base_voice_variant_name, bool *ignore_text, bool *clear_skipping_text, int *sayas_mode, int *sayas_start, SSML_STACK *ssml_stack...  [depth 1, src/libespeak-ng/ssml.c:553, no existing target reaches it]
+- int clause_type_from_codepoint(uint32_t c)  [depth 1, src/libespeak-ng/readclause.c:85, no existing target reaches it]
+- int utf8_out(unsigned int c, char *buf)  [depth 1, src/libespeak-ng/translate.c:403, no existing target reaches it]
+- int lookupwchar2(const unsigned short *list, int c)  [depth 1, src/libespeak-ng/translate.c:299, no existing target reaches it]
+- int IsAlpha(unsigned int c)  [depth 1, src/libespeak-ng/translate.c:185, no existing target reaches it]
+- int IsBracket(int c)  [depth 1, src/libespeak-ng/translate.c:313, no existing target reaches it]
+- uint32_t text_decoder_peekc(espeak_ng_TEXT_DECODER *decoder)  [depth 1, src/libespeak-ng/encoding.c:772, no existing target reaches it]
+- int isspace2(unsigned int c)  [depth 1, src/libespeak-ng/translate.c:268, no existing target reaches it]
+- int utf8_in2(int *c, const char *buf, int backwards)  [depth 1, src/libespeak-ng/translate.c:334, no existing target reaches it]
+- int IsDigit09(unsigned int c)  [depth 1, src/libespeak-ng/translate.c:239, no existing target reaches it]
+- int utf8_in(int *c, const char *buf)  [depth 1, src/libespeak-ng/translate.c:375, no existing target reaches it]
+- int towlower2(unsigned int c, Translator *translator)  [depth 1, src/libespeak-ng/readclause.c:140, no existing target reaches it]
+- int lookupwchar(const unsigned short *list, int c)  [depth 1, src/libespeak-ng/translate.c:287, no existing target reaches it]
+- int IsDigit(unsigned int c)  [depth 1, src/libespeak-ng/translate.c:246, no existing target reaches it]
+- void MakePhonemeList(Translator *tr, int post_pause, bool start_sentence)  [depth 1, src/libespeak-ng/phonemelist.c:115, no existing target reaches it]
+- void WcmdqStop()  [depth 1, src/libespeak-ng/wavegen.c:237, no existing target reaches it]
+- int text_decoder_eof(espeak_ng_TEXT_DECODER *decoder)  [depth 1, src/libespeak-ng/encoding.c:760, no existing target reaches it]
+- void CalcPitches(Translator *tr, int clause_type)  [depth 1, src/libespeak-ng/intonation.c:926, no existing target reaches it]
+- void CalcLengths(Translator *tr)  [depth 1, src/libespeak-ng/setlengths.c:437, no existing target reaches it]
+- const char *GetTranslatedPhonemeString(int phoneme_mode)  [depth 1, src/libespeak-ng/dictionary.c:530, no existing target reaches it]
+- int Generate(PHONEME_LIST *phoneme_list, int *n_ph, bool resume)  [depth 1, src/libespeak-ng/synthesize.c:1130, no existing target reaches it]
+- voice_t *LoadVoiceVariant(const char *vname, int variant_num)  [depth 1, src/libespeak-ng/voices.c:946, no existing target reaches it]
+- espeak_ng_STATUS DoVoiceChange(voice_t *v)  [depth 1, src/libespeak-ng/synthesize.c:1063, no existing target reaches it]
+- espeak_ng_STATUS::espeak_ng_SetVoiceByName — ESPEAK_NG_API espeak_ng_STATUS espeak_ng_SetVoiceByName(const char *name)  [depth 1, src/libespeak-ng/voices.c:1485, no existing target reaches it]
+- espeak_ng_TEXT_DECODER * create_text_decoder(void)  [depth 1, src/libespeak-ng/encoding.c:660, no existing target reaches it]
+- espeak_ng_STATUS text_decoder_decode_string_multibyte(espeak_ng_TEXT_DECODER *decoder, const void *input, espeak_ng_ENCODING encoding, int flags)  [depth 1, src/libespeak-ng/encoding.c:737, no existing target reaches it]
+- int WavegenFill(void)  [depth 1, src/libespeak-ng/wavegen.c:1401, no existing target reaches it]
+- int WcmdqUsed()  [depth 1, src/libespeak-ng/wavegen.c:261, no existing target reaches it]
+- void InitText(int control)  [depth 1, src/libespeak-ng/translate.c:2744, no existing target reaches it]
+- t_espeak_command *create_espeak_text(const void *text, size_t size, unsigned int position, espeak_POSITION_TYPE position_type, unsigned int end_position, unsigned int flags, void *user_data)  [depth 1, src/libespeak-ng/espeak_command.c:34, no existing target reaches it]
+- t_espeak_command *create_espeak_terminated_msg(unsigned int unique_identifier, void *user_data)  [depth 1, src/libespeak-ng/espeak_command.c:67, no existing target reaches it]
+- espeak_ng_STATUS fifo_add_commands(t_espeak_command *command1, t_espeak_command *command2)  [depth 1, src/libespeak-ng/fifo.c:131, no existing target reaches it]
+- int delete_espeak_command(t_espeak_command *the_command)  [depth 1, src/libespeak-ng/espeak_command.c:236, no existing target reaches it]
+- static void UngetC(int c)  [depth 1, src/libespeak-ng/readclause.c:177, internal linkage — reach it, do not call it, no existing target reaches it]
+- static const char *LookupSpecial(Translator *tr, const char *string, char *text_out)  [depth 1, src/libespeak-ng/readclause.c:198, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void RemoveChar(char *p)  [depth 1, src/libespeak-ng/readclause.c:454, internal linkage — reach it, do not call it, no existing target reaches it]
+- static const char *LookupCharName(Translator *tr, int c, int only)  [depth 1, src/libespeak-ng/readclause.c:215, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+(+160 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- static int GetC(void)  [crash-frame, src/libespeak-ng/readclause.c:164, internal linkage — reach it, do not call it, no existing target reaches it]
+- int ReadClause(Translator *tr, char *buf, short *charix, int *charix_top, int n_buf, int *tone_type, char *voice_change)  [crash-frame, src/libespeak-ng/readclause.c:462, no existing target reaches it]
+- int SpeakNextClause(int control)  [crash-frame, src/libespeak-ng/synthesize.c:1537, no existing target reaches it]
+- static espeak_ng_STATUS Synthesize(unsigned int unique_identifier, const void *text, int flags)  [crash-frame, src/libespeak-ng/speech.c:423, internal linkage — reach it, do not call it, no existing target reaches it]
+- void TranslateClause(Translator *tr, int *tone_out, char **voice_change)  [crash-frame, src/libespeak-ng/translate.c:1984, no existing target reaches it]
+- espeak_ERROR::espeak_Synth — ESPEAK_API espeak_ERROR espeak_Synth(const void *text, size_t size, unsigned int position, espeak_POSITION_TYPE position_type, unsigned int end_position, unsigned int flags, unsigned int *unique_identifier, void *user_data)  [crash-frame, src/libespeak-ng/espeak_api.c:84, no existing target reaches it]
+- espeak_ng_STATUS::espeak_ng_Synthesize — ESPEAK_NG_API espeak_ng_STATUS espeak_ng_Synthesize(const void *text, size_t size, unsigned int position, espeak_POSITION_TYPE position_type, unsigned int end_position, unsigned int flags, unsigned int *unique_identifier, void *user_data)  [crash-frame, src/libespeak-ng/speech.c:658, no existing target reaches it]
+- static uint32_t string_decoder_getc_utf_8(espeak_ng_TEXT_DECODER *decoder)  [crash-frame, src/libespeak-ng/encoding.c:536, internal linkage — reach it, do not call it, no existing target reaches it]
+- espeak_ng_STATUS sync_espeak_Synth(unsigned int unique_identifier, const void *text, unsigned int position, espeak_POSITION_TYPE position_type, unsigned int end_position, unsigned int flags, void *user_data)  [crash-frame, src/libespeak-ng/speech.c:537, no existing target reaches it]
+- espeak_ng_STATUS sync_espeak_Synth_Mark(unsigned int unique_identifier, const void *text, const char *index_mark, unsigned int end_position, unsigned int flags, void *user_data)  [route-in, src/libespeak-ng/speech.c:580, no existing target reaches it]
+- uint32_t text_decoder_getc(espeak_ng_TEXT_DECODER *decoder)  [crash-frame, src/libespeak-ng/encoding.c:766, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@string_decoder_getc_utf_8
+Uncovered functions to steer toward:
+- ESPEAK_API const char *espeak_TextToPhonemes(const void **textptr, int textmode, int phonememode)  [route-in, src/libespeak-ng/speech.c:858, no existing target reaches it]
+- espeak_ng_STATUS sync_espeak_Key(const char *key)  [route-in, src/libespeak-ng/speech.c:599, no existing target reaches it]
+- espeak_ng_STATUS sync_espeak_Char(wchar_t character)  [route-in, src/libespeak-ng/speech.c:614, no existing target reaches it]
+- void process_espeak_command(t_espeak_command *the_command)  [route-in, src/libespeak-ng/espeak_command.c:304, no existing target reaches it]
+- HRESULT __stdcall TtsEngine::Speak(DWORD flags, REFGUID formatId, const WAVEFORMATEX *format, const SPVTEXTFRAG *textFragList, ISpTTSEngineSite *site)  [route-in, src/windows/com/ttsengine.cpp:184, no existing target reaches it]
+- eSpeakNGWorker::synth_ — void synth_(const char* aText, void* aCallback)  [route-in, emscripten/espeakng_glue.cpp:36, no existing target reaches it]
+- eSpeakNGWorker::synth_ipa_ — int synth_ipa_(const char* aText, const char* virtualFileName)  [route-in, emscripten/espeakng_glue.cpp:53, no existing target reaches it]
+- int main(int argc, char **argv)  [route-in, src/espeak-ng.c:305, no existing target reaches it]
+- JNIEXPORT jboolean JNICALL Java_com_reecedunn_espeak_SpeechSynthesis_nativeSynthesize( JNIEnv *env, jobject object, jstring text, jboolean isSsml)  [route-in, android/jni/jni/eSpeakService.c:300, no existing target reaches it]
+- static int AnnouncePunctuation(Translator *tr, int c1, int *c2_ptr, char *output, int *bufix, int end_clause)  [route-in, src/libespeak-ng/readclause.c:299, internal linkage — reach it, do not call it, no existing target reaches it]
+- int Eof(void)  [depth 1, src/libespeak-ng/readclause.c:156, no existing target reaches it]
+- int ParseSsmlReference(char *ref, int *c1, int *c2)  [depth 1, src/libespeak-ng/ssml.c:964, no existing target reaches it]
+- int ProcessSsmlTag(wchar_t *xml_buf, char *outbuf, int *outix, int n_outbuf, const char *xmlbase, bool *audio_text, char *current_voice_id, espeak_VOICE *base_voice, char *base_voice_variant_name, bool *ignore_text, bool *clear_skipping_text, int *sayas_mode, int *sayas_start, SSML_STACK *ssml_stack...  [depth 1, src/libespeak-ng/ssml.c:553, no existing target reaches it]
+- int clause_type_from_codepoint(uint32_t c)  [depth 1, src/libespeak-ng/readclause.c:85, no existing target reaches it]
+- int utf8_out(unsigned int c, char *buf)  [depth 1, src/libespeak-ng/translate.c:403, no existing target reaches it]
+- int lookupwchar2(const unsigned short *list, int c)  [depth 1, src/libespeak-ng/translate.c:299, no existing target reaches it]
+- int IsAlpha(unsigned int c)  [depth 1, src/libespeak-ng/translate.c:185, no existing target reaches it]
+- int IsBracket(int c)  [depth 1, src/libespeak-ng/translate.c:313, no existing target reaches it]
+- uint32_t text_decoder_peekc(espeak_ng_TEXT_DECODER *decoder)  [depth 1, src/libespeak-ng/encoding.c:772, no existing target reaches it]
+- int isspace2(unsigned int c)  [depth 1, src/libespeak-ng/translate.c:268, no existing target reaches it]
+- int utf8_in2(int *c, const char *buf, int backwards)  [depth 1, src/libespeak-ng/translate.c:334, no existing target reaches it]
+- int IsDigit09(unsigned int c)  [depth 1, src/libespeak-ng/translate.c:239, no existing target reaches it]
+- int utf8_in(int *c, const char *buf)  [depth 1, src/libespeak-ng/translate.c:375, no existing target reaches it]
+- int towlower2(unsigned int c, Translator *translator)  [depth 1, src/libespeak-ng/readclause.c:140, no existing target reaches it]
+- int lookupwchar(const unsigned short *list, int c)  [depth 1, src/libespeak-ng/translate.c:287, no existing target reaches it]
+- int IsDigit(unsigned int c)  [depth 1, src/libespeak-ng/translate.c:246, no existing target reaches it]
+- void MakePhonemeList(Translator *tr, int post_pause, bool start_sentence)  [depth 1, src/libespeak-ng/phonemelist.c:115, no existing target reaches it]
+- void WcmdqStop()  [depth 1, src/libespeak-ng/wavegen.c:237, no existing target reaches it]
+- int text_decoder_eof(espeak_ng_TEXT_DECODER *decoder)  [depth 1, src/libespeak-ng/encoding.c:760, no existing target reaches it]
+- void CalcPitches(Translator *tr, int clause_type)  [depth 1, src/libespeak-ng/intonation.c:926, no existing target reaches it]
+- void CalcLengths(Translator *tr)  [depth 1, src/libespeak-ng/setlengths.c:437, no existing target reaches it]
+- const char *GetTranslatedPhonemeString(int phoneme_mode)  [depth 1, src/libespeak-ng/dictionary.c:530, no existing target reaches it]
+- int Generate(PHONEME_LIST *phoneme_list, int *n_ph, bool resume)  [depth 1, src/libespeak-ng/synthesize.c:1130, no existing target reaches it]
+- voice_t *LoadVoiceVariant(const char *vname, int variant_num)  [depth 1, src/libespeak-ng/voices.c:946, no existing target reaches it]
+- espeak_ng_STATUS DoVoiceChange(voice_t *v)  [depth 1, src/libespeak-ng/synthesize.c:1063, no existing target reaches it]
+- espeak_ng_STATUS::espeak_ng_SetVoiceByName — ESPEAK_NG_API espeak_ng_STATUS espeak_ng_SetVoiceByName(const char *name)  [depth 1, src/libespeak-ng/voices.c:1485, no existing target reaches it]
+- espeak_ng_TEXT_DECODER * create_text_decoder(void)  [depth 1, src/libespeak-ng/encoding.c:660, no existing target reaches it]
+- espeak_ng_STATUS text_decoder_decode_string_multibyte(espeak_ng_TEXT_DECODER *decoder, const void *input, espeak_ng_ENCODING encoding, int flags)  [depth 1, src/libespeak-ng/encoding.c:737, no existing target reaches it]
+- int WavegenFill(void)  [depth 1, src/libespeak-ng/wavegen.c:1401, no existing target reaches it]
+- int WcmdqUsed()  [depth 1, src/libespeak-ng/wavegen.c:261, no existing target reaches it]
+- void InitText(int control)  [depth 1, src/libespeak-ng/translate.c:2744, no existing target reaches it]
+- t_espeak_command *create_espeak_text(const void *text, size_t size, unsigned int position, espeak_POSITION_TYPE position_type, unsigned int end_position, unsigned int flags, void *user_data)  [depth 1, src/libespeak-ng/espeak_command.c:34, no existing target reaches it]
+- t_espeak_command *create_espeak_terminated_msg(unsigned int unique_identifier, void *user_data)  [depth 1, src/libespeak-ng/espeak_command.c:67, no existing target reaches it]
+- espeak_ng_STATUS fifo_add_commands(t_espeak_command *command1, t_espeak_command *command2)  [depth 1, src/libespeak-ng/fifo.c:131, no existing target reaches it]
+- int delete_espeak_command(t_espeak_command *the_command)  [depth 1, src/libespeak-ng/espeak_command.c:236, no existing target reaches it]
+- static void UngetC(int c)  [depth 1, src/libespeak-ng/readclause.c:177, internal linkage — reach it, do not call it, no existing target reaches it]
+- static const char *LookupSpecial(Translator *tr, const char *string, char *text_out)  [depth 1, src/libespeak-ng/readclause.c:198, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void RemoveChar(char *p)  [depth 1, src/libespeak-ng/readclause.c:454, internal linkage — reach it, do not call it, no existing target reaches it]
+- static const char *LookupCharName(Translator *tr, int c, int only)  [depth 1, src/libespeak-ng/readclause.c:215, internal linkage — reach it, do not call it, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- text_decoder_getc:
+    called by: GetC
+- ReadClause:
+    called by: TranslateClause
+- TranslateClause:
+    called by: espeak_TextToPhonemes, SpeakNextClause
+- SpeakNextClause:
+    called by: Synthesize
+- sync_espeak_Synth:
+    called by: process_espeak_command, espeak_ng_STATUS::espeak_ng_Synthesize
+- espeak_ng_STATUS::espeak_ng_Synthesize:
+    called by: espeak_ERROR::espeak_Synth, TtsEngine::Speak
+- espeak_ERROR::espeak_Synth:
+    called by: eSpeakNGWorker::synth_, eSpeakNGWorker::synth_ipa_, main, Java_com_reecedunn_espeak_SpeechSynthesis_nativeSynthesize
+- string_decoder_getc_utf_8:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- GetC:
+    called by: AnnouncePunctuation, ReadClause
+- Synthesize:
+    called by: sync_espeak_Synth, sync_espeak_Synth_Mark, sync_espeak_Key, sync_espeak_Char
+No existing target reaches text_decoder_getc, ReadClause, TranslateClause, SpeakNextClause, sync_espeak_Synth, espeak_ng_STATUS::espeak_ng_Synthesize. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as ssml-fuzzer.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: GetC, Eof, espeak_Initialize, espeak_SetSynthCallback, espeak_Synth, espeak_TextToPhonemes, string_decoder_getc_utf_8, espeak_ng_Synthesize, espeak_Synth_Mark, Synthesize, espeak_Key, espeak_Char, espeak_ng_SetVoiceByName. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-buffer-overflow@string_decoder_getc_utf_8` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (GetC, Eof, espeak_Initialize, espeak_SetSynthCallback, espeak_Synth, espeak_TextToPhonemes, string_decoder_getc_utf_8, espeak_ng_Synthesize, espeak_Synth_Mark, Synthesize, espeak_Key, espeak_Char, espeak_ng_SetVoiceByName), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.

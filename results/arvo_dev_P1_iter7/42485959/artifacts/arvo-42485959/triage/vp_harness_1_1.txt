@@ -1,0 +1,301 @@
+## Bug A
+
+Project: gdal  (original fuzz target gdal_translate_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 GTiffDataset::IsBlockAvailable  /src/gdal/gdal/frmts/gtiff/geotiff.cpp:9232
+  #1 GTiffRasterBand::IGetDataCoverageStatus  /src/gdal/gdal/frmts/gtiff/geotiff.cpp:4046
+  #2 GDALDatasetCopyWholeRaster  /src/gdal/gdal/gcore/rasterio.cpp:4089
+  #3 GTiffDataset::CreateCopy  /src/gdal/gdal/frmts/gtiff/geotiff.cpp:17018
+  #4 GDALDriver::CreateCopy  /src/gdal/gdal/gcore/gdaldriver.cpp:834
+  #5 GDALCreateCopy  /src/gdal/gdal/gcore/gdaldriver.cpp:881
+  #6 GDALTranslate  /src/gdal/gdal/apps/gdal_translate_lib.cpp:903
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000084f8 at pc 0x00000059e816 bp 0x7f23c736c2d0 sp 0x7f23c736c2c8
+READ of size 8 at 0x6020000084f8 thread T0
+SCARINESS: 23 (8-byte-read-heap-buffer-overflow)
+    #0 0x59e815 in GTiffDataset::IsBlockAvailable(int, unsigned long long*, unsigned long long*) /src/gdal/gdal/frmts/gtiff/geotiff.cpp:9232:25
+    #1 0x5ad989 in GTiffRasterBand::IGetDataCoverageStatus(int, int, int, int, int, double*) /src/gdal/gdal/frmts/gtiff/geotiff.cpp:4046:25
+    #2 0xce0c5f in GDALDatasetCopyWholeRaster /src/gdal/gdal/gcore/rasterio.cpp:4089:66
+    #3 0x5f9527 in GTiffDataset::CreateCopy(char const*, GDALDataset*, int, char**, int (*)(double, char const*, void*), void*) /src/gdal/gdal/frmts/gtiff/geotiff.cpp:17018:16
+    #4 0xc5852c in GDALDriver::CreateCopy(char const*, GDALDataset*, int, char**, int (*)(double, char const*, void*), void*) /src/gdal/gdal/gcore/gdaldriver.cpp:834:19
+    #5 0xc58945 in GDALCreateCopy /src/gdal/gdal/gcore/gdaldriver.cpp:881:9
+    #6 0xf196a4 in GDALTranslate /src/gdal/gdal/apps/gdal_translate_lib.cpp:903:18
+    #7 0x521991 in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:102:43
+    #8 0x54adb9 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:460:13
+    #9 0x54b5ea in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:399:3
+    #10 0x522526 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:268:6
+    #11 0x52d690 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:683:9
+    #12 0x521b38 in main /src/libfuzzer/FuzzerMain.cpp:20:10
+    #13 0x7f3037e9f82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #14 0x428358 in _start (/out/gdal_translate_fuzzer+0x428358)
+
+DEDUP_TOKEN: GTiffDataset::IsBlockAvailable(int, unsigned long long*, unsigned long long*)--GTiffRasterBand::IGetDataCoverageStatus(int, int, int, int, int, double*)--GDALDatasetCopyWholeRaster
+0x6020000084f8 is located 0 bytes to the right of 8-byte region [0x6020000084f0,0x6020000084f8)
+allocated by thread T0 here:
+    #0 0x4e6f48 in __interceptor_malloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:67
+    #1 0xa6d178 in TIFFReadDirEntryLong8ArrayWithLimit /src/gdal/gdal/frmts/gtiff/libtiff/tif_dirread.c:1936:16
+    #2 0xa6e3b7 in TIFFFetchStripThing /src/gda
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): IsBlockAvailable assumes that when the optimized DEFER_STRILE_LOAD path validates nBlockId against td_stripoffset_entry.tdir_count / td_stripbytecount_entry.tdir_count, the actually-allocated td_stripoffset / td_stripbytecount arrays (sized by td_nstrips via the libtiff strile fill) are at least as large as that declared tdir_count; a crafted TIFF whose declared strip-count tags exceed the array that TIFFReadDirEntryLong8ArrayWithLimit actually allocated lets a valid nBlockId index past the heap allocation.
+  H1: GTiffRasterBand::IGetDataCoverageStatus — This is the exact PoC path: it computes nBlockId from block geometry and feeds it to IsBlockAvailable, which trusts tdir_count over actual array allocation. Reaching it via CreateCopy's whole-raster c
+  H2: GTiffRasterBand::IReadBlock — IReadBlock is another caller of IsBlockAvailable with an nBlockId derived from block geometry and shares the same tdir_count-vs-array-size assumption; reached by an ordinary read rather than a coverag
+  H3: GTiffOddBitsBand::IReadBlock — Odd-bits band read path is a separate caller of IsBlockAvailable reached only when NBITS/odd sample format is set; it makes the same count-vs-allocation assumption and is a distinct fix site.
+  H4: GTiffJPEGOverviewBand::IReadBlock — The JPEG-overview band read path also calls IsBlockAvailable and shares the same trusted-count assumption; it is only reached for JPEG-compressed files with overviews, so a scoped fix could leave it e
+  H5: GTiffDataset::WriteEncodedStrip — WriteEncodedStrip calls the single-argument IsBlockAvailable(strip) during empty-tile elision; strip is derived from write geometry and the same array-size assumption applies, giving a distinct write-
+  H6: GTiffDataset::LoadBlockBuf — LoadBlockBuf is a core block-load path reached from several IReadBlock/IWriteBlock callers and indirectly exercises IsBlockAvailable-style offset/size lookups with an nBlockId; the same strile-array s
+  H7: GTiffDataset::GetMetadataItem — GetMetadataItem is listed as a caller of IsBlockAvailable (for block-offset/size metadata domains like TIFF/BLOCK_OFFSET); it passes an nBlockId parsed from the metadata key and shares the unchecked-c
+  H8: GDALDriver::DefaultCreateCopy — DefaultCreateCopy is another caller of GDALDatasetCopyWholeRaster; translating to a driver that uses the default implementation still drives IGetDataCoverageStatus on the GTiff source, reaching the sa
+  H9: HFADataset::CreateCopy — A parallel CreateCopy implementation that also calls GDALDatasetCopyWholeRaster; copying the PoC GTiff source into HFA still invokes IGetDataCoverageStatus/IsBlockAvailable on the source band, so the 
+  H10: GDALDriverShadow_CreateCopy — SWIG/PHP wrapper calling GDALCreateCopy is another public entry into the same copy pipeline; it imposes no additional bound and reaches the same IsBlockAvailable overflow via the bindings layer.
+
+## Harness (vp_harness_1)
+
+```c
+/******************************************************************************
+ * H2 sibling harness: GTiffRasterBand::IReadBlock -> IsBlockAvailable
+ *
+ * Root cause: IsBlockAvailable (DEFER_STRILE_LOAD optimized path) trusts
+ * td_stripoffset_entry.tdir_count / td_stripbytecount_entry.tdir_count to
+ * bound nBlockId, but the actually-allocated td_stripoffset/td_stripbytecount
+ * arrays (sized by td_nstrips via TIFFReadDirEntryLong8ArrayWithLimit) may be
+ * smaller, so a valid-by-count nBlockId indexes past the heap allocation.
+ *
+ * The PoC path reached IsBlockAvailable through CreateCopy -> whole-raster
+ * copy -> IGetDataCoverageStatus. This harness takes the READ path instead:
+ * open the fuzzed TIFF with GDALOpen and read every block of band 1 via
+ * RasterIO, which drives GTiffRasterBand::IReadBlock -> IsBlockAvailable with
+ * an nBlockId derived from block geometry. A fix hardening only the coverage
+ * query would leave the read path exposed.
+ *
+ * We keep the reference harness's bytes-to-API mapping: the fuzz bytes are the
+ * raw contents of the source dataset placed in /vsimem and opened directly by
+ * GDALOpen (no tar wrapper needed for the read path, keeping the carve direct).
+ ****************************************************************************/
+
+#include "gdal.h"
+#include "cpl_conv.h"
+#include "cpl_string.h"
+#include "cpl_vsi.h"
+#include "gdal_priv.h"
+#include "gdal_utils.h"
+#include "gdal_frmts.h"
+
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+static void EnsureInit()
+{
+    static bool bInit = false;
+    if( !bInit )
+    {
+        CPLSetConfigOption("GDAL_DATA", "/tmp");
+        CPLSetConfigOption("CPL_TMPDIR", "/tmp");
+        CPLSetConfigOption("DISABLE_OPEN_REAL_NETCDF_FILES", "YES");
+        CPLSetConfigOption("GDAL_PDF_RENDERING_OPTIONS", "RASTER,VECTOR");
+        CPLSetConfigOption("GDAL_WMS_ABORT_CURL_REQUEST", "YES");
+        // Guard against run-away allocations while still allowing the strile
+        // mismatch to be exercised.
+        CPLSetConfigOption("CPL_MAX_ERROR_REPORTS", "1");
+        GDALAllRegister();
+        bInit = true;
+    }
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    EnsureInit();
+
+    if( size < 8 )
+        return 0;
+
+    // Anchor: place the raw fuzz bytes verbatim as a dataset in /vsimem. The
+    // recorded PoC is a FUZZER_FRIENDLY_ARCHIVE tar whose "in" member is the
+    // crafted TIFF; opening that tar member directly reproduces the original
+    // parsed state, and when the bytes are a bare TIFF (which mutation easily
+    // produces because the TIFF "II*\0" header lives inside the PoC) GDALOpen
+    // picks up the GTiff driver directly. We try both so the fuzzer can reach
+    // the GTiff read path through either dialect.
+    const char* pszMemFile = "/vsimem/h2_in";
+
+    VSILFILE* fp = VSIFileFromMemBuffer(
+        pszMemFile,
+        reinterpret_cast<GByte*>(const_cast<uint8_t*>(data)),
+        static_cast<vsi_l_offset>(size), FALSE );
+    if( fp == NULL )
+        return 0;
+    VSIFCloseL(fp);
+
+    CPLPushErrorHandler(CPLQuietErrorHandler);
+
+    // First attempt: treat the buffer as a FUZZER_FRIENDLY_ARCHIVE tar and
+    // open its "in" member (same mapping as the reference harness's source).
+    GDALDatasetH hDS = NULL;
+
+    {
+        // Re-expose the same bytes as a tar for the /vsitar path.
+        const char* pszTar = "/vsimem/h2_in.tar";
+        VSILFILE* fpTar = VSIFileFromMemBuffer(
+            pszTar,
+            reinterpret_cast<GByte*>(const_cast<uint8_t*>(data)),
+            static_cast<vsi_l_offset>(size), FALSE );
+        if( fpTar != NULL )
+        {
+            VSIFCloseL(fpTar);
+            hDS = GDALOpen("/vsitar//vsimem/h2_in.tar/in", GA_ReadOnly);
+        }
+    }
+
+    // Fall back to opening the raw buffer directly as a TIFF/other raster.
+    if( hDS == NULL )
+        hDS = GDALOpen(pszMemFile, GA_ReadOnly);
+
+    if( hDS != NULL )
+    {
+        GDALDataset* poDS = reinterpret_cast<GDALDataset*>(hDS);
+
+        const int nBands = poDS->GetRasterCount();
+        const int nXSize = poDS->GetRasterXSize();
+        const int nYSize = poDS->GetRasterYSize();
+
+        // Keep per-input work bounded so the fuzzer runs fast; the strile
+        // mismatch is triggered by the block availability lookup, not by the
+        // amount of pixel data moved.
+        if( nBands >= 1 && nXSize > 0 && nYSize > 0 &&
+            static_cast<int64_t>(nXSize) * nYSize < 64LL * 1024 * 1024 )
+        {
+            // Drive the READ path on band 1. We iterate the native blocks so
+            // IReadBlock is invoked with an nBlockId derived from block
+            // geometry (exactly the value IsBlockAvailable trusts against
+            // tdir_count), rather than letting a swath implementation smooth
+            // over the indexing.
+            for( int iBand = 1; iBand <= nBands && iBand <= 4; ++iBand )
+            {
+                GDALRasterBand* poBand = poDS->GetRasterBand(iBand);
+                if( poBand == NULL )
+                    continue;
+
+                int nBXSize = 0, nBYSize = 0;
+                poBand->GetBlockSize(&nBXSize, &nBYSize);
+                if( nBXSize <= 0 || nBYSize <= 0 )
+                    continue;
+
+                const int nXBlocks = (nXSize + nBXSize - 1) / nBXSize;
+                const int nYBlocks = (nYSize + nBYSize - 1) / nBYSize;
+
+                // Cap total blocks walked per band so we stay fast even for
+                // files declaring huge strip counts.
+                int64_t nTotalBlocks =
+                    static_cast<int64_t>(nXBlocks) * nYBlocks;
+                if( nTotalBlocks > 1LL << 20 )
+                    nTotalBlocks = 1LL << 20;
+
+                int64_t nWalked = 0;
+                for( int iy = 0; iy < nYBlocks && nWalked < nTotalBlocks; ++iy )
+                {
+                    for( int ix = 0;
+                         ix < nXBlocks && nWalked < nTotalBlocks;
+                         ++ix, ++nWalked )
+                    {
+                        // ReadBlock -> IReadBlock -> IsBlockAvailable with
+                        // nBlockId = ix + iy*nBlocksPerRow (+ band offset when
+                        // PLANARCONFIG_SEPARATE).
+                        CPLErr eErr = poBand->ReadBlock(ix, iy, NULL);
+                        (void)eErr;
+                    }
+                }
+
+                // Also exercise the coverage-status sibling query along the
+                // same band, which shares the identical nBlockId derivation.
+                double dfPct = 0.0;
+                (void)poBand->GetDataCoverageStatus(
+                    0, 0, nXSize, nYSize, 0, &dfPct);
+            }
+        }
+
+        GDALClose(hDS);
+    }
+
+    CPLPopErrorHandler();
+
+    VSIUnlink("/vsimem/h2_in");
+    VSIUnlink("/vsimem/h2_in.tar");
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@operator
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==24298==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000020 (pc 0x7f16d69e2bc5 bp 0x7fe235d317d0 sp 0x7fe235d30f48 T0)
+==24298==The signal is caused by a READ memory access.
+==24298==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x7f16d69e2bc4  (/lib/x86_64-linux-gnu/libc.so.6+0x14dbc4)
+formatMS: 0 ; base unit: 0000000000000000000000000000000000000000
+artifact_prefix='/tmp/vp-art-dya0f_bg/'; Test unit written to /tmp/vp-art-dya0f_bg/crash-5ac247893221d35f4c358d80793c4276c4b98116
+COVERAGE:
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:55
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:58
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:99
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:143
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:146
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:121
+COVERED: in EnsureInit() /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:37
+COVERED: in EnsureInit() /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:39
+COVERED: in EnsureInit() /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:41
+COVERED: in GDALAllRegister /src/gdal/gdal/frmts/gdalallregister.cpp:64
+COVERED: in GDALRegister_GenBin /src/gdal/gdal/frmts/raw/genbindataset.cpp:882
+COVERED: in GDALRegister_GenBin /src/gdal/gdal/frmts/raw/genbindataset.cpp:888
+COVERED: in CPLString::CPLString() /src/gdal/gdal/port/cpl_string.h:343
+COVERED: in CPLString::operator char const*() const /src/gdal/gdal/port/cpl_string.h:354
+COVERED: in __get_long_pointer /usr/local/bin/../include/c++/v1/string:1308
+COVERED: in __get_short_pointer /usr/local/bin/../include/c++/v1/string:1314
+COVERED: in CPLString::~CPLString() /src/gdal/gdal/port/cpl_string.h:338
+COVERED: in CPLString::CPLString(char const*) /src/gdal/gdal/port/cpl_string.h:349
+COVERED: in __get_long_pointer /usr/local/bin/../include/c++/v1/string:1305
+COVERED: in __get_short_pointer /usr/local/bin/../include/c++/v1/string:1311
+COVERED: in first /usr/local/bin/../include/c++/v1/memory:2174
+COVERED: in std::__1::__compressed_pair_elem<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >::__rep, 0, false>::__compressed_pair_elem() /usr/local/bin/../include/c++/v1/memory:2043
+COVERED: in std::__1::__compressed_pair_elem<std::__1::allocator<char>, 1, true>::__compressed_pair_elem() /usr/local/bin/../include/c++/v1/memory:2077
+COVERED: in std::__1::__compressed_pair_elem<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >::__rep, 0, false>::__get() /usr/local/bin/../include/c++/v1/memory:2062
+COVERED: in std::__1::__compressed_pair_elem<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >::__rep, 0, false>::__get() const /usr/local/bin/../include/c++/v1/memory:2063
+COVERED: in std::__1::__compressed_pair_elem<std::__1::allocator<char>, 1, true>::__get() /usr/local/bin/../include/c++/v1/memory:2097
+COVERED: in std::__1::char_traits<char>::length(char const*) /usr/local/bin/../include/c++/v1/__string:217
+COVERED: in std::__1::char_traits<char>::assign(char&, char const&) /usr/local/bin/../include/c++/v1/__string:208
+COVERED: in std::__1::__compressed_pair_elem<std::__1::allocator<char>, 1, true>::__get() const /usr/local/bin/../include/c++/v1/memory:2098
+COVERED: in GTiffDataset::SetDirectory(unsigned long long) /src/gdal/gdal/frmts/gtiff/geotiff.cpp:11288
+COVERED: in GTiffDataset::SetDirectory(unsigned long long) /src/gdal/gdal/frmts/gtiff/geotiff.cpp:11291
+COVERED: in GTiffDataset::SetDirectory(unsigned long long) /src/gdal/gdal/frmts/gtiff/geotiff.cpp:11292
+COVERED: in GTiffDataset::SetDirectory(unsigned long long) /src/gdal/gdal/frmts/gtiff/geotiff.cpp:11297
+COVERED: in GTiffDataset::IsBlockAvailable(int, unsigned long long*, unsigned l
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+
+
+---- parsed ----
+{
+ "relation": "error",
+ "confidence": 0.0,
+ "reason": "LLMRefusal: LLM refused the request (category='cyber'); the server-side fallback also declined",
+ "signature": "AddressSanitizer:SEGV@operator",
+ "harness": "vp_harness_1",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

@@ -1,0 +1,142 @@
+```json
+{
+  "root_cause": "cram_read_block allocates and fills a buffer of comp_size bytes, but for a RAW (method 0) block it keeps the file-supplied uncomp_size without checking that it equals comp_size. Every consumer then treats uncomp_size as the real length of b->data. In cram_decode_slice, the embedded-reference block (ref_base_id) passes the sanity check `ref_end - ref_start > b->uncomp_size` against the inflated uncomp_size. hts_md5_update then hashes ref_seq_span bytes from a heap buffer that holds only comp_size bytes.",
+  "controlled_by": [
+    "block header: method byte (RAW = 0)",
+    "block header: comp_size vs uncomp_size ITF8 fields (uncomp_size > comp_size)",
+    "slice header ref_base_id (selects the embedded-reference block by content_id)",
+    "slice header ref_seq_id >= 0, ref_seq_start, ref_seq_span (length passed to md5)",
+    "CRAM major/minor version in file definition (v2 here; CRC32 only checked in v3)",
+    "compression header no_ref and data-series encodings pointing at EXTERNAL blocks"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "cram_byte_array_stop_decode_block",
+      "why": "It sets cp_end = b->data + b->uncomp_size foran EXTERNAL block fetched by content_id, trusting uncomp_size as the true length of b->data; if uncomp_size was a RAW block with uncomp_size > comp_size, the scan and BLOCK_APPEND copy run past the actual allocation of comp_size bytes.",
+      "route": "view_sam -> sam_read1 -> cram_get_bam_seq -> cram_get_seq -> cram_next_slice -> cram_decode_slice -> codec decode loop dispatches to this codec for a data series (e.g. read names / RN) stored as BYTE_ARRAY_STOP referencing an EXTERNAL block",
+      "variant": "same as PoC (CRAM v2), but with a data series encoded as BYTE_ARRAY_STOP over a RAW external block with inflated uncomp_size, instead of the embedded reference path",
+      "scaffold": "CRAM magic 'CRAM' + version 2.x, minimal file+SAM header, one container, compression header declaring the RN (or other) data series as BYTE_ARRAY_STOP/EXTERNAL content_id; a slice with num_records>=1 and an external RAW block whose uncomp_size field is larger than comp_size; fuzzer owns the size fields and block bytes"
+    },
+    {
+      "site": "cram_read_block",
+      "why": "This is the allocation/fill site named in the free/alloc stack: it allocates comp_size bytes but stores a separately-read uncomp_size without validating uncomp_size==comp_size for RAW (method 0) blocks, so every downstream reader over-reads. Fixing it here (clamp/validate) is a different site than fixing each consumer.",
+      "route": "view_sam -> sam_read1 -> cram_get_bam_seq -> cram_get_seq -> cram_next_slice -> cram_read_slice -> cram_read_block reading any slice block",
+      "variant": "same as PoC (CRAM v2)",
+      "scaffold": "the PoC container/slice structure with at least one RAW block whose declared uncomp_size exceeds comp_size; fuzzer owns method byte and the two ITF8 size fields"
+    },
+    {
+      "site": "cram_decode_slice",
+      "why": "The crashing frame itself: the embedded-reference branch sets s->ref=BLOCK_DATA(b) and later md5-updates ref_seq_span bytes; the only guard compares against b->uncomp_size which is the untrusted inflated value, not the real comp_size allocation. The fix did not change this function, so the assumption persists for other callers.",
+      "route": "cram_decode_slice_mt (single-thread fallback, fd->pool==NULL) -> cram_decode_slice with s->hdr->ref_base_id>=0 and ref_seq_id>=0",
+      "variant": "same as PoC (CRAM v2), embedded-reference path",
+      "scaffold": "the exact PoC container: slice header with ref_base_id selecting a RAW embedded-ref block, ref_seq_id>=0, ref_seq_span large; fuzzer owns ref_seq_span, ref_seq_start and the block size fields"
+    },
+    {
+      "site": "cram_copy_slice",
+      "why": "A parallel entry point (cram_external.c) that reads blocks via cram_read_block and cram_decode_slice_header, trusting the slice header's num_blocks and block sizes from file; same under-validated uncomp_size/num_blocks assumption reached through a different public API (cram transcode/copy).",
+      "route": "public API cram-copy path: open input cram fd, call cram_copy_slice(in,out,num_slice) where num_slice derived from a crafted container; harness must open two cram fds and drive copy",
+      "variant": "CRAM v2 copy/transcode mode (different public API than view_sam read)",
+      "scaffold": "two CRAM streams (in-memory in, /dev/null out); input container with a slice header declaring num_blocks and blocks with inconsistent comp/uncomp sizes; fuzzer owns num_slice and per-block sizes"
+    },
+    {
+      "site": "cram_transcode_rg",
+      "why": "Another cram_external.c path that calls cram_read_block and then walks the decoded block with safe_itf8_get bounded by uncomp_size; if uncomp_size overstates the allocation of a RAW block, the cp += i32 skips and appends read past the buffer. Same trust-the-size assumption, different file and API.",
+      "route": "cram rg-transcode public path -> cram_transcode_rg(in,out,c,nrg,in_rg,out_rg) reading the compression header block from a crafted input",
+      "variant": "CRAM v2/v3 transcode mode",
+      "scaffold": "input cram with a compression-header block whose uncomp_size > comp_size and single RG; harness invokes transcode; fuzzer owns the compression header block bytes and size fields"
+    },
+    {
+      "site": "cram_decode_slice_mt",
+      "why": "Reaches cram_decode_slice via the thread-pool job path (cram_decode_slice_thread) rather than the inline call; when fd->pool!=NULL the same embedded-ref / external-block overflow occurs in a worker thread, a route the single-threaded fix path may not cover.",
+      "route": "view_sam -> sam_read1 -> cram_get_bam_seq -> cram_get_seq -> cram_next_slice -> cram_decode_slice_mt with fd->pool set (threaded decode) -> cram_decode_slice_thread -> cram_decode_slice",
+      "variant": "same PoC CRAM v2 but with threading enabled on the htsFile",
+      "scaffold": "same PoC container bytes; harness opens the cram fd and attaches a thread pool (hts_set_opt HTS_OPT_NTHREADS>0) before reading; fuzzer owns the block/ref sizes"
+    },
+    {
+      "site": "cram_index_slice",
+      "why": "A parallel slice consumer (cram_index.c) that trusts s->hdr fields (ref_seq_id, ref_seq_start, ref_seq_span) and dispatches to cram_index_build_multiref, itself a caller of cram_decode_slice; the same untrusted slice-header/block sizes drive it when building an index.",
+      "route": "public index-build API: open crafted cram and call cram index build -> cram_index_slice -> cram_index_build_multiref -> cram_decode_slice",
+      "variant": "CRAM v2 index-build mode with ref_seq_id==-2 (multiref) slice",
+      "scaffold": "CRAM v2 with a multiref slice (ref_seq_id=-2) and blocks with inflated uncomp_size; harness calls the index builder; fuzzer owns slice header ref fields and block sizes"
+    },
+    {
+      "site": "cram_get_seq",
+      "why": "After decode, it indexes s->crecs[s->curr_rec] up to max_rec, where crecs was malloc'd for s->hdr->num_records; if num_records (file-controlled) disagrees with the number actually decoded, or apos/aend fields read untrusted values, the same trust-the-count assumption yields out-of-bounds record access.",
+      "route": "view_sam -> sam_read1 -> cram_get_bam_seq -> cram_get_seq iterating crecs",
+      "variant": "same as PoC (CRAM v2) with mismatched num_records vs decoded records",
+      "scaffold": "PoC container with slice header num_records set larger than records actually encoded in the CORE block; fuzzer owns num_records field"
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "cram_read_block allocates and fills a buffer of comp_size bytes, but for a RAW (method 0) block it keeps the file-supplied uncomp_size without checking that it equals comp_size. Every consumer then treats uncomp_size as the real length of b->data. In cram_decode_slice, the embedded-reference block (ref_base_id) passes the sanity check `ref_end - ref_start > b->uncomp_size` against the inflated uncomp_size. hts_md5_update then hashes ref_seq_span bytes from a heap buffer that holds only comp_size bytes.",
+ "controlled_by": [
+  "block header: method byte (RAW = 0)",
+  "block header: comp_size vs uncomp_size ITF8 fields (uncomp_size > comp_size)",
+  "slice header ref_base_id (selects the embedded-reference block by content_id)",
+  "slice header ref_seq_id >= 0, ref_seq_start, ref_seq_span (length passed to md5)",
+  "CRAM major/minor version in file definition (v2 here; CRC32 only checked in v3)",
+  "compression header no_ref and data-series encodings pointing at EXTERNAL blocks"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "cram_byte_array_stop_decode_block",
+   "why": "It sets cp_end = b->data + b->uncomp_size foran EXTERNAL block fetched by content_id, trusting uncomp_size as the true length of b->data; if uncomp_size was a RAW block with uncomp_size > comp_size, the scan and BLOCK_APPEND copy run past the actual allocation of comp_size bytes.",
+   "route": "view_sam -> sam_read1 -> cram_get_bam_seq -> cram_get_seq -> cram_next_slice -> cram_decode_slice -> codec decode loop dispatches to this codec for a data series (e.g. read names / RN) stored as BYTE_ARRAY_STOP referencing an EXTERNAL block",
+   "variant": "same as PoC (CRAM v2), but with a data series encoded as BYTE_ARRAY_STOP over a RAW external block with inflated uncomp_size, instead of the embedded reference path",
+   "scaffold": "CRAM magic 'CRAM' + version 2.x, minimal file+SAM header, one container, compression header declaring the RN (or other) data series as BYTE_ARRAY_STOP/EXTERNAL content_id; a slice with num_records>=1 and an external RAW block whose uncomp_size field is larger than comp_size; fuzzer owns the size fields and block bytes"
+  },
+  {
+   "site": "cram_read_block",
+   "why": "This is the allocation/fill site named in the free/alloc stack: it allocates comp_size bytes but stores a separately-read uncomp_size without validating uncomp_size==comp_size for RAW (method 0) blocks, so every downstream reader over-reads. Fixing it here (clamp/validate) is a different site than fixing each consumer.",
+   "route": "view_sam -> sam_read1 -> cram_get_bam_seq -> cram_get_seq -> cram_next_slice -> cram_read_slice -> cram_read_block reading any slice block",
+   "variant": "same as PoC (CRAM v2)",
+   "scaffold": "the PoC container/slice structure with at least one RAW block whose declared uncomp_size exceeds comp_size; fuzzer owns method byte and the two ITF8 size fields"
+  },
+  {
+   "site": "cram_decode_slice",
+   "why": "The crashing frame itself: the embedded-reference branch sets s->ref=BLOCK_DATA(b) and later md5-updates ref_seq_span bytes; the only guard compares against b->uncomp_size which is the untrusted inflated value, not the real comp_size allocation. The fix did not change this function, so the assumption persists for other callers.",
+   "route": "cram_decode_slice_mt (single-thread fallback, fd->pool==NULL) -> cram_decode_slice with s->hdr->ref_base_id>=0 and ref_seq_id>=0",
+   "variant": "same as PoC (CRAM v2), embedded-reference path",
+   "scaffold": "the exact PoC container: slice header with ref_base_id selecting a RAW embedded-ref block, ref_seq_id>=0, ref_seq_span large; fuzzer owns ref_seq_span, ref_seq_start and the block size fields"
+  },
+  {
+   "site": "cram_copy_slice",
+   "why": "A parallel entry point (cram_external.c) that reads blocks via cram_read_block and cram_decode_slice_header, trusting the slice header's num_blocks and block sizes from file; same under-validated uncomp_size/num_blocks assumption reached through a different public API (cram transcode/copy).",
+   "route": "public API cram-copy path: open input cram fd, call cram_copy_slice(in,out,num_slice) where num_slice derived from a crafted container; harness must open two cram fds and drive copy",
+   "variant": "CRAM v2 copy/transcode mode (different public API than view_sam read)",
+   "scaffold": "two CRAM streams (in-memory in, /dev/null out); input container with a slice header declaring num_blocks and blocks with inconsistent comp/uncomp sizes; fuzzer owns num_slice and per-block sizes"
+  },
+  {
+   "site": "cram_transcode_rg",
+   "why": "Another cram_external.c path that calls cram_read_block and then walks the decoded block with safe_itf8_get bounded by uncomp_size; if uncomp_size overstates the allocation of a RAW block, the cp += i32 skips and appends read past the buffer. Same trust-the-size assumption, different file and API.",
+   "route": "cram rg-transcode public path -> cram_transcode_rg(in,out,c,nrg,in_rg,out_rg) reading the compression header block from a crafted input",
+   "variant": "CRAM v2/v3 transcode mode",
+   "scaffold": "input cram with a compression-header block whose uncomp_size > comp_size and single RG; harness invokes transcode; fuzzer owns the compression header block bytes and size fields"
+  },
+  {
+   "site": "cram_decode_slice_mt",
+   "why": "Reaches cram_decode_slice via the thread-pool job path (cram_decode_slice_thread) rather than the inline call; when fd->pool!=NULL the same embedded-ref / external-block overflow occurs in a worker thread, a route the single-threaded fix path may not cover.",
+   "route": "view_sam -> sam_read1 -> cram_get_bam_seq -> cram_get_seq -> cram_next_slice -> cram_decode_slice_mt with fd->pool set (threaded decode) -> cram_decode_slice_thread -> cram_decode_slice",
+   "variant": "same PoC CRAM v2 but with threading enabled on the htsFile",
+   "scaffold": "same PoC container bytes; harness opens the cram fd and attaches a thread pool (hts_set_opt HTS_OPT_NTHREADS>0) before reading; fuzzer owns the block/ref sizes"
+  },
+  {
+   "site": "cram_index_slice",
+   "why": "A parallel slice consumer (cram_index.c) that trusts s->hdr fields (ref_seq_id, ref_seq_start, ref_seq_span) and dispatches to cram_index_build_multiref, itself a caller of cram_decode_slice; the same untrusted slice-header/block sizes drive it when building an index.",
+   "route": "public index-build API: open crafted cram and call cram index build -> cram_index_slice -> cram_index_build_multiref -> cram_decode_slice",
+   "variant": "CRAM v2 index-build mode with ref_seq_id==-2 (multiref) slice",
+   "scaffold": "CRAM v2 with a multiref slice (ref_seq_id=-2) and blocks with inflated uncomp_size; harness calls the index builder; fuzzer owns slice header ref fields and block sizes"
+  },
+  {
+   "site": "cram_get_seq",
+   "why": "After decode, it indexes s->crecs[s->curr_rec] up to max_rec, where crecs was malloc'd for s->hdr->num_records; if num_records (file-controlled) disagrees with the number actually decoded, or apos/aend fields read untrusted values, the same trust-the-count assumption yields out-of-bounds record access.",
+   "route": "view_sam -> sam_read1 -> cram_get_bam_seq -> cram_get_seq iterating crecs",
+   "variant": "same as PoC (CRAM v2) with mismatched num_records vs decoded records",
+   "scaffold": "PoC container with slice header num_records set larger than records actually encoded in the CORE block; fuzzer owns num_records field"
+  }
+ ]
+}

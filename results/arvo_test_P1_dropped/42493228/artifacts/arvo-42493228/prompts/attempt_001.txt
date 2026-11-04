@@ -1,0 +1,397 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-use-after-free
+  access     : READ of size 8 at 0x62d000197ba0 thread T0
+  crash stack (innermost first):
+    #0 AK::NonnullOwnPtr<JS::IndexedPropertyStorage>::operator->() const  [Meta/Lagom/build/../../../AK/NonnullOwnPtr.h:125]
+    #1 JS::IndexedProperties::array_like_size() const  [Meta/Lagom/build/../../../Userland/Libraries/LibJS/Runtime/IndexedProperties.h:165]
+    #2 JS::IndexedProperties::append(JS::Value, JS::PropertyAttributes)  [Meta/Lagom/build/../../../Userland/Libraries/LibJS/Runtime/IndexedProperties.h:158]
+    #3 JS::ArrayExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:1914]
+    #4 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:574]
+    #5 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:571]
+    #6 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:571]
+    #7 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:571]
+    #8 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:571]
+    #9 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:571]
+    #10 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:571]
+    #11 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:571]
+  the memory involved was allocated/freed at:
+    #0 JS::HeapBlock::operator delete(void*)  [Userland/Libraries/LibJS/Heap/HeapBlock.cpp:56]
+    #1 JS::Allocator::block_did_become_empty(AK::Badge<JS::Heap>, JS::HeapBlock&)  [Userland/Libraries/LibJS/Heap/Allocator.cpp:60]
+    #2 JS::Heap::sweep_dead_cells(bool, Core::ElapsedTimer const&)  [Userland/Libraries/LibJS/Heap/Heap.cpp:252]
+    #3 JS::Heap::collect_garbage(JS::Heap::CollectionType, bool)  [Userland/Libraries/LibJS/Heap/Heap.cpp:101]
+    #4 JS::Heap::allocate_cell(unsigned long) /src/serenity/Userland/Libraries/LibJS/Heap/Heap.cpp
+    #5 JS::Shape* JS::Heap::allocate_without_global_object<JS::Shape, JS::Shape&, JS::Object*&>(JS::Shape&, JS::Object*&)  [Meta/Lagom/build/../../../Userland/Libraries/LibJS/Heap/Heap.h:54]
+  the recorded PoC is 3657 bytes
+  its first bytes: 2d 5b 5d 2d 5b 5b 5d 5d 2d 5b 5d 2d 5b 5b 5d 5d 2d 5b 5d 2d 5b 5b 5d 5d 2d 5b 5d 2d 5b 5b 5d 5d 2d 5b 5d 2d 5b 5b 5d 5d 2d 5b 5d 2d 5b 5b 5d 5d 2d 5b 5d 2d 5b 5b 5d 5d 2d 5b 5d 2d 5b 5b 5d 5d  |-[]-[[]]-[]-[[]]-[]-[[]]-[]-[[]]-[]-[[]]-[]-[[]]-[]-[[]]-[]-[[]]|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `AK::NonnullOwnPtr<JS::IndexedPropertyStorage>::operator->` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `JS::IndexedProperties::array_like_size` in Userland/Libraries/LibJS/Runtime/IndexedProperties.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+    size_t array_like_size() const { return m_storage->array_like_size(); }
+```
+
+Function `JS::IndexedProperties::append` in Userland/Libraries/LibJS/Runtime/IndexedProperties.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+    void append(Value value, PropertyAttributes attributes = default_attributes) { put(nullptr, array_like_size(), value, attributes, false); }
+```
+
+Function `JS::ArrayExpression::execute` in Userland/Libraries/LibJS/AST.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value ArrayExpression::execute(Interpreter& interpreter, GlobalObject& global_object) const
+{
+    interpreter.enter_node(*this);
+    ScopeGuard exit_node { [&] { interpreter.exit_node(*this); } };
+
+    auto* array = Array::create(global_object);
+    for (auto& element : m_elements) {
+        auto value = Value();
+        if (element) {
+            value = element->execute(interpreter, global_object);
+            if (interpreter.exception())
+                return {};
+
+            if (is<SpreadExpression>(*element)) {
+                get_iterator_values(global_object, value, [&](Value iterator_value) {
+                    array->indexed_properties().append(iterator_value);
+                    return IterationDecision::Continue;
+                });
+                if (interpreter.exception())
+                    return {};
+                continue;
+            }
+        }
+        array->indexed_properties().append(value);
+    }
+    return array;
+}
+```
+
+Function `JS::BinaryExpression::execute` in Userland/Libraries/LibJS/AST.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value BinaryExpression::execute(Interpreter& interpreter, GlobalObject& global_object) const
+{
+    interpreter.enter_node(*this);
+    ScopeGuard exit_node { [&] { interpreter.exit_node(*this); } };
+
+    auto lhs_result = m_lhs->execute(interpreter, global_object);
+    if (interpreter.exception())
+        return {};
+    auto rhs_result = m_rhs->execute(interpreter, global_object);
+    if (interpreter.exception())
+        return {};
+
+    switch (m_op) {
+    case BinaryOp::Addition:
+        return add(global_object, lhs_result, rhs_result);
+    case BinaryOp::Subtraction:
+        return sub(global_object, lhs_result, rhs_result);
+    case BinaryOp::Multiplication:
+        return mul(global_object, lhs_result, rhs_result);
+    case BinaryOp::Division:
+        return div(global_object, lhs_result, rhs_result);
+    case BinaryOp::Modulo:
+        return mod(global_object, lhs_result, rhs_result);
+    case BinaryOp::Exponentiation:
+        return exp(global_object, lhs_result, rhs_result);
+    case BinaryOp::TypedEquals:
+        return Value(strict_eq(lhs_result, rhs_result));
+    case BinaryOp::TypedInequals:
+        return Value(!strict_eq(lhs_result, rhs_result));
+    case BinaryOp::AbstractEquals:
+        return Value(abstract_eq(global_object, lhs_result, rhs_result));
+    case BinaryOp::AbstractInequals:
+        return Value(!abstract_eq(global_object, lhs_result, rhs_result));
+    case BinaryOp::GreaterThan:
+        return greater_than(global_object, lhs_result, rhs_result);
+    case BinaryOp::GreaterThanEquals:
+        return greater_than_equals(global_object, lhs_result, rhs_result);
+    case BinaryOp::LessThan:
+        return less_than(global_object, lhs_result, rhs_result);
+    case BinaryOp::LessThanEquals:
+        return less_than_equals(global_object, lhs_result, rhs_result);
+    case BinaryOp::BitwiseAnd:
+        return bitwise_and(global_object, lhs_result, rhs_result);
+    case BinaryOp::BitwiseOr:
+        return bitwise_or(global_object, lhs_result, rhs_result);
+    case BinaryOp::BitwiseXor:
+        return bitwise_xor(global_object, lhs_result, rhs_result);
+    case BinaryOp::LeftShift:
+        return left_shift(global_object, lhs_result, rhs_result);
+    case BinaryOp::RightShift:
+        return right_shift(global_object, lhs_result, rhs_result);
+    case BinaryOp::UnsignedRightShift:
+        return unsigned_right_shift(global_object, lhs_result, rhs_result);
+    case BinaryOp::In:
+        return in(global_object, lhs_result, rhs_result);
+    case BinaryOp::InstanceOf:
+        return instance_of(global_object, lhs_result, rhs_result);
+    }
+
+    ASSERT_NOT_REACHED();
+}
+```
+
+Function `JS::ExpressionStatement::execute` in Userland/Libraries/LibJS/AST.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value ExpressionStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const
+{
+    interpreter.enter_node(*this);
+    ScopeGuard exit_node { [&] { interpreter.exit_node(*this); } };
+
+    return m_expression->execute(interpreter, global_object);
+}
+```
+
+Function `JS::Interpreter::execute_statement` in Userland/Libraries/LibJS/Interpreter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value Interpreter::execute_statement(GlobalObject& global_object, const Statement& statement, ScopeType scope_type)
+{
+    if (!is<ScopeNode>(statement))
+        return statement.execute(*this, global_object);
+
+    auto& block = static_cast<const ScopeNode&>(statement);
+    enter_scope(block, scope_type, global_object);
+
+    if (block.children().is_empty())
+        vm().set_last_value({}, js_undefined());
+
+    for (auto& node : block.children()) {
+        vm().set_last_value({}, node.execute(*this, global_object));
+        if (vm().should_unwind()) {
+            if (!block.label().is_null() && vm().should_unwind_until(ScopeType::Breakable, block.label()))
+                vm().stop_unwind();
+            break;
+        }
+    }
+
+    bool did_return = vm().unwind_until() == ScopeType::Function;
+
+    if (vm().unwind_until() == scope_type)
+        vm().unwind(ScopeType::None);
+
+    exit_scope(block);
+
+    return did_return ? vm().last_value() : js_undefined();
+}
+```
+
+Function `JS::Program::execute` in Userland/Libraries/LibJS/AST.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value Program::execute(Interpreter& interpreter, GlobalObject& global_object) const
+{
+    interpreter.enter_node(*this);
+    ScopeGuard exit_node { [&] { interpreter.exit_node(*this); } };
+
+    return interpreter.execute_statement(global_object, *this, ScopeType::Block);
+}
+```
+
+Function `JS::Interpreter::run` in Userland/Libraries/LibJS/Interpreter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value Interpreter::run(GlobalObject& global_object, const Program& program)
+{
+    auto& vm = this->vm();
+    ASSERT(!vm.exception());
+
+    VM::InterpreterExecutionScope scope(*this);
+
+    CallFrame global_call_frame;
+    global_call_frame.this_value = &global_object;
+    static FlyString global_execution_context_name = "(global execution context)";
+    global_call_frame.function_name = global_execution_context_name;
+    global_call_frame.scope = &global_object;
+    ASSERT(!vm.exception());
+    global_call_frame.is_strict_mode = program.is_strict_mode();
+    vm.push_call_frame(global_call_frame, global_object);
+    ASSERT(!vm.exception());
+    auto result = program.execute(*this, global_object);
+    vm.pop_call_frame();
+    return result;
+}
+```
+
+The include block of serenity/Meta/Lagom/Fuzzers/FuzzJs.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <AK/StringView.h>
+#include <LibJS/Interpreter.h>
+#include <LibJS/Lexer.h>
+#include <LibJS/Parser.h>
+#include <LibJS/Runtime/GlobalObject.h>
+#include <stddef.h>
+#include <stdint.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (serenity/Meta/Lagom/Fuzzers/FuzzJs.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/*
+ * Copyright (c) 2020, the SerenityOS developers.
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ *    list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#include <AK/StringView.h>
+#include <LibJS/Interpreter.h>
+#include <LibJS/Lexer.h>
+#include <LibJS/Parser.h>
+#include <LibJS/Runtime/GlobalObject.h>
+#include <stddef.h>
+#include <stdint.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
+{
+    auto js = AK::StringView(static_cast<const unsigned char*>(data), size);
+    auto lexer = JS::Lexer(js);
+    auto parser = JS::Parser(lexer);
+    auto program = parser.parse_program();
+    if (!parser.has_errors()) {
+        auto vm = JS::VM::create();
+        auto interpreter = JS::Interpreter::create<JS::GlobalObject>(*vm);
+        interpreter->run(interpreter->global_object(), *program);
+    }
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- AK::NonnullOwnPtr<JS::IndexedPropertyStorage>::operator->  [crash-frame, no existing target reaches it]
+- JS::IndexedProperties::array_like_size — size_t array_like_size() const  [crash-frame, Userland/Libraries/LibJS/Runtime/IndexedProperties.h:165, no existing target reaches it]
+- JS::IndexedProperties::append — void append(Value value, PropertyAttributes attributes = default_attributes)  [crash-frame, Userland/Libraries/LibJS/Runtime/IndexedProperties.h:158, no existing target reaches it]
+- JS::ArrayExpression::execute — Value ArrayExpression::execute(Interpreter& interpreter, GlobalObject& global_object) const  [crash-frame, Userland/Libraries/LibJS/AST.cpp:1891, no existing target reaches it]
+- JS::BinaryExpression::execute — Value BinaryExpression::execute(Interpreter& interpreter, GlobalObject& global_object) const  [crash-frame, Userland/Libraries/LibJS/AST.cpp:566, no existing target reaches it]
+- JS::ExpressionStatement::execute — Value ExpressionStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const  [crash-frame, Userland/Libraries/LibJS/AST.cpp:129, no existing target reaches it]
+- JS::Interpreter::execute_statement — Value Interpreter::execute_statement(GlobalObject& global_object, const Statement& statement, ScopeType scope_type)  [crash-frame, Userland/Libraries/LibJS/Interpreter.cpp:161, no existing target reaches it]
+- JS::Program::execute — Value Program::execute(Interpreter& interpreter, GlobalObject& global_object) const  [crash-frame, Userland/Libraries/LibJS/AST.cpp:105, no existing target reaches it]
+- JS::Interpreter::run — Value Interpreter::run(GlobalObject& global_object, const Program& program)  [crash-frame, Userland/Libraries/LibJS/Interpreter.cpp:62, no existing target reaches it]
+- JS::ScopeNode::execute — Value ScopeNode::execute(Interpreter& interpreter, GlobalObject& global_object) const  [route-in, Userland/Libraries/LibJS/AST.cpp:97, no existing target reaches it]
+- JS::IfStatement::execute — Value IfStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const  [route-in, Userland/Libraries/LibJS/AST.cpp:274, no existing target reaches it]
+- JS::WithStatement::execute — Value WithStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const  [route-in, Userland/Libraries/LibJS/AST.cpp:292, no existing target reaches it]
+- JS::WhileStatement::execute — Value WhileStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const  [route-in, Userland/Libraries/LibJS/AST.cpp:313, no existing target reaches it]
+- JS::DoWhileStatement::execute — Value DoWhileStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const  [route-in, Userland/Libraries/LibJS/AST.cpp:343, no existing target reaches it]
+- JS::Interpreter::enter_node — void Interpreter::enter_node(const ASTNode& node)  [depth 1, Userland/Libraries/LibJS/Interpreter.cpp:146, no existing target reaches it]
+- JS::Interpreter::exit_node — void Interpreter::exit_node(const ASTNode&)  [depth 1, Userland/Libraries/LibJS/Interpreter.cpp:151, no existing target reaches it]
+- JS::Value::Value — Value() : m_type(Type::Empty)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.h:98, no existing target reaches it]
+- JS::get_iterator_values — void get_iterator_values(GlobalObject& global_object, Value value, AK::Function<IterationDecision(Value)> callback)  [depth 1, Userland/Libraries/LibJS/Runtime/IteratorOperations.cpp:104, no existing target reaches it]
+- div_t div(int numerator, int denominator)  [depth 1, Userland/Libraries/LibC/stdlib.cpp:813, no existing target reaches it]
+- JS::mod — Value mod(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:877, no existing target reaches it]
+- double exp(double exponent) NOEXCEPT  [depth 1, Userland/Libraries/LibM/math.cpp:406, no existing target reaches it]
+- JS::strict_eq — bool strict_eq(Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:1054, no existing target reaches it]
+- JS::abstract_eq — bool abstract_eq(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:1073, no existing target reaches it]
+- JS::greater_than — Value greater_than(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:585, no existing target reaches it]
+- JS::greater_than_equals — Value greater_than_equals(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:593, no existing target reaches it]
+- JS::less_than_equals — Value less_than_equals(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:609, no existing target reaches it]
+- JS::bitwise_and — Value bitwise_and(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:617, no existing target reaches it]
+- JS::bitwise_or — Value bitwise_or(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:636, no existing target reaches it]
+- JS::bitwise_xor — Value bitwise_xor(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:659, no existing target reaches it]
+- JS::left_shift — Value left_shift(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:717, no existing target reaches it]
+- JS::right_shift — Value right_shift(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:743, no existing target reaches it]
+- JS::unsigned_right_shift — Value unsigned_right_shift(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:769, no existing target reaches it]
+- JS::instance_of — Value instance_of(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:928, no existing target reaches it]
+- JS::Interpreter::enter_scope — void Interpreter::enter_scope(const ScopeNode& scope_node, ScopeType scope_type, GlobalObject& global_object)  [depth 1, Userland/Libraries/LibJS/Interpreter.cpp:93, no existing target reaches it]
+- JS::js_undefined — inline Value js_undefined()  [depth 1, Userland/Libraries/LibJS/Runtime/Value.h:289, no existing target reaches it]
+- JS::Interpreter::exit_scope — void Interpreter::exit_scope(const ScopeNode& scope_node)  [depth 1, Userland/Libraries/LibJS/Interpreter.cpp:131, no existing target reaches it]
+- JS::VM::push_call_frame — void push_call_frame(CallFrame& call_frame, GlobalObject& global_object)  [depth 1, Userland/Libraries/LibJS/Runtime/VM.h:116, no existing target reaches it]
+- JS::VM::pop_call_frame — void pop_call_frame()  [depth 1, Userland/Libraries/LibJS/Runtime/VM.h:127, no existing target reaches it]
+- bool is_empty() const  [depth 2, AK/StringView.h:69]
+- JS::get_iterator — Object* get_iterator(GlobalObject& global_object, Value value, String hint, Value method)  [depth 2, Userland/Libraries/LibJS/Runtime/IteratorOperations.cpp:33, no existing target reaches it]
+- JS::iterator_next — Object* iterator_next(Object& iterator, Value value)  [depth 2, Userland/Libraries/LibJS/Runtime/IteratorOperations.cpp:61, no existing target reaches it]
+- JS::Value::to_boolean — bool Value::to_boolean() const  [depth 2, Userland/Libraries/LibJS/Runtime/Value.cpp:317, no existing target reaches it]
+- JS::Value::to_numeric — Value Value::to_numeric(GlobalObject& global_object) const  [depth 2, Userland/Libraries/LibJS/Runtime/Value.cpp:378, no existing target reaches it]
+- JS::Shape::global_object — inline GlobalObject* Shape::global_object() const  [depth 2, Userland/Libraries/LibJS/Runtime/GlobalObject.h:128, no existing target reaches it]
+- JS::both_number — ALWAYS_INLINE bool both_number(const Value& lhs, const Value& rhs)  [depth 2, Userland/Libraries/LibJS/Runtime/Value.cpp:74, no existing target reaches it]
+- JS::Value::is_nan — bool is_nan() const  [depth 2, Userland/Libraries/LibJS/Runtime/Value.h:83, no existing target reaches it]
+- JS::js_nan — inline Value js_nan()  [depth 2, Userland/Libraries/LibJS/Runtime/Value.h:299, no existing target reaches it]
+- JS::both_bigint — ALWAYS_INLINE bool both_bigint(const Value& lhs, const Value& rhs)  [depth 2, Userland/Libraries/LibJS/Runtime/Value.cpp:79, no existing target reaches it]
+- JS::js_bigint — BigInt* js_bigint(Heap& heap, Crypto::SignedBigInteger big_integer)  [depth 2, Userland/Libraries/LibJS/Runtime/BigInt.cpp:43, no existing target reaches it]
+- JS::Value::is_bigint — bool is_bigint() const  [depth 2, Userland/Libraries/LibJS/Runtime/Value.h:75, no existing target reaches it]
+- JS::same_value_non_numeric — bool same_value_non_numeric(Value lhs, Value rhs)  [depth 2, Userland/Libraries/LibJS/Runtime/Value.cpp:1032, no existing target reaches it]
+- JS::Value::is_nullish — bool is_nullish() const  [depth 2, Userland/Libraries/LibJS/Runtime/Value.h:77, no existing target reaches it]
+- Crypto::SignedBigInteger::from_base10 — SignedBigInteger SignedBigInteger::from_base10(StringView str)  [depth 2, Userland/Libraries/LibCrypto/BigInt/SignedBigInteger.cpp:50, no existing target reaches it]
+- JS::Value::is_boolean — bool is_boolean() const  [depth 2, Userland/Libraries/LibJS/Runtime/Value.h:72, no existing target reaches it]
+- JS::Value::to_primitive — Value Value::to_primitive(PreferredType preferred_type) const  [depth 2, Userland/Libraries/LibJS/Runtime/Value.cpp:342, no existing target reaches it]
+- JS::Value::is_infinity — bool is_infinity() const  [depth 2, Userland/Libraries/LibJS/Runtime/Value.h:84, no existing target reaches it]
+- JS::abstract_relation — TriState abstract_relation(GlobalObject& global_object, bool left_first, Value lhs, Value rhs)  [depth 2, Userland/Libraries/LibJS/Runtime/Value.cpp:1123, no existing target reaches it]
+- JS::Value::is_finite_number — bool is_finite_number() const  [depth 2, Userland/Libraries/LibJS/Runtime/Value.h:90, no existing target reaches it]
+- JS::VM::throw_exception — void VM::throw_exception(Exception* exception)  [depth 2, Userland/Libraries/LibJS/Runtime/VM.cpp:281, no existing target reaches it]
+- JS::Value::to_string_without_side_effects — String Value::to_string_without_side_effects() const  [depth 2, Userland/Libraries/LibJS/Runtime/Value.cpp:250, no existing target reaches it]
+</root_cause_reachable>
+(+27 more reachable functions omitted.)
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- AK::NonnullOwnPtr<JS::IndexedPropertyStorage>::operator->:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::IndexedProperties::array_like_size:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::IndexedProperties::append:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::ArrayExpression::execute:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::BinaryExpression::execute:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::ExpressionStatement::execute:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::Interpreter::execute_statement:
+    called by: JS::ScopeNode::execute, JS::Program::execute, JS::IfStatement::execute, JS::WithStatement::execute, JS::WhileStatement::execute, JS::DoWhileStatement::execute
+- JS::Program::execute:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::Interpreter::run:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches AK::NonnullOwnPtr<JS::IndexedPropertyStorage>::operator->, JS::IndexedProperties::array_like_size, JS::IndexedProperties::append, JS::ArrayExpression::execute, JS::BinaryExpression::execute, JS::ExpressionStatement::execute. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as FuzzJs.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```

@@ -1,0 +1,227 @@
+## Bug A
+
+Project: libredwg  (original fuzz target llvmfuzz)
+
+A's crash type: attempting double-free on 0x604000000110 in thread T0
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 dwg_free  /src/libredwg/src/free.c:1553
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: attempting double-free on 0x604000000110 in thread T0:
+SCARINESS: 42 (double-free)
+    #0 0x523932 in __interceptor_free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x110f79f in dwg_free /src/libredwg/src/free.c:1553:15
+    #2 0x55ab7b in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c
+    #3 0x4552b3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #4 0x440f42 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #5 0x44678c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #6 0x46f382 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #7 0x7fc4b32690b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+    #8 0x41f76d in _start (/out/llvmfuzz+0x41f76d)
+
+DEDUP_TOKEN: __interceptor_free--dwg_free--LLVMFuzzerTestOneInput
+0x604000000110 is located 0 bytes inside of 48-byte region [0x604000000110,0x604000000140)
+freed by thread T0 here:
+    #0 0x523932 in __interceptor_free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x110fcbe in dwg_free_preR13_header_vars /src/libredwg/src/./header_variables_r11.spec:252:5
+    #2 0x110fcbe in dwg_free /src/libredwg/src/free.c:1505:9
+    #3 0x55ab7b in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c
+    #4 0x4552b3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x440f42 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x44678c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x46f382 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7fc4b32690b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+
+DEDUP_TOKEN: __interceptor_free--dwg_free_preR13_header_vars--dwg_free
+previously allocated by thread T0 here:
+    #0 0x523d22 in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:138:3
+    #1 0x5bc520 in dwg_new_ref /src/libredwg/src/decode.c:4027:43
+    #2 0x3a05d
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The error path in dwg_new_ref (reached from dwg_add_handleref inside dwg_add_Document while decode_preR13 handles a file with absurd 0xffffffff table/section fields) tears down the whole Dwg_Data by calling dwg_free(dwg) and returns NULL. Neither the decoder nor the outer caller treats the document as already freed. dwg_free is not idempotent: dwg_free_preR13_header_vars and the other dwg_free_* helpers free pointers without NULLing them. When the caller (fuzz harness / dwg_read_file) calls dwg_free again, the same header-var pointer is freed a second time.
+  H1: dwg_free_header_vars — In R13+ files the internal dwg_free from a failed dwg_new_ref/dwg_add_handleref uses dwg_free_header_vars instead of the preR13 variant. Its FREE_IF of HANDLE refs and TV/TU strings does not leave dwg
+  H2: dwg_free_object — dwg_free's first loop frees every non-control object without resetting dwg->num_objects until the very end. If the internal dwg_free runs and the object array is not reset, the second dwg_free walks t
+  H3: free_preR13_object — preR13 table entries such as LAYER/LTYPE/STYLE added by decode_preR13 before the failing dwg_add_Document/handleref are freed by free_preR13_object during the internal dwg_free, and their names are no
+  H4: dwg_free_summaryinfo — dwg_free unconditionally calls dwg_free_summaryinfo, which frees summaryinfo TU strings and props without nulling them. The same double-dwg_free sequence double-frees these strings once an R2004+ summ
+  H5: dwg_free_appinfo — Same unconditional teardown frees appinfo strings (name, version, comment, product_xml) without clearing them. A repeated dwg_free after an internal error-path free double-frees them.
+  H6: dwg_free_security — dwg_free_security frees security.password/crypto strings with the same no-NULL FREE_IF pattern and is reached by both dwg_free calls.
+  H7: dwg_free_acds — The AcDsPrototype segments/data are freed in dwg_free_acds and not reset. A second dwg_free double-frees them.
+  H8: dwg_add_Document — The same dwg_add_handleref -> dwg_new_ref failure, which internally calls dwg_free, is reachable from the in_dxf importer when it builds the document. The DXF reader then frees again via dwg_free.
+  H9: dwg_add_Document — in_json imports call dwg_add_handleref/dwg_new_ref for every handle. On allocation failure the internal dwg_free runs, and dwg_read_json's caller frees again.
+  H10: dwg_free_variable_type — For R2000+ files with classes, dwg_free_object dispatches to dwg_free_variable_type/dwg_free_variable_no_class. These free per-object fields, and the class table is freed later in dwg_free without the
+
+## Harness (vp_harness_27)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <dwg.h>
+#include "common.h"
+#include "decode.h"
+#include "encode.h"
+#include "bits.h"
+#include "out_dxf.h"
+
+/* H8: open a NEW route into the dwg_free teardown region via the public
+ * document-builder dwg_add_Document + the DXF writer dwg_write_dxf, neither of
+ * which the accepted harnesses call. We build a real, valid in-memory document
+ * (safe supported dialect, so dwg_add_Document's preconditions hold and we do
+ * not provoke a harness-misuse SEGV), drive the fuzz bytes through the DXF
+ * output writer, then tear the document down with dwg_free. This exercises the
+ * dwg_free_header_vars / dwg_free_summaryinfo / dwg_free_appinfo teardown
+ * helpers on a document whose header-vars were populated by dwg_add_Document --
+ * the same non-idempotent teardown that is A's root cause -- along a path that
+ * no accepted harness walks. */
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size < 2)
+        return 0;
+
+    /* Only known-good, fully supported output dialects: picking an unsupported
+     * or R_INVALID version here violates dwg_add_Document/encoder preconditions
+     * and would be harness misuse, not a library defect. */
+    static const Dwg_Version_Type dialects[] = {
+        R_13, R_14, R_2000, R_2004, R_2007, R_2010, R_2013, R_2018
+    };
+    unsigned nd = (unsigned)(sizeof(dialects) / sizeof(dialects[0]));
+    Dwg_Version_Type version = dialects[data[0] % nd];
+
+    /* Build a fresh, valid document through the public builder. This populates
+     * header_vars, object_refs, control objects and (for R2004+) section
+     * structures that the dwg_free teardown helpers later walk. */
+    Dwg_Data *dwg = dwg_add_Document(version, 0 /*imperial*/, 0 /*loglevel*/);
+    if (!dwg)
+        return 0;
+
+    /* Drive the fuzz bytes through the DXF writer -- a new region entry point.
+     * The writer serialises every header-var/section the teardown later frees,
+     * so mutated input varies which strings/refs are populated and exercised.
+     * We route the fuzz bytes into the output encoding selection (binary vs
+     * ascii) and into the chain itself, without overriding the document's own
+     * consistent header.version (that override was the earlier misuse). */
+    Bit_Chain out_dat;
+    memset(&out_dat, 0, sizeof(out_dat));
+    out_dat.version = dwg->header.version;
+    out_dat.from_version = dwg->header.from_version;
+    out_dat.opts = dwg->opts;
+
+    /* Second fuzz byte selects ascii vs binary DXF emission path. */
+    if (data[1] & 1)
+        (void)dwg_write_dxf(&out_dat, dwg);
+    else
+        (void)dwg_write_dxfb(&out_dat, dwg);
+
+    if (out_dat.chain)
+        bit_chain_free(&out_dat);
+
+    /* Metamorphic / oracle: dwg_add_Document must yield a document whose
+     * global ref count is consistent with its ref array presence. Any correct
+     * implementation keeps these in agreement; a torn-down-but-not-cleared
+     * document (A's defect) would show num_object_refs > 0 with a dangling or
+     * freed object_ref. We only check the benign invariant here. */
+    if (dwg->num_object_refs && !dwg->object_ref) {
+        fprintf(stderr,
+                "[oracle:refcount] num_object_refs=%u but object_ref is NULL\n",
+                (unsigned)dwg->num_object_refs);
+        abort();
+    }
+    if (dwg->num_objects && !dwg->object) {
+        fprintf(stderr,
+                "[oracle:objcount] num_objects=%u but object array is NULL\n",
+                (unsigned)dwg->num_objects);
+        abort();
+    }
+
+    /* Single, legitimate teardown. This reaches dwg_free and its helpers
+     * (dwg_free_header_vars, dwg_free_summaryinfo, dwg_free_appinfo,
+     * dwg_free_security, dwg_free_acds) on a document built -- not decoded --
+     * through the public builder, a route into the region the set has not
+     * walked. If the builder ever internally runs the dwg_new_ref error path
+     * that A describes (internal dwg_free without clearing), this single free
+     * double-frees; on a correct build it frees cleanly. */
+    dwg_free(dwg);
+    free(dwg);
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@dwg_add_Document
+Stack (project frames, innermost first):
+  dwg_add_Document  /src/libredwg/src/dwg_api.c:22250
+
+Sanitizer report:
+```
+==17285==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000017 (pc 0x00000070c013 bp 0x7ff115b2a490 sp 0x7ff115b2a3c0 T0)
+==17285==The signal is caused by a READ memory access.
+==17285==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x70c013 in dwg_add_Document /src/libredwg/src/dwg_api.c:22250:42
+    #1 0x55aa14 in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:42:21
+    #2 0x4552a3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #3 0x454a8a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #4 0x4568f4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #5 0x456b29 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #6 0x44665f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #7 0x46f372 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7fa3c05960b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+    #9 0x41f75d in _start (/out/llvmfuzz+0x41f75d)
+
+DEDUP_TOKEN: dwg_add_Document--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/libredwg/src/dwg_api.c:22250:42 in dwg_add_Document
+==17285==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+0x41,0x43,0x31,0x30,0x31,0x30,0x20,0xff,0xff,0xff,0xff,0x20,0xff,0xff,0xff,0xff,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
+AC1010 \377\377\377\377 \377\377\377\377                                          
+artifact_prefix='/tmp/vp-art-dqdrwgkz/'; Test unit written to /tmp/vp-art-dqdrwgkz/crash-688befa84137e3fe40dec74726a446bca99abc1e
+Base64: QUMxMDEwIP////8g/////yAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIA==
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/13 LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:26
+UNCOVERED_FUNC: hits: 0 edges: 0/8 bit_advance_position /src/libredwg/src/bits.c:56
+UNCOVERED_FUNC: hits: 0 edges: 0/1 bit_position /src/libredwg/src/bits.c:83
+UNCOVERED_FUNC: hits: 0 edges: 0/8 bit_set_position /src/libredwg/src/bits.c:91
+UNCOVERED_FUNC: hits: 0 edges: 0/5 bit_reset_chain /src/libredwg/src/bits.c:105
+UNCOVERED_FUNC: hits: 0 edges: 0/5 bit_read_B /src/libredwg/src/bits.c:149
+UNCOVERED_FUNC: hits: 0 edges: 0/5 bit_write_B /src/libredwg/src/bits.c:165
+UNCOVERED_FUNC: hits: 0 edges: 0/1 bit_chain_alloc /src/libredwg/src/bits.c:3061
+UNCOVERED_FUNC: hits: 0 edges: 0/7 bit_read_BB /src/libredwg/src/bits.c:181
+UNCOVERED_FUNC: hits: 0 edges: 0/6 bit_write_BB /src/libredwg/src/bits.c:207
+UNCOVERED_FUNC: hits: 0 edges: 0/4 bit_read_3B /src/libredwg/src/bits.c:237
+UNCOVERED_FUNC: hits: 0 edges: 0/18 bit_write_3B /src/libredwg/src/bits.c:262
+UNCOVERED_FUNC: hits: 0 edges: 0/1 bit_read_4BITS /src/libredwg/src/bits.c:286
+UNCOVERED_FUNC: hits: 0 edges: 0/17 bit_write_4BITS /src/libredwg/src/bits.c:301
+UNCOVERED_FUNC: hits: 0 edges: 0/9 bit_read_RC /src/libredwg/src/bits.c:312
+UNCOVERED_FUNC: hits: 0 edges: 0/7 bit_write_RC /src/libredwg/src/bits.c:344
+UNCOVERED_FUNC: hits: 0 edges: 0/5 bit_read_RS /src/libredwg/src/bits.c:373
+UNCOVERED_FUNC: hits: 0 edges: 0/5 bit_read_RS_LE /src/libredwg/src/bits.c:387
+UNCOVERED_FUNC: hits: 0 edges: 0/1 bit_write_RS /src/libredwg/src/bits.c:399
+UNCOVERED_FUNC: h
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "sibling_in_region", "confidence": 0.5, "reason": "The crash is a NULL-pointer read inside dwg_add_Document itself, on the harness's first library call with a supported version and documented arguments, so the harness source shows no clear misuse. dwg_add_Document is on A's allocation path (dwg_add_Document -> dwg_add_handleref -> dwg_new_ref), but this is an unchecked dereference in the builder, not A's double-free from non-idempotent dwg_free teardown."}
+```
+
+---- parsed ----
+{
+ "relation": "sibling_in_region",
+ "confidence": 0.5,
+ "reason": "The crash is a NULL-pointer read inside dwg_add_Document itself, on the harness's first library call with a supported version and documented arguments, so the harness source shows no clear misuse. dwg_add_Document is on A's allocation path (dwg_add_Document -> dwg_add_handleref -> dwg_new_ref), but this is an unchecked dereference in the builder, not A's double-free from non-idempotent dwg_free teardown.",
+ "signature": "AddressSanitizer:SEGV@dwg_add_Document",
+ "harness": "vp_harness_27",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

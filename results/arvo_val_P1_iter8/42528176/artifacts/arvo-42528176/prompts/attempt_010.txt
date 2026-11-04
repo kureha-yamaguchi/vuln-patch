@@ -1,0 +1,357 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : negative-size-param
+  crash stack (innermost first):
+    #0 deliver_chunked_chunks  [src/http.c:998]
+    #1 http_cb(mg_connection*, int, void*, void*)  [src/http.c:1062]
+  the memory involved was allocated/freed at:
+    #0 mg_iobuf_resize  [src/iobuf.c:29]
+    #1 mg_iobuf_add  [src/iobuf.c:55]
+  the recorded PoC is 49 bytes
+  its first bytes: 71 20 2f 0a 54 72 61 6e 73 66 45 72 2d 45 6e 63 6f 64 69 6e 67 3a 63 68 75 4e 6b 65 64 0a 0a 66 e6 e6 e6 e6 e6 e6 e6 e6 e6 e6 e6 e6 e6 e6 25 0d 0a  |q /.TransfEr-Encoding:chuNked..f..............%..|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `deliver_chunked_chunks` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : deliver_chunked_chunks assumes the running `processed` offset never exceeds the buffered length, so the `len - ofs` and `hlen + processed` arithmetic stays non-negative; a crafted chunked body (bad hex length / premature data) can make processed/ofs grow past recv.len, producing a huge (negative when signed) size passed to memmove/mg_iobuf_del.
+  controlled by: chunk size hex field (HEXNUM before \r\n) parsed by getchunk; chunk data length dl and prefix length pl from getchunk; c->recv.len and hlen (header length from mg_http_parse); c->pfn_data running processed mark across re-entrant reads; Transfer-Encoding: chunked header presence
+  sibling hypotheses (other sites that make the same assumption):
+    H1. deliver_chunked_chunks [same as PoC (chunked request)] — The faulting site: memmove(p + processed, buf + ofs + pl, dl) and mg_iobuf_del(&c->recv, hlen + processed, del) trust that processed/ofs stay within recv.len, which a malformed chunk length breaks. Reached along the chunked path.
+    H2. deliver_normal_chunks [non-chunked HTTP request with Content-Length] — Parallel callee of http_cb handling the non-chunked body path; it performs the same hlen/body-length arithmetic on recv.len and can underflow when Content-Length or message.len exceeds actual buffered bytes without a chunked header.
+    H3. getchunk [chunked request with malformed/oversized hex chunk size] — The helper that reads the hex chunk-size field; if it mis-parses the length or returns pl/dl exceeding the remaining buffer, the caller's size arithmetic underflows. Same trusted-length assumption, different fix site.
+    H4. http_cb [close event on incomplete request] — In the MG_EV_CLOSE branch it computes hm.body.len = hm.message.len - (hm.body.ptr - hm.message.ptr) assuming body.ptr lies after message.ptr within the buffer; a truncated request can make that subtraction negative, feeding a bad length to downstream deliver_* calls.
+    H5. mg_iobuf_del [chunked request producing processed past buffer end] — Called with hlen + processed offset and del length that are attacker-influenced; if offset exceeds io->len it will perform a memmove with a wrapped size. The same unchecked-offset assumption lives in this helper for every caller.
+    H6. mg_iobuf_resize [same as PoC chunked path] — The allocation site named in the crash report; it computes new sizes from len arguments. A negative/huge size propagated from the chunked arithmetic reaches realloc here, so bounds should be validated at this helper too.
+    H7. mg_is_chunked [chunked request with unusual header casing/whitespace] — Decides which delivery helper runs by reading the Transfer-Encoding header via mg_http_get_header; a header value match/case-insensitive comparison that accepts crafted casings ('chuNked') routes into the vulnerable chunked path. A mismatch here could instead mis-route a chunked body into the normal path.
+
+THIS HARNESS IS ASSIGNED H5: mg_iobuf_del.
+  route: Drive deliver_chunked_chunks (or the normal path) with values that make hlen+processed > recv.len, so mg_iobuf_del receives an out-of-range offset.
+  variant: chunked request producing processed past buffer end
+  scaffold: Chunked request where declared chunk data length exceeds available bytes; fuzzer owns size and data.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `deliver_chunked_chunks` in mongoose.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void deliver_chunked_chunks(struct mg_connection *c, size_t hlen,
+                                   struct mg_http_message *hm, bool *next) {
+  //  |  ... headers ... | HEXNUM\r\n ..data.. \r\n | ......
+  //  +------------------+--------------------------+----
+  //  |      hlen        |           chunk1         | ......
+  char *buf = (char *) &c->recv.buf[hlen], *p = buf;
+  size_t len = c->recv.len - hlen;
+  size_t processed = ((size_t) c->pfn_data) & ~MG_DMARK;
+  size_t mark, pl, dl, del = 0, ofs = 0;
+  bool last = false;
+  if (processed <= len) len -= processed, buf += processed;
+  while (!last && getchunk(mg_str_n(buf + ofs, len - ofs), &pl, &dl)) {
+    size_t saved = c->recv.len;
+    memmove(p + processed, buf + ofs + pl, dl);
+    // MG_INFO(("P2 [%.*s]", (int) (processed + dl), p));
+    hm->chunk = mg_str_n(p + processed, dl);
+    mg_call(c, MG_EV_HTTP_CHUNK, hm);
+    ofs += pl + dl + 2, del += pl + 2;  // 2 is for \r\n suffix
+    processed += dl;
+    if (c->recv.len != saved) processed -= dl, buf -= dl;
+    // mg_hexdump(c->recv.buf, hlen + processed);
+    last = (dl == 0);
+  }
+  mg_iobuf_del(&c->recv, hlen + processed, del);
+  mark = ((size_t) c->pfn_data) & MG_DMARK;
+  c->pfn_data = (void *) (processed | mark);
+  if (last) {
+    hm->body.len = processed;
+    hm->message.len = hlen + processed;
+    c->pfn_data = NULL;
+    if (mark) mg_iobuf_del(&c->recv, 0, hlen), *next = true;
+    // MG_INFO(("LAST, mark: %lx", mark));
+    // mg_hexdump(c->recv.buf, c->recv.len);
+  }
+}
+```
+
+Function `http_cb` in mongoose.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void http_cb(struct mg_connection *c, int ev, void *evd, void *fnd) {
+  if (ev == MG_EV_READ || ev == MG_EV_CLOSE) {
+    struct mg_http_message hm;
+    while (c->recv.buf != NULL && c->recv.len > 0) {
+      bool next = false;
+      int hlen = mg_http_parse((char *) c->recv.buf, c->recv.len, &hm);
+      if (hlen < 0) {
+        mg_error(c, "HTTP parse:\n%.*s", (int) c->recv.len, c->recv.buf);
+        break;
+      }
+      if (c->is_resp) break;           // Response is still generated
+      if (hlen == 0) break;            // Request is not buffered yet
+      if (ev == MG_EV_CLOSE) {         // If client did not set Content-Length
+        hm.message.len = c->recv.len;  // and closes now, deliver a MSG
+        hm.body.len = hm.message.len - (size_t) (hm.body.ptr - hm.message.ptr);
+      }
+      if (mg_is_chunked(&hm)) {
+        deliver_chunked_chunks(c, (size_t) hlen, &hm, &next);
+      } else {
+        deliver_normal_chunks(c, (size_t) hlen, &hm, &next);
+      }
+      if (next) continue;  // Chunks & request were deleted
+      //  Chunk events are delivered. If we have full body, deliver MSG
+      if (c->recv.len < hm.message.len) break;
+      if (c->is_accepted) c->is_resp = 1;  // Start generating response
+      mg_call(c, MG_EV_HTTP_MSG, &hm);     // User handler can clear is_resp
+      mg_iobuf_del(&c->recv, 0, hm.message.len);
+    }
+  }
+  (void) evd, (void) fnd;
+}
+```
+
+The include block of mongoose/test/fuzz.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include "mongoose.c"
+#include "driver_mock.c"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (mongoose/test/fuzz.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+#define MG_ENABLE_SOCKET 0
+#define MG_ENABLE_LOG 0
+#define MG_ENABLE_LINES 1
+#define MG_ENABLE_TCPIP 1
+
+#include "mongoose.c"
+
+#include "driver_mock.c"
+
+#ifdef __cplusplus
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *, size_t);
+#else
+int LLVMFuzzerTestOneInput(const uint8_t *, size_t);
+#endif
+
+static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data) {
+  struct mg_http_serve_opts opts = {.root_dir = "."};
+  if (ev == MG_EV_HTTP_MSG) {
+    mg_http_serve_dir(c, (struct mg_http_message *) ev_data, &opts);
+  }
+  (void) fn_data;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  mg_log_set(MG_LL_NONE);
+
+  struct mg_dns_message dm;
+  mg_dns_parse(data, size, &dm);
+  mg_dns_parse(NULL, 0, &dm);
+
+  struct mg_http_message hm;
+  if (mg_http_parse((const char *) data, size, &hm) > 0) {
+    mg_crc32(0, hm.method.ptr, hm.method.len);
+    mg_crc32(0, hm.uri.ptr, hm.uri.len);
+    mg_crc32(0, hm.uri.ptr, hm.uri.len);
+    for (size_t i = 0; i < sizeof(hm.headers) / sizeof(hm.headers[0]); i++) {
+      struct mg_str *k = &hm.headers[i].name, *v = &hm.headers[i].value;
+      mg_crc32(0, k->ptr, k->len);
+      mg_crc32(0, v->ptr, v->len);
+    }
+  }
+  mg_http_parse(NULL, 0, &hm);
+
+  struct mg_str body = mg_str_n((const char *) data, size);
+  char tmp[256];
+  mg_http_get_var(&body, "key", tmp, sizeof(tmp));
+  mg_http_get_var(&body, "key", NULL, 0);
+  mg_url_decode((char *) data, size, tmp, sizeof(tmp), 1);
+  mg_url_decode((char *) data, size, tmp, 1, 1);
+  mg_url_decode(NULL, 0, tmp, 1, 1);
+
+  struct mg_mqtt_message mm;
+  if (mg_mqtt_parse(data, size, 0, &mm) == MQTT_OK) {
+    mg_crc32(0, mm.topic.ptr, mm.topic.len);
+    mg_crc32(0, mm.data.ptr, mm.data.len);
+    mg_crc32(0, mm.dgram.ptr, mm.dgram.len);
+  }
+  mg_mqtt_parse(NULL, 0, 0, &mm);
+  if (mg_mqtt_parse(data, size, 5, &mm) == MQTT_OK) {
+    mg_crc32(0, mm.topic.ptr, mm.topic.len);
+    mg_crc32(0, mm.data.ptr, mm.data.len);
+    mg_crc32(0, mm.dgram.ptr, mm.dgram.len);
+  }
+  mg_mqtt_parse(NULL, 0, 5, &mm);
+
+  mg_sntp_parse(data, size);
+  mg_sntp_parse(NULL, 0);
+
+  char buf[size * 4 / 3 + 5];  // At least 4 chars and nul termination
+  mg_base64_decode((char *) data, (int) size, buf);
+  mg_base64_decode(NULL, 0, buf);
+  mg_base64_encode(data, (int) size, buf);
+  mg_base64_encode(NULL, 0, buf);
+
+  mg_globmatch((char *) data, size, (char *) data, size);
+
+  struct mg_str k, v, s = mg_str_n((char *) data, size);
+  while (mg_commalist(&s, &k, &v)) k.len = v.len = 0;
+
+  int n;
+  mg_json_get(mg_str_n((char *) data, size), "$", &n);
+  mg_json_get(mg_str_n((char *) data, size), "$.a.b", &n);
+  mg_json_get(mg_str_n((char *) data, size), "$[0]", &n);
+
+  if (size > 0) {
+    struct mg_tcpip_if mif = {.ip = 0x01020304,
+                              .mask = 255,
+                              .gw = 0x01010101,
+                              .driver = &mg_tcpip_driver_mock};
+    struct mg_mgr mgr;
+    mg_mgr_init(&mgr);
+    mg_tcpip_init(&mgr, &mif);
+
+    // Make a copy of the random data, in order to modify it
+    void *pkt = malloc(size);
+    struct eth *eth = (struct eth *) pkt;
+    memcpy(pkt, data, size);
+    if (size > sizeof(*eth)) {
+      static size_t i;
+      uint16_t eth_types[] = {0x800, 0x800, 0x806, 0x86dd};
+      memcpy(eth->dst, mif.mac, 6);  // Set valid destination MAC
+      eth->type = mg_htons(eth_types[i++]);
+      if (i >= sizeof(eth_types) / sizeof(eth_types[0])) i = 0;
+    }
+
+    mg_tcpip_rx(&mif, pkt, size);
+
+    // Test HTTP serving
+    const char *url = "http://localhost:12345";
+    struct mg_connection *c = mg_http_connect(&mgr, url, fn, NULL);
+    mg_iobuf_add(&c->recv, 0, data, size);
+    c->pfn(c, MG_EV_READ, NULL, NULL);
+
+    mg_mgr_free(&mgr);
+    free(pkt);
+    mg_tcpip_free(&mif);
+  }
+
+  return 0;
+}
+
+#if defined(MAIN)
+int main(int argc, char *argv[]) {
+  int res = EXIT_FAILURE;
+  if (argc > 1) {
+    size_t len = 0;
+    char *buf = mg_file_read(&mg_fs_posix, argv[1], &len);
+    if (buf != NULL) {
+      LLVMFuzzerTestOneInput((uint8_t *)
+/* ...truncated */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- static void deliver_chunked_chunks(struct mg_connection *c, size_t hlen, struct mg_http_message *hm, bool *next)  [crash-frame, mongoose.c:2216, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void http_cb(struct mg_connection *c, int ev, void *evd, void *fnd)  [crash-frame, mongoose.c:2276, internal linkage — reach it, do not call it, no existing target reaches it]
+- struct mg_str mg_str_n(const char *s, size_t n)  [depth 1, mongoose.c:5266, no existing target reaches it]
+- void mg_call(struct mg_connection *c, int ev, void *ev_data)  [depth 1, mongoose.c:389, no existing target reaches it]
+- size_t mg_iobuf_del(struct mg_iobuf *io, size_t ofs, size_t len)  [depth 1, mongoose.c:2415, no existing target reaches it]
+- void mg_error(struct mg_connection *c, const char *fmt, ...)  [depth 1, mongoose.c:397, no existing target reaches it]
+- static bool getchunk(struct mg_str s, size_t *prefixlen, size_t *datalen)  [depth 1, mongoose.c:2191, internal linkage — reach it, do not call it, no existing target reaches it]
+- static bool mg_is_chunked(struct mg_http_message *hm)  [depth 1, mongoose.c:2204, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void deliver_normal_chunks(struct mg_connection *c, size_t hlen, struct mg_http_message *hm, bool *next)  [depth 1, mongoose.c:2252, internal linkage — reach it, do not call it, no existing target reaches it]
+- unsigned long mg_unhexn(const char *s, size_t len)  [depth 2, mongoose.c:5435, no existing target reaches it]
+- size_t mg_vsnprintf(char *buf, size_t len, const char *fmt, va_list *ap)  [depth 2, mongoose.c:3864, no existing target reaches it]
+- struct mg_str *mg_http_get_header(struct mg_http_message *h, const char *name)  [depth 2, mongoose.c:1415, no existing target reaches it]
+- int mg_vcasecmp(const struct mg_str *str1, const char *str2)  [depth 2, mongoose.c:5296, no existing target reaches it]
+- static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)  [depth 2, fuzz_netdriver_http.c:15, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void zeromem(volatile unsigned char *buf, size_t len)  [depth 2, mongoose.c:2359, internal linkage — reach it, do not call it, no existing target reaches it]
+- void mg_http_serve_dir(struct mg_connection *c, struct mg_http_message *hm, const struct mg_http_serve_opts *opts)  [depth 3, mongoose.c:2046, no existing target reaches it]
+- int mg_ncasecmp(const char *s1, const char *s2, size_t len)  [depth 3, mongoose.c:5277, no existing target reaches it]
+- static unsigned char mg_unhex_nimble(unsigned char c)  [depth 3, mongoose.c:5429, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- static void deliver_chunked_chunks(struct mg_connection *c, size_t hlen, struct mg_http_message *hm, bool *next)  [crash-frame, mongoose.c:2216, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)  [depth 2, fuzz_netdriver_http.c:15, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void http_cb(struct mg_connection *c, int ev, void *evd, void *fnd)  [crash-frame, mongoose.c:2276, internal linkage — reach it, do not call it, no existing target reaches it]
+- void mg_error(struct mg_connection *c, const char *fmt, ...)  [depth 1, mongoose.c:397, no existing target reaches it]
+- void mg_http_serve_dir(struct mg_connection *c, struct mg_http_message *hm, const struct mg_http_serve_opts *opts)  [depth 3, mongoose.c:2046, no existing target reaches it]
+- int mg_vcasecmp(const struct mg_str *str1, const char *str2)  [depth 2, mongoose.c:5296, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:negative-size-param@__asan_memmove
+Region functions not yet exercised by this set (pick a different entry point among these):
+- struct mg_str mg_str_n(const char *s, size_t n)
+- void mg_call(struct mg_connection *c, int ev, void *ev_data)
+- size_t mg_iobuf_del(struct mg_iobuf *io, size_t ofs, size_t len)
+- static bool getchunk(struct mg_str s, size_t *prefixlen, size_t *datalen)
+- static bool mg_is_chunked(struct mg_http_message *hm)
+- static void deliver_normal_chunks(struct mg_connection *c, size_t hlen, struct mg_http_message *hm, bool *next)
+- unsigned long mg_unhexn(const char *s, size_t len)
+- size_t mg_vsnprintf(char *buf, size_t len, const char *fmt, va_list *ap)
+- struct mg_str *mg_http_get_header(struct mg_http_message *h, const char *name)
+- static void zeromem(volatile unsigned char *buf, size_t len)
+(+2 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- deliver_chunked_chunks:
+    called by: http_cb
+- http_cb:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches deliver_chunked_chunks, http_cb. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+REGION INDEX — every function the static index places within reach of the fix and the crash (names only; the excerpts above cover only the nearest ones). A missed sibling most often sits among the OTHER callees of the function that calls the faulting one — the other fields, records or sections the same parser handles — or among the other callers of the same helper. Name one of these as a hypothesis site when the evidence points there.
+  callees of http_cb (which calls deliver_chunked_chunks): deliver_normal_chunks, mg_call, mg_error, mg_iobuf_del, mg_is_chunked
+  elsewhere in the region: fn, getchunk, mg_http_get_header, mg_http_serve_dir, mg_ncasecmp, mg_str_n, mg_unhex_nimble, mg_unhexn, mg_vcasecmp, mg_vsnprintf, zeromem
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: mg_http_serve_dir, mg_log_set, mg_mgr_init, mg_tcpip_init, mg_http_connect, mg_iobuf_add, mg_mgr_free, mg_tcpip_free, deliver_normal_chunks, mg_is_chunked, mg_http_get_header, mg_http_parse. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness crashed the vulnerable build at the trigger gate, but the crash [AddressSanitizer:ABRT@raise] is the harness's own fault, not a library defect: The abort comes from the harness's own oracle check (abort() at fuzz.c:76), triggered by the harness's assumptions about mg_iobuf_del's return value rather than a sanitizer-detected library memory defect; the crash stack contains no library frames. A crash the harness causes by misusing the API proves nothing about the bug and will recur on every build. Fix the misuse (call order, ownership, buffer sizes, initialisation), keep the route into the region, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness crashed the vulnerable build at the trigger gate, but the crash [AddressSanitizer:heap-buffer-overflow@__asan_memmove] is the harness's own fault, not a library defect: The crash is in iobuf_del_oracle, which fabricates an mg_iobuf and feeds mg_iobuf_del arbitrary out-of-range ofs/dellen values that the real callers never produce; mg_iobuf_del is a helper whose contract assumes ofs<=len, so this is harness-induced API misuse rather than A's chunked-length underflow. A crash the harness causes by misusing the API proves nothing about the bug and will recur on every build. Fix the misuse (call order, ownership, buffer sizes, initialisation), keep the route into the region, and re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:negative-size-param@__asan_memmove` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (mg_http_serve_dir, mg_log_set, mg_mgr_init, mg_tcpip_init, mg_http_connect, mg_iobuf_add, mg_mgr_free, mg_tcpip_free, deliver_normal_chunks, mg_is_chunked, mg_http_get_header, mg_http_parse), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.

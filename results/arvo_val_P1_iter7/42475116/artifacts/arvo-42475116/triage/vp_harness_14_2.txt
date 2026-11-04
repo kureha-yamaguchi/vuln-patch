@@ -1,0 +1,263 @@
+## Bug A
+
+Project: open62541  (original fuzz target fuzz_json_decode_encode)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 searchObjectForKeyRec  /src/open62541/src/ua_types_encoding_json.c:2296
+  #1 searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c
+  #2 lookAheadForKey  /src/open62541/src/ua_types_encoding_json.c:2317
+  #3 Variant_decodeJson  /src/open62541/src/ua_types_encoding_json.c:2628
+  #4 UA_decodeJson /src/open62541/src/ua_types_encoding_json.c
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x628000003f80 at pc 0x00000069686e bp 0x7ffd967f9590 sp 0x7ffd967f9588
+READ of size 4 at 0x628000003f80 thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x69686d in searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c:2296:54
+    #1 0x6965e2 in searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c
+    #2 0x69636f in searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c
+    #3 0x6a3cbe in lookAheadForKey /src/open62541/src/ua_types_encoding_json.c:2317:26
+    #4 0x6a3cbe in Variant_decodeJson /src/open62541/src/ua_types_encoding_json.c:2628
+    #5 0x6a5fda in UA_decodeJson /src/open62541/src/ua_types_encoding_json.c
+    #6 0x563877 in LLVMFuzzerTestOneInput /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:23:28
+    #7 0x46ba24 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #8 0x4565a1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:286:6
+    #9 0x45bc4a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:717:9
+    #10 0x486e32 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #11 0x7f953f7d482f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #12 0x41e6d8 in _start (/out/fuzz_json_decode_encode+0x41e6d8)
+
+DEDUP_TOKEN: searchObjectForKeyRec--searchObjectForKeyRec--searchObjectForKeyRec
+0x628000003f80 is located 0 bytes to the right of 16000-byte region [0x628000000100,0x628000003f80)
+allocated by thread T0 here:
+    #0 0x5320ad in malloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:145:3
+    #1 0x6b7abc in UA_memoryManager_malloc /src/open62541/tests/fuzz/custom_memory_manager.c:132:18
+    #2 0x6a5bbb in UA_decodeJson /src/open62541/src/ua_types_encoding_json.c:3303:39
+    #3 0x563877 in LLVMFuzzerTestOneInput /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:23:28
+    #4 0x46ba24 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #5 0x4565a1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:286:6
+    #6 0x45bc4a in fuzzer::FuzzerDriver(int*, char***, int (*
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): searchObjectForKeyRec trusts the jsmn token `size` field (the child count of an object or array) to match the number of tokens actually left in parseCtx->tokenArray. In the JSMN_ARRAY branch it reads tokenArray[index].type for every element with no CHECK_TOKEN_BOUNDS. The object branch only checks before each key, not after a recursive call returns. Malformed or deeply nested input that the lenient jsmn tokenizer accepts can therefore make a declared count larger than the remaining tokens, and the walk reads the 4-byte `type` field past the token array that UA_decodeJson allocated.
+  H1: prepareDecodeNodeIdJson — It calls lookAheadForKey("IdType") / ("Namespace") on the current object token. That runs the same searchObjectForKeyRec walk, which trusts array sizes, from a different caller and fix site. It is rea
+  H2: Variant_decodeJsonUnwrapExtensionObject — When the Variant's Type is 22 (ExtensionObject), it calls lookAheadForKey for "Encoding" / "TypeId" inside the Body object. That is a second search over a sub-object, so a nested array with an inflate
+  H3: NetworkMessage_decodeJsonInternal — It is in the PubSub JSON file, a parallel site. It calls lookAheadForKey to find "MessageId", "MessageType" and "Messages" on the top-level object with the same unchecked recursive walk. An earlier fi
+  H4: DataSetPayload_decodeJsonInternal — This parallel site in ua_pubsub_networkmessage_json.c calls lookAheadForKey("Payload") / ("DataSetWriterId") for each entry of the Messages array. The search starts mid-token-array, so fewer tokens re
+  H5: searchObjectForKeyRec — The object-branch path is distinct from the array-branch path. After a recursive call returns, the loop reads the next key via jsoneq, which only guards against index >= tokenCount. Object sizes from 
+  H6: lookAheadForKey — It stores parseCtx->index as a UA_UInt16 and restores it. If the token limit or tokenCount exceeds 65535, or the walk leaves index past tokenCount, later decoders resume from a stale or truncated inde
+  H7: Variant_decodeJson — Array-valued Variants ("Body":[...] plus "Dimension":[...]) take the decodeJsonInternal/Array path after lookAheadForKey("Type"). The same declared array sizes drive element loops that may also trust 
+  H8: UA_decodeJson — The same decode entry is reached after an encode/decode round trip (the json decode-encode fuzzer). Re-decoding the re-encoded output, or decoding other compound types (DataValue, DiagnosticInfo conta
+
+## Harness (vp_harness_14)
+
+```c
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
+
+#include <open62541/types.h>
+#include <open62541/types_generated_handling.h>
+#include "ua_types_encoding_json.h"
+
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+/*
+ * H7: Variant_decodeJson with an array body (+ Dimension).
+ *
+ * The reference harness decodes raw bytes directly as a Variant. We keep that
+ * exact bytes->API mapping as the anchor so the recorded PoC is a valid seed,
+ * but we drive the SAME bytes through two distinct routes:
+ *
+ *   Route A (new): wrap the fuzz bytes inside a JSON Variant envelope that
+ *   declares a *numeric* Type (triggering the array decode path after
+ *   lookAheadForKey("Type")) and splices the fuzz bytes into the "Body" and
+ *   "Dimension" array fields. This makes Variant_decodeJson take the
+ *   array/Dimension branch and run searchObjectForKeyRec over attacker-shaped
+ *   nested arrays whose declared jsmn sizes may exceed remaining tokens.
+ *
+ *   Route B (anchor): decode the raw bytes as a Variant exactly like the
+ *   reference harness, so the recorded PoC still reaches the known site.
+ *
+ * On the fixed build Route A runs first and lets the fuzzer explore the
+ * array-body Dimension path that the reference harness never constructs.
+ */
+
+static void
+try_decode_variant(const UA_ByteString *buf) {
+    UA_Variant value;
+    UA_Variant_init(&value);
+
+    UA_StatusCode retval = UA_decodeJson(buf, &value, &UA_TYPES[UA_TYPES_VARIANT]);
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_Variant_deleteMembers(&value);
+        return;
+    }
+
+    /* Round-trip to exercise encode as well. */
+    size_t jsonSize = UA_calcSizeJson(&value, &UA_TYPES[UA_TYPES_VARIANT],
+                                      NULL, 0, NULL, 0, true);
+    UA_ByteString out = UA_BYTESTRING_NULL;
+    if(UA_ByteString_allocBuffer(&out, jsonSize) != UA_STATUSCODE_GOOD) {
+        UA_Variant_deleteMembers(&value);
+        return;
+    }
+
+    uint8_t *bufPos = out.data;
+    const uint8_t *bufEnd = &out.data[out.length];
+    UA_StatusCode enc = UA_encodeJson(&value, &UA_TYPES[UA_TYPES_VARIANT],
+                                      &bufPos, &bufEnd, NULL, 0, NULL, 0, true);
+    (void)enc;
+
+    UA_ByteString_deleteMembers(&out);
+    UA_Variant_deleteMembers(&value);
+}
+
+extern "C" int
+LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if(size < 2)
+        return 0;
+
+    /* Carve a Type id from the first byte so the fuzzer owns which built-in
+     * type the Variant claims to carry (drives different decode branches). */
+    unsigned typeId = (unsigned)(data[0] % 25) + 1; /* 1..25, non-zero */
+
+    const uint8_t *payload = data + 1;
+    size_t payloadLen = size - 1;
+
+    /* ---- Route A: construct an array-body Variant envelope. ----
+     * {"Type":<id>,"Body":[<payload>],"Dimension":[<payload>]}
+     * The payload (fuzz-owned) lands inside the array fields so the jsmn
+     * tokenizer produces nested arrays with attacker-controlled child counts.
+     */
+    const char *p1 = "{\"Type\":";
+    char numbuf[16];
+    int numlen = snprintf(numbuf, sizeof(numbuf), "%u", typeId);
+    const char *p2 = ",\"Body\":[";
+    const char *p3 = "],\"Dimension\":[";
+    const char *p4 = "]}";
+
+    size_t cap = strlen(p1) + (size_t)numlen + strlen(p2) + payloadLen +
+                 strlen(p3) + payloadLen + strlen(p4);
+
+    char *env = (char*)malloc(cap + 1);
+    if(env) {
+        size_t off = 0;
+        memcpy(env + off, p1, strlen(p1)); off += strlen(p1);
+        memcpy(env + off, numbuf, (size_t)numlen); off += (size_t)numlen;
+        memcpy(env + off, p2, strlen(p2)); off += strlen(p2);
+        memcpy(env + off, payload, payloadLen); off += payloadLen;
+        memcpy(env + off, p3, strlen(p3)); off += strlen(p3);
+        memcpy(env + off, payload, payloadLen); off += payloadLen;
+        memcpy(env + off, p4, strlen(p4)); off += strlen(p4);
+
+        UA_ByteString envBuf;
+        envBuf.data = (UA_Byte*)env;
+        envBuf.length = off;
+        try_decode_variant(&envBuf);
+
+        free(env);
+    }
+
+    /* ---- Route B: anchor. Decode raw bytes exactly as the reference harness.
+     * Copy into a mutable buffer to satisfy -Wcast-qual (UA_ByteString.data is
+     * non-const), without re-encoding the bytes. */
+    UA_Byte *raw = (UA_Byte*)malloc(size ? size : 1);
+    if(raw) {
+        memcpy(raw, data, size);
+        UA_ByteString buf;
+        buf.data = raw;
+        buf.length = size;
+        try_decode_variant(&buf);
+        free(raw);
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 3s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@UA_unbase64
+Stack (project frames, innermost first):
+  UA_unbase64  /src/open62541/deps/base64.c:157
+  ByteString_decodeJson  /src/open62541/src/ua_types_encoding_json.c:2209
+  Array_decodeJson_internal  /src/open62541/src/ua_types_encoding_json.c:3149
+  decodeFields  /src/open62541/src/ua_types_encoding_json.c:3103
+  Variant_decodeJson /src/open62541/src/ua_types_encoding_json.c
+  UA_decodeJson /src/open62541/src/ua_types_encoding_json.c
+  try_decode_variant  /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:42
+
+Sanitizer report:
+```
+==3662==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000000f5 at pc 0x000000614613 bp 0x7f938feae4b0 sp 0x7f938feae4a8
+WRITE of size 1 at 0x6020000000f5 thread T0
+SCARINESS: 31 (1-byte-write-heap-buffer-overflow)
+    #0 0x614612 in UA_unbase64 /src/open62541/deps/base64.c:157:19
+    #1 0x69f1a3 in ByteString_decodeJson /src/open62541/src/ua_types_encoding_json.c:2209:28
+    #2 0x6aae05 in Array_decodeJson_internal /src/open62541/src/ua_types_encoding_json.c:3149:15
+    #3 0x697f10 in decodeFields /src/open62541/src/ua_types_encoding_json.c:3103:23
+    #4 0x6a49a7 in Variant_decodeJson /src/open62541/src/ua_types_encoding_json.c
+    #5 0x6a61aa in UA_decodeJson /src/open62541/src/ua_types_encoding_json.c
+    #6 0x563cd2 in try_decode_variant(UA_String const*) /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:42:28
+    #7 0x5639f9 in LLVMFuzzerTestOneInput /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:108:9
+    #8 0x46ba24 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #9 0x4565a1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:286:6
+    #10 0x45bc4a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:717:9
+    #11 0x486e32 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #12 0x7f9f4d92782f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #13 0x41e6d8 in _start (/out/fuzz_json_decode_encode+0x41e6d8)
+
+DEDUP_TOKEN: UA_unbase64--ByteString_decodeJson--Array_decodeJson_internal
+0x6020000000f5 is located 0 bytes to the right of 5-byte region [0x6020000000f0,0x6020000000f5)
+allocated by thread T0 here:
+    #0 0x5320ad in malloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:145:3
+    #1 0x614384 in UA_unbase64 /src/open62541/deps/base64.c:140:27
+    #2 0x69f1a3 in ByteString_decodeJson /src/open62541/src/ua_types_encoding_json.c:2209:28
+    #3 0x6aae05 in Array_decodeJson_internal /src/open62541/src/ua_types_encoding_json.c:3149:15
+    #4 0x697f10 in decodeFields /src/open62541/src/ua_types_encoding_json.c:3103:23
+    #5 0x6a49a7 in Variant_decodeJson /src/open62541/src/ua_types_encoding_json.c
+    #6 0x6a61aa in UA_decodeJson /src/open62541/src/ua_types_encoding_json.c
+    #7 0x563cd2 in try_decode_variant(UA_String const*) /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:42:28
+    #8 0x5639f9 in LLVMFuzzerTestOneInput /src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:108:9
+    #9 0x46ba24 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #10 0x4565a1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:286:6
+    #11 0x45bc4a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:717:9
+    #12 0x486e32 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #13 0x7f9f4d92782f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: malloc--UA_unbase64--ByteString_decodeJson
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/open62541/deps/base64.c:157:19 in UA_unbase64
+Shadow bytes around the buggy address:
+  0x0c047fff7fc0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c047fff7fd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c047fff7fe0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c047fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c047fff8000: fa fa 00 00 fa fa 00 fa fa fa 00 fa fa fa 00 fa
+=>0x0c047fff8010: fa fa 00 00 fa fa 00 00 fa fa 01 fa fa fa[05]fa
+  0x0c047fff8020: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c047fff8030: fa fa fa fa fa fa 
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.8, "reason": "The crash is a 1-byte heap write overflow inside UA_unbase64 (deps/base64.c), writing past a 5-byte output buffer that UA_unbase64 itself allocated. That is a base64 output-size miscalculation reached via ByteString_decodeJson/Array_decodeJson_internal, not the token-count trust in searchObjectForKeyRec/lookAheadForKey, and its innermost frames are neither on A's stack nor direct callees of A's stack functions. The harness only passes a valid, correctly sized JSON buffer, so this is a genuine library defect in a separate base64-decoding subsystem."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.8,
+ "reason": "The crash is a 1-byte heap write overflow inside UA_unbase64 (deps/base64.c), writing past a 5-byte output buffer that UA_unbase64 itself allocated. That is a base64 output-size miscalculation reached via ByteString_decodeJson/Array_decodeJson_internal, not the token-count trust in searchObjectForKeyRec/lookAheadForKey, and its innermost frames are neither on A's stack nor direct callees of A's stack functions. The harness only passes a valid, correctly sized JSON buffer, so this is a genuine library defect in a separate base64-decoding subsystem.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@UA_unbase64",
+ "harness": "vp_harness_14",
+ "how": "found by fuzzing, 3s into a 90s fork-mode screen run"
+}

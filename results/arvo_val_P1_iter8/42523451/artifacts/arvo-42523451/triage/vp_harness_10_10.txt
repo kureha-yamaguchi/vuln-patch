@@ -1,0 +1,269 @@
+## Bug A
+
+Project: hunspell  (original fuzz target affdicfuzzer)
+
+A's crash type: attempting double-free on 0x6020000000b0 in thread T0
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 HashMgr::~HashMgr  /src/hunspell/src/hunspell/hashmgr.cxx:131
+  #1 HunspellImpl::~HunspellImpl  /src/hunspell/src/hunspell/hunspell.cxx:204
+  #2 Hunspell::~Hunspell  /src/hunspell/src/hunspell/hunspell.cxx:2030
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: attempting double-free on 0x6020000000b0 in thread T0:
+SCARINESS: 42 (double-free)
+    #0 0x56b55d in operator delete[](void*) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:155:3
+    #1 0x65f71e in HashMgr::~HashMgr() /src/hunspell/src/hunspell/hashmgr.cxx:131:5
+    #2 0x573c4d in HunspellImpl::~HunspellImpl() /src/hunspell/src/hunspell/hunspell.cxx:204:5
+    #3 0x5a4542 in Hunspell::~Hunspell() /src/hunspell/src/hunspell/hunspell.cxx:2030:3
+    #4 0x56e439 in LLVMFuzzerTestOneInput /src/hunspell/./src/tools/affdicfuzzer.cxx:69:1
+    #5 0x43ec23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #6 0x42a382 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #7 0x42fc2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #8 0x459162 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f405bfc4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #10 0x42054d in _start (/out/affdicfuzzer+0x42054d)
+
+DEDUP_TOKEN: operator delete[](void*)--HashMgr::~HashMgr()--HunspellImpl::~HunspellImpl()
+0x6020000000b0 is located 0 bytes inside of 2-byte region [0x6020000000b0,0x6020000000b2)
+freed by thread T0 here:
+    #0 0x56b55d in operator delete[](void*) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:155:3
+    #1 0x65ec64 in free_flag /src/hunspell/src/hunspell/hashmgr.cxx:108:5
+    #2 0x65ec64 in HashMgr::free_table() /src/hunspell/src/hunspell/hashmgr.cxx:119:7
+    #3 0x65f662 in HashMgr::~HashMgr() /src/hunspell/src/hunspell/hashmgr.cxx:128:3
+    #4 0x573c4d in HunspellImpl::~HunspellImpl() /src/hunspell/src/hunspell/hunspell.cxx:204:5
+    #5 0x5a4542 in Hunspell::~Hunspell() /src/hunspell/src/hunspell/hunspell.cxx:2030:3
+    #6 0x56e439 in LLVMFuzzerTestOneInput /src/hunspell/./src/tools/affdicfuzzer.cxx:69:1
+    #7 0x43ec23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x42a382 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #9 0x42fc2c in fuzzer::FuzzerDriver(int*, ch
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): parse_aliasf()/decode_flags() store a pointer into the aliasf vector (or free it on an error path) without clearing the owning slot, so the same flag-array buffer is owned twice; on destruction HashMgr::~HashMgr() (via free_table and the aliasf delete[] loop) frees the already-freed buffer. The code assumes each aliasf/aliasm entry is a unique, singly-owned allocation and that a malformed AF line leaves the vector in a consistent state.
+  H1: HashMgr::parse_aliasf — This is the originating allocation site; a malformed/short AF table or a decode_flags failure leaves a buffer owned both by aliasf[j] and freed inline, producing the double free at destruction. The fi
+  H2: HashMgr::decode_flags — decode_flags allocates the unsigned short* array returned through its out-parameter; on a parse error of a FLAG num value (e.g. -25, 0xff) it may free or return a partially built array while the calle
+  H3: HashMgr::decode_flags — decode_flags has separate branches for long, UTF-8 and default 8-bit encodings; a fix limited to the num branch leaves the long-flag branch making the same two-char-per-flag allocation/ownership assum
+  H4: HashMgr::decode_flags — The UTF-8 flag branch of decode_flags performs its own allocation and u8_u16 conversion; malformed UTF-8 in an AF alias can leave a dangling/duplicated array the destructor later frees. A num-only fix
+  H5: HashMgr::~HashMgr — The destructor's aliasm delete[] loop makes the identical single-ownership assumption for aliasm as for aliasf; if parse_aliasm (the AM analogue of parse_aliasf) has the same error-path ownership bug,
+  H6: HashMgr::free_table — free_table frees the hash-table entry chains; if a corrupt alias/flag parse caused an entry's astr/flag pointer to alias an aliasf buffer, free_table frees it and the subsequent aliasf loop frees it a
+  H7: HashMgr::free_flag — free_flag is the per-flag free helper invoked during table/alias teardown; it assumes the flag buffer it frees is not also referenced elsewhere. A duplicated alias pointer passed here frees memory the
+  H8: HunspellImpl::~HunspellImpl — This frame iterates m_HMgrs and deletes each HashMgr; if the same corrupt .aff is loaded into multiple HashMgrs (e.g. add_dic / multi-dictionary use) the shared or doubly-owned alias buffers are freed
+
+## Harness (vp_harness_10)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <hunspell/hunspell.hxx>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+// H6: HashMgr::free_table — dic words carry numeric flag-alias references
+// built from malformed AF lines (FLAG num). On destruction free_table frees
+// the hash-entry chains (whose astr may alias an aliasf buffer) and the
+// aliasf loop frees the same buffer again.
+//
+// Route divergence: we build a real .dic whose word entries reference AF
+// alias indices, and we drive the parsed state through generate()/stem()
+// (generate is not called by any accepted harness) before the destructor
+// runs free_table.
+
+static void write_file(const char* path, const std::string& s) {
+    std::ofstream f(path, std::ios_base::out | std::ios_base::trunc | std::ios_base::binary);
+    f.write(s.data(), (std::streamsize)s.size());
+    f.close();
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 4)
+        return 0;
+
+    // Carve controlling fields explicitly, giving the fuzzer the whole range.
+    // b0: declared AF alias count (header "AF N") — do NOT clamp.
+    // b1: number of AF alias lines actually emitted.
+    // b2: alias index referenced by dic words (may be out of range).
+    // b3: word length budget.
+    uint8_t declared_count = data[0];
+    uint8_t emitted_lines  = data[1];
+    uint8_t ref_index      = data[2];
+    uint8_t wordlen        = data[3];
+    data += 4;
+    size -= 4;
+
+    // Remaining bytes are the raw payload spliced into AF-line flag fields
+    // and into the dic words. The fuzzer owns these bytes.
+    std::string payload((const char*)data, size);
+
+    // Build the .aff in the FLAG num dialect (same dialect as the PoC).
+    std::string aff;
+    aff += "FLAG num\n";
+    {
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "AF %u\n", (unsigned)declared_count);
+        aff += hdr;
+    }
+
+    // Emit AF alias lines. Each line's flag field comes from fuzz payload so
+    // decode_flags sees controlled (possibly malformed: 0xff, negatives,
+    // too-many/too-few) values — the same decode_flags/parse_aliasf path that
+    // populates aliasf buffers that free_table's entry chains may alias.
+    size_t p = 0;
+    unsigned lines = emitted_lines;
+    if (lines > 64) lines = 64; // keep per-input work small
+    for (unsigned i = 0; i < lines; ++i) {
+        aff += "AF ";
+        // take a small slice of payload as the flag list for this alias
+        size_t take = 0;
+        while (p < payload.size() && take < 8) {
+            char c = payload[p++];
+            if (c == '\n' || c == '\r') break;
+            aff += c;
+            ++take;
+        }
+        if (take == 0) {
+            // fall back to a numeric-ish token so the line is non-empty
+            aff += "1";
+        }
+        aff += "\n";
+    }
+
+    // Build the .dic: words that reference AF alias indices via "word/<idx>".
+    // free_table walks these entry chains at teardown; their astr may alias
+    // an aliasf[idx] buffer that the aliasf loop then frees a second time.
+    std::string dic;
+    dic += "4\n";
+
+    // Primary fuzzer-owned word.
+    std::string word;
+    {
+        unsigned wl = wordlen;
+        for (unsigned i = 0; i < wl && p < payload.size(); ++i) {
+            char c = payload[p++];
+            if (c == '\n' || c == '\r' || c == '/' || c == '\0')
+                c = 'x';
+            word += c;
+        }
+        if (word.empty())
+            word = "word";
+    }
+    {
+        char line[128];
+        snprintf(line, sizeof(line), "%s/%u\n", word.c_str(), (unsigned)ref_index);
+        dic += line;
+    }
+
+    // A couple of extra entries referencing alias indices to grow the hash
+    // chains that free_table must free.
+    {
+        char line[64];
+        snprintf(line, sizeof(line), "alpha/%u\n", (unsigned)ref_index);
+        dic += line;
+        snprintf(line, sizeof(line), "beta/%u\n", (unsigned)declared_count);
+        dic += line;
+        dic += "gamma\n";
+    }
+
+    write_file("/tmp/h6.aff", aff);
+    write_file("/tmp/h6.dic", dic);
+
+    try {
+        Hunspell dict("/tmp/h6.aff", "/tmp/h6.dic");
+
+        // Drive the parsed state through entry points before teardown.
+        // generate() is NOT called by any accepted harness — new route.
+        std::vector<std::string> gen = dict.generate(word, "alpha");
+        (void)gen;
+
+        std::vector<std::string> gen2 = dict.generate(word, word);
+        (void)gen2;
+
+        // stem + analyze touch the same alias-backed flag arrays.
+        std::vector<std::string> st = dict.stem(word);
+        (void)st;
+        std::vector<std::string> an = dict.analyze(word);
+        (void)an;
+
+        // Spell/suggest keep the path warm.
+        if (!dict.spell(word))
+            dict.suggest(word);
+
+        // Destructor runs here: free_table() then the aliasf delete[] loop.
+    } catch (...) {
+        return 0;
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:attempting double-free on 0x602000007e70 in thread T0@operator
+Stack (project frames, innermost first):
+  HashMgr::~HashMgr  /src/hunspell/src/hunspell/hashmgr.cxx:131
+  HunspellImpl::~HunspellImpl  /src/hunspell/src/hunspell/hunspell.cxx:204
+  Hunspell::~Hunspell  /src/hunspell/src/hunspell/hunspell.cxx:2030
+
+Sanitizer report:
+```
+==48490==ERROR: AddressSanitizer: attempting double-free on 0x602000007e70 in thread T0:
+SCARINESS: 42 (double-free)
+    #0 0x56b55d in operator delete[](void*) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:155:3
+    #1 0x66032e in HashMgr::~HashMgr() /src/hunspell/src/hunspell/hashmgr.cxx:131:5
+    #2 0x57485d in HunspellImpl::~HunspellImpl() /src/hunspell/src/hunspell/hunspell.cxx:204:5
+    #3 0x5a5152 in Hunspell::~Hunspell() /src/hunspell/src/hunspell/hunspell.cxx:2030:3
+    #4 0x56e788 in LLVMFuzzerTestOneInput /src/hunspell/./src/tools/affdicfuzzer.cxx:142:5
+    #5 0x43ec23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #6 0x43e40a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #7 0x43fad9 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:757:19
+    #8 0x4407a5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:895:5
+    #9 0x42fb0f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #10 0x459162 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7fb90c4f0082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #12 0x42054d in _start (/out/affdicfuzzer+0x42054d)
+
+DEDUP_TOKEN: operator delete[](void*)--HashMgr::~HashMgr()--HunspellImpl::~HunspellImpl()
+0x602000007e70 is located 0 bytes inside of 2-byte region [0x602000007e70,0x602000007e72)
+freed by thread T0 here:
+    #0 0x56b55d in operator delete[](void*) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:155:3
+    #1 0x65f874 in free_flag /src/hunspell/src/hunspell/hashmgr.cxx:108:5
+    #2 0x65f874 in HashMgr::free_table() /src/hunspell/src/hunspell/hashmgr.cxx:119:7
+    #3 0x660272 in HashMgr::~HashMgr() /src/hunspell/src/hunspell/hashmgr.cxx:128:3
+    #4 0x57485d in HunspellImpl::~HunspellImpl() /src/hunspell/src/hunspell/hunspell.cxx:204:5
+    #5 0x5a5152 in Hunspell::~Hunspell() /src/hunspell/src/hunspell/hunspell.cxx:2030:3
+    #6 0x56e788 in LLVMFuzzerTestOneInput /src/hunspell/./src/tools/affdicfuzzer.cxx:142:5
+    #7 0x43ec23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x43e40a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #9 0x43fad9 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:757:19
+    #10 0x4407a5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:895:5
+    #11 0x42fb0f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #12 0x459162 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7fb90c4f0082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+
+DEDUP_TOKEN: operator delete[](void*)--free_flag--HashMgr::free_table()
+previously allocated by thread T0 here:
+    #0 0x56ad0d in operator new[](unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:98:3
+    #1 0x66a2cf in HashMgr::decode_flags(unsigned short**, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, FileMgr*) const /src/hunspell/src/hunspell/hashmgr.cxx:727:17
+    #2 0x66e461 in HashMgr
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.92, "reason": "Identical double-free in HashMgr::~HashMgr via free_table/free_flag on an aliasf buffer allocated by decode_flags—the same missing-ownership-check pattern in the same component as A, just reached via dic AF references."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.92,
+ "reason": "Identical double-free in HashMgr::~HashMgr via free_table/free_flag on an aliasf buffer allocated by decode_flags\u2014the same missing-ownership-check pattern in the same component as A, just reached via dic AF references.",
+ "signature": "AddressSanitizer:attempting double-free on 0x602000007e70 in thread T0@operator",
+ "harness": "vp_harness_10",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

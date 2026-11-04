@@ -1,0 +1,297 @@
+## Bug A
+
+Project: htslib  (original fuzz target hts_open_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 hts_md5_update /src/htslib/md5.c
+  #1 cram_decode_slice  /src/htslib/cram/cram_decode.c:2292
+  #2 cram_decode_slice_mt  /src/htslib/cram/cram_decode.c:2786
+  #3 cram_next_slice  /src/htslib/cram/cram_decode.c:3172
+  #4 cram_get_seq  /src/htslib/cram/cram_decode.c:3269
+  #5 cram_get_bam_seq  /src/htslib/cram/cram_decode.c:3331
+  #6 sam_read1  /src/htslib/sam.c:2895
+  #7 view_sam  /src/htslib/test/fuzz/hts_open_fuzzer.c:73
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6040000008b3 at pc 0x00000051e9b7 bp 0x7f4de55931f0 sp 0x7f4de55929b8
+READ of size 36 at 0x6040000008b3 thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x51e9b6 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x6b80ff in hts_md5_update /src/htslib/md5.c
+    #2 0x611d54 in cram_decode_slice /src/htslib/cram/cram_decode.c:2292:17
+    #3 0x61c0d0 in cram_decode_slice_mt /src/htslib/cram/cram_decode.c:2786:16
+    #4 0x61cceb in cram_next_slice /src/htslib/cram/cram_decode.c:3172:13
+    #5 0x61c442 in cram_get_seq /src/htslib/cram/cram_decode.c:3269:23
+    #6 0x61e14c in cram_get_bam_seq /src/htslib/cram/cram_decode.c:3331:16
+    #7 0x5af3c0 in sam_read1 /src/htslib/sam.c:2895:19
+    #8 0x551c7d in view_sam /src/htslib/test/fuzz/hts_open_fuzzer.c:73:12
+    #9 0x551b66 in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:141:13
+    #10 0x459e91 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #11 0x4451f2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #12 0x44b287 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:776:9
+    #13 0x4738d2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #14 0x7f5701a1b82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #15 0x41f808 in _start (/out/hts_open_fuzzer+0x41f808)
+
+DEDUP_TOKEN: __asan_memcpy--hts_md5_update--cram_decode_slice
+0x6040000008b3 is located 0 bytes to the right of 35-byte region [0x604000000890,0x6040000008b3)
+allocated by thread T0 here:
+    #0 0x51f54d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x652359 in cram_read_block /src/htslib/cram/cram_io.c:951:25
+    #2 0x663d08 in cram_read_slice /src/htslib/cram/cram_io.c:3838:29
+    #3 0x61d4a2 in cram_next_slice /src/htslib/cram/cram_decode.c:3129:44
+    #4 0x61c442 in cram_get_seq /src/htslib/cram/cram_decode.c:3269:23
+    #5 0x61e14c in cram_get_bam_seq /src/htslib/cram/cram_decode.c:3331:16
+    #6 0x5af3c0 in sam_read1 /src/htslib/sam.c:2895:19
+    #7 0x551c7d in view_sam /src/htslib/test/fuzz/hts_open_fuzzer.c:73:12
+    #8 0x551b66 in LLVMFuzzerTestOneInput 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): cram_read_block allocates and fills a buffer of comp_size bytes, but for a RAW (method 0) block it keeps the file-supplied uncomp_size without checking that it equals comp_size. Every consumer then treats uncomp_size as the real length of b->data. In cram_decode_slice, the embedded-reference block (ref_base_id) passes the sanity check `ref_end - ref_start > b->uncomp_size` against the inflated uncomp_size. hts_md5_update then hashes ref_seq_span bytes from a heap buffer that holds only comp_size bytes.
+  H1: cram_byte_array_stop_decode_block — It sets cp_end = b->data + b->uncomp_size foran EXTERNAL block fetched by content_id, trusting uncomp_size as the true length of b->data; if uncomp_size was a RAW block with uncomp_size > comp_size, t
+  H2: cram_read_block — This is the allocation/fill site named in the free/alloc stack: it allocates comp_size bytes but stores a separately-read uncomp_size without validating uncomp_size==comp_size for RAW (method 0) block
+  H3: cram_decode_slice — The crashing frame itself: the embedded-reference branch sets s->ref=BLOCK_DATA(b) and later md5-updates ref_seq_span bytes; the only guard compares against b->uncomp_size which is the untrusted infla
+  H4: cram_copy_slice — A parallel entry point (cram_external.c) that reads blocks via cram_read_block and cram_decode_slice_header, trusting the slice header's num_blocks and block sizes from file; same under-validated unco
+  H5: cram_transcode_rg — Another cram_external.c path that calls cram_read_block and then walks the decoded block with safe_itf8_get bounded by uncomp_size; if uncomp_size overstates the allocation of a RAW block, the cp += i
+  H6: cram_decode_slice_mt — Reaches cram_decode_slice via the thread-pool job path (cram_decode_slice_thread) rather than the inline call; when fd->pool!=NULL the same embedded-ref / external-block overflow occurs in a worker th
+  H7: cram_index_slice — A parallel slice consumer (cram_index.c) that trusts s->hdr fields (ref_seq_id, ref_seq_start, ref_seq_span) and dispatches to cram_index_build_multiref, itself a caller of cram_decode_slice; the same
+  H8: cram_get_seq — After decode, it indexes s->crecs[s->curr_rec] up to max_rec, where crecs was malloc'd for s->hdr->num_records; if num_records (file-controlled) disagrees with the number actually decoded, or apos/aen
+
+## Harness (vp_harness_23)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "htslib/hfile.h"
+#include "htslib/hts.h"
+#include "htslib/sam.h"
+
+/*
+ * H5 route: drive a crafted CRAM input through the read -> (CRAM) write
+ * transcode path.  The SAM/CRAM *write* side (sam_write1 into a CRAM output)
+ * re-encodes the records that were decoded from the fuzzed input, exercising
+ * cram_decode_compression_header and the block-size-trusting consumers over
+ * blocks whose uncomp_size may exceed comp_size (the H5 root cause), via a
+ * public API path (CRAM output writer) that the accepted harnesses do not use.
+ *
+ * We keep the PoC's bytes-to-API mapping intact: (data,size) is handed to
+ * hopen("mem:",...) exactly as the reference harness does, so the recorded
+ * CRAM PoC remains a valid seed.  We then diverge by writing to a CRAM
+ * output (forcing the transcode/encode machinery) instead of /dev/null SAM.
+ */
+
+static void init_once(void) {
+    static int done = 0;
+    if (!done) {
+        done = 1;
+        /* nothing global required; hts self-initialises */
+    }
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    init_once();
+
+    if (size < 4)
+        return 0;
+
+    /* Replicate the reference harness input construction exactly so the
+     * recorded PoC seeds this harness correctly. hopen does NOT take
+     * ownership of copy; hts_hopen does. */
+    uint8_t *copy = malloc(size);
+    if (!copy)
+        return 0;
+    memcpy(copy, data, size);
+
+    hFILE *memfile = hopen("mem:", "rb:", copy, size);
+    if (!memfile) {
+        free(copy);
+        return 0;
+    }
+
+    htsFile *in = hts_hopen(memfile, "data", "rb");
+    if (!in) {
+        if (hclose(memfile) != 0) {
+            /* library failed to close borrowed handle; still free copy */
+        }
+        free(copy);
+        return 0;
+    }
+
+    /* Only interested in sequence data (SAM/BAM/CRAM). */
+    if (in->format.category != sequence_data) {
+        hts_close(in);
+        return 0;
+    }
+
+    sam_hdr_t *hdr = sam_hdr_read(in);
+    if (!hdr) {
+        hts_close(in);
+        return 0;
+    }
+
+    /* Force header parsing, as reference harness does. */
+    (void) sam_hdr_count_lines(hdr, "SQ");
+
+    /*
+     * Open a CRAM output in memory.  Writing decoded records back out as CRAM
+     * drives the encode/transcode-adjacent machinery (compression header
+     * handling, block construction) over data derived from the fuzzed input,
+     * a distinct route from the /dev/null SAM writer used by prior harnesses.
+     */
+    uint8_t *outbuf = NULL;
+    size_t outlen = 0;
+    hFILE *omem = hopen("mem:", "wb:", &outbuf, &outlen);
+    htsFile *out = NULL;
+    if (omem) {
+        out = hts_hopen(omem, "out", "wc"); /* "wc" = write CRAM */
+        if (!out) {
+            if (hclose(omem) != 0) {
+                /* ignore */
+            }
+            omem = NULL;
+        }
+    }
+
+    if (out) {
+        if (sam_hdr_write(out, hdr) != 0) {
+            /* header write failed; fall through to cleanup */
+        }
+    }
+
+    bam1_t *b = bam_init1();
+    if (b) {
+        int ret;
+        long n = 0;
+        /* Decode records from the fuzzed CRAM (this is the crash-frame path:
+         * sam_read1 -> cram_get_bam_seq -> ... -> cram_decode_slice ->
+         * hts_md5_update), then re-encode them via the CRAM writer. */
+        while ((ret = sam_read1(in, hdr, b)) >= 0) {
+            if (out) {
+                if (sam_write1(out, hdr, b) < 0)
+                    break;
+            }
+            if (++n > 100000)
+                break; /* keep per-input work bounded */
+        }
+        bam_destroy1(b);
+    }
+
+    if (out) {
+        hts_close(out); /* this also closes/owns omem and flushes */
+        out = NULL;
+        omem = NULL;
+    } else if (omem) {
+        if (hclose(omem) != 0) {
+            /* ignore */
+        }
+        omem = NULL;
+    }
+
+    /* outbuf is owned by us (hopen wb mem gives us the buffer). */
+    if (outbuf)
+        free(outbuf);
+
+    sam_hdr_destroy(hdr);
+    hts_close(in);
+    /* copy is owned by hts_hopen (took ownership); do not free it here. */
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:stack-buffer-overflow@__asan_memcpy
+Stack (project frames, innermost first):
+  hwrite  /src/htslib/./htslib/hfile.h:285
+  cram_write_file_def  /src/htslib/cram/cram_io.c:3935
+  cram_write_SAM_hdr  /src/htslib/cram/cram_io.c:4132
+  sam_hdr_write  /src/htslib/sam.c:1598
+
+Sanitizer report:
+```
+==10015==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7fd9d51868a8 at pc 0x00000051ea5a bp 0x7f8efa1093a0 sp 0x7f8efa108b68
+WRITE of size 26 at 0x7fd9d51868a8 thread T0
+SCARINESS: 60 (multi-byte-write-stack-buffer-overflow)
+    #0 0x51ea59 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x618ffd in hwrite /src/htslib/./htslib/hfile.h:285:5
+    #2 0x62eb4a in cram_write_file_def /src/htslib/cram/cram_io.c:3935:13
+    #3 0x62fdfc in cram_write_SAM_hdr /src/htslib/cram/cram_io.c:4132:18
+    #4 0x5a6a7a in sam_hdr_write /src/htslib/sam.c:1598:13
+    #5 0x551d58 in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:98:13
+    #6 0x459e81 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #7 0x4595c5 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #8 0x45bc17 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:765:7
+    #9 0x45be19 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:794:3
+    #10 0x44b0ee in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:826:6
+    #11 0x4738c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #12 0x7fd9d345582f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #13 0x41f7f8 in _start (/out/hts_open_fuzzer+0x41f7f8)
+
+DEDUP_TOKEN: __asan_memcpy--hwrite--cram_write_file_def
+Address 0x7fd9d51868a8 is located in stack of thread T0 at offset 40 in frame
+    #0 0x551a5f in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:33
+
+DEDUP_TOKEN: LLVMFuzzerTestOneInput
+  This frame has 2 object(s):
+    [32, 40) 'outbuf' (line 83)
+    [64, 72) 'outlen' (line 84) <== Memory access at offset 40 partially underflows this variable
+HINT: this may be a false positive if your program uses some custom stack unwind mechanism, swapcontext or vfork
+      (longjmp and C++ exceptions *are* supported)
+SUMMARY: AddressSanitizer: stack-buffer-overflow /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3 in __asan_memcpy
+Shadow bytes around the buggy address:
+  0x0ffbbaa28cc0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0ffbbaa28cd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0ffbbaa28ce0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0ffbbaa28cf0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0ffbbaa28d00: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+=>0x0ffbbaa28d10: f1 f1 f1 f1 00[f2]f2 f2 00 f3 f3 f3 00 00 00 00
+  0x0ffbbaa28d20: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0ffbbaa28d30: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0ffbbaa28d40: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0ffbbaa28d50: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0ffbbaa28d60: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+  Shadow gap:              cc
+==10015==ABORTING
+MS:
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.95, "reason": "The harness calls hopen(\"mem:\", \"wb:\", &outbuf, &outlen), passing the address of its 8-byte stack variable 'outbuf' as the memory buffer and a pointer as the size. htslib expects a real buffer pointer and a size_t length here, so cram_write_file_def's hwrite writes 26 bytes over the harness's own stack variable. This is API misuse in the CRAM writer path, unrelated to A's RAW-block uncomp_size defect."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.95,
+ "reason": "The harness calls hopen(\"mem:\", \"wb:\", &outbuf, &outlen), passing the address of its 8-byte stack variable 'outbuf' as the memory buffer and a pointer as the size. htslib expects a real buffer pointer and a size_t length here, so cram_write_file_def's hwrite writes 26 bytes over the harness's own stack variable. This is API misuse in the CRAM writer path, unrelated to A's RAW-block uncomp_size defect.",
+ "signature": "AddressSanitizer:stack-buffer-overflow@__asan_memcpy",
+ "harness": "vp_harness_23",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

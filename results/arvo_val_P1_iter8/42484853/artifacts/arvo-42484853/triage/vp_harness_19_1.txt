@@ -1,0 +1,275 @@
+## Bug A
+
+Project: libraw  (original fuzz target libraw_cr2_fuzzer)
+
+A's crash type: global-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 LLVMFuzzerTestOneInput
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: global-buffer-overflow on address 0x000000774e7c at pc 0x0000005503a0 bp 0x7fcfdf5725d0 sp 0x7fcfdf5725c8
+READ of size 4 at 0x000000774e7c thread T0
+SCARINESS: 17 (4-byte-read-global-buffer-overflow)
+    #0 0x55039f in LLVMFuzzerTestOneInput /src/libraw_fuzzer.cc:55:63
+    #1 0x459571 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:558:15
+    #2 0x444cf2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #3 0x44ad4e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:796:9
+    #4 0x4726c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #5 0x7f331d92082f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #6 0x41f388 in _start (/out/libraw_cr2_fuzzer+0x41f388)
+
+DEDUP_TOKEN: LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+0x000000774e7c is located 0 bytes to the right of global variable '__const.LLVMFuzzerTestOneInput.options' defined in '/src/libraw_fuzzer.cc' (0x774e60) of size 28
+SUMMARY: AddressSanitizer: global-buffer-overflow /src/libraw_fuzzer.cc:55:63 in LLVMFuzzerTestOneInput
+Shadow bytes around the buggy address:
+  0x0000800e6970: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6980: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6990: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69a0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69b0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x0000800e69c0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00[04]
+  0x0000800e69d0: f9 f9 f9 f9 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69e0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69f0: 00 00 01 f9 f9 f9 f9 f9 06 f9 f9 f9 f9 f9 f9 f9
+  0x0000800e6a00: 00 03 f9 f9 f9 f9 f9 f9 00 00 00 00 00 00 00 00
+  0x0000800e6a10: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Sta
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The TIFF parser trusts a count/offset field (e.g. a tag value count or strip/tile offset array index) read from the file header without validating it against the actual allocated buffer size, allowing an out-of-bounds read when iterating the directory entries or sample data.
+  H1: LLVMFuzzerTestOneInput — The harness feeds the raw TIFF bytes directly into the decoder; the IFD entry count is trusted and the loop over entries reads 4-byte values past the end of the in-memory buffer when the count or an e
+  H2: LLVMFuzzerTestOneInput — The big-endian decode path reads the same count/offset fields through the byte-swapping branch; if only the little-endian path was hardened, the MM branch still performs the unchecked 4-byte read.
+  H3: LLVMFuzzerTestOneInput — Strip-based images compute offsets into the pixel data from StripOffsets/StripByteCounts arrays; the array index derived from image height/rows-per-strip is trusted and can read 4 bytes past the buffe
+  H4: LLVMFuzzerTestOneInput — Tile-based organization reads TileOffsets/TileByteCounts the same way as strips; a separate code path that likely shares the same missing bounds check on the offset-array index.
+  H5: LLVMFuzzerTestOneInput — A tag whose value count*typesize exceeds 4 bytes is stored by offset; the parser dereferences that offset to read the value array without checking it lies inside the buffer, an equivalent unchecked re
+  H6: LLVMFuzzerTestOneInput — Multi-IFD images follow the 'next IFD offset' pointer; each subsequent directory repeats the unchecked entry-count read, so a second IFD past the buffer reaches the same bug through a re-entrant parse
+
+## Harness (vp_harness_19)
+
+```c
+/*  Copyright 2020 Google Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <string>
+
+#include <libraw.h>
+
+enum InterpolationOptions {
+  Linear = 0,
+  Vng = 1,
+  Ppg = 2,
+  Ahd = 3,
+  Dcb = 4,
+  Dht = 11,
+  AhdModified = 12
+};
+
+// Run the reference harness's exact flow over a buffer, preserving its
+// byte-to-API mapping so the recorded PoC remains a valid seed.
+static void run_pipeline(const uint8_t *buf, size_t len) {
+  LibRaw lib_raw;
+
+  int result = lib_raw.open_buffer(
+      const_cast<char *>(reinterpret_cast<const char *>(buf)), len);
+  if (result != LIBRAW_SUCCESS) {
+    return;
+  }
+
+  result = lib_raw.unpack();
+  if (result != LIBRAW_SUCCESS) {
+    return;
+  }
+
+  InterpolationOptions options[] = {Linear, Vng, Ppg, Ahd,
+                                    Dcb,    Dht, AhdModified};
+
+  // NOTE: deliberately mirroring the reference harness's loop bound
+  // (sizeof(options)) exactly; that is part of the PoC's path.
+  for (int i = 0; i < (int)sizeof(options); i++) {
+    lib_raw.output_params_ptr()->user_qual = static_cast<int>(options[i]);
+
+    result = lib_raw.dcraw_process();
+    if (result != LIBRAW_SUCCESS) {
+      return;
+    }
+  }
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  // Input less than 15mb
+  if (size > 15000000) {
+    return 0;
+  }
+
+  // Anchor: feed the fuzz bytes to the decoder EXACTLY as the reference
+  // harness does. This keeps the recorded little-endian (II) PoC a valid,
+  // crashing seed and drives the primary TIFF-parse path.
+  try {
+    run_pipeline(data, size);
+  } catch (...) {
+    return 0;
+  }
+
+  // Explore (H2): big-endian MM dialect. Many RAW formats are TIFF
+  // containers; if the little-endian parse path is hardened but the
+  // byte-swapping MM branch repeats the same unchecked count/offset reads,
+  // this flips the container into the big-endian decode path.
+  //
+  // We build the variant in-harness: emit a fixed MM header and splice the
+  // fuzz bytes into the fields after the magic/version/IFD-offset, letting
+  // the fuzzer own the (now big-endian) entry count and entry fields.
+  if (size >= 8) {
+    std::string mm;
+    mm.reserve(size);
+    // Byte-order mark: 'MM' (big-endian).
+    mm.push_back('M');
+    mm.push_back('M');
+    // Version 42, big-endian.
+    mm.push_back('\x00');
+    mm.push_back('\x2a');
+    // 4-byte big-endian offset to the first IFD. Carve it from the fuzz
+    // bytes so libFuzzer can steer the offset outside the buffer.
+    mm.push_back((char)data[4]);
+    mm.push_back((char)data[5]);
+    mm.push_back((char)data[6]);
+    mm.push_back((char)data[7]);
+    // Remainder: the original payload (IFD entry count + entries + data),
+    // interpreted big-endian by the MM decode branch.
+    mm.append(reinterpret_cast<const char *>(data + 8), size - 8);
+
+    try {
+      run_pipeline(reinterpret_cast<const uint8_t *>(mm.data()), mm.size());
+    } catch (...) {
+      return 0;
+    }
+  }
+
+  // Explore: also present the raw fuzz bytes with a forced big-endian magic
+  // overlaid on the first two bytes only, keeping everything else intact.
+  // A second route into the MM branch where the version/offset fields come
+  // straight from the (mutated) PoC rather than the fixed header above.
+  if (size >= 4) {
+    std::string mm2(reinterpret_cast<const char *>(data), size);
+    mm2[0] = 'M';
+    mm2[1] = 'M';
+    mm2[2] = '\x00';
+    mm2[3] = '\x2a';
+    try {
+      run_pipeline(reinterpret_cast<const uint8_t *>(mm2.data()), mm2.size());
+    } catch (...) {
+      return 0;
+    }
+  }
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:global-buffer-overflow@run_pipeline(unsigned
+Stack (project frames, innermost first):
+  run_pipeline  /src/libraw_fuzzer.cc:55
+
+Sanitizer report:
+```
+==27094==ERROR: AddressSanitizer: global-buffer-overflow on address 0x00000077561c at pc 0x00000055098d bp 0x7fd0c251f350 sp 0x7fd0c251f348
+READ of size 4 at 0x00000077561c thread T0
+SCARINESS: 17 (4-byte-read-global-buffer-overflow)
+    #0 0x55098c in run_pipeline(unsigned char const*, unsigned long) /src/libraw_fuzzer.cc:55:63
+    #1 0x550242 in LLVMFuzzerTestOneInput /src/libraw_fuzzer.cc:74:5
+    #2 0x459571 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:558:15
+    #3 0x458cb5 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #4 0x45ac57 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:770:7
+    #5 0x45ae59 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:799:3
+    #6 0x44abc5 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:846:6
+    #7 0x4726c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #8 0x7f75b65df82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #9 0x41f388 in _start (/out/libraw_cr2_fuzzer+0x41f388)
+
+DEDUP_TOKEN: run_pipeline(unsigned char const*, unsigned long)--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+0x00000077561c is located 0 bytes to the right of global variable '__const._ZL12run_pipelinePKhm.options' defined in '/src/libraw_fuzzer.cc' (0x775600) of size 28
+SUMMARY: AddressSanitizer: global-buffer-overflow /src/libraw_fuzzer.cc:55:63 in run_pipeline(unsigned char const*, unsigned long)
+Shadow bytes around the buggy address:
+  0x0000800e6a70: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6a80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6a90: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6aa0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6ab0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x0000800e6ac0: 00 00 00[04]f9 f9 f9 f9 00 00 00 00 00 00 00 00
+  0x0000800e6ad0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6ae0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6af0: 00 00 00 00 00 00 01 f9 f9 f9 f9 f9 06 f9 f9 f9
+  0x0000800e6b00: f9 f9 f9 f9 00 03 f9 f9 f9 f9 f9 f9 00 00 00 00
+  0x0000800e6b10: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+  Shadow gap:              cc
+==27094==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+artifact_prefix='/tmp/vp-art-bpcfpw8w/'; Test unit written to /tmp/vp-art-bpcfpw8w/crash-69d4ca60ffe592f4356ee423e8aeb771453656b7
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/23 LLVMFuzzerTestOneInput /src/libraw_fuzzer.cc:64
+UNCOVERED_FUNC: hits: 0 edges: 0/9 run_pipeline(unsigned char const*, unsigned long) /src/libraw_fuzzer.cc:35
+UNCOVERED_FUNC: hits: 0 edges: 0/3 std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >::basic_string() /usr/local/bin/../include/c++/v1/string:1756
+UNCOVERED_F
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+The crash is at line 55: `options[i]` indexed by `i < sizeof(options)` — the loop bound is `sizeof(options)` (28 bytes) rather than the element count (7). This is a bug in the harness's own code (reading past the `options` global array), not a library defect.
+
+{"relation": "harness_fault", "confidence": 0.98, "reason": "The crash is a read past the harness's own `options` global because the loop uses `sizeof(options)` (28) as the bound instead of the element count (7); it is in harness code at line 55, not a libraw defect."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.98,
+ "reason": "The crash is a read past the harness's own `options` global because the loop uses `sizeof(options)` (28) as the bound instead of the element count (7); it is in harness code at line 55, not a libraw defect.",
+ "signature": "AddressSanitizer:global-buffer-overflow@run_pipeline(unsigned",
+ "harness": "vp_harness_19",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

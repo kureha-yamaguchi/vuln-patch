@@ -1,0 +1,152 @@
+{
+  "root_cause": "ReadLebUnsigned advances and dereferences the input pointer `*io_bytes` without validating that the section's bytes pointer/end pair (io_module->elementSection / elementSectionEnd, or o->wasm / o->wasmEnd) were ever initialized to a valid, non-NULL, in-bounds range; callers trust a count/pointer taken from the file (e.g. numElementSegments, the element section span) and hand it to ReadLEB_u32 which reads past or from an unmapped region. The loop condition `ptr < i_end` is the only guard, so if the span is bogus (NULL/zero-length but numElementSegments > 0, or end mis-set) the read faults.",
+  "controlled_by": [
+    "io_module->numElementSegments (count of element segments declared in the module)",
+    "io_module->elementSection / io_module->elementSectionEnd (the element section byte span)",
+    "o->wasm / o->wasmEnd (function body code span during compilation)",
+    "the LEB-encoded index/numElements/functionIndex values inside the element section",
+    "bytes from the fuzzer-provided wasm module parsed by m3_ParseModule"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "InitElements",
+      "why": "InitElements iterates numElementSegments times calling ReadLEB_u32 over elementSection..elementSectionEnd; if the element section span was not set (NULL) or the segment count exceeds the actual bytes, every ReadLEB_u32 call dereferences a bad pointer. This is the frame right above the crash and is reached through m3_LoadModule, a different entry than m3_FindFunction.",
+      "route": "LLVMFuzzerTestOneInput -> m3_ParseModule then m3_LoadModule(runtime, module) with a module containing an element section header (section id 9) declaring segments but truncated/absent data",
+      "variant": "wasm module with an Element section (id 9) present",
+      "scaffold": "Emit \\0asm\\x01\\0\\0\\0 header, a minimal Type section, a Function section, then an Element section (id 0x09) whose count says >=1 segment but whose body bytes are short; let the fuzzer own the count LEB and the segment index/offset/numElements bytes."
+    },
+    {
+      "site": "ParseSection_Type",
+      "why": "ParseSection_Type reads numTypes, numArgs, numRets with ReadLEB_u32 over the section span; a truncated type section lets ReadLEB_u32 run to i_end but subsequent per-arg ReadLEB_i7 calls advance the same pointer with only the loose ptr<i_end guard, and a mis-set i_end lets the LEB read walk off. Same unvalidated-span assumption in a different section parser.",
+      "route": "LLVMFuzzerTestOneInput -> m3_ParseModule over a module with a Type section (id 1) whose numTypes/numArgs are large relative to the actual bytes",
+      "variant": "wasm module with a Type section (id 1)",
+      "scaffold": "Emit magic+version, then a Type section (id 0x01) with a size and a numTypes LEB; fuzzer owns numTypes, form byte, numArgs/numRets LEBs and the type bytes so truncation is explored."
+    },
+    {
+      "site": "Read_utf8",
+      "why": "Read_utf8 calls ReadLEB_u32 for utf8Length and then forms `end = ptr + utf8Length`; the sane-length check guards memcpy but ReadLEB_u32 itself still reads from the io_bytes span with only ptr<i_end. If the name section span is NULL/mis-sized the LEB read faults before the length check — same trusted-span assumption, reached via import/export/name parsing.",
+      "route": "LLVMFuzzerTestOneInput -> m3_ParseModule over a module with an Import or Export or custom name section containing a truncated name length",
+      "variant": "wasm module with an Import/Export/custom section carrying a UTF-8 name",
+      "scaffold": "Emit magic+version, then an Export section (id 0x07) declaring 1 entry whose name length LEB is present but name bytes truncated; fuzzer owns the length LEB and name bytes."
+    },
+    {
+      "site": "CompileFunction",
+      "why": "CompileFunction calls ReadLEB_u32(&size, &o->wasm, o->wasmEnd) on a function body span derived from parse phase; if io_function->wasm/wasmEnd point to an empty or mis-computed range the very first LEB read dereferences a bad pointer. This is the same helper called on a different span and reached through the PoC's own m3_FindFunction entry.",
+      "route": "LLVMFuzzerTestOneInput -> m3_FindFunction(runtime, \"name\") -> CompileFunction with a module whose Code section declares a body whose span is zero/misaligned",
+      "variant": "same as PoC (code section present, function compiled on lookup)",
+      "scaffold": "Build a module with Type/Function/Export/Code sections where the Code section size byte and body are inconsistent; fuzzer owns the code section size LEB and body bytes."
+    },
+    {
+      "site": "Compile_Call",
+      "why": "Compile_Call reads functionIndex via ReadLEB_u32 over o->wasm/o->wasmEnd mid-compilation; an opcode at the end of a truncated function body leaves wasm==wasmEnd so the LEB read is guarded only by ptr<i_end, but a mis-set wasmEnd span makes the read walk off. Another ReadLEB_u32 caller on the same code span, reached through CompileBlockStatements.",
+      "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements dispatching a call opcode (0x10) near body end",
+      "variant": "same as PoC but body ends with a call opcode",
+      "scaffold": "Code body ending in 0x10 (call) with no following index byte; fuzzer owns the opcode stream and trailing bytes."
+    },
+    {
+      "site": "Compile_CallIndirect",
+      "why": "Compile_CallIndirect reads typeIndex and a reserved byte via ReadLEB_u32/ReadLEB_i7 on o->wasm/o->wasmEnd; same unvalidated code-span assumption, a different opcode dispatch path (0x11) into the same helpers.",
+      "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements dispatching call_indirect (0x11)",
+      "variant": "same as PoC but body ends with call_indirect opcode",
+      "scaffold": "Code body ending in 0x11 with truncated type index; fuzzer owns the opcode and following LEB bytes."
+    },
+    {
+      "site": "Compile_BranchTable",
+      "why": "Compile_BranchTable reads a target count and that many LEB_u32 targets off o->wasm/o->wasmEnd; a large declared count over a short body makes repeated ReadLEB_u32 calls advance past valid memory with only the ptr<i_end guard. Same helper, loop-driven over a trusted count.",
+      "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements dispatching br_table (0x0E)",
+      "variant": "same as PoC but body contains a br_table opcode",
+      "scaffold": "Code body with 0x0E followed by a large count LEB and too few target bytes; fuzzer owns count and targets."
+    },
+    {
+      "site": "Compile_SetLocal",
+      "why": "Compile_SetLocal reads a local index via ReadLEB_u32 on the code span; reached via set_local/tee_local dispatch, exercising the same helper on the same unvalidated o->wasm range at a different opcode.",
+      "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements dispatching set_local/tee_local (0x21/0x22)",
+      "variant": "same as PoC but body ends with a set_local opcode",
+      "scaffold": "Code body ending in 0x21 with no index byte; fuzzer owns opcode and trailing bytes."
+    },
+    {
+      "site": "EvaluateExpression",
+      "why": "InitElements calls EvaluateExpression for the i32 offset, which compiles an init expression over the same elementSection span via CompileBlockStatements/Parse_InitExpr; the restricted-opcode init expression path reaches the same LEB readers on a span that may be NULL/truncated, a different sub-parser of the element segment than the direct ReadLEB_u32 calls.",
+      "route": "LLVMFuzzerTestOneInput -> m3_LoadModule -> InitElements -> EvaluateExpression with an element segment whose offset init-expr is truncated",
+      "variant": "wasm module with Element section containing an init-expression offset",
+      "scaffold": "Element section (id 0x09), segment index 0, followed by a truncated init expr (e.g. 0x41 i32.const with no immediate); fuzzer owns the init-expr opcodes and immediates."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "ReadLebUnsigned advances and dereferences the input pointer `*io_bytes` without validating that the section's bytes pointer/end pair (io_module->elementSection / elementSectionEnd, or o->wasm / o->wasmEnd) were ever initialized to a valid, non-NULL, in-bounds range; callers trust a count/pointer taken from the file (e.g. numElementSegments, the element section span) and hand it to ReadLEB_u32 which reads past or from an unmapped region. The loop condition `ptr < i_end` is the only guard, so if the span is bogus (NULL/zero-length but numElementSegments > 0, or end mis-set) the read faults.",
+ "controlled_by": [
+  "io_module->numElementSegments (count of element segments declared in the module)",
+  "io_module->elementSection / io_module->elementSectionEnd (the element section byte span)",
+  "o->wasm / o->wasmEnd (function body code span during compilation)",
+  "the LEB-encoded index/numElements/functionIndex values inside the element section",
+  "bytes from the fuzzer-provided wasm module parsed by m3_ParseModule"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "InitElements",
+   "why": "InitElements iterates numElementSegments times calling ReadLEB_u32 over elementSection..elementSectionEnd; if the element section span was not set (NULL) or the segment count exceeds the actual bytes, every ReadLEB_u32 call dereferences a bad pointer. This is the frame right above the crash and is reached through m3_LoadModule, a different entry than m3_FindFunction.",
+   "route": "LLVMFuzzerTestOneInput -> m3_ParseModule then m3_LoadModule(runtime, module) with a module containing an element section header (section id 9) declaring segments but truncated/absent data",
+   "variant": "wasm module with an Element section (id 9) present",
+   "scaffold": "Emit \\0asm\\x01\\0\\0\\0 header, a minimal Type section, a Function section, then an Element section (id 0x09) whose count says >=1 segment but whose body bytes are short; let the fuzzer own the count LEB and the segment index/offset/numElements bytes."
+  },
+  {
+   "site": "ParseSection_Type",
+   "why": "ParseSection_Type reads numTypes, numArgs, numRets with ReadLEB_u32 over the section span; a truncated type section lets ReadLEB_u32 run to i_end but subsequent per-arg ReadLEB_i7 calls advance the same pointer with only the loose ptr<i_end guard, and a mis-set i_end lets the LEB read walk off. Same unvalidated-span assumption in a different section parser.",
+   "route": "LLVMFuzzerTestOneInput -> m3_ParseModule over a module with a Type section (id 1) whose numTypes/numArgs are large relative to the actual bytes",
+   "variant": "wasm module with a Type section (id 1)",
+   "scaffold": "Emit magic+version, then a Type section (id 0x01) with a size and a numTypes LEB; fuzzer owns numTypes, form byte, numArgs/numRets LEBs and the type bytes so truncation is explored."
+  },
+  {
+   "site": "Read_utf8",
+   "why": "Read_utf8 calls ReadLEB_u32 for utf8Length and then forms `end = ptr + utf8Length`; the sane-length check guards memcpy but ReadLEB_u32 itself still reads from the io_bytes span with only ptr<i_end. If the name section span is NULL/mis-sized the LEB read faults before the length check \u2014 same trusted-span assumption, reached via import/export/name parsing.",
+   "route": "LLVMFuzzerTestOneInput -> m3_ParseModule over a module with an Import or Export or custom name section containing a truncated name length",
+   "variant": "wasm module with an Import/Export/custom section carrying a UTF-8 name",
+   "scaffold": "Emit magic+version, then an Export section (id 0x07) declaring 1 entry whose name length LEB is present but name bytes truncated; fuzzer owns the length LEB and name bytes."
+  },
+  {
+   "site": "CompileFunction",
+   "why": "CompileFunction calls ReadLEB_u32(&size, &o->wasm, o->wasmEnd) on a function body span derived from parse phase; if io_function->wasm/wasmEnd point to an empty or mis-computed range the very first LEB read dereferences a bad pointer. This is the same helper called on a different span and reached through the PoC's own m3_FindFunction entry.",
+   "route": "LLVMFuzzerTestOneInput -> m3_FindFunction(runtime, \"name\") -> CompileFunction with a module whose Code section declares a body whose span is zero/misaligned",
+   "variant": "same as PoC (code section present, function compiled on lookup)",
+   "scaffold": "Build a module with Type/Function/Export/Code sections where the Code section size byte and body are inconsistent; fuzzer owns the code section size LEB and body bytes."
+  },
+  {
+   "site": "Compile_Call",
+   "why": "Compile_Call reads functionIndex via ReadLEB_u32 over o->wasm/o->wasmEnd mid-compilation; an opcode at the end of a truncated function body leaves wasm==wasmEnd so the LEB read is guarded only by ptr<i_end, but a mis-set wasmEnd span makes the read walk off. Another ReadLEB_u32 caller on the same code span, reached through CompileBlockStatements.",
+   "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements dispatching a call opcode (0x10) near body end",
+   "variant": "same as PoC but body ends with a call opcode",
+   "scaffold": "Code body ending in 0x10 (call) with no following index byte; fuzzer owns the opcode stream and trailing bytes."
+  },
+  {
+   "site": "Compile_CallIndirect",
+   "why": "Compile_CallIndirect reads typeIndex and a reserved byte via ReadLEB_u32/ReadLEB_i7 on o->wasm/o->wasmEnd; same unvalidated code-span assumption, a different opcode dispatch path (0x11) into the same helpers.",
+   "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements dispatching call_indirect (0x11)",
+   "variant": "same as PoC but body ends with call_indirect opcode",
+   "scaffold": "Code body ending in 0x11 with truncated type index; fuzzer owns the opcode and following LEB bytes."
+  },
+  {
+   "site": "Compile_BranchTable",
+   "why": "Compile_BranchTable reads a target count and that many LEB_u32 targets off o->wasm/o->wasmEnd; a large declared count over a short body makes repeated ReadLEB_u32 calls advance past valid memory with only the ptr<i_end guard. Same helper, loop-driven over a trusted count.",
+   "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements dispatching br_table (0x0E)",
+   "variant": "same as PoC but body contains a br_table opcode",
+   "scaffold": "Code body with 0x0E followed by a large count LEB and too few target bytes; fuzzer owns count and targets."
+  },
+  {
+   "site": "Compile_SetLocal",
+   "why": "Compile_SetLocal reads a local index via ReadLEB_u32 on the code span; reached via set_local/tee_local dispatch, exercising the same helper on the same unvalidated o->wasm range at a different opcode.",
+   "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements dispatching set_local/tee_local (0x21/0x22)",
+   "variant": "same as PoC but body ends with a set_local opcode",
+   "scaffold": "Code body ending in 0x21 with no index byte; fuzzer owns opcode and trailing bytes."
+  },
+  {
+   "site": "EvaluateExpression",
+   "why": "InitElements calls EvaluateExpression for the i32 offset, which compiles an init expression over the same elementSection span via CompileBlockStatements/Parse_InitExpr; the restricted-opcode init expression path reaches the same LEB readers on a span that may be NULL/truncated, a different sub-parser of the element segment than the direct ReadLEB_u32 calls.",
+   "route": "LLVMFuzzerTestOneInput -> m3_LoadModule -> InitElements -> EvaluateExpression with an element segment whose offset init-expr is truncated",
+   "variant": "wasm module with Element section containing an init-expression offset",
+   "scaffold": "Element section (id 0x09), segment index 0, followed by a truncated init expr (e.g. 0x41 i32.const with no immediate); fuzzer owns the init-expr opcodes and immediates."
+  }
+ ]
+}

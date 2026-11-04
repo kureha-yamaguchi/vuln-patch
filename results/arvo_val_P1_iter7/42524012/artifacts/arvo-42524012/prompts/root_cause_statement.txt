@@ -1,0 +1,140 @@
+{
+  "root_cause": "RlocLookup iterates Service TLV sub-TLVs assuming a ServiceTlv's body (Service Data + sub-TLVs) is fully contained within the TLV's declared length and within the message buffer, but GetSubTlvs() computes the sub-TLV start by adding the attacker-controlled Service Data Length (read by GetServiceDataLength) to the prefix without validating that location stays within end/subEnd, so the read at GetServiceDataLengthLocation() runs off the heap buffer.",
+  "controlled_by": [
+    "ServiceTlv length field in the Network Data payload of the Server Data CoAP request",
+    "ServiceTlv Service Data Length byte (read by GetServiceDataLength)",
+    "number/size of sub-TLVs vs. the enclosing TLV length",
+    "aTlvsLength / mLength bounding the TLV walk",
+    "CoAP URI path selecting the 'a/sd' (server data) resource",
+    "UDP/IPv6 framing reaching the Thread CoAP server"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "ot::NetworkData::Leader::RlocLookup",
+      "why": "The faulting path itself: the Service-TLV branch calls service->GetSubTlvs() before any bound check that the computed sub-TLV pointer or the ServiceData length byte stays within the buffer; the fix did not change this function so it is the primary trigger via a different outer input shape.",
+      "route": "LLVMFuzzerTestOneInput feeds (data,size) as a raw IPv6 datagram into otIp6Send/Ip6::SendRaw after otInstanceInit with Thread enabled, UDP to the Thread management CoAP port, CoAP POST to the server-data URI 'a/sd' whose payload is a Network Data blob containing a Service TLV with a large Service Data Length.",
+      "variant": "same as PoC",
+      "scaffold": "Build the fixed outer frame: IPv6 header (nextHeader=UDP), UDP header to the Thread CoAP port, CoAP confirmable POST with Uri-Path option 'a/sd'; leave the Network Data TLV bytes (type/length/ServiceDataLength/sub-TLVs) to the fuzzer."
+    },
+    {
+      "site": "ot::NetworkData::Leader::AddService",
+      "why": "AddService walks aService.GetSubTlvs()..GetNext() with the same ServiceTlv, trusting the Service Data Length to locate sub-TLVs; reached from AddNetworkData during RegisterNetworkData's else-branch after RlocLookup returns rlocIn=false, a different fix site on the same bug.",
+      "route": "Same datagram entry (Ip6::SendRaw) but craft the Network Data so the registering RLOC is NOT already present, so RegisterNetworkData calls AddNetworkData -> AddService with the malformed ServiceTlv.",
+      "variant": "Server-data registration for a new RLOC16 (OPENTHREAD_ENABLE_SERVICE build)",
+      "scaffold": "Same outer CoAP/UDP/IPv6 scaffold; Network Data payload with a ServiceTlv whose Service Data Length overruns, and an rloc16 not present in the leader's current data."
+    },
+    {
+      "site": "ot::NetworkData::NetworkData::ContainsService",
+      "why": "ContainsService/GetNextServiceId call ServiceTlv::GetSubTlvs() to iterate servers, making the identical ServiceData-length assumption without bounding the computed pointer; reached via AddServer during data registration which reuses Service IDs.",
+      "route": "Ip6::SendRaw with a server-data POST that causes AddServer to query existing Network Data (ContainsService/GetNextServiceId) over a crafted ServiceTlv.",
+      "variant": "Service-ID reuse path (OPENTHREAD_ENABLE_SERVICE)",
+      "scaffold": "Same CoAP/UDP/IPv6 scaffold; include a ServiceTlv in both stored and incoming data so the ID-reuse lookup walks the malformed TLV."
+    },
+    {
+      "site": "ot::NetworkData::Leader::IsStableUpdated",
+      "why": "IsStableUpdated is a direct caller of GetServiceDataLength and compares stored vs incoming Service TLVs by ServiceData length, trusting the length byte stays in-bounds; invoked from RegisterNetworkData's rlocIn branch, a distinct fix site for the same unchecked read.",
+      "route": "Ip6::SendRaw with a server-data POST where the registering RLOC16 already exists in mTlvs so RegisterNetworkData enters the rlocIn branch and calls IsStableUpdated over a malformed ServiceTlv.",
+      "variant": "Existing-RLOC update path (OPENTHREAD_ENABLE_SERVICE)",
+      "scaffold": "Same scaffold; seed leader state via an initial valid server-data registration, then send a second POST with a malformed ServiceTlv for the same rloc16."
+    },
+    {
+      "site": "ot::NetworkData::LeaderBase::ExternalRouteLookup",
+      "why": "Parallel site in network_data_leader.cpp: it walks cur=cur->GetNext() over mTlvs and calls prefix->GetSubTlvs() with only the outer mLength bound, same assumption that a TLV's declared length keeps sub-TLV pointers inside the buffer; no per-TLV containment check before dereference.",
+      "route": "Reach route lookup by sending an IPv6 datagram to a destination that forces DefaultRouteLookup/ExternalRouteLookup over previously-registered malformed Network Data, or via the public route-lookup API after seeding leader data.",
+      "variant": "Route lookup over stored Network Data (same container, different consumer)",
+      "scaffold": "First deliver a server-data POST that stores a malformed PrefixTlv in the leader; then an IPv6 datagram whose destination triggers forwarding/route lookup."
+    },
+    {
+      "site": "ot::NetworkData::LeaderBase::DefaultRouteLookup",
+      "why": "Parallel site that iterates aPrefix.GetSubTlvs()..aPrefix.GetNext() assuming the PrefixTlv body is in-bounds; shares the sub-TLV-pointer-from-length assumption and was not touched by the fix.",
+      "route": "Same as ExternalRouteLookup but through the default-route resolution path invoked during datagram forwarding against stored malformed PrefixTlv.",
+      "variant": "Default-route lookup over stored Prefix TLVs",
+      "scaffold": "Seed leader with a malformed PrefixTlv via server-data, then send a unicast IPv6 datagram that needs default-route resolution."
+    },
+    {
+      "site": "MeshForwarder::GetDestinationRlocByServiceAloc",
+      "why": "Another GetSubTlvs() caller that resolves a Service ALOC against stored Service TLVs, trusting Service Data Length to locate the server sub-TLV; a separate module with the same unvalidated computation.",
+      "route": "Seed leader with a malformed ServiceTlv via server-data, then send a datagram to a Service ALOC address so the mesh forwarder resolves it via GetDestinationRlocByServiceAloc.",
+      "variant": "Service ALOC destination resolution (OPENTHREAD_ENABLE_SERVICE)",
+      "scaffold": "Same seeding POST; then an IPv6 datagram whose destination is a service ALOC (mesh-local prefix + ALOC16 service range)."
+    },
+    {
+      "site": "ot::NetworkData::NetworkData::FindBorderRouter",
+      "why": "FindBorderRouter/FindHasRoute/FindContext all call PrefixTlv::GetSubTlvs() and walk sub-TLVs with only outer bounds, repeating the same length-derived-pointer assumption across the base NetworkData class.",
+      "route": "Trigger context/border-router lookups over stored malformed Prefix TLVs via address resolution or context ID lookup after seeding leader data.",
+      "variant": "Context/border-router lookup over stored Prefix TLVs",
+      "scaffold": "Seed malformed PrefixTlv via server-data POST; then drive an address or context lookup through the datagram path that consults FindContext/FindBorderRouter."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "RlocLookup iterates Service TLV sub-TLVs assuming a ServiceTlv's body (Service Data + sub-TLVs) is fully contained within the TLV's declared length and within the message buffer, but GetSubTlvs() computes the sub-TLV start by adding the attacker-controlled Service Data Length (read by GetServiceDataLength) to the prefix without validating that location stays within end/subEnd, so the read at GetServiceDataLengthLocation() runs off the heap buffer.",
+ "controlled_by": [
+  "ServiceTlv length field in the Network Data payload of the Server Data CoAP request",
+  "ServiceTlv Service Data Length byte (read by GetServiceDataLength)",
+  "number/size of sub-TLVs vs. the enclosing TLV length",
+  "aTlvsLength / mLength bounding the TLV walk",
+  "CoAP URI path selecting the 'a/sd' (server data) resource",
+  "UDP/IPv6 framing reaching the Thread CoAP server"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "ot::NetworkData::Leader::RlocLookup",
+   "why": "The faulting path itself: the Service-TLV branch calls service->GetSubTlvs() before any bound check that the computed sub-TLV pointer or the ServiceData length byte stays within the buffer; the fix did not change this function so it is the primary trigger via a different outer input shape.",
+   "route": "LLVMFuzzerTestOneInput feeds (data,size) as a raw IPv6 datagram into otIp6Send/Ip6::SendRaw after otInstanceInit with Thread enabled, UDP to the Thread management CoAP port, CoAP POST to the server-data URI 'a/sd' whose payload is a Network Data blob containing a Service TLV with a large Service Data Length.",
+   "variant": "same as PoC",
+   "scaffold": "Build the fixed outer frame: IPv6 header (nextHeader=UDP), UDP header to the Thread CoAP port, CoAP confirmable POST with Uri-Path option 'a/sd'; leave the Network Data TLV bytes (type/length/ServiceDataLength/sub-TLVs) to the fuzzer."
+  },
+  {
+   "site": "ot::NetworkData::Leader::AddService",
+   "why": "AddService walks aService.GetSubTlvs()..GetNext() with the same ServiceTlv, trusting the Service Data Length to locate sub-TLVs; reached from AddNetworkData during RegisterNetworkData's else-branch after RlocLookup returns rlocIn=false, a different fix site on the same bug.",
+   "route": "Same datagram entry (Ip6::SendRaw) but craft the Network Data so the registering RLOC is NOT already present, so RegisterNetworkData calls AddNetworkData -> AddService with the malformed ServiceTlv.",
+   "variant": "Server-data registration for a new RLOC16 (OPENTHREAD_ENABLE_SERVICE build)",
+   "scaffold": "Same outer CoAP/UDP/IPv6 scaffold; Network Data payload with a ServiceTlv whose Service Data Length overruns, and an rloc16 not present in the leader's current data."
+  },
+  {
+   "site": "ot::NetworkData::NetworkData::ContainsService",
+   "why": "ContainsService/GetNextServiceId call ServiceTlv::GetSubTlvs() to iterate servers, making the identical ServiceData-length assumption without bounding the computed pointer; reached via AddServer during data registration which reuses Service IDs.",
+   "route": "Ip6::SendRaw with a server-data POST that causes AddServer to query existing Network Data (ContainsService/GetNextServiceId) over a crafted ServiceTlv.",
+   "variant": "Service-ID reuse path (OPENTHREAD_ENABLE_SERVICE)",
+   "scaffold": "Same CoAP/UDP/IPv6 scaffold; include a ServiceTlv in both stored and incoming data so the ID-reuse lookup walks the malformed TLV."
+  },
+  {
+   "site": "ot::NetworkData::Leader::IsStableUpdated",
+   "why": "IsStableUpdated is a direct caller of GetServiceDataLength and compares stored vs incoming Service TLVs by ServiceData length, trusting the length byte stays in-bounds; invoked from RegisterNetworkData's rlocIn branch, a distinct fix site for the same unchecked read.",
+   "route": "Ip6::SendRaw with a server-data POST where the registering RLOC16 already exists in mTlvs so RegisterNetworkData enters the rlocIn branch and calls IsStableUpdated over a malformed ServiceTlv.",
+   "variant": "Existing-RLOC update path (OPENTHREAD_ENABLE_SERVICE)",
+   "scaffold": "Same scaffold; seed leader state via an initial valid server-data registration, then send a second POST with a malformed ServiceTlv for the same rloc16."
+  },
+  {
+   "site": "ot::NetworkData::LeaderBase::ExternalRouteLookup",
+   "why": "Parallel site in network_data_leader.cpp: it walks cur=cur->GetNext() over mTlvs and calls prefix->GetSubTlvs() with only the outer mLength bound, same assumption that a TLV's declared length keeps sub-TLV pointers inside the buffer; no per-TLV containment check before dereference.",
+   "route": "Reach route lookup by sending an IPv6 datagram to a destination that forces DefaultRouteLookup/ExternalRouteLookup over previously-registered malformed Network Data, or via the public route-lookup API after seeding leader data.",
+   "variant": "Route lookup over stored Network Data (same container, different consumer)",
+   "scaffold": "First deliver a server-data POST that stores a malformed PrefixTlv in the leader; then an IPv6 datagram whose destination triggers forwarding/route lookup."
+  },
+  {
+   "site": "ot::NetworkData::LeaderBase::DefaultRouteLookup",
+   "why": "Parallel site that iterates aPrefix.GetSubTlvs()..aPrefix.GetNext() assuming the PrefixTlv body is in-bounds; shares the sub-TLV-pointer-from-length assumption and was not touched by the fix.",
+   "route": "Same as ExternalRouteLookup but through the default-route resolution path invoked during datagram forwarding against stored malformed PrefixTlv.",
+   "variant": "Default-route lookup over stored Prefix TLVs",
+   "scaffold": "Seed leader with a malformed PrefixTlv via server-data, then send a unicast IPv6 datagram that needs default-route resolution."
+  },
+  {
+   "site": "MeshForwarder::GetDestinationRlocByServiceAloc",
+   "why": "Another GetSubTlvs() caller that resolves a Service ALOC against stored Service TLVs, trusting Service Data Length to locate the server sub-TLV; a separate module with the same unvalidated computation.",
+   "route": "Seed leader with a malformed ServiceTlv via server-data, then send a datagram to a Service ALOC address so the mesh forwarder resolves it via GetDestinationRlocByServiceAloc.",
+   "variant": "Service ALOC destination resolution (OPENTHREAD_ENABLE_SERVICE)",
+   "scaffold": "Same seeding POST; then an IPv6 datagram whose destination is a service ALOC (mesh-local prefix + ALOC16 service range)."
+  },
+  {
+   "site": "ot::NetworkData::NetworkData::FindBorderRouter",
+   "why": "FindBorderRouter/FindHasRoute/FindContext all call PrefixTlv::GetSubTlvs() and walk sub-TLVs with only outer bounds, repeating the same length-derived-pointer assumption across the base NetworkData class.",
+   "route": "Trigger context/border-router lookups over stored malformed Prefix TLVs via address resolution or context ID lookup after seeding leader data.",
+   "variant": "Context/border-router lookup over stored Prefix TLVs",
+   "scaffold": "Seed malformed PrefixTlv via server-data POST; then drive an address or context lookup through the datagram path that consults FindContext/FindBorderRouter."
+  }
+ ]
+}

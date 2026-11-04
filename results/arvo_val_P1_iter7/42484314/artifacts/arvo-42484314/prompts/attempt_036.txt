@@ -1,0 +1,808 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-use-after-free
+  access     : READ of size 1 at 0x62b00000fbf3 thread T0
+  crash stack (innermost first):
+    #0 strncmp  [compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:478]
+    #1 ndpi_http_check_content  [src/lib/protocols/http.c:144]
+    #2 ndpi_int_http_add_connection  [src/lib/protocols/http.c:194]
+    #3 ndpi_check_http_tcp  [src/lib/protocols/http.c:855]
+    #4 ndpi_search_http_tcp  [src/lib/protocols/http.c:1002]
+    #5 ndpi_search_http_tcp_again  [src/lib/protocols/http.c:74]
+    #6 ndpi_process_extra_packet  [src/lib/ndpi_main.c:4131]
+    #7 ndpi_detection_process_packet  [src/lib/ndpi_main.c:4462]
+    #8 packet_processing  [example/reader_util.c:1411]
+    #9 ndpi_workflow_process_packet  [example/reader_util.c:1866]
+  the recorded PoC is 51731 bytes
+  its first bytes: a1 b2 3c 4d 00 02 00 03 4d 3c b2 a1 02 23 00 00 55 44 50 45 00 00 00 01 b1 ff ff ff 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |..<M....M<...#..UDPE............................................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `strncmp` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : ndpi_http_check_content assumes packet->content_disposition_line (ptr, len) was set by parsing the current packet. ndpi_parse_packet_line_info's reset path never clears content_disposition_line, so a Content-Disposition seen in an earlier packet of the flow keeps pointing into that packet's buffer, which the reader has already freed. When the extra-packet path (ndpi_search_http_tcp_again -> ndpi_check_http_tcp -> ndpi_int_http_add_connection) runs on a later packet, strncmp reads the stale pointer. A secondary assumption in the same block is unchecked too: the u_int8_t arithmetic on attachment_len/filename_len silently truncates lengths of 256 or more, so the strncmp offset is wrong.
+  controlled by: a Content-Disposition header (len > sizeof("attachment; filename")) in an earlier TCP segment of the flow; a later segment of the same flow that re-enters ndpi_int_http_add_connection without a Content-Disposition header (e.g. another GET/POST request after HTTP is detected, within max_extra_packets_to_check=5); a non-empty Content-Type line in the later packet (content_line.len > 0 is the gate for the check); flow->guessed_host_protocol_id != UNKNOWN, or extra_packets_func NULL, so add_connection does not return early; Content-Disposition line length (>255 for the u_int8_t truncation path); pcap packet ordering, 5-tuple and TCP sequence numbers that keep packets in one flow
+  sibling hypotheses (other sites that make the same assumption):
+    H1. check_content_type_and_change_protocol [HTTP response-first flow (http_stage 0, response branch)] — This is a different caller of ndpi_int_http_add_connection/ndpi_http_check_content, reached on the HTTP response branch (payload starts with "HTTP/1."). A response packet that carries Content-Type but no Content-Disposition, following a packet that did carry one, makes the check read the stale content_disposition_line pointer. If the fix only guards the request path in ndpi_check_http_tcp, this path is still open.
+    H2. ndpi_http_check_content [same as PoC (HTTP request) with an over-long Content-Disposition] — This is the same function but a different defect. attachment_len and filename_len are u_int8_t, so a content_disposition_line.len of 256 or more wraps. The offset passed to strncmp then no longer relates to the line end, which gives an in-packet OOB or a wrong read even when the pointer is fresh. A fix that only resets the stale pointer does not cover it.
+    H3. rtsp_parse_packet_acceptline [RTSP-over-HTTP tunnelling (Accept header branch)] — This is a third caller of ndpi_int_http_add_connection, which runs ndpi_http_check_content. It is reached when the Accept line matches the RTSP application/x-rtsp-tunnelled form, with the same stale content_disposition_line from an earlier segment.
+    H4. ndpi_parse_packet_line_info [same as PoC, different header fields] — The reset helper in ndpi_main.c clears only a fixed list of line fields. Any other header slot it misses (authorization_line, forwarded_line, server_line, newer headers) persists across packets in the same way, and HTTP code can then dereference it on a later packet. A fix that adds only content_disposition to the reset leaves those siblings.
+    H5. ndpi_check_http_tcp [split/truncated HTTP request (stage 1/2 path)] — On a single-line request, packet->http_method.ptr is set to line[0].ptr of the current packet and is kept in the persistent packet struct. When the next packet arrives at http_stage 1/2, the method is consulted (ndpi_http_method or similar) while the pointer still references the freed previous buffer.
+    H6. ndpi_search_http_tcp_again [IPv6 TCP flow] — This is the extra-packet re-entry that keeps calling ndpi_check_http_tcp for up to 5 packets after detection. Each call can reach add_connection with stale line state. The same bug is reachable over IPv6 transport, where ndpi_init_packet_header takes the iphv6 branch, a different reader decode path.
+    H7. ndpi_int_battlefield_add_connection [Battlefield game protocol (UDP)] — This is a parallel add_connection that dereferences flow->src/flow->dst, which are per-host id structs owned by the reader. Like the line pointers, they are state stored in the flow from an earlier packet. If the reader idles or frees id structs while the flow survives, the write uses freed memory. Same assumption: persistent flow state still points at live memory.
+    H8. ndpi_search_applejuice_tcp [AppleJuice P2P TCP] — This is a parallel TCP dissector reading packet->payload/payload_packet_len from the shared flow->packet struct. If packet header init is skipped on a path (e.g. packetlen < 20 in extra processing) while the dissector still runs, it reads payload set by an earlier, freed packet. Same stale-packet-state assumption.
+
+THIS HARNESS IS ASSIGNED H3: rtsp_parse_packet_acceptline.
+  route: pcap TCP flow. Packet 1 is an HTTP request carrying Content-Disposition. Packet 2 is a request with "Accept: application/x-rtsp-tunnelled" and a Content-Type but no Content-Disposition.
+  variant: RTSP-over-HTTP tunnelling (Accept header branch)
+  scaffold: pcap header plus IPv4/TCP records; fixed "GET " request line and Accept: application/x-rtsp-tunnelled header. The fuzzer owns the other header lines and their lengths.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `ndpi_http_check_content` in src/lib/protocols/http.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static ndpi_protocol_category_t ndpi_http_check_content(struct ndpi_detection_module_struct *ndpi_struct,
+							struct ndpi_flow_struct *flow) {
+  struct ndpi_packet_struct *packet = &flow->packet;
+
+  if(packet->content_line.len > 0) {
+    u_int app_len = sizeof("application");
+
+    if(packet->content_line.len > app_len) {
+      const char *app = (const char *)&packet->content_line.ptr[app_len];
+      u_int app_len_avail =  packet->content_line.len-app_len;
+
+      if(ndpi_strncasestr(app, "mpeg", app_len_avail) != NULL) {
+	flow->guessed_category = flow->category = NDPI_PROTOCOL_CATEGORY_STREAMING;
+	return(flow->category);
+      } else if (app_len_avail > 1) {
+	const char** cmp_mimes = NULL;
+
+	switch(app[0]) {
+	case 'e': cmp_mimes = binary_file_mimes_e; break;
+	case 'v': cmp_mimes = binary_file_mimes_v; break;
+	case 'x': cmp_mimes = binary_file_mimes_x; break;
+	}
+
+	if(cmp_mimes) {
+	  for(int i = 0; cmp_mimes[i] != NULL; i++) {
+	    if(ndpi_strncasestr(app, cmp_mimes[i], app_len_avail) != NULL) {
+	      flow->guessed_category = flow->category = NDPI_PROTOCOL_CATEGORY_DOWNLOAD_FT;
+	      NDPI_SET_BIT(flow->risk, NDPI_BINARY_APPLICATION_TRANSFER);
+	      NDPI_LOG_INFO(ndpi_struct, "found executable HTTP transfer");
+	      return(flow->category);
+	    }
+	  }
+	}
+      }
+    }
+
+    /* check for attachment */
+    if (packet->content_disposition_line.len > 0) {
+      u_int8_t attachment_len = sizeof("attachment; filename");
+
+      if(packet->content_disposition_line.len > attachment_len) {
+	u_int8_t filename_len = packet->content_disposition_line.len - attachment_len;
+
+	if(filename_len > ATTACHMENT_LEN) {
+	  attachment_len += filename_len-ATTACHMENT_LEN-1;
+	  
+	  for(int i = 0; binary_file_ext[i] != NULL; i++) {    
+	    if(strncmp((const char*)&packet->content_disposition_line.ptr[attachment_len],
+		      binary_file_ext[i], ATTACHMENT_LEN) == 0) {
+	      flow->guessed_category = flow->category = NDPI_PROTOCOL_CATEGORY_DOWNLOAD_FT;
+	      NDPI_SET_BIT(flow->risk, NDPI_BINARY_APPLICATION_TRANSFER);
+	      NDPI_LOG_INFO(ndpi_struct, "found executable HTTP transfer");
+	      return(flow->category);
+	    }
+	  }
+	}
+      }
+    }
+    
+    switch(packet->content_line.ptr[0]) {
+    case 'a':
+      if(strncasecmp((const char *)packet->content_line.ptr, "audio",
+		     ndpi_min(packet->content_line.len, 5)) == 0)
+	flow->guessed_category = flow->category = NDPI_PROTOCOL_CATEGORY_MEDIA;
+      break;
+
+    case 'v':
+      if(strncasecmp((const char *)packet->content_line.ptr, "video",
+		     ndpi_min(packet->content_line.len, 5)) == 0)
+	flow->guessed_category = flow->category = NDPI_PROTOCOL_CATEGORY_MEDIA;
+      break;
+    }
+  }
+
+  return(flow->category);
+}
+```
+
+Function `ndpi_int_http_add_connection` in src/lib/protocols/http.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void ndpi_int_http_add_connection(struct ndpi_detection_module_struct *ndpi_struct,
+					 struct ndpi_flow_struct *flow,
+					 u_int16_t http_protocol,
+					 ndpi_protocol_category_t category) {
+#ifdef HTTP_DEBUG
+  printf("=> %s()\n", __FUNCTION__);
+#endif
+
+  if(flow->extra_packets_func && (flow->guessed_host_protocol_id == NDPI_PROTOCOL_UNKNOWN))
+     return; /* Nothing new to add */
+
+  /* This is HTTP and it is not a sub protocol (e.g. skype or dropbox) */
+  ndpi_search_tcp_or_udp(ndpi_struct, flow);
+
+  /* If no custom protocol has been detected */
+  if((flow->guessed_host_protocol_id == NDPI_PROTOCOL_UNKNOWN) || (http_protocol != NDPI_PROTOCOL_HTTP))
+    flow->guessed_host_protocol_id = http_protocol;
+
+  category = ndpi_http_check_content(ndpi_struct, flow);
+  ndpi_int_reset_protocol(flow);
+  ndpi_set_detected_protocol(ndpi_struct, flow, flow->guessed_host_protocol_id, NDPI_PROTOCOL_HTTP);
+
+  /* This is necessary to inform the core to call this dissector again */
+  flow->check_extra_packets = 1;
+  flow->max_extra_packets_to_check = 5;
+  flow->extra_packets_func = ndpi_search_http_tcp_again;
+  flow->http_detected = 1, flow->guessed_category = flow->category = category;
+}
+```
+
+Function `ndpi_check_http_tcp` in src/lib/protocols/http.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void ndpi_check_http_tcp(struct ndpi_detection_module_struct *ndpi_struct,
+				struct ndpi_flow_struct *flow) {
+  struct ndpi_packet_struct *packet = &flow->packet;
+  u_int16_t filename_start; /* the filename in the request method line, e.g., "GET filename_start..."*/
+
+  packet->packet_lines_parsed_complete = 0;
+
+  /* Check if we so far detected the protocol in the request or not. */
+  if(flow->l4.tcp.http_stage == 0) {
+    /* Expected a request */
+    flow->http_detected = 0;
+
+    NDPI_LOG_DBG2(ndpi_struct, "HTTP stage %d: \n", flow->l4.tcp.http_stage);
+
+    filename_start = http_request_url_offset(ndpi_struct, flow);
+
+    if(filename_start == 0) { /* not a regular request. In the HTTP first stage, may be a truncated flow or other protocols */
+      NDPI_LOG_DBG2(ndpi_struct, "Filename HTTP not found, we look for possible truncate flow..\n");
+
+      if(packet->payload_packet_len >= 7 && memcmp(packet->payload, "HTTP/1.", 7) == 0) {
+        NDPI_LOG_INFO(ndpi_struct, "found HTTP response\n");
+
+	if(packet->payload_packet_len >= 12) {
+	  char buf[4];
+
+	  /* Set server HTTP response code */
+	  strncpy(buf, (char*)&packet->payload[9], 3);
+	  buf[3] = '\0';
+
+	  flow->http.response_status_code = atoi(buf);
+	  /* https://en.wikipedia.org/wiki/List_of_HTTP_status_codes */
+	  if((flow->http.response_status_code < 100) || (flow->http.response_status_code > 509))
+	    flow->http.response_status_code = 0; /* Out of range */
+	}
+
+	ndpi_parse_packet_line_info(ndpi_struct, flow);
+        check_content_type_and_change_protocol(ndpi_struct, flow);
+        return;
+      }
+
+      if((packet->payload_packet_len == 3) && memcmp(packet->payload, "HI\n", 3) == 0) {
+	/* This looks like Ookla: we don't give up with HTTP yet */
+        flow->l4.tcp.http_stage = 1;
+	return;
+      }
+
+      if((packet->payload_packet_len == 40) && (flow->l4.tcp.http_stage == 0)) {
+        /*
+	  -> QR O06L0072-6L91-4O43-857J-K8OO172L6L51
+	  <- QNUUX 2.5 2017-08-15.1314.4jn12m5
+	  -> MXFWUXJM 31625365
+	*/
+
+        if((packet->payload[2] == ' ')
+	   && (packet->payload[11] == '-')
+	   && (packet->payload[16] == '-')
+	   && (packet->payload[21] == '-')
+	   && (packet->payload[26] == '-')
+	   && (packet->payload[39] == 0x0A)
+	   )
+	  flow->l4.tcp.http_stage = 1;
+	return;
+      }
+
+      if((packet->payload_packet_len == 23) && (memcmp(packet->payload, "<policy-file-request/>", 23) == 0)) {
+        /*
+          <policy-file-request/>
+          <cross-domain-policy>
+          <allow-access-from domain="*.ookla.com" to-ports="8080"/>
+          <allow-access-from domain="*.speedtest.net" to-ports="8080"/>
+          </cross-domain-policy>
+        */
+      ookla_found:
+        ndpi_int_http_add_connection(ndpi_struct, flow, NDPI_PROTOCOL_OOKLA, NDPI_PROTOCOL_CATEGORY_WEB);
+
+	if(ndpi_struct->ookla_cache == NULL)
+	  ndpi_struct->ookla_cache = ndpi_lru_cache_init(1024);
+
+	if(packet->iph != NULL && ndpi_struct->ookla_cache != NULL) {
+	  if(packet->tcp->source == htons(8080))
+	    ndpi_lru_add_to_cache(ndpi_struct->ookla_cache, packet->iph->saddr, 1 /* dummy */);
+	  else
+	    ndpi_lru_add_to_cache(ndpi_struct->ookla_cache, packet->iph->daddr, 1 /* dummy */);
+	}
+
+        return;
+      }
+
+      NDPI_EXCLUDE_PROTO(ndpi_struct, flow);
+      http_bitmask_exclude_other(flow);
+      return;
+    }
+
+    NDPI_LOG_DBG2(ndpi_struct,
+		  "Filename HTTP found: %d, we look for line info..\n", filename_start);
+
+    ndpi_parse_packet_line_info(ndpi_struct, flow);
+    ndpi_check_http_header(ndpi_struct, flow);
+
+    if(packet->parsed_lines <= 1) {
+      NDPI_LOG_DBG2(ndpi_struct,
+		    "Found just one line, we will look further for the next packet...\n");
+
+      packet->http_method.ptr = packet->line[0].ptr;
+      packet->http_method.len = filename_start - 1;
+
+      /* Encode the direction of the packet in the stage, so we will know when we need to look for the response packet. */
+      flow->l4.tcp.http_stage = packet->packet_direction + 1; // packet_direction 0: stage 1, packet_direction 1: stage 2
+
+/*...*/
+```
+
+Function `ndpi_search_http_tcp` in src/lib/protocols/http.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void ndpi_search_http_tcp(struct ndpi_detection_module_struct *ndpi_struct,
+				 struct ndpi_flow_struct *flow) {
+  /* Break after 20 packets. */
+  if(flow->packet_counter > 20) {
+    NDPI_EXCLUDE_PROTO(ndpi_struct, flow);
+    http_bitmask_exclude_other(flow);
+    return;
+  }
+
+  NDPI_LOG_DBG(ndpi_struct, "search HTTP\n");
+  ndpi_check_http_tcp(ndpi_struct, flow);
+}
+```
+
+Function `ndpi_search_http_tcp_again` in src/lib/protocols/http.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int ndpi_search_http_tcp_again(struct ndpi_detection_module_struct *ndpi_struct,
+				      struct ndpi_flow_struct *flow) {
+  ndpi_search_http_tcp(ndpi_struct, flow);
+
+#ifdef HTTP_DEBUG
+  printf("=> %s()\n", __FUNCTION__);
+#endif
+
+  if((flow->host_server_name[0] != '\0')
+     && (flow->http.response_status_code != 0)
+     ) {
+    /* stop extra processing */
+
+    if(flow->initial_binary_bytes_len) ndpi_analyze_content_signature(flow);
+    flow->extra_packets_func = NULL; /* We're good now */
+    return(0);
+  }
+
+  /* Possibly more processing */
+  return(1);
+}
+```
+
+Function `ndpi_process_extra_packet` in src/lib/ndpi_main.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void ndpi_process_extra_packet(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow,
+                               const unsigned char *packet, const unsigned short packetlen,
+                               const u_int64_t current_tick_l, struct ndpi_id_struct *src, struct ndpi_id_struct *dst) {
+  if(flow == NULL)
+    return;
+
+  if(flow->server_id == NULL)
+    flow->server_id = dst; /* Default */
+
+  /* need at least 20 bytes for ip header */
+  if(packetlen < 20) {
+    return;
+  }
+
+  flow->packet.tick_timestamp_l = current_tick_l;
+  flow->packet.tick_timestamp = (u_int32_t)(current_tick_l / ndpi_str->ticks_per_second);
+
+  /* parse packet */
+  flow->packet.iph = (struct ndpi_iphdr *) packet;
+  /* we are interested in ipv4 packet */
+
+  /* set up the packet headers for the extra packet function to use if it wants */
+  if(ndpi_init_packet_header(ndpi_str, flow, packetlen) != 0)
+    return;
+
+  /* detect traffic for tcp or udp only */
+  flow->src = src, flow->dst = dst;
+  ndpi_connection_tracking(ndpi_str, flow);
+
+  /* call the extra packet function (which may add more data/info to flow) */
+  if(flow->extra_packets_func) {
+    if((flow->extra_packets_func(ndpi_str, flow)) == 0)
+      flow->check_extra_packets = 0;
+
+    if(++flow->num_extra_packets_checked == flow->max_extra_packets_to_check)
+      flow->extra_packets_func = NULL; /* Enough packets detected */
+  }
+}
+```
+
+Function `ndpi_detection_process_packet` in src/lib/ndpi_main.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+ndpi_protocol ndpi_detection_process_packet(struct ndpi_detection_module_struct *ndpi_str,
+                                            struct ndpi_flow_struct *flow, const unsigned char *packet,
+                                            const unsigned short packetlen, const u_int64_t current_tick_l,
+                                            struct ndpi_id_struct *src, struct ndpi_id_struct *dst) {
+  NDPI_SELECTION_BITMASK_PROTOCOL_SIZE ndpi_selection_packet;
+  u_int32_t a;
+  ndpi_protocol ret = {NDPI_PROTOCOL_UNKNOWN, NDPI_PROTOCOL_UNKNOWN, NDPI_PROTOCOL_CATEGORY_UNSPECIFIED};
+
+  if(ndpi_str->ndpi_log_level >= NDPI_LOG_TRACE)
+    NDPI_LOG(flow ? flow->detected_protocol_stack[0] : NDPI_PROTOCOL_UNKNOWN, ndpi_str, NDPI_LOG_TRACE,
+	     "START packet processing\n");
+
+  if(flow == NULL)
+    return(ret);
+  else
+    ret.category = flow->category;
+
+  flow->num_processed_pkts++;
+
+  /* Init default */
+  ret.master_protocol = flow->detected_protocol_stack[1], ret.app_protocol = flow->detected_protocol_stack[0];
+
+  if(flow->server_id == NULL)
+    flow->server_id = dst; /* Default */
+
+  if(flow->detected_protocol_stack[0] != NDPI_PROTOCOL_UNKNOWN) {
+    if(flow->check_extra_packets) {
+      ndpi_process_extra_packet(ndpi_str, flow, packet, packetlen, current_tick_l, src, dst);
+      /* Update in case of new match */
+      ret.master_protocol = flow->detected_protocol_stack[1], ret.app_protocol = flow->detected_protocol_stack[0],
+	ret.category = flow->category;
+      goto invalidate_ptr;
+    } else
+      goto ret_protocols;
+  }
+
+  /* need at least 20 bytes for ip header */
+  if(packetlen < 20) {
+    /* reset protocol which is normally done in init_packet_header */
+    ndpi_int_reset_packet_protocol(&flow->packet);
+    goto invalidate_ptr;
+  }
+
+  flow->packet.tick_timestamp_l = current_tick_l;
+  flow->packet.tick_timestamp = (u_int32_t)(current_tick_l / ndpi_str->ticks_per_second);
+
+  /* parse packet */
+  flow->packet.iph = (struct ndpi_iphdr *) packet;
+  /* we are interested in ipv4 packet */
+
+  if(ndpi_init_packet_header(ndpi_str, flow, packetlen) != 0)
+    goto invalidate_ptr;
+
+  /* detect traffic for tcp or udp only */
+  flow->src = src, flow->dst = dst;
+
+  ndpi_connection_tracking(ndpi_str, flow);
+
+  /* build ndpi_selection packet bitmask */
+  ndpi_selection_packet = NDPI_SELECTION_BITMASK_PROTOCOL_COMPLETE_TRAFFIC;
+  if(flow->packet.iph != NULL)
+    ndpi_selection_packet |= NDPI_SELECTION_BITMASK_PROTOCOL_IP | NDPI_SELECTION_BITMASK_PROTOCOL_IPV4_OR_IPV6;
+
+  if(flow->packet.tcp != NULL)
+    ndpi_selection_packet |=
+      (NDPI_SELECTION_BITMASK_PROTOCOL_INT_TCP | NDPI_SELECTION_BITMASK_PROTOCOL_INT_TCP_OR_UDP);
+
+  if(flow->packet.udp != NULL)
+    ndpi_selection_packet |=
+      (NDPI_SELECTION_BITMASK_PROTOCOL_INT_UDP | NDPI_SELECTION_BITMASK_PROTOCOL_INT_TCP_OR_UDP);
+
+  if(flow->packet.payload_packet_len != 0)
+    ndpi_selection_packet |= NDPI_SELECTION_BITMASK_PROTOCOL_HAS_PAYLOAD;
+
+  if(flow->packet.tcp_retransmission == 0)
+    ndpi_selection_packet |= NDPI_SELECTION_BITMASK_PROTOCOL_NO_TCP_RETRANSMISSION;
+
+#ifdef NDPI_DETECTION_SUPPORT_IPV6
+  if(flow->packet.iphv6 != NULL)
+    ndpi_selection_packet |= NDPI_SELECTION_BITMASK_PROTOCOL_IPV6 | NDPI_SELECTION_BITMASK_PROTOCOL_IPV4_OR_IPV6;
+#endif /* NDPI_DETECTION_SUPPORT_IPV6 */
+
+  if((!flow->protocol_id_already_guessed) && (
+#ifdef NDPI_DETECTION_SUPPORT_IPV6
+					      flow->packet.iphv6 ||
+#endif
+					      flow->packet.iph)) {
+    u_int16_t sport, dport;
+    u_int8_t protocol;
+    u_int8_t user_defined_proto;
+
+    flow->protocol_id_already_guessed = 1;
+
+#ifdef NDPI_DETECTION_SUPPORT_IPV6
+    if(flow->packet.iphv6 != NULL) {
+      protocol = flow->packet.iphv6->ip6_hdr.ip6_un1_nxt;
+    } else
+#endif
+      {
+	protocol = flow->packet.iph->protocol;
+      }
+
+    if(flow->packet.udp)
+      sport = ntohs(flow->packet.udp->source), dport = ntohs(flow->packet.udp->dest);
+    else if(flow->packet.tcp)
+      sport = ntohs(flow->packet.tcp->source), dport = ntohs(flow->packet.tcp->dest);
+
+/*...*/
+```
+
+The include block of ndpi/fuzz/fuzz_ndpi_reader.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include "reader_util.h"
+#include "ndpi_api.h"
+#include <pcap/pcap.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (ndpi/fuzz/fuzz_ndpi_reader.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+#include "reader_util.h"
+#include "ndpi_api.h"
+
+#include <pcap/pcap.h>
+
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+
+struct ndpi_workflow_prefs *prefs = NULL;
+
+int nDPI_LogLevel = 0;
+char *_debug_protocols = NULL;
+u_int32_t current_ndpi_memory = 0, max_ndpi_memory = 0;
+u_int8_t enable_protocol_guess = 1, enable_payload_analyzer = 0;
+u_int8_t enable_joy_stats = 0;
+u_int8_t human_readeable_string_len = 5;
+u_int8_t max_num_udp_dissected_pkts = 16 /* 8 is enough for most protocols, Signal requires more */, max_num_tcp_dissected_pkts = 80 /* due to telnet */;
+
+int bufferToFile(const char * name, const uint8_t *Data, size_t Size) {
+  FILE * fd;
+  if (remove(name) != 0) {
+    if (errno != ENOENT) {
+      printf("failed remove, errno=%d\n", errno);
+      return -1;
+    }
+  }
+  fd = fopen(name, "wb");
+  if (fd == NULL) {
+    printf("failed open, errno=%d\n", errno);
+    return -2;
+  }
+  if (fwrite (Data, 1, Size, fd) != Size) {
+    fclose(fd);
+    return -3;
+  }
+  fclose(fd);
+  return 0;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {
+  pcap_t * pkts;
+  const u_char *pkt;
+  struct pcap_pkthdr *header;
+  int r;
+  char errbuf[PCAP_ERRBUF_SIZE];
+  NDPI_PROTOCOL_BITMASK all;
+
+  if (prefs == NULL) {
+    prefs = calloc(sizeof(struct ndpi_workflow_prefs), 1);
+    if (prefs == NULL) {
+      //should not happen
+      return 1;
+    }
+    prefs->decode_tunnels = 1;
+    prefs->num_roots = 16;
+    prefs->max_ndpi_flows = 1024;
+    prefs->quiet_mode = 0;
+  }
+  bufferToFile("/tmp/fuzz.pcap", Data, Size);
+
+  pkts = pcap_open_offline("/tmp/fuzz.pcap", errbuf);
+  if (pkts == NULL) {
+    return 0;
+  }
+  struct ndpi_workflow * workflow = ndpi_workflow_init(prefs, pkts);
+  // enable all protocols
+  NDPI_BITMASK_SET_ALL(all);
+  ndpi_set_protocol_detection_bitmask2(workflow->ndpi_struct, &all);
+  memset(workflow->stats.protocol_counter, 0,
+	 sizeof(workflow->stats.protocol_counter));
+  memset(workflow->stats.protocol_counter_bytes, 0,
+	 sizeof(workflow->stats.protocol_counter_bytes));
+  memset(workflow->stats.protocol_flows, 0,
+	 sizeof(workflow->stats.protocol_flows));
+  ndpi_finalize_initalization(workflow->ndpi_struct);
+
+  r = pcap_next_ex(pkts, &header, &pkt);
+  while (r > 0) {
+    /* allocate an exact size buffer to check overflows */
+    uint8_t *packet_checked = malloc(header->caplen);
+    memcpy(packet_checked, pkt, header->caplen);
+    ndpi_workflow_process_packet(workflow, header, packet_checked);
+    free(packet_checked);
+    r = pcap_next_ex(pkts, &header, &pkt);
+  }
+  ndpi_workflow_free(workflow);
+  pcap_close(pkts);
+
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- strncmp  [crash-frame, no existing target reaches it]
+- void ndpi_process_extra_packet(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, const unsigned char *packet, const unsigned short packetlen, const u_int64_t current_tick_l, struct ndpi_id_struct *src, struct ndpi_id_struct *dst)  [crash-frame, src/lib/ndpi_main.c:4100, no existing target reaches it]
+- ndpi_protocol ndpi_detection_process_packet(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, const unsigned char *packet, const unsigned short packetlen, const u_int64_t current_tick_l, struct ndpi_id_struct *src, struct ndpi_id_struct *dst)  [crash-frame, src/lib/ndpi_main.c:4435, no existing target reaches it]
+- packet_processing  [crash-frame, no existing target reaches it]
+- ndpi_workflow_process_packet  [crash-frame, no existing target reaches it]
+- static ndpi_protocol_category_t ndpi_http_check_content(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [crash-frame, src/lib/protocols/http.c:97, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_int_http_add_connection(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow, u_int16_t http_protocol, ndpi_protocol_category_t category)  [crash-frame, src/lib/protocols/http.c:176, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_check_http_tcp(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [crash-frame, src/lib/protocols/http.c:713, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_search_http_tcp(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [crash-frame, src/lib/protocols/http.c:992, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int ndpi_search_http_tcp_again(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [crash-frame, src/lib/protocols/http.c:72, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void rtsp_parse_packet_acceptline(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [route-in, src/lib/protocols/http.c:207, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void check_content_type_and_change_protocol(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [route-in, src/lib/protocols/http.c:302, internal linkage — reach it, do not call it, no existing target reaches it]
+- char *ndpi_strncasestr(const char *s, const char *find, size_t slen)  [depth 1, src/lib/ndpi_main.c:5909, no existing target reaches it]
+- int strncasecmp(const char *s1, const char *s2, size_t n)  [depth 1, src/lib/ndpi_utils.c:292, no existing target reaches it]
+- void ndpi_search_tcp_or_udp(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [depth 1, src/lib/protocols/tcp_udp.c:54, no existing target reaches it]
+- void ndpi_int_reset_protocol(struct ndpi_flow_struct *flow)  [depth 1, src/lib/ndpi_main.c:5395, no existing target reaches it]
+- void ndpi_set_detected_protocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, u_int16_t upper_detected_protocol, u_int16_t lower_detected_protocol)  [depth 1, src/lib/ndpi_main.c:5291, no existing target reaches it]
+- void ndpi_parse_packet_line_info(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow)  [depth 1, src/lib/ndpi_main.c:4875, no existing target reaches it]
+- struct ndpi_lru_cache *ndpi_lru_cache_init(u_int32_t num_entries)  [depth 1, src/lib/ndpi_main.c:6265, no existing target reaches it]
+- void ndpi_lru_add_to_cache(struct ndpi_lru_cache *c, u_int32_t key, u_int16_t value)  [depth 1, src/lib/ndpi_main.c:6300, no existing target reaches it]
+- char *ndpi_strnstr(const char *s, const char *find, size_t slen)  [depth 1, src/lib/ndpi_main.c:5882, no existing target reaches it]
+- void ndpi_connection_tracking(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow)  [depth 1, src/lib/ndpi_main.c:3643, no existing target reaches it]
+- void ndpi_int_reset_packet_protocol(struct ndpi_packet_struct *packet)  [depth 1, src/lib/ndpi_main.c:5386, no existing target reaches it]
+- u_int16_t ndpi_guess_protocol_id(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, u_int8_t proto, u_int16_t sport, u_int16_t dport, u_int8_t *user_defined_proto)  [depth 1, src/lib/ndpi_main.c:2387, no existing target reaches it]
+- u_int16_t ndpi_guess_host_protocol_id(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow)  [depth 1, src/lib/ndpi_main.c:3941, no existing target reaches it]
+- int ndpi_fill_ip_protocol_category(struct ndpi_detection_module_struct *ndpi_str, u_int32_t saddr, u_int32_t daddr, ndpi_protocol *ret)  [depth 1, src/lib/ndpi_main.c:4269, no existing target reaches it]
+- void ndpi_fill_protocol_category(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, ndpi_protocol *ret)  [depth 1, src/lib/ndpi_main.c:4306, no existing target reaches it]
+- ndpi_protocol ndpi_detection_giveup(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, u_int8_t enable_guess, u_int8_t *protocol_was_guessed)  [depth 1, src/lib/ndpi_main.c:3972, no existing target reaches it]
+- void ndpi_check_flow_func(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, NDPI_SELECTION_BITMASK_PROTOCOL_SIZE *ndpi_selection_packet)  [depth 1, src/lib/ndpi_main.c:3929, no existing target reaches it]
+- static u_int16_t http_request_url_offset(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [depth 1, src/lib/protocols/http.c:581, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void http_bitmask_exclude_other(struct ndpi_flow_struct *flow)  [depth 1, src/lib/protocols/http.c:606, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_check_http_header(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [depth 1, src/lib/protocols/http.c:643, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void check_http_payload(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [depth 1, src/lib/protocols/http.c:550, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_analyze_content_signature(struct ndpi_flow_struct *flow)  [depth 1, src/lib/protocols/http.c:48, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int ndpi_init_packet_header(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, unsigned short packetlen)  [depth 1, src/lib/ndpi_main.c:3502, internal linkage — reach it, do not call it, no existing target reaches it]
+- static ndpi_default_ports_tree_node_t *ndpi_get_guessed_protocol_id(struct ndpi_detection_module_struct *ndpi_str, u_int8_t proto, u_int16_t sport, u_int16_t dport)  [depth 1, src/lib/ndpi_main.c:2340, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int ndpi_check_protocol_port_mismatch_exceptions(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, ndpi_default_ports_tree_node_t *expected_proto, ndpi_protocol *returned_proto)  [depth 1, src/lib/ndpi_main.c:4359, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_reconcile_protocols(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, ndpi_protocol *ret)  [depth 1, src/lib/ndpi_main.c:4384, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_reset_packet_line_info(struct ndpi_packet_struct *packet)  [depth 1, src/lib/ndpi_main.c:4343, internal linkage — reach it, do not call it, no existing target reaches it]
+- u_int8_t ndpi_is_tor_flow(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow)  [depth 2, src/lib/ndpi_main.c:1639, no existing target reaches it]
+- u_int ndpi_search_tcp_or_udp_raw(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow, u_int8_t protocol, u_int32_t saddr, u_int32_t daddr, /* host endianess */ u_int16_t sport, u_int16_t dport) /* host endianess */  [depth 2, src/lib/protocols/tcp_udp.c:27, no existing target reaches it]
+- void ndpi_int_change_protocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, u_int16_t upper_detected_protocol, u_int16_t lower_detected_protocol)  [depth 2, src/lib/ndpi_main.c:5354, no existing target reaches it]
+- void *ndpi_malloc(size_t size)  [depth 2, src/lib/ndpi_main.c:81, no existing target reaches it]
+- char *strsep(char **sp, char *sep)  [depth 2, src/lib/ndpi_main.c:2457, no existing target reaches it]
+- u_int16_t ndpi_match_host_subprotocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, char *string_to_match, u_int string_to_match_len, ndpi_protocol_match_result *ret_match, u_int16_t master_protocol_id)  [depth 2, src/lib/ndpi_main.c:6048, no existing target reaches it]
+- char *ndpi_get_proto_name(struct ndpi_detection_module_struct *ndpi_str, u_int16_t proto_id)  [depth 2, src/lib/ndpi_main.c:5785, no existing target reaches it]
+- u_int16_t ndpi_match_content_subprotocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, char *string_to_match, u_int string_to_match_len, ndpi_protocol_match_result *ret_match, u_int16_t master_protocol_id)  [depth 2, src/lib/ndpi_main.c:6090, no existing target reaches it]
+- void *ndpi_calloc(unsigned long count, size_t size)  [depth 2, src/lib/ndpi_main.c:90, no existing target reaches it]
+- void ndpi_free(void *ptr)  [depth 2, src/lib/ndpi_main.c:102, no existing target reaches it]
+- void ndpi_apply_flow_protocol_to_packet(struct ndpi_flow_struct *flow, struct ndpi_packet_struct *packet)  [depth 2, src/lib/ndpi_main.c:3495, no existing target reaches it]
+- u_int8_t is_udp_guessable_protocol(u_int16_t l7_guessed_proto)  [depth 2, src/lib/ndpi_main.c:2373, no existing target reaches it]
+- u_int16_t ndpi_network_port_ptree_match(struct ndpi_detection_module_struct *ndpi_str, struct in_addr *pin /* network byte order */, u_int16_t port /* network byte order */)  [depth 2, src/lib/ndpi_main.c:1610, no existing target reaches it]
+- ndpi_protocol_category_t ndpi_get_proto_category(struct ndpi_detection_module_struct *ndpi_str, ndpi_protocol proto)  [depth 2, src/lib/ndpi_main.c:5767, no existing target reaches it]
+- void check_ndpi_tcp_flow_func(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, NDPI_SELECTION_BITMASK_PROTOCOL_SIZE *ndpi_selection_packet)  [depth 2, src/lib/ndpi_main.c:3854, no existing target reaches it]
+- void check_ndpi_udp_flow_func(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, NDPI_SELECTION_BITMASK_PROTOCOL_SIZE *ndpi_selection_packet)  [depth 2, src/lib/ndpi_main.c:3811, no existing target reaches it]
+- void check_ndpi_other_flow_func(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, NDPI_SELECTION_BITMASK_PROTOCOL_SIZE *ndpi_selection_packet)  [depth 2, src/lib/ndpi_main.c:3768, no existing target reaches it]
+- void * ndpi_tfind(const void *vkey, void *vrootp, int (*compar)(const void *, const void *))  [depth 2, src/lib/ndpi_utils.c:173, no existing target reaches it]
+- u_int8_t ndpi_lru_find_cache(struct ndpi_lru_cache *c, u_int32_t key, u_int16_t *value, u_int8_t clean_key_when_found)  [depth 2, src/lib/ndpi_main.c:6287, no existing target reaches it]
+- static void ndpi_check_numeric_ip(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow, char *ip, u_int ip_len)  [depth 2, src/lib/protocols/http.c:273, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_check_http_url(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow, char *url)  [depth 2, src/lib/protocols/http.c:290, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+(+14 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- int NDPI_BITMASK_COMPARE(NDPI_PROTOCOL_BITMASK a, NDPI_PROTOCOL_BITMASK b)  [depth 3, src/lib/ndpi_main.c:6206, no existing target reaches it]
+- static void check_content_type_and_change_protocol(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [route-in, src/lib/protocols/http.c:302, internal linkage — reach it, do not call it, no existing target reaches it]
+- void check_ndpi_tcp_flow_func(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, NDPI_SELECTION_BITMASK_PROTOCOL_SIZE *ndpi_selection_packet)  [depth 2, src/lib/ndpi_main.c:3854, no existing target reaches it]
+- static int fill_prefix_v4(prefix_t *p, const struct in_addr *a, int b, int mb)  [depth 2, src/lib/ndpi_main.c:1565, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void http_bitmask_exclude_other(struct ndpi_flow_struct *flow)  [depth 1, src/lib/protocols/http.c:606, internal linkage — reach it, do not call it, no existing target reaches it]
+- static u_int16_t http_request_url_offset(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [depth 1, src/lib/protocols/http.c:581, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int is_a_suspicious_header(const char* suspicious_headers[], struct ndpi_int_one_line_struct packet_line)  [depth 2, src/lib/protocols/http.c:624, internal linkage — reach it, do not call it, no existing target reaches it]
+- void ndpi_apply_flow_protocol_to_packet(struct ndpi_flow_struct *flow, struct ndpi_packet_struct *packet)  [depth 2, src/lib/ndpi_main.c:3495, no existing target reaches it]
+- static u_int16_t ndpi_automa_match_string_subprotocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, char *string_to_match, u_int string_to_match_len, u_int16_t master_protocol_id, ndpi_protocol_match_result *ret_match, u_int8_t is_host_match)  [depth 3, src/lib/ndpi_main.c:5997, internal linkage — reach it, do not call it, no existing target reaches it]
+- void *ndpi_calloc(unsigned long count, size_t size)  [depth 2, src/lib/ndpi_main.c:90, no existing target reaches it]
+- void ndpi_check_flow_func(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, NDPI_SELECTION_BITMASK_PROTOCOL_SIZE *ndpi_selection_packet)  [depth 1, src/lib/ndpi_main.c:3929, no existing target reaches it]
+- static void ndpi_check_http_header(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [depth 1, src/lib/protocols/http.c:643, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_check_http_tcp(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [crash-frame, src/lib/protocols/http.c:713, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_check_numeric_ip(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow, char *ip, u_int ip_len)  [depth 2, src/lib/protocols/http.c:273, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_check_user_agent(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow, char *ua)  [depth 2, src/lib/protocols/http.c:256, internal linkage — reach it, do not call it, no existing target reaches it]
+- void ndpi_connection_tracking(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow)  [depth 1, src/lib/ndpi_main.c:3643, no existing target reaches it]
+- static u_int8_t ndpi_detection_get_l4_internal(struct ndpi_detection_module_struct *ndpi_str, const u_int8_t *l3, u_int16_t l3_len, const u_int8_t **l4_return, u_int16_t *l4_len_return, u_int8_t *l4_protocol_return, u_int32_t flags)  [depth 2, src/lib/ndpi_main.c:3407, internal linkage — reach it, do not call it, no existing target reaches it]
+- ndpi_protocol ndpi_detection_process_packet(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, const unsigned char *packet, const unsigned short packetlen, const u_int64_t current_tick_l, struct ndpi_id_struct *src, struct ndpi_id_struct *dst)  [crash-frame, src/lib/ndpi_main.c:4435, no existing target reaches it]
+- int ndpi_fill_ip_protocol_category(struct ndpi_detection_module_struct *ndpi_str, u_int32_t saddr, u_int32_t daddr, ndpi_protocol *ret)  [depth 1, src/lib/ndpi_main.c:4269, no existing target reaches it]
+- void ndpi_fill_protocol_category(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, ndpi_protocol *ret)  [depth 1, src/lib/ndpi_main.c:4306, no existing target reaches it]
+- void ndpi_free(void *ptr)  [depth 2, src/lib/ndpi_main.c:102, no existing target reaches it]
+- int ndpi_get_custom_category_match(struct ndpi_detection_module_struct *ndpi_str, char *name_or_ip, u_int name_len, ndpi_protocol_category_t *id)  [depth 3, src/lib/ndpi_main.c:2206, no existing target reaches it]
+- static ndpi_default_ports_tree_node_t *ndpi_get_guessed_protocol_id(struct ndpi_detection_module_struct *ndpi_str, u_int8_t proto, u_int16_t sport, u_int16_t dport)  [depth 1, src/lib/ndpi_main.c:2340, internal linkage — reach it, do not call it, no existing target reaches it]
+- ndpi_protocol_category_t ndpi_get_proto_category(struct ndpi_detection_module_struct *ndpi_str, ndpi_protocol proto)  [depth 2, src/lib/ndpi_main.c:5767, no existing target reaches it]
+- u_int16_t ndpi_guess_host_protocol_id(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow)  [depth 1, src/lib/ndpi_main.c:3941, no existing target reaches it]
+- u_int16_t ndpi_guess_protocol_id(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, u_int8_t proto, u_int16_t sport, u_int16_t dport, u_int8_t *user_defined_proto)  [depth 1, src/lib/ndpi_main.c:2387, no existing target reaches it]
+- static ndpi_protocol_category_t ndpi_http_check_content(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [crash-frame, src/lib/protocols/http.c:97, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_http_parse_subprotocol(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [depth 2, src/lib/protocols/http.c:241, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int ndpi_init_packet_header(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, unsigned short packetlen)  [depth 1, src/lib/ndpi_main.c:3502, internal linkage — reach it, do not call it, no existing target reaches it]
+- void ndpi_int_change_flow_protocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, u_int16_t upper_detected_protocol, u_int16_t lower_detected_protocol)  [depth 3, src/lib/ndpi_main.c:5320, no existing target reaches it]
+- void ndpi_int_change_packet_protocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, u_int16_t upper_detected_protocol, u_int16_t lower_detected_protocol)  [depth 3, src/lib/ndpi_main.c:5331, no existing target reaches it]
+- void ndpi_int_change_protocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, u_int16_t upper_detected_protocol, u_int16_t lower_detected_protocol)  [depth 2, src/lib/ndpi_main.c:5354, no existing target reaches it]
+- static void ndpi_int_http_add_connection(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow, u_int16_t http_protocol, ndpi_protocol_category_t category)  [crash-frame, src/lib/protocols/http.c:176, internal linkage — reach it, do not call it, no existing target reaches it]
+- void ndpi_int_reset_protocol(struct ndpi_flow_struct *flow)  [depth 1, src/lib/ndpi_main.c:5395, no existing target reaches it]
+- u_int8_t ndpi_is_tor_flow(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow)  [depth 2, src/lib/ndpi_main.c:1639, no existing target reaches it]
+- void ndpi_lru_add_to_cache(struct ndpi_lru_cache *c, u_int32_t key, u_int16_t value)  [depth 1, src/lib/ndpi_main.c:6300, no existing target reaches it]
+- struct ndpi_lru_cache *ndpi_lru_cache_init(u_int32_t num_entries)  [depth 1, src/lib/ndpi_main.c:6265, no existing target reaches it]
+- void *ndpi_malloc(size_t size)  [depth 2, src/lib/ndpi_main.c:81, no existing target reaches it]
+- int ndpi_match_bigram(struct ndpi_detection_module_struct *ndpi_str, ndpi_automa *automa, char *bigram_to_match)  [depth 3, src/lib/ndpi_main.c:6101, no existing target reaches it]
+- u_int16_t ndpi_match_content_subprotocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, char *string_to_match, u_int string_to_match_len, ndpi_protocol_match_result *ret_match, u_int16_t master_protocol_id)  [depth 2, src/lib/ndpi_main.c:6090, no existing target reaches it]
+- u_int16_t ndpi_match_host_subprotocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, char *string_to_match, u_int string_to_match_len, ndpi_protocol_match_result *ret_match, u_int16_t master_protocol_id)  [depth 2, src/lib/ndpi_main.c:6048, no existing target reaches it]
+- int ndpi_match_hostname_protocol(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow, u_int16_t master_protocol, char *name, u_int name_len)  [depth 3, src/lib/ndpi_main.c:6067, no existing target reaches it]
+- u_int16_t ndpi_network_port_ptree_match(struct ndpi_detection_module_struct *ndpi_str, struct in_addr *pin /* network byte order */, u_int16_t port /* network byte order */)  [depth 2, src/lib/ndpi_main.c:1610, no existing target reaches it]
+- u_int16_t ndpi_network_ptree_match(struct ndpi_detection_module_struct *ndpi_str, struct in_addr *pin /* network byte order */)  [depth 3, src/lib/ndpi_main.c:1596, no existing target reaches it]
+- void ndpi_parse_packet_line_info(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow)  [depth 1, src/lib/ndpi_main.c:4875, no existing target reaches it]
+- void ndpi_process_extra_packet(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, const unsigned char *packet, const unsigned short packetlen, const u_int64_t current_tick_l, struct ndpi_id_struct *src, struct ndpi_id_struct *dst)  [crash-frame, src/lib/ndpi_main.c:4100, no existing target reaches it]
+- static void ndpi_reconcile_protocols(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, ndpi_protocol *ret)  [depth 1, src/lib/ndpi_main.c:4384, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_reset_packet_line_info(struct ndpi_packet_struct *packet)  [depth 1, src/lib/ndpi_main.c:4343, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ndpi_search_http_tcp(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [crash-frame, src/lib/protocols/http.c:992, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int ndpi_search_http_tcp_again(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [crash-frame, src/lib/protocols/http.c:72, internal linkage — reach it, do not call it, no existing target reaches it]
+- void ndpi_search_tcp_or_udp(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [depth 1, src/lib/protocols/tcp_udp.c:54, no existing target reaches it]
+- u_int ndpi_search_tcp_or_udp_raw(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow, u_int8_t protocol, u_int32_t saddr, u_int32_t daddr, /* host endianess */ u_int16_t sport, u_int16_t dport) /* host endianess */  [depth 2, src/lib/protocols/tcp_udp.c:27, no existing target reaches it]
+- void ndpi_set_detected_protocol(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, u_int16_t upper_detected_protocol, u_int16_t lower_detected_protocol)  [depth 1, src/lib/ndpi_main.c:5291, no existing target reaches it]
+- char *ndpi_strncasestr(const char *s, const char *find, size_t slen)  [depth 1, src/lib/ndpi_main.c:5909, no existing target reaches it]
+- char *ndpi_strnstr(const char *s, const char *find, size_t slen)  [depth 1, src/lib/ndpi_main.c:5882, no existing target reaches it]
+- void * ndpi_tfind(const void *vkey, void *vrootp, int (*compar)(const void *, const void *))  [depth 2, src/lib/ndpi_utils.c:173, no existing target reaches it]
+- ndpi_workflow_process_packet  [crash-frame, no existing target reaches it]
+- packet_processing  [crash-frame, no existing target reaches it]
+- static void rtsp_parse_packet_acceptline(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)  [route-in, src/lib/protocols/http.c:207, internal linkage — reach it, do not call it, no existing target reaches it]
+- strncmp  [crash-frame, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-use-after-free@strncmp
+- AddressSanitizer:stack-use-after-scope@strncpy
+- AddressSanitizer:heap-buffer-overflow@ndpi_parse_packet_line_info
+Region functions not yet exercised by this set (pick a different entry point among these):
+- int strncasecmp(const char *s1, const char *s2, size_t n)
+- void ndpi_int_reset_packet_protocol(struct ndpi_packet_struct *packet)
+- ndpi_protocol ndpi_detection_giveup(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, u_int8_t enable_guess, u_int8_t *protocol_was_guessed)
+- static void check_http_payload(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow)
+- static void ndpi_analyze_content_signature(struct ndpi_flow_struct *flow)
+- static int ndpi_check_protocol_port_mismatch_exceptions(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, ndpi_default_ports_tree_node_t *expected_proto, ndpi_protocol *returned_proto)
+- char *strsep(char **sp, char *sep)
+- char *ndpi_get_proto_name(struct ndpi_detection_module_struct *ndpi_str, u_int16_t proto_id)
+- u_int8_t is_udp_guessable_protocol(u_int16_t l7_guessed_proto)
+- void check_ndpi_udp_flow_func(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow, NDPI_SELECTION_BITMASK_PROTOCOL_SIZE *ndpi_selection_packet)
+(+3 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- strncmp:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ndpi_process_extra_packet:
+    called by: ndpi_detection_process_packet
+- ndpi_detection_process_packet:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- packet_processing:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ndpi_workflow_process_packet:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ndpi_http_check_content:
+    called by: ndpi_int_http_add_connection
+- ndpi_int_http_add_connection:
+    called by: rtsp_parse_packet_acceptline, check_content_type_and_change_protocol, ndpi_check_http_tcp
+- ndpi_check_http_tcp:
+    called by: ndpi_search_http_tcp
+- ndpi_search_http_tcp:
+    called by: ndpi_search_http_tcp_again
+- ndpi_search_http_tcp_again:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches strncmp, ndpi_process_extra_packet, ndpi_detection_process_packet, packet_processing, ndpi_workflow_process_packet, ndpi_http_check_content. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_ndpi_reader.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: ndpi_set_protocol_detection_bitmask2, ndpi_finalize_initalization, ndpi_init_detection_module, ndpi_flow_malloc, ndpi_malloc, ndpi_free, ndpi_detection_process_packet, ndpi_detection_giveup, ndpi_search_applejuice_tcp, ndpi_get_proto_name, ndpi_get_proto_category, ndpi_exit_detection_module. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
++ ./configure --enable-fuzztargets
++ make
+fuzz_ndpi_reader.c:16:39: error: too few arguments to function call, single argument 'prefs' was not specified
+  module = ndpi_init_detection_module();
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~ ^
+                                       ^
+1 error generated.
+make[1]: *** [fuzz_ndpi_reader-fuzz_ndpi_reader.o] Error 1
+make: *** [all-recursive] Error 1
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-use-after-free@strncmp` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (ndpi_set_protocol_detection_bitmask2, ndpi_finalize_initalization, ndpi_init_detection_module, ndpi_flow_malloc, ndpi_malloc, ndpi_free, ndpi_detection_process_packet, ndpi_detection_giveup, ndpi_search_applejuice_tcp, ndpi_get_proto_name, ndpi_get_proto_category, ndpi_exit_detection_module), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-use-after-free@strncmp` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (ndpi_set_protocol_detection_bitmask2, ndpi_finalize_initalization, ndpi_init_detection_module, ndpi_flow_malloc, ndpi_malloc, ndpi_free, ndpi_detection_process_packet, ndpi_detection_giveup, ndpi_search_applejuice_tcp, ndpi_get_proto_name, ndpi_get_proto_category, ndpi_exit_detection_module), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-use-after-free@strncmp` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (ndpi_set_protocol_detection_bitmask2, ndpi_finalize_initalization, ndpi_init_detection_module, ndpi_flow_malloc, ndpi_malloc, ndpi_free, ndpi_detection_process_packet, ndpi_detection_giveup, ndpi_search_applejuice_tcp, ndpi_get_proto_name, ndpi_get_proto_category, ndpi_exit_detection_module), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.
+
+----- user -----
+That harness crashed the vulnerable build at the trigger gate, but the crash [AddressSanitizer:ABRT@raise] is the harness's own fault, not a library defect: The crash is the harness's own oracle calling abort() in probe_line_info (fuzz_ndpi_reader.c:158), with an empty input and no ASan memory error in any nDPI frame. It fires on a hand-zeroed flow/packet whose line-pointer bounds check is too strict: nDPI legitimately leaves the final empty line's pointer at end-of-payload (buf+off). This is not a library defect. A crash the harness causes by misusing the API proves nothing about the bug and will recur on every build. Fix the misuse (call order, ownership, buffer sizes, initialisation), keep the route into the region, and re-output the complete file as one code block.

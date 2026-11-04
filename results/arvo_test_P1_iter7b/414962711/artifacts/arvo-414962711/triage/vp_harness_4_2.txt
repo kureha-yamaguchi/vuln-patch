@@ -1,0 +1,269 @@
+## Bug A
+
+Project: quickjs  (original fuzz target fuzz_eval)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 list_del  /src/quickjs/./list.h:75
+  #1 gc_decref  /src/quickjs/quickjs.c:6073
+  #2 JS_RunGCInternal  /src/quickjs/quickjs.c:6184
+  #3 JS_FreeRuntime  /src/quickjs/quickjs.c:1876
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-use-after-free on address 0x50f000c3dba8 at pc 0x55b989e7ce89 bp 0x7f6f519bf3b0 sp 0x7f6f519bf3a8
+WRITE of size 8 at 0x50f000c3dba8 thread T0
+SCARINESS: 52 (8-byte-write-heap-use-after-free)
+    #0 0x55b989e7ce88 in list_del /src/quickjs/./list.h:75:16
+    #1 0x55b989e7ce88 in gc_decref /src/quickjs/quickjs.c:6073:13
+    #2 0x55b989e7ce88 in JS_RunGCInternal /src/quickjs/quickjs.c:6184:5
+    #3 0x55b989e7ce88 in JS_FreeRuntime /src/quickjs/quickjs.c:1876:5
+    #4 0x55b989e77afd in LLVMFuzzerTestOneInput /src/quickjs/fuzz/fuzz_eval.c:47:5
+    #5 0x55b989d2c4f0 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #6 0x55b989d17765 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #7 0x55b989d1d1ff in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #8 0x55b989d484a2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f94bfc7c082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58)
+    #10 0x55b989d0f94d in _start (/out/fuzz_eval+0x10894d)
+
+DEDUP_TOKEN: list_del--gc_decref--JS_RunGCInternal
+0x50f000c3dba8 is located 8 bytes inside of 168-byte region [0x50f000c3dba0,0x50f000c3dc48)
+freed by thread T0 here:
+    #0 0x55b989e38026 in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:52:3
+    #1 0x55b989f57b39 in js_free_rt /src/quickjs/quickjs.c:1302:5
+    #2 0x55b989f57b39 in js_free /src/quickjs/quickjs.c:1350:5
+    #3 0x55b989f57b39 in async_func_init /src/quickjs/quickjs.c:18904:9
+    #4 0x55b989e7b9d0 in js_generator_function_call /src/quickjs/quickjs.c:19156:21
+    #5 0x55b989ebb1c1 in JS_CallInternal /src/quickjs/quickjs.c:16205:16
+    #6 0x55b989ec8639 in JS_CallInternal /src/quickjs/quickjs.c:16616:27
+    #7 0x55b989ee93ad in JS_CallFree /src/quickjs/quickjs.c:18712:19
+    #8 0x55b989ee93ad in JS_EvalFunctionInternal /src/quickjs/quickjs.c:34559:19
+    #9 0x55b989f0720c in __JS_EvalInternal /src/quickjs/quickjs.c:34692:19
+    #10 0x55b989eea662 in JS_EvalInternal /src/quickjs/quickjs.c:34718:11
+    #11 0x55b989eea662 in JS_EvalThis /src/quickjs/quickjs.c:34752:11
+    #12 0x55b989eea8af in JS_Eval /src/quickjs/quickjs.c:34760:12
+    #13 0x55b989e77a
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The GC tear-down code (gc_decref via JS_RunGCInternal via JS_FreeRuntime) assumes every JSGCObjectHeader still on rt->gc_obj_list is a live, linked list node whose prev/next are valid. The async/generator function path (async_func_init / js_generator_function_call) frees an object's backing storage while its GC header remains enlisted (or double-linked), so list_del later writes through dangling prev/next pointers of an already-freed node.
+  H1: gc_decref — The faulting frame: it calls list_del on p->link for every zero-refcount object on gc_obj_list, trusting the node is still a valid list member; the generator path frees the backing object leaving a st
+  H2: gc_scan_incref_child — Same gc_obj_list/tmp_obj_list invariant: it does list_del+list_add on p->link assuming the header is a valid node. A freed-but-enlisted generator object reached during gc_scan (the pass right after gc
+  H3: gc_decref_child — Called via mark_children from gc_decref; it does list_del on a child header when its ref_count hits 0, assuming the child is still a linked list node. A child belonging to a freed async/generator stat
+  H4: remove_gc_object — Thin wrapper doing list_del(&h->link) with the same assumption the header is enlisted and valid; any free_* path that calls it on a header that was already unlinked or freed repeats the UAF.
+  H5: js_async_generator_resolve_or_reject — Pops s->queue.next and list_del's it assuming the queue node is valid and still linked; an async generator torn down or re-entered while a request is in flight makes the dequeued node stale, a paralle
+  H6: compact_properties — Does list_del(&old_sh->header.link) on a shape's GC header then frees old_sh, assuming the shape is a currently-enlisted node; a shape header whose enlistment was corrupted by the async/generator free
+  H7: js_map_finalizer — For weak maps/sets it does list_del(&s->weakref_header.link) assuming the weakref header is still enlisted on weakref_list; interaction with GC teardown of a freed state is the same unchecked-list-nod
+  H8: js_free_module_def — Ends with list_del(&m->link) assuming the module is still linked on the runtime module list; freeing a module whose link was already touched during teardown is a parallel list_del on a stale node.
+  H9: JS_FreeContext — Entry point that drives js_free_modules and object free paths (each reaching list_del); it assumes all contained GC/module/shape nodes are consistently linked, which the generator free path violates. 
+  H10: js_agent_free — Sibling implementation in run-test262.c doing list_for_each_safe + list_del(&agent->link)+free; same assumption that enlisted agent nodes are valid, and a copy of the pattern a fix in the core GC woul
+  H11: js_agent_getReport — Another run-test262.c sibling that list_del's report_list.next under a mutex assuming the node is a valid enlisted report; concurrent agent shutdown vs getReport can leave a stale node, mirroring the 
+
+## Harness (vp_harness_4)
+
+```c
+#include "quickjs.h"
+#include "quickjs-libc.h"
+#include "fuzz/fuzz_common.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * H3: gc_decref_child via mark_children.
+ *
+ * Route divergence from the reference harness:
+ *   - After evaluating the fuzzed script we call JS_RunGC(rt) EXPLICITLY.
+ *     JS_RunGC -> JS_RunGCInternal -> gc_decref -> mark_children(gc_decref_child)
+ *     runs a full decref/scan/free-cycles pass on the LIVE object graph that
+ *     the script built (generator / async-function states and their children),
+ *     instead of only touching GC at JS_FreeRuntime teardown as every accepted
+ *     harness does. This drives gc_decref_child over child edges of generator/
+ *     async states -- the H3 sibling site -- while the runtime is still alive.
+ *   - We additionally re-run the same bytes in the generator-biasing wrapper so
+ *     the mutated PoC keeps producing generator/async graphs.
+ *
+ * The fuzzer owns the script bytes (spliced verbatim, NUL-terminated, same
+ * mapping as the reference harness so the recorded PoC remains a valid seed).
+ *
+ * We wrap the fuzzed text in a generator-call context and swallow exceptions so
+ * we do NOT force the destructuring/compiler path that produced the unrelated
+ * get_prev_opcode heap-buffer-overflow; we only want well-formed graphs that
+ * survive long enough for an explicit GC to walk their children.
+ */
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size == 0)
+        return 0;
+    /* keep per-input work small and bounded */
+    if (size > (1u << 20))
+        return 0;
+
+    JSRuntime *rt = JS_NewRuntime();
+    if (!rt)
+        return 0;
+    JSContext *ctx = JS_NewContext(rt);
+    if (!ctx) {
+        JS_FreeRuntime(rt);
+        return 0;
+    }
+    test_one_input_init(rt, ctx);
+    reset_nbinterrupts();
+
+    /* ---- Anchor: evaluate the fuzzed bytes exactly as the reference harness. */
+    uint8_t *null_terminated_data = malloc(size + 1);
+    if (!null_terminated_data) {
+        js_std_free_handlers(rt);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return 0;
+    }
+    memcpy(null_terminated_data, data, size);
+    null_terminated_data[size] = 0;
+
+    JSValue val = JS_Eval(ctx, (const char *)null_terminated_data, size,
+                          "<none>", JS_EVAL_TYPE_GLOBAL);
+
+    if (!JS_IsException(val)) {
+        /* Let any pending generator/async jobs partially run so async_func_init
+           backing storage gets allocated/freed, building the graph H3 walks. */
+        js_std_loop(ctx);
+    }
+    JS_FreeValue(ctx, val);
+
+    /* ---- New route: drive the fuzzed source through a generator-biasing
+       wrapper so mutated inputs keep producing generator/async object graphs
+       whose children can reach refcount 0 during an explicit decref pass. */
+    {
+        /* Build:  (function*(){ <src> })  -- just defining, then forcing a GC.
+           Defining a generator function allocates function bytecode / closures
+           whose GC headers become children decref'd by gc_decref_child. */
+        static const char pre[]  = "(function*(){";
+        static const char post[] = "});";
+        size_t wlen = sizeof(pre) - 1 + size + sizeof(post) - 1;
+        char *wrapped = malloc(wlen + 1);
+        if (wrapped) {
+            size_t off = 0;
+            memcpy(wrapped + off, pre, sizeof(pre) - 1); off += sizeof(pre) - 1;
+            memcpy(wrapped + off, data, size);           off += size;
+            memcpy(wrapped + off, post, sizeof(post) - 1); off += sizeof(post) - 1;
+            wrapped[off] = 0;
+
+            JSValue v2 = JS_Eval(ctx, wrapped, off, "<gen>", JS_EVAL_TYPE_GLOBAL);
+            if (!JS_IsException(v2))
+                js_std_loop(ctx);
+            JS_FreeValue(ctx, v2);
+            free(wrapped);
+        }
+    }
+
+    free(null_terminated_data);
+
+    /* ---- The distinct call: explicit GC over the LIVE graph.
+       This reaches gc_decref -> mark_children(gc_decref_child) -> (H3) list_del
+       on child headers that hit refcount 0, on a path no accepted harness
+       drives (they only trigger GC implicitly at JS_FreeRuntime). */
+    JS_RunGC(rt);
+    /* A second pass: re-entering GC after the first may expose a header that a
+       prior pass left in an inconsistent enlisted/unlinked state. */
+    JS_RunGC(rt);
+
+    js_std_free_handlers(rt);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-use-after-free@__list_add
+Stack (project frames, innermost first):
+  __list_add  /src/quickjs/./list.h:51
+  list_add_tail  /src/quickjs/./list.h:66
+  add_gc_object  /src/quickjs/quickjs.c:5916
+  js_new_shape2  /src/quickjs/quickjs.c:4677
+  js_new_shape  /src/quickjs/quickjs.c:4698
+  JS_NewObjectProtoClass  /src/quickjs/quickjs.c:5161
+  JS_ThrowError2  /src/quickjs/quickjs.c:6970
+  JS_ThrowError  /src/quickjs/quickjs.c:6998
+  JS_ThrowInternalError  /src/quickjs/quickjs.c:7098
+  JS_ThrowOutOfMemory  /src/quickjs/quickjs.c:7108
+  js_mallocz  /src/quickjs/quickjs.c:1342
+  js_new_function_def  /src/quickjs/quickjs.c:29574
+
+Sanitizer report:
+```
+==160==ERROR: AddressSanitizer: heap-use-after-free on address 0x50f000c3e420 at pc 0x5644f34921ec bp 0x7f0fcee64190 sp 0x7f0fcee64188
+WRITE of size 8 at 0x50f000c3e420 thread T0
+SCARINESS: 52 (8-byte-write-heap-use-after-free)
+    #0 0x5644f34921eb in __list_add /src/quickjs/./list.h:51:16
+    #1 0x5644f34921eb in list_add_tail /src/quickjs/./list.h:66:5
+    #2 0x5644f34921eb in add_gc_object /src/quickjs/quickjs.c:5916:5
+    #3 0x5644f34921eb in js_new_shape2 /src/quickjs/quickjs.c:4677:5
+    #4 0x5644f349c4e3 in js_new_shape /src/quickjs/quickjs.c:4698:12
+    #5 0x5644f349c4e3 in JS_NewObjectProtoClass /src/quickjs/quickjs.c:5161:14
+    #6 0x5644f349c4e3 in JS_ThrowError2 /src/quickjs/quickjs.c:6970:11
+    #7 0x5644f3408e4f in JS_ThrowError /src/quickjs/quickjs.c:6998:12
+    #8 0x5644f3408e4f in JS_ThrowInternalError /src/quickjs/quickjs.c:7098:11
+    #9 0x5644f352dde6 in JS_ThrowOutOfMemory /src/quickjs/quickjs.c:7108:9
+    #10 0x5644f352dde6 in js_mallocz /src/quickjs/quickjs.c:1342:9
+    #11 0x5644f352dde6 in js_new_function_def /src/quickjs/quickjs.c:29574:10
+    #12 0x5644f3550368 in js_parse_function_decl2 /src/quickjs/quickjs.c:34022:10
+    #13 0x5644f357d43b in js_parse_function_decl /src/quickjs/quickjs.c:34475:12
+    #14 0x5644f357d43b in js_parse_assign_expr2 /src/quickjs/quickjs.c
+    #15 0x5644f357de49 in js_parse_assign_expr2 /src/quickjs/quickjs.c:25911:13
+    #16 0x5644f3574086 in js_parse_expr2 /src/quickjs/quickjs.c:25998:13
+    #17 0x5644f3574086 in js_parse_expr /src/quickjs/quickjs.c:26020:12
+    #18 0x5644f3574086 in js_parse_expr_paren /src/quickjs/quickjs.c:23948:9
+    #19 0x5644f3549f63 in js_parse_statement_or_decl /src/quickjs/quickjs.c:27253:17
+    #20 0x5644f3589a19 in js_parse_statement /src/quickjs/quickjs.c:26197:12
+    #21 0x5644f3589a19 in js_parse_for_in_of /src/quickjs/quickjs.c:26550:9
+    #22 0x5644f354a61a in js_parse_statement_or_decl /src/quickjs/quickjs.c:26849:21
+    #23 0x5644f354aa97 in js_parse_statement /src/quickjs/quickjs.c:26197:12
+    #24 0x5644f354aa97 in js_parse_statement_or_decl /src/quickjs/quickjs.c:27266:17
+    #25 0x5644f3541e82 in js_parse_source_element /src/quickjs/quickjs.c:29558:13
+    #26 0x5644f35525e7 in js_parse_function_decl2 /src/quickjs/quickjs.c:34330:13
+    #27 0x5644f3569027 in js_parse_function_decl /src/quickjs/quickjs.c:34475:12
+    #28 0x5644f3569027 in js_parse_postfix_expr /src/quickjs/quickjs.c:24661:13
+    #29 0x5644f3583041 in js_parse_unary /src/quickjs/quickjs.c:25405:13
+    #30 0x5644f35822bf in js_parse_expr_binary /src/quickjs/quickjs.c:25451:16
+    #31 0x5644f35822df in js_parse_expr_binary /src/quickjs/quickjs.c:25475:13
+    #32 0x5644f35822df in js_parse_expr_binary /src/quickjs/quickjs.c:25475:13
+    #33 0x5644f35822df in js_parse_expr_binary /src/quickjs/quickjs.c:25475:13
+    #34 0x5644f35822df in js_parse_expr_binary /src/quickjs/quickjs.c:25475:13
+    #35 0x5644f35822df in js_parse_expr_binary /src/quickjs/quickjs.c:25475:13
+    #36 0x5644f35822df in js_parse_expr_binary /src/quickjs/quickjs.c:25475:13
+    #37 0x5644f35822df in js_parse_expr_binary /src/quickjs/quickjs.c:25475:13
+    #38 0x5644f35822df in js_parse_expr_binary /src/quickjs/quickjs.c:25475:13
+    #39 0x5644f3581a85 in js_parse_logical_and_or /src/quickjs/quickjs.c:25617:13
+    #40 0x5644f3581aab in js_parse_logical_and_or /src/quickjs/quickjs.c:25620:13
+    #41 0x5644f357d698 in js_parse_coalesce_expr /src/quickjs/quickjs.c:25657:9
+    #42 0x5644f357d698 in js_parse_cond_expr /src/quickjs/quickjs.c:25685:9
+    #43 0x5644f357d698 in js_parse_assign_expr2 /src/quickjs/quickjs.c:25900:9
+    #44 0x5644f3579e34 in js_parse_expr2 /src/quickjs/quickjs.c:25998:13
+    #45 0x5644f3579e34 in js_parse_expr /src/quickjs/quickjs.c:26020:12
+    #46 0x5644f3569b7b in js_parse_expr_paren /src/quickjs/quickjs.c:23948:9
+    #47 0x5644f3569b7b in js_parse_postfix_expr /src/quickjs/quickjs.c:24657:13
+    #48 0x5644f3583041 in js_parse_unary /src/quickjs/quickjs.c:25405:13
+    #49 0x564
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+The crash is a UAF on gc_obj_list where add_gc_object/list_add_tail writes through a dangling gc_obj_list head/node. The freed region is the same type/size (168-byte) and the defect is the same corrupted gc_obj_list invariant from the async/generator free path, now observed on the add side rather than list_del.
+
+{"relation": "same_root_cause", "confidence": 0.82, "reason": "The same corrupted gc_obj_list invariant (freed-but-enlisted generator/async GC node leaving dangling list pointers) manifests here on the add_gc_object/list_add side instead of list_del, same component and same freed 168-byte region, which is a sibling of A's missing-check pattern in the same data flow."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.82,
+ "reason": "The same corrupted gc_obj_list invariant (freed-but-enlisted generator/async GC node leaving dangling list pointers) manifests here on the add_gc_object/list_add side instead of list_del, same component and same freed 168-byte region, which is a sibling of A's missing-check pattern in the same data flow.",
+ "signature": "AddressSanitizer:heap-use-after-free@__list_add",
+ "harness": "vp_harness_4",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

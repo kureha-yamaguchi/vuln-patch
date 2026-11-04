@@ -1,0 +1,138 @@
+{
+  "root_cause": "The pre-verify pass assumes that a map class permission's `classperms` list (and the classpermission objects it transitively references) are still live when `__cil_verify_classperms` walks them. A classmapping whose classperms were already destroyed (e.g. an anonymous/duplicate/re-declared classmapping freed via cil_destroy_classmapping -> cil_destroy_classperms_list -> cil_destroy_classperms_set) leaves a dangling pointer in the map perm's classperms, which verification then dereferences.",
+  "controlled_by": [
+    "CIL map class / classmapping declarations in the policy text (classmapping, map class, classpermission)",
+    "the perm->classperms pointers stored on map perms during AST build/resolve",
+    "whether a classmapping/classperms_set is destroyed (duplicate, anonymous, or error-cleanup paths) before cil_pre_verify runs",
+    "cil_list_item flavor/data of each classperms entry (CIL_CLASSPERMS vs CIL_CLASSPERMS_SET)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "__cil_verify_classperms",
+      "why": "This is the faulting helper itself but it is also reached through __cil_verify_classpermission and through its own recursion for the SET branch (cp_set->set->classperms); the same freed-classperms assumption holds on those paths which the map-class PoC may not exercise.",
+      "route": "Build a cil_db, cil_compile() a policy that declares a (classpermission ...) and a (classpermissionset ...) referencing a classperms set that is later destroyed; cil_post_process -> cil_pre_verify -> __cil_pre_verify_helper CIL_CLASSPERMISSION case -> __cil_verify_classpermission -> __cil_verify_classperms.",
+      "route_detail": "same public entry as PoC (feed bytes to cil input then cil_compile)",
+      "variant": "classpermission/classpermissionset declaration instead of map class",
+      "scaffold": "Emit minimal valid CIL text: (class c (p)) plus (classpermission cp) and (classpermissionset cps (c (p))); leave the perm/class names and nesting to the fuzzer."
+    },
+    {
+      "site": "__verify_map_perm_classperms",
+      "why": "The hashtab callback passes cmp->classperms straight to __cil_verify_classperms with no liveness check; it is the direct frame reading the freed pointer and is invoked per map perm by hashtab_map, so any map class with a freed classmapping triggers it.",
+      "route": "cil_compile() a policy with (map class ...) and (classmapping ...) where the mapping is dropped/duplicated so its classperms_set is freed; cil_pre_verify -> __cil_verify_map_class -> cil_symtab_map -> hashtab_map -> __verify_map_perm_classperms.",
+      "variant": "same as PoC",
+      "scaffold": "The PoC's own map-class + classmapping structure; harness passes (data,size) to the cil parser and calls cil_compile. Fuzzer owns class/perm/mapping tokens."
+    },
+    {
+      "site": "__evaluate_map_perm_classperms",
+      "why": "Parallel sibling in cil_post.c: it also reads cmp->classperms (via __evaluate_classperms_list) through the same hashtab_map iteration over map->perms, under the same assumption that the classperms list is live; cil_post_db runs after cil_pre_verify so an incomplete fix could leave this evaluate path dereferencing the same freed data.",
+      "route": "cil_compile() -> cil_post_process -> cil_post_db -> __evaluate_map_class -> cil_symtab_map(map->perms, __evaluate_map_perm_classperms); reach by passing a map-class policy that survives pre-verify but whose classperms were freed.",
+      "variant": "map class evaluated in post-db phase",
+      "scaffold": "Valid CIL with a (map class) and a classmapping that resolves; fuzzer controls the perm list contents so the evaluate path is taken."
+    },
+    {
+      "site": "cil_resolve_classperms",
+      "why": "Parallel one-token sibling in cil_resolve_ast.c that populates cp->class and cp->perms; it assumes the cil_classperms object and its backing class/perm symtab are valid. If resolution runs over a classperms whose owning structure was partially destroyed or re-declared, it dereferences freed class/perm data (the mirror allocation site of the bug).",
+      "route": "cil_compile() -> cil_resolve_ast walks classperms nodes; feed a policy with duplicate/conflicting classmapping or classpermissionset declarations so a classperms struct is freed before resolution.",
+      "variant": "resolution phase, classperms/classpermissionset dialect",
+      "scaffold": "CIL text with repeated (classpermissionset ...) or (classmapping ...) using the same key; fuzzer owns the class and perm string tokens."
+    },
+    {
+      "site": "cil_reset_classperms",
+      "why": "Parallel sibling in cil_reset_ast.c (cil_reset_class calls cil_symtab_map over the same map perm hashtab). It destroys cp->perms while assuming cp is a valid live classperms; a reset over a map class whose classperms_set was already freed uses the dangling pointer, matching the UAF allocation chain.",
+      "route": "cil_compile() path that triggers an AST reset (cil_reset_ast over blocks/classes); a policy with map classes forces cil_reset_class -> cil_symtab_map -> reset of each perm's classperms.",
+      "variant": "reset phase triggered by abstract block / in-statement reuse",
+      "scaffold": "CIL with a (block ...(blockabstract...)) or macro that causes reset of a map class; fuzzer owns the nested class/perm declarations."
+    },
+    {
+      "site": "cil_destroy_classperms_set",
+      "why": "This is the free site (cil_build_ast.c:710 in the stack). It assumes no other structure still references the classperms_set when freed; if an anonymous classperms_set is shared/referenced by a map perm or another classmapping, freeing it here creates the dangling pointer later read by verify.",
+      "route": "cil_compile() parsing a classmapping whose classperms set is anonymous and shared/duplicated so cil_destroy_classmapping -> cil_destroy_classperms_list -> cil_destroy_classperms_set frees still-referenced data.",
+      "variant": "anonymous classperms set inside classmapping",
+      "scaffold": "CIL with (classmapping cm perm (c (p))) using inline anonymous classperms sets that another construct references; fuzzer owns names and nesting depth."
+    },
+    {
+      "site": "cil_copy_classperms",
+      "why": "Parallel one-token sibling in cil_copy_ast.c: during cil_copy_ast (macro/block instantiation) it copies orig->class_str and perm_strs assuming orig is a live cil_classperms. Copying from a classperms that was freed/reset in another instantiation dereferences freed memory, a different route to the same lifetime assumption.",
+      "route": "cil_compile() -> cil_copy_ast for a macro/blockinherit that references classperms; feed a policy with (macro ...) containing classpermission usage instantiated multiple times.",
+      "variant": "macro/blockinherit copy phase",
+      "scaffold": "CIL with a (macro m ((classpermission arg)) ...) and (call m (...)) so copy runs; fuzzer owns the macro body and argument tokens."
+    },
+    {
+      "site": "cil_fill_classperms",
+      "why": "Parallel one-token sibling in cil_build_ast.c that allocates and fills the cil_classperms from parse nodes; it assumes parse_current and its ->next survive and that class_str/perm_strs ownership is clean. Malformed/truncated classperms parse input can leave cp partially built and later freed/re-read, the construction-side mirror of the lifetime bug.",
+      "route": "cil_compile() parsing a (classpermissionset ...) or classmapping whose class-permissions list is malformed so cil_fill_classperms hits its cleanup path while a reference persists.",
+      "variant": "same CIL dialect, malformed classperms syntax",
+      "scaffold": "CIL with a (classpermissionset cps (c ())) or truncated class/perm list; fuzzer owns the class/perm list bytes to hit the error branch."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The pre-verify pass assumes that a map class permission's `classperms` list (and the classpermission objects it transitively references) are still live when `__cil_verify_classperms` walks them. A classmapping whose classperms were already destroyed (e.g. an anonymous/duplicate/re-declared classmapping freed via cil_destroy_classmapping -> cil_destroy_classperms_list -> cil_destroy_classperms_set) leaves a dangling pointer in the map perm's classperms, which verification then dereferences.",
+ "controlled_by": [
+  "CIL map class / classmapping declarations in the policy text (classmapping, map class, classpermission)",
+  "the perm->classperms pointers stored on map perms during AST build/resolve",
+  "whether a classmapping/classperms_set is destroyed (duplicate, anonymous, or error-cleanup paths) before cil_pre_verify runs",
+  "cil_list_item flavor/data of each classperms entry (CIL_CLASSPERMS vs CIL_CLASSPERMS_SET)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "__cil_verify_classperms",
+   "why": "This is the faulting helper itself but it is also reached through __cil_verify_classpermission and through its own recursion for the SET branch (cp_set->set->classperms); the same freed-classperms assumption holds on those paths which the map-class PoC may not exercise.",
+   "route": "Build a cil_db, cil_compile() a policy that declares a (classpermission ...) and a (classpermissionset ...) referencing a classperms set that is later destroyed; cil_post_process -> cil_pre_verify -> __cil_pre_verify_helper CIL_CLASSPERMISSION case -> __cil_verify_classpermission -> __cil_verify_classperms.",
+   "route_detail": "same public entry as PoC (feed bytes to cil input then cil_compile)",
+   "variant": "classpermission/classpermissionset declaration instead of map class",
+   "scaffold": "Emit minimal valid CIL text: (class c (p)) plus (classpermission cp) and (classpermissionset cps (c (p))); leave the perm/class names and nesting to the fuzzer."
+  },
+  {
+   "site": "__verify_map_perm_classperms",
+   "why": "The hashtab callback passes cmp->classperms straight to __cil_verify_classperms with no liveness check; it is the direct frame reading the freed pointer and is invoked per map perm by hashtab_map, so any map class with a freed classmapping triggers it.",
+   "route": "cil_compile() a policy with (map class ...) and (classmapping ...) where the mapping is dropped/duplicated so its classperms_set is freed; cil_pre_verify -> __cil_verify_map_class -> cil_symtab_map -> hashtab_map -> __verify_map_perm_classperms.",
+   "variant": "same as PoC",
+   "scaffold": "The PoC's own map-class + classmapping structure; harness passes (data,size) to the cil parser and calls cil_compile. Fuzzer owns class/perm/mapping tokens."
+  },
+  {
+   "site": "__evaluate_map_perm_classperms",
+   "why": "Parallel sibling in cil_post.c: it also reads cmp->classperms (via __evaluate_classperms_list) through the same hashtab_map iteration over map->perms, under the same assumption that the classperms list is live; cil_post_db runs after cil_pre_verify so an incomplete fix could leave this evaluate path dereferencing the same freed data.",
+   "route": "cil_compile() -> cil_post_process -> cil_post_db -> __evaluate_map_class -> cil_symtab_map(map->perms, __evaluate_map_perm_classperms); reach by passing a map-class policy that survives pre-verify but whose classperms were freed.",
+   "variant": "map class evaluated in post-db phase",
+   "scaffold": "Valid CIL with a (map class) and a classmapping that resolves; fuzzer controls the perm list contents so the evaluate path is taken."
+  },
+  {
+   "site": "cil_resolve_classperms",
+   "why": "Parallel one-token sibling in cil_resolve_ast.c that populates cp->class and cp->perms; it assumes the cil_classperms object and its backing class/perm symtab are valid. If resolution runs over a classperms whose owning structure was partially destroyed or re-declared, it dereferences freed class/perm data (the mirror allocation site of the bug).",
+   "route": "cil_compile() -> cil_resolve_ast walks classperms nodes; feed a policy with duplicate/conflicting classmapping or classpermissionset declarations so a classperms struct is freed before resolution.",
+   "variant": "resolution phase, classperms/classpermissionset dialect",
+   "scaffold": "CIL text with repeated (classpermissionset ...) or (classmapping ...) using the same key; fuzzer owns the class and perm string tokens."
+  },
+  {
+   "site": "cil_reset_classperms",
+   "why": "Parallel sibling in cil_reset_ast.c (cil_reset_class calls cil_symtab_map over the same map perm hashtab). It destroys cp->perms while assuming cp is a valid live classperms; a reset over a map class whose classperms_set was already freed uses the dangling pointer, matching the UAF allocation chain.",
+   "route": "cil_compile() path that triggers an AST reset (cil_reset_ast over blocks/classes); a policy with map classes forces cil_reset_class -> cil_symtab_map -> reset of each perm's classperms.",
+   "variant": "reset phase triggered by abstract block / in-statement reuse",
+   "scaffold": "CIL with a (block ...(blockabstract...)) or macro that causes reset of a map class; fuzzer owns the nested class/perm declarations."
+  },
+  {
+   "site": "cil_destroy_classperms_set",
+   "why": "This is the free site (cil_build_ast.c:710 in the stack). It assumes no other structure still references the classperms_set when freed; if an anonymous classperms_set is shared/referenced by a map perm or another classmapping, freeing it here creates the dangling pointer later read by verify.",
+   "route": "cil_compile() parsing a classmapping whose classperms set is anonymous and shared/duplicated so cil_destroy_classmapping -> cil_destroy_classperms_list -> cil_destroy_classperms_set frees still-referenced data.",
+   "variant": "anonymous classperms set inside classmapping",
+   "scaffold": "CIL with (classmapping cm perm (c (p))) using inline anonymous classperms sets that another construct references; fuzzer owns names and nesting depth."
+  },
+  {
+   "site": "cil_copy_classperms",
+   "why": "Parallel one-token sibling in cil_copy_ast.c: during cil_copy_ast (macro/block instantiation) it copies orig->class_str and perm_strs assuming orig is a live cil_classperms. Copying from a classperms that was freed/reset in another instantiation dereferences freed memory, a different route to the same lifetime assumption.",
+   "route": "cil_compile() -> cil_copy_ast for a macro/blockinherit that references classperms; feed a policy with (macro ...) containing classpermission usage instantiated multiple times.",
+   "variant": "macro/blockinherit copy phase",
+   "scaffold": "CIL with a (macro m ((classpermission arg)) ...) and (call m (...)) so copy runs; fuzzer owns the macro body and argument tokens."
+  },
+  {
+   "site": "cil_fill_classperms",
+   "why": "Parallel one-token sibling in cil_build_ast.c that allocates and fills the cil_classperms from parse nodes; it assumes parse_current and its ->next survive and that class_str/perm_strs ownership is clean. Malformed/truncated classperms parse input can leave cp partially built and later freed/re-read, the construction-side mirror of the lifetime bug.",
+   "route": "cil_compile() parsing a (classpermissionset ...) or classmapping whose class-permissions list is malformed so cil_fill_classperms hits its cleanup path while a reference persists.",
+   "variant": "same CIL dialect, malformed classperms syntax",
+   "scaffold": "CIL with a (classpermissionset cps (c ())) or truncated class/perm list; fuzzer owns the class/perm list bytes to hit the error branch."
+  }
+ ]
+}

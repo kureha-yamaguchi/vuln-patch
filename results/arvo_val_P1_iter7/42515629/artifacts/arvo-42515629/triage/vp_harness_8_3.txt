@@ -1,0 +1,364 @@
+## Bug A
+
+Project: wireshark  (original fuzz target fuzzshark_ip_proto-udp)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 get_utf_8_string  /src/wireshark/epan/charsets.c:118
+  #1 dissect_form_urlencoded  /src/wireshark/epan/dissectors/packet-http-urlencoded.c:159
+  #2 call_dissector_through_handle  /src/wireshark/epan/packet.c:821
+  #3 call_dissector_work  /src/wireshark/epan/packet.c:912
+  #4 dissector_try_string_new  /src/wireshark/epan/packet.c:1832
+  #5 dissector_try_string  /src/wireshark/epan/packet.c:1857
+  #6 dissect_wsp_common  /src/wireshark/epan/dissectors/packet-wsp.c:5007
+  #7 dissect_wsp_fromudp  /src/wireshark/epan/dissectors/packet-wsp.c:5051
+  #8 dissector_try_uint_new  /src/wireshark/epan/packet.c:1515
+  #9 dissector_try_uint  /src/wireshark/epan/packet.c:1539
+  #10 decode_udp_ports  /src/wireshark/epan/dissectors/packet-udp.c:681
+  #11 dissect  /src/wireshark/epan/dissectors/packet-udp.c:1251
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000fe252 at pc 0x000000879683 bp 0x7ffe80f33f70 sp 0x7ffe80f33f68
+READ of size 1 at 0x6020000fe252 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x879682 in get_utf_8_string /src/wireshark/epan/charsets.c:118:14
+    #1 0x11a2968 in dissect_form_urlencoded /src/wireshark/epan/dissectors/packet-http-urlencoded.c:159:17
+    #2 0x70f7eb in call_dissector_through_handle /src/wireshark/epan/packet.c:821:9
+    #3 0x70f7eb in call_dissector_work /src/wireshark/epan/packet.c:912:9
+    #4 0x71122a in dissector_try_string_new /src/wireshark/epan/packet.c:1832:9
+    #5 0x71131d in dissector_try_string /src/wireshark/epan/packet.c:1857:9
+    #6 0x1ecf309 in dissect_wsp_common /src/wireshark/epan/dissectors/packet-wsp.c:5007:35
+    #7 0x1ebac4a in dissect_wsp_fromudp /src/wireshark/epan/dissectors/packet-wsp.c:5051:5
+    #8 0x70f7eb in call_dissector_through_handle /src/wireshark/epan/packet.c:821:9
+    #9 0x70f7eb in call_dissector_work /src/wireshark/epan/packet.c:912:9
+    #10 0x70fcbf in dissector_try_uint_new /src/wireshark/epan/packet.c:1515:8
+    #11 0x70fcbf in dissector_try_uint /src/wireshark/epan/packet.c:1539:9
+    #12 0x1da7d29 in decode_udp_ports /src/wireshark/epan/dissectors/packet-udp.c:681:27
+    #13 0x1dad112 in dissect /src/wireshark/epan/dissectors/packet-udp.c:1251:9
+    #14 0x1da9efc in dissect_udp /src/wireshark/epan/dissectors/packet-udp.c:1257:5
+    #15 0x70f7eb in call_dissector_through_handle /src/wireshark/epan/packet.c:821:9
+    #16 0x70f7eb in call_dissector_work /src/wireshark/epan/packet.c:912:9
+    #17 0x718eef in call_dissector_only /src/wireshark/epan/packet.c:3345:8
+    #18 0x718eef in call_all_postdissectors /src/wireshark/epan/packet.c:3718:3
+    #19 0xfd0b77 in dissect_frame /src/wireshark/epan/dissectors/packet-frame.c:1196:5
+    #20 0x70f7eb in call_dissector_through_handle /src/wireshark/epan/packet.c:821:9
+    #21 0x70f7eb in call_dissector_work /src/wireshark/epan/packet.c:912:9
+    #22 0x70c16a in call_dissector_only /src/wireshark/epan/packet.c:3345:8
+    #23 0x70c16a in call_dissector_with_data /src/wireshark/epan/packet.c:3358:8
+    #24 0x70b840 in dissect_record /src/wireshark/epan/packet.c:626:3
+    #25 0x6fe8e4 in epan_dissect_run /src/wireshark/epan/epan.c:624:2
+    #26 0x56ee89 in LLVMFuzzerTestOneInput /src/wireshark/fuzz/fuzzshark.c:379:2
+    #27 0x4406a3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): get_utf_8_string assumes the caller-supplied length matches the readable extent of the ptr buffer and that a multibyte sequence's lead byte will be followed by enough bytes within that buffer; but get_form_key_value returns a NUL-terminated heap string whose allocation is sized to the key/value length, while the length passed (next_offset - offset) and the per-byte walk can read the continuation byte(s) of a truncated multibyte sequence one past the end of that allocation.
+  H1: dissect_form_urlencoded — The same function also decodes the VALUE with get_utf_8_string(pinfo->pool, value, next_offset - offset); a value ending in a truncated multibyte lead byte reaches the identical over-read on a differe
+  H2: tvb_get_utf_8_string — This is another caller of get_utf_8_string that passes a length taken from a tvb field; any dissector requesting a UTF-8 string whose declared length extends to a lead byte at the tvb edge drives the 
+  H3: tvb_get_utf_8_stringz — NUL-terminated variant also forwards a computed length into get_utf_8_string; a string whose terminator arrives just after a lead byte yields the same assumption that a continuation byte is readable.
+  H4: dissect_coap_payload — Another caller of dissector_try_string into the media_type table that can route a tvb to the urlencoded dissector with a media_str; reaching urlencoded via CoAP exercises the same get_utf_8_string ove
+  H5: dissect_dcp_etsi — Calls dissector_try_string on dcp_dissector_table with a 2-byte sync string taken directly from the tvb; the string it passes is tvb_get_string_enc with fixed length 2, and the downstream media dissec
+  H6: dissect_value_x5cert — Another dissector_try_string caller (COSE) that routes a bstr tvb to the media table; reaching a UTF-8 decoding media dissector through COSE is a different entry into the same helper family and is wra
+  H7: dissect_wsp_common — The frame directly above urlencoded in the PoC; it computes the media string/parameters and the content-type that selects urlencoded. A bad or truncated multipart/content-type length here can hand a s
+  H8: dissect_FORM_REL — A parallel 'FORM' dissector (spoolss) that reads a relstr name whose length/pointer come from the wire via dissect_spoolss_relstr; it trusts a struct_start-relative offset and a name length the same w
+  H9: dissect_FORM_1 — Sibling FORM level handler that dissects a Name string pointer with a wire-controlled length; same unchecked assumption that the declared string length fits the available bytes.
+  H10: get_form_key_value — The allocator whose buffer is over-read: it sizes a g_malloc region to the extracted key/value and NUL-terminates it, while dissect_form_urlencoded passes next_offset-offset as length; if this routine
+
+## Harness (vp_harness_8)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <config.h>
+
+#include <glib.h>
+
+#include <epan/epan.h>
+#include <epan/packet.h>
+#include <epan/epan_dissect.h>
+#include <epan/prefs.h>
+#include <epan/timestamp.h>
+#include <epan/column-info.h>
+#include <epan/tvbuff.h>
+#include <epan/proto.h>
+
+#include <wiretap/wtap.h>
+
+#include <wsutil/filesystem.h>
+#include <wsutil/privileges.h>
+#include <wsutil/report_message.h>
+#include <wsutil/wslog.h>
+
+/* ------------------------------------------------------------------ */
+/* one-time init                                                      */
+/* ------------------------------------------------------------------ */
+
+static epan_t *fuzz_epan;
+static epan_dissect_t *fuzz_edt;
+static gboolean inited = FALSE;
+
+static const nstime_t *
+fuzz_get_frame_ts(struct packet_provider_data *prov _U_, guint32 frame_num _U_)
+{
+	static nstime_t empty;
+	return &empty;
+}
+
+static epan_t *
+fuzz_epan_new(void)
+{
+	static const struct packet_provider_funcs funcs = {
+		fuzz_get_frame_ts,
+		NULL,
+		NULL,
+		NULL
+	};
+	return epan_new(NULL, &funcs);
+}
+
+/* report_message routines: provide no-op implementations so we don't
+ * depend on ui/failure_message.c symbols. */
+static void r_vfail(const char *fmt, va_list ap) { (void)fmt; (void)ap; }
+static void r_open_fail(const char *f, int e, gboolean w) { (void)f;(void)e;(void)w; }
+static void r_read_fail(const char *f, int e) { (void)f;(void)e; }
+static void r_write_fail(const char *f, int e) { (void)f;(void)e; }
+static void r_cfile_open(const char *fn, int ft) { (void)fn;(void)ft; }
+static void r_cfile_dump_open(const char *fn, int ft, int cm) { (void)fn;(void)ft;(void)cm; }
+static void r_cfile_read(const char *fn, void *cf) { (void)fn;(void)cf; }
+static void r_cfile_write(const char *fn, const char *dn, int e, void *fi, uint32_t pn, void *cf) {
+	(void)fn;(void)dn;(void)e;(void)fi;(void)pn;(void)cf;
+}
+static void r_cfile_close(const char *fn, void *cf) { (void)fn;(void)cf; }
+
+static void
+do_init(void)
+{
+	static const struct report_message_routines report_routines = {
+		r_vfail,
+		r_vfail,
+		r_open_fail,
+		r_read_fail,
+		r_write_fail,
+		r_cfile_open,
+		r_cfile_dump_open,
+		r_cfile_read,
+		r_cfile_write,
+		r_cfile_close
+	};
+
+	char *configuration_init_error;
+
+	/* Must come before configuration_init(): the privileges machinery
+	 * asserts if not set up. */
+	init_process_policies();
+
+	configuration_init_error = configuration_init(NULL, NULL);
+	g_free(configuration_init_error);
+
+	init_report_message("fuzzshark", &report_routines);
+
+	/* wiretap must be initialised before epan_init (frame proto
+	 * registration queries the wtap encap table). */
+	wtap_init(FALSE);
+
+	if (!epan_init(NULL, NULL, FALSE)) {
+		return;
+	}
+
+	epan_load_settings();
+
+	/* Turn off reassembly / fragmentation knobs that complicate single
+	 * packet dissection. */
+	prefs_apply_all();
+
+	fuzz_epan = fuzz_epan_new();
+	fuzz_edt = epan_dissect_new(fuzz_epan, TRUE, TRUE);
+}
+
+/* ------------------------------------------------------------------ */
+/* harness                                                            */
+/* ------------------------------------------------------------------ */
+
+int
+LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+	if (!inited) {
+		do_init();
+		inited = TRUE;
+	}
+	if (fuzz_edt == NULL)
+		return 0;
+
+	if (size == 0)
+		return 0;
+
+	/* Build a tvb directly from the fuzz bytes, exactly as given
+	 * (same byte-to-API mapping as the reference media_type harness:
+	 * the whole buffer is the dissected payload, no prefix consumed). */
+
+	dissector_table_t media_table = find_dissector_table("media_type");
+	if (media_table == NULL)
+		return 0;
+
+	/* Set up frame_data / wtap_rec for this packet. */
+	static guint32 framenum = 0;
+	framenum++;
+
+	wtap_rec rec;
+	memset(&rec, 0, sizeof(rec));
+	rec.rec_type = REC_TYPE_PACKET;
+	rec.presence_flags = 0;
+	rec.ts.secs = 0;
+	rec.ts.nsecs = 0;
+	rec.rec_header.packet_header.caplen = (guint32)size;
+	rec.rec_header.packet_header.len = (guint32)size;
+	rec.rec_header.packet_header.pkt_encap = WTAP_ENCAP_ETHERNET;
+
+	frame_data fdlocal;
+	memset(&fdlocal, 0, sizeof(fdlocal));
+	fdlocal.num = framenum;
+	fdlocal.pkt_len = (guint32)size;
+	fdlocal.cap_len = (guint32)size;
+	fdlocal.file_off = 0;
+	fdlocal.subnum = 0;
+	fdlocal.has_ts = 0;
+	fdlocal.abs_ts.secs = 0;
+	fdlocal.abs_ts.nsecs = 0;
+
+	/* tvb that owns a copy of data; freed with the edt packet scope. */
+	tvbuff_t *tvb = tvb_new_real_data(data, (guint)size, (gint)size);
+
+	/* Route directly into the media_type table using the urlencoded
+	 * content-type string, so dissect_form_urlencoded -> get_utf_8_string
+	 * runs over the fuzz bytes (the frame named in the crash). This is
+	 * the H2 route: reaching the get_utf_8_string helper family with a
+	 * packet-controlled length and a truncated trailing lead byte. */
+	const char *ct = "application/x-www-form-urlencoded";
+
+	/* epan_dissect wants the packet set up; reset & prime pinfo via
+	 * epan_dissect_reset-ish by creating a fresh dissect each time is
+	 * expensive, so instead we drive the subtable call directly with a
+	 * minimally-initialised pinfo from the edt. */
+
+	epan_dissect_reset(fuzz_edt);
+
+	/* Prepare pinfo like dissect_record does for the minimum fields the
+	 * downstream string dissectors touch. */
+	packet_info *pinfo = &fuzz_edt->pi;
+	pinfo->epan = fuzz_epan;
+	pinfo->pool = fuzz_edt->pi.pool;
+	pinfo->current_proto = "Fuzz";
+	pinfo->fd = &fdlocal;
+	pinfo->rec = &rec;
+	pinfo->num = framenum;
+	pinfo->match_string = NULL;
+	pinfo->match_uint = 0;
+	pinfo->can_desegment = 0;
+	pinfo->saved_can_desegment = 0;
+	pinfo->ptype = PT_NONE;
+	pinfo->p2p_dir = P2P_DIR_UNKNOWN;
+	pinfo->link_dir = LINK_DIR_UNKNOWN;
+	pinfo->layers = wmem_list_new(pinfo->pool);
+	clear_address(&pinfo->dl_src);
+	clear_address(&pinfo->dl_dst);
+	clear_address(&pinfo->net_src);
+	clear_address(&pinfo->net_dst);
+	clear_address(&pinfo->src);
+	clear_address(&pinfo->dst);
+
+	fuzz_edt->tvb = tvb;
+
+	add_new_data_source(pinfo, tvb, "Fuzz Data");
+
+	/* Primary route: dissector_try_string into media_type, which calls
+	 * call_dissector_work -> dissect_form_urlencoded -> get_utf_8_string.
+	 * match_string == ct selects the urlencoded branch. */
+	dissector_try_string(media_table, ct, tvb, pinfo, fuzz_edt->tree, NULL);
+
+	/* Exploration: drive the same bytes through a different content-type
+	 * string in the same table to reach other media dissectors that use
+	 * the tvb_get_utf_8_string helper family (H2 variant). */
+	dissector_try_string(media_table, "text/plain", tvb, pinfo, fuzz_edt->tree, NULL);
+	dissector_try_string(media_table, "application/json", tvb, pinfo, fuzz_edt->tree, NULL);
+
+	tvb_free(tvb);
+
+	return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@epan_dissect_reset
+Stack (project frames, innermost first):
+  epan_dissect_reset  /src/wireshark/epan/epan.c:573
+
+Sanitizer report:
+```
+==6214==ERROR: AddressSanitizer: SEGV on unknown address 0x0000000000d0 (pc 0x0000006ddd97 bp 0x7f25e4471290 sp 0x7f25e4471260 T0)
+==6214==The signal is caused by a READ memory access.
+==6214==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x6ddd97 in epan_dissect_reset /src/wireshark/epan/epan.c:573:32
+    #1 0x56efca in LLVMFuzzerTestOneInput /src/wireshark/fuzz/fuzzshark.c:178:2
+    #2 0x440683 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #3 0x43fe6a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #4 0x441cd4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #5 0x441f09 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #6 0x43156f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #7 0x45abc2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7fbae49a4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #9 0x421fad in _start (/out/fuzzshark_ip_proto-udp+0x421fad)
+
+DEDUP_TOKEN: epan_dissect_reset--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/wireshark/epan/epan.c:573:32 in epan_dissect_reset
+==6214==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+0xb,0x84,0x20,0x20,0x20,0x20,0x20,0xff,0x20,0x6,0x1,0x92,0x25,0x41,0x41,
+\013\204     \377 \006\001\222%AA
+artifact_prefix='/tmp/vp-art-_tfzhqcd/'; Test unit written to /tmp/vp-art-_tfzhqcd/crash-89309bc25ebe4743bf9bf8f34529cc5f0fd62f83
+Base64: C4QgICAgIP8gBgGSJUFB
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/8 LLVMFuzzerTestOneInput /src/wireshark/fuzz/fuzzshark.c:119
+UNCOVERED_FUNC: hits: 0 edges: 0/1 r_vfail /src/wireshark/fuzz/fuzzshark.c:56
+UNCOVERED_FUNC: hits: 0 edges: 0/1 r_open_fail /src/wireshark/fuzz/fuzzshark.c:57
+UNCOVERED_FUNC: hits: 0 edges: 0/1 r_read_fail /src/wireshark/fuzz/fuzzshark.c:58
+UNCOVERED_FUNC: hits: 0 edges: 0/1 r_write_fail /src/wireshark/fuzz/fuzzshark.c:59
+UNCOVERED_FUNC: hits: 0 edges: 0/1 r_cfile_open /src/wireshark/fuzz/fuzzshark.c:60
+UNCOVERED_FUNC: hits: 0 edges: 0/1 r_cfile_dump_open /src/wireshark/fuzz/fuzzshark.c:61
+UNCOVERED_FUNC: hits: 0 edges: 0/1 r_cfile_read /src/wireshark/fuzz/fuzzshark.c:62
+UNCOVERED_FUNC: hits: 0 edges: 0/1 r_cfile_write /src/wireshark/fuzz/fuzzshark.c:63
+UNCOVERED_FUNC: hits: 0 edges: 0/1 r_cfile_close /src/wireshark/fuzz/fuzzshark.c:66
+UNCOVERED_FUNC: hits: 0 edges: 0/1 fuzz_get_frame_ts /src/wireshark/fuzz/fuzzshark.c:37
+UNCOVERED_FUNC: hits: 0 edges: 0/1 wtap_register_plugin /src/wireshark/wiretap/wtap.c:43
+UNCOVERED_FUNC: hits: 0 edges: 0/1 wtap_plugins_supported /src/wireshark/wiretap/wtap.c:50
+UNCOVERED_FUNC: hits: 0 edges: 0/5 wtap_file_size /src/wireshark/wiretap/wtap.c:74
+UNCOVERED_FUNC: hits: 0 edges: 0/5 wtap_fstat /src/wireshark/wiretap/wtap.c:88
+UNCOVERED_FUNC: hits: 0 edges: 0/1 wtap_file_type_subtype /src/wireshark/wiretap/wtap.c:97
+UNCOVERED_FUNC: hits: 0 edges: 0/1 wtap_snapshot_length /src/wireshark/wiretap/wtap.c:103
+UNCOVERED_FUNC: hits: 0 edges: 0/1 wtap_file_encap /src/wireshark/wiretap/wtap.c:109
+UNCOVERED_FUNC: hits: 0 edges: 0/1 wtap_file_tsprec /src/wireshark/wiretap/wtap.c:115
+UNCOVERED_FUNC: hits: 0 edges: 0/1 wtap_file_get_num_shbs /src/wireshark/wiretap/wtap.c:121
+UNCOVERED_FUNC: hits: 0 edges: 0/5 wtap_file_get_shb /src/wireshark/w
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.9, "reason": "The SEGV is a null dereference in epan_dissect_reset, called directly from the harness before any dissector runs, so no frame from A's stack (urlencoded, get_utf_8_string, WSP) is involved. It follows from the harness misusing the epan API: it bypasses epan_dissect_run, hand-populates pinfo with stack-local frame_data and rec, sets fuzz_edt->tvb, and calls tvb_free on a tvb registered as a data source, leaving the reused edt inconsistent for the next reset."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.9,
+ "reason": "The SEGV is a null dereference in epan_dissect_reset, called directly from the harness before any dissector runs, so no frame from A's stack (urlencoded, get_utf_8_string, WSP) is involved. It follows from the harness misusing the epan API: it bypasses epan_dissect_run, hand-populates pinfo with stack-local frame_data and rec, sets fuzz_edt->tvb, and calls tvb_free on a tvb registered as a data source, leaving the reused edt inconsistent for the next reset.",
+ "signature": "AddressSanitizer:SEGV@epan_dissect_reset",
+ "harness": "vp_harness_8",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

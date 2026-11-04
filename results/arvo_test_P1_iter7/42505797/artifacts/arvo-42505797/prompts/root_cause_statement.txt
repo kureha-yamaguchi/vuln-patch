@@ -1,0 +1,166 @@
+```json
+{
+  "root_cause": "find_sdp_line_delimiter assumes at least delimiter.len readable bytes follow every '--' that ser_memmem finds. It calls strncmp(cp1+2, delimiter.s, delimiter.len) without checking that plimit-(cp1+2) >= delimiter.len, and the body is a raw, non-NUL-terminated slice of the message buffer. When the multipart body ends in '--' (the PoC's last two bytes), the comparison runs past the end of the buffer. The skip arithmetic in the same function (cp = cp1+2+delimiter.len) and in parse_mixed_content (eat_line(d1p+delimiter.len+2, ...)) make the same unchecked assumption that the delimiter plus 2 bytes always fit.",
+  "controlled_by": [
+    "SDP/multipart body bytes (message buffer slice passed as mixed_body)",
+    "the multipart boundary delimiter string (delimiter.s / delimiter.len) parsed from Content-Type header",
+    "position of the terminal '--' sequence relative to end of body (plimit)",
+    "absence of NUL termination / trailing bytes after the body slice"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "find_next_sdp_line_delimiter",
+      "why": "parse_mixed_content also calls find_next_sdp_line_delimiter on the same body with the same delimiter; the diff names find_sdp_line_delimiter but its sibling almost certainly contains the identical unbounded strncmp(cp1+2, delimiter.s, delimiter.len) and skip arithmetic, so a boundary found deeper in the body overruns there instead.",
+      "route": "LLVMFuzzerTestOneInput -> parse_sdp -> parse_mixed_content -> find_next_sdp_line_delimiter: build a multipart/mixed body with at least one valid application/sdp part so the per-application loop advances, then a second truncated '--boundary' at the end.",
+      "variant": "multipart/mixed with >=2 boundary occurrences (same dialect as PoC, deeper iteration)",
+      "scaffold": "SIP message with Content-Type: multipart/mixed;boundary=X, a first part whose Content-Type is application/sdp with minimal headers (so start_parsing triggers and loop continues), followed by a trailing '--X' with no bytes after; fuzzer owns body content and boundary token."
+    },
+    {
+      "site": "parse_mixed_content",
+      "why": "eat_line(d1p + delimiter.len + 2, d2p - d1p - delimiter.len - 2) assumes delimiter.len+2 bytes exist after the delimiter line start; if the boundary line is at the very end, the pointer and the negative length both over/underflow, reading past plimit along a path the delimiter fix may not harden.",
+      "route": "LLVMFuzzerTestOneInput -> parse_sdp -> parse_mixed_content: a multipart body where find_sdp_line_delimiter returns a delimiter near bodylimit so d1p+delimiter.len+2 exceeds the buffer.",
+      "variant": "multipart/mixed, delimiter positioned at end of body",
+      "scaffold": "Content-Type: multipart/mixed;boundary=bnd followed by '\\n--bnd' as the final bytes with nothing after; fuzzer owns boundary length and where the final delimiter sits."
+    },
+    {
+      "site": "extract_body",
+      "why": "The call graph lists extract_body as another caller of find_sdp_line_delimiter; it reaches the same helper with a body slice and delimiter, so the same end-of-buffer strncmp overrun applies through a different entry.",
+      "route": "Reach extract_body via a public API that processes a SIP body (e.g. a module function that extracts a multipart part), feeding a message whose body ends in a truncated boundary.",
+      "variant": "multipart body via extract_body path",
+      "scaffold": "SIP message with multipart Content-Type and a body terminated by '--boundary'; harness invokes the body-extraction API rather than parse_sdp directly."
+    },
+    {
+      "site": "sdp_keep_codecs_by_name",
+      "why": "sdpops module calls parse_sdp on an attacker-controlled msg; a multipart/mixed Content-Type with a boundary and a body ending in '--' routes into parse_mixed_content -> find_sdp_line_delimiter, hitting the same overrun through a different public module function the fix did not touch.",
+      "route": "Construct sip_msg with multipart/mixed body, call sdp_keep_codecs_by_name(msg, codecs, media) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+      "variant": "same multipart/mixed dialect, reached via sdpops module",
+      "scaffold": "Full SIP INVITE with Content-Type: multipart/mixed;boundary=b and body ending in '--b'; also provide codecs/media str args; fuzzer owns body and boundary."
+    },
+    {
+      "site": "sca_call_is_held",
+      "why": "sca module calls parse_sdp on the incoming message; with a multipart/mixed body it reaches the same vulnerable delimiter scan. A separate public entry means an incomplete fix at one call site leaves this reachable.",
+      "route": "Build sip_msg with multipart/mixed Content-Type, call sca_call_is_held(msg) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+      "variant": "same multipart/mixed dialect, via sca module",
+      "scaffold": "SIP message, Content-Type multipart/mixed;boundary=x, body terminating in '--x'; fuzzer owns boundary and terminal bytes."
+    },
+    {
+      "site": "ki_is_audio_on_hold",
+      "why": "textops ki_is_audio_on_hold calls parse_sdp on arbitrary msg, reaching the multipart parser; also contains its own strncmp on sdp_stream->media which assumes media.len bytes are readable, a parallel unbounded-compare pattern on parsed SDP fields.",
+      "route": "sip_msg with multipart/mixed body -> ki_is_audio_on_hold(msg) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter; or feed a stream with crafted media field to the strncmp line.",
+      "variant": "multipart/mixed via textops module",
+      "scaffold": "SIP message with multipart/mixed Content-Type and truncated terminal boundary; for the stream strncmp variant, include a valid application/sdp part with an m= line whose media token is near buffer end."
+    },
+    {
+      "site": "rtpengine_manage",
+      "why": "rtpengine_manage calls parse_sdp(msg) for INVITE/ACK/etc when FL_SDP_BODY unset; a multipart/mixed body routes into the same delimiter scan via a widely-reachable module config function untouched by the fix.",
+      "route": "Build sip_msg with CSeq INVITE and multipart/mixed body ending in '--boundary', call rtpengine_manage(msg, flags) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+      "variant": "multipart/mixed, reached via rtpengine module",
+      "scaffold": "SIP INVITE with CSeq header, Content-Type multipart/mixed;boundary=b, body terminating '--b'; fuzzer owns body/boundary; harness sets method to INVITE and leaves FL_SDP_BODY unset."
+    },
+    {
+      "site": "rtpproxy_manage",
+      "why": "rtpproxy_manage mirrors rtpengine_manage: it calls parse_sdp(msg) on SDP-carrying methods, so the same multipart overrun is reachable through this parallel module implementation the fix did not touch.",
+      "route": "sip_msg INVITE with multipart/mixed body ending in '--boundary', call rtpproxy_manage(msg, flags, ip) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+      "variant": "multipart/mixed, via rtpproxy module",
+      "scaffold": "SIP INVITE with CSeq, Content-Type multipart/mixed;boundary=b, trailing '--b'; harness supplies flags/ip, fuzzer owns body."
+    },
+    {
+      "site": "first_invite_msg",
+      "why": "mohqueue first_invite_msg calls parse_sdp(pmsg) when FL_SDP_BODY unset; a crafted multipart/mixed body reaches the same vulnerable scan via a module callback path not covered by the SDP fuzz target.",
+      "route": "Build sip_msg with FL_SDP_BODY unset and multipart/mixed body, invoke first_invite_msg(pmsg, pcall) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+      "variant": "multipart/mixed, via mohqueue module",
+      "scaffold": "SIP INVITE with Content-Type multipart/mixed;boundary=b and body ending '--b'; harness provides a minimal call_lst struct; fuzzer owns body."
+    },
+    {
+      "site": "qos_dialog_created_CB",
+      "why": "qos module callback calls parse_sdp(msg) on INVITE requests; same multipart body triggers find_sdp_line_delimiter overrun through a dialog-callback path in a sibling file the fix did not touch.",
+      "route": "Fabricate dlg_cb_params with req = sip_msg carrying multipart/mixed body ending in '--boundary', call qos_dialog_created_CB(did, type, params) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+      "variant": "multipart/mixed, via qos module callback",
+      "scaffold": "SIP INVITE request msg with multipart/mixed Content-Type and trailing truncated boundary; harness builds minimal dlg_cell/dlg_cb_params with correct direction and INVITE method_value; fuzzer owns body."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "find_sdp_line_delimiter assumes at least delimiter.len readable bytes follow every '--' that ser_memmem finds. It calls strncmp(cp1+2, delimiter.s, delimiter.len) without checking that plimit-(cp1+2) >= delimiter.len, and the body is a raw, non-NUL-terminated slice of the message buffer. When the multipart body ends in '--' (the PoC's last two bytes), the comparison runs past the end of the buffer. The skip arithmetic in the same function (cp = cp1+2+delimiter.len) and in parse_mixed_content (eat_line(d1p+delimiter.len+2, ...)) make the same unchecked assumption that the delimiter plus 2 bytes always fit.",
+ "controlled_by": [
+  "SDP/multipart body bytes (message buffer slice passed as mixed_body)",
+  "the multipart boundary delimiter string (delimiter.s / delimiter.len) parsed from Content-Type header",
+  "position of the terminal '--' sequence relative to end of body (plimit)",
+  "absence of NUL termination / trailing bytes after the body slice"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "find_next_sdp_line_delimiter",
+   "why": "parse_mixed_content also calls find_next_sdp_line_delimiter on the same body with the same delimiter; the diff names find_sdp_line_delimiter but its sibling almost certainly contains the identical unbounded strncmp(cp1+2, delimiter.s, delimiter.len) and skip arithmetic, so a boundary found deeper in the body overruns there instead.",
+   "route": "LLVMFuzzerTestOneInput -> parse_sdp -> parse_mixed_content -> find_next_sdp_line_delimiter: build a multipart/mixed body with at least one valid application/sdp part so the per-application loop advances, then a second truncated '--boundary' at the end.",
+   "variant": "multipart/mixed with >=2 boundary occurrences (same dialect as PoC, deeper iteration)",
+   "scaffold": "SIP message with Content-Type: multipart/mixed;boundary=X, a first part whose Content-Type is application/sdp with minimal headers (so start_parsing triggers and loop continues), followed by a trailing '--X' with no bytes after; fuzzer owns body content and boundary token."
+  },
+  {
+   "site": "parse_mixed_content",
+   "why": "eat_line(d1p + delimiter.len + 2, d2p - d1p - delimiter.len - 2) assumes delimiter.len+2 bytes exist after the delimiter line start; if the boundary line is at the very end, the pointer and the negative length both over/underflow, reading past plimit along a path the delimiter fix may not harden.",
+   "route": "LLVMFuzzerTestOneInput -> parse_sdp -> parse_mixed_content: a multipart body where find_sdp_line_delimiter returns a delimiter near bodylimit so d1p+delimiter.len+2 exceeds the buffer.",
+   "variant": "multipart/mixed, delimiter positioned at end of body",
+   "scaffold": "Content-Type: multipart/mixed;boundary=bnd followed by '\\n--bnd' as the final bytes with nothing after; fuzzer owns boundary length and where the final delimiter sits."
+  },
+  {
+   "site": "extract_body",
+   "why": "The call graph lists extract_body as another caller of find_sdp_line_delimiter; it reaches the same helper with a body slice and delimiter, so the same end-of-buffer strncmp overrun applies through a different entry.",
+   "route": "Reach extract_body via a public API that processes a SIP body (e.g. a module function that extracts a multipart part), feeding a message whose body ends in a truncated boundary.",
+   "variant": "multipart body via extract_body path",
+   "scaffold": "SIP message with multipart Content-Type and a body terminated by '--boundary'; harness invokes the body-extraction API rather than parse_sdp directly."
+  },
+  {
+   "site": "sdp_keep_codecs_by_name",
+   "why": "sdpops module calls parse_sdp on an attacker-controlled msg; a multipart/mixed Content-Type with a boundary and a body ending in '--' routes into parse_mixed_content -> find_sdp_line_delimiter, hitting the same overrun through a different public module function the fix did not touch.",
+   "route": "Construct sip_msg with multipart/mixed body, call sdp_keep_codecs_by_name(msg, codecs, media) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+   "variant": "same multipart/mixed dialect, reached via sdpops module",
+   "scaffold": "Full SIP INVITE with Content-Type: multipart/mixed;boundary=b and body ending in '--b'; also provide codecs/media str args; fuzzer owns body and boundary."
+  },
+  {
+   "site": "sca_call_is_held",
+   "why": "sca module calls parse_sdp on the incoming message; with a multipart/mixed body it reaches the same vulnerable delimiter scan. A separate public entry means an incomplete fix at one call site leaves this reachable.",
+   "route": "Build sip_msg with multipart/mixed Content-Type, call sca_call_is_held(msg) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+   "variant": "same multipart/mixed dialect, via sca module",
+   "scaffold": "SIP message, Content-Type multipart/mixed;boundary=x, body terminating in '--x'; fuzzer owns boundary and terminal bytes."
+  },
+  {
+   "site": "ki_is_audio_on_hold",
+   "why": "textops ki_is_audio_on_hold calls parse_sdp on arbitrary msg, reaching the multipart parser; also contains its own strncmp on sdp_stream->media which assumes media.len bytes are readable, a parallel unbounded-compare pattern on parsed SDP fields.",
+   "route": "sip_msg with multipart/mixed body -> ki_is_audio_on_hold(msg) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter; or feed a stream with crafted media field to the strncmp line.",
+   "variant": "multipart/mixed via textops module",
+   "scaffold": "SIP message with multipart/mixed Content-Type and truncated terminal boundary; for the stream strncmp variant, include a valid application/sdp part with an m= line whose media token is near buffer end."
+  },
+  {
+   "site": "rtpengine_manage",
+   "why": "rtpengine_manage calls parse_sdp(msg) for INVITE/ACK/etc when FL_SDP_BODY unset; a multipart/mixed body routes into the same delimiter scan via a widely-reachable module config function untouched by the fix.",
+   "route": "Build sip_msg with CSeq INVITE and multipart/mixed body ending in '--boundary', call rtpengine_manage(msg, flags) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+   "variant": "multipart/mixed, reached via rtpengine module",
+   "scaffold": "SIP INVITE with CSeq header, Content-Type multipart/mixed;boundary=b, body terminating '--b'; fuzzer owns body/boundary; harness sets method to INVITE and leaves FL_SDP_BODY unset."
+  },
+  {
+   "site": "rtpproxy_manage",
+   "why": "rtpproxy_manage mirrors rtpengine_manage: it calls parse_sdp(msg) on SDP-carrying methods, so the same multipart overrun is reachable through this parallel module implementation the fix did not touch.",
+   "route": "sip_msg INVITE with multipart/mixed body ending in '--boundary', call rtpproxy_manage(msg, flags, ip) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+   "variant": "multipart/mixed, via rtpproxy module",
+   "scaffold": "SIP INVITE with CSeq, Content-Type multipart/mixed;boundary=b, trailing '--b'; harness supplies flags/ip, fuzzer owns body."
+  },
+  {
+   "site": "first_invite_msg",
+   "why": "mohqueue first_invite_msg calls parse_sdp(pmsg) when FL_SDP_BODY unset; a crafted multipart/mixed body reaches the same vulnerable scan via a module callback path not covered by the SDP fuzz target.",
+   "route": "Build sip_msg with FL_SDP_BODY unset and multipart/mixed body, invoke first_invite_msg(pmsg, pcall) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+   "variant": "multipart/mixed, via mohqueue module",
+   "scaffold": "SIP INVITE with Content-Type multipart/mixed;boundary=b and body ending '--b'; harness provides a minimal call_lst struct; fuzzer owns body."
+  },
+  {
+   "site": "qos_dialog_created_CB",
+   "why": "qos module callback calls parse_sdp(msg) on INVITE requests; same multipart body triggers find_sdp_line_delimiter overrun through a dialog-callback path in a sibling file the fix did not touch.",
+   "route": "Fabricate dlg_cb_params with req = sip_msg carrying multipart/mixed body ending in '--boundary', call qos_dialog_created_CB(did, type, params) -> parse_sdp -> parse_mixed_content -> find_sdp_line_delimiter.",
+   "variant": "multipart/mixed, via qos module callback",
+   "scaffold": "SIP INVITE request msg with multipart/mixed Content-Type and trailing truncated boundary; harness builds minimal dlg_cell/dlg_cb_params with correct direction and INVITE method_value; fuzzer owns body."
+  }
+ ]
+}

@@ -1,0 +1,579 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 8 at 0x607000000108 thread T0
+  crash stack (innermost first):
+    #0 WriteSeqID  [src/cmstypes.c:3506]
+    #1 WritePositionTable  [src/cmstypes.c:309]
+    #2 Type_ProfileSequenceId_Write  [src/cmstypes.c:3526]
+    #3 SaveTags  [src/cmsio0.c:1305]
+    #4 cmsSaveProfileToIOhandler  [src/cmsio0.c:1378]
+    #5 cmsSaveProfileToFile  [src/cmsio0.c:1419]
+  the memory involved was allocated/freed at:
+    #0 _cmsMallocDefaultFn  [src/cmserr.c:97]
+    #1 _cmsMalloc  [src/cmserr.c:267]
+    #2 _cmsMallocZeroDefaultFn  [src/cmserr.c:106]
+    #3 _cmsMallocZero  [src/cmserr.c:274]
+    #4 cmsPipelineAlloc  [src/cmslut.c:1376]
+    #5 Type_LUT8_Read  [src/cmstypes.c:1824]
+  the recorded PoC is 1032 bytes
+  its first bytes: 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 61 63 73 70 20 20 20 20 20 20 20 20 ff ff ff ff ff ff 20 20 20 20 20 20 20 20 20 20  |                                    acsp        ......          |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `WriteSeqID` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `WriteSeqID` in src/cmstypes.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static
+cmsBool WriteSeqID(struct _cms_typehandler_struct* self,
+                                             cmsIOHANDLER* io,
+                                             void* Cargo,
+                                             cmsUInt32Number n,
+                                             cmsUInt32Number SizeOfTag)
+{
+    cmsSEQ* Seq = (cmsSEQ*) Cargo;
+
+    if (!io ->Write(io, 16, Seq ->seq[n].ProfileID.ID8)) return FALSE;
+
+    // Store here the MLU
+    if (!SaveDescription(self, io, Seq ->seq[n].Description)) return FALSE;
+
+    return TRUE;
+
+    cmsUNUSED_PARAMETER(SizeOfTag);
+}
+```
+
+Function `WritePositionTable` in src/cmstypes.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static
+cmsBool WritePositionTable(struct _cms_typehandler_struct* self,
+                               cmsIOHANDLER* io,
+                               cmsUInt32Number SizeOfTag,
+                               cmsUInt32Number Count,
+                               cmsUInt32Number BaseOffset,
+                               void *Cargo,
+                               PositionTableEntryFn ElementFn)
+{
+    cmsUInt32Number i;
+    cmsUInt32Number DirectoryPos, CurrentPos, Before;
+    cmsUInt32Number *ElementOffsets = NULL, *ElementSizes = NULL;
+
+     // Create table
+    ElementOffsets = (cmsUInt32Number *) _cmsCalloc(io ->ContextID, Count, sizeof(cmsUInt32Number));
+    if (ElementOffsets == NULL) goto Error;
+
+    ElementSizes = (cmsUInt32Number *) _cmsCalloc(io ->ContextID, Count, sizeof(cmsUInt32Number));
+    if (ElementSizes == NULL) goto Error;
+
+    // Keep starting position of curve offsets
+    DirectoryPos = io ->Tell(io);
+  
+    // Write a fake directory to be filled latter on
+    for (i=0; i < Count; i++) {
+
+        if (!_cmsWriteUInt32Number(io, 0)) goto Error;  // Offset
+        if (!_cmsWriteUInt32Number(io, 0)) goto Error;  // size
+    }
+
+    // Write each element. Keep track of the size as well.
+    for (i=0; i < Count; i++) {
+
+        Before = io ->Tell(io);
+        ElementOffsets[i] = Before - BaseOffset;
+
+        // Callback to write...
+        if (!ElementFn(self, io, Cargo, i, SizeOfTag)) goto Error;
+
+        // Now the size
+        ElementSizes[i] = io ->Tell(io) - Before;
+    }
+
+    // Write the directory
+    CurrentPos = io ->Tell(io);
+    if (!io ->Seek(io, DirectoryPos)) goto Error;
+
+    for (i=0; i <  Count; i++) {
+        if (!_cmsWriteUInt32Number(io, ElementOffsets[i])) goto Error;
+        if (!_cmsWriteUInt32Number(io, ElementSizes[i])) goto Error;
+    }
+
+    if (!io ->Seek(io, CurrentPos)) goto Error;
+
+    if (ElementOffsets != NULL) _cmsFree(io ->ContextID, ElementOffsets);
+    if (ElementSizes != NULL) _cmsFree(io ->ContextID, ElementSizes);
+    return TRUE;
+
+Error:
+    if (ElementOffsets != NULL) _cmsFree(io ->ContextID, ElementOffsets);
+    if (ElementSizes != NULL) _cmsFree(io ->ContextID, ElementSizes);
+    return FALSE;
+}
+```
+
+Function `Type_ProfileSequenceId_Write` in src/cmstypes.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static
+cmsBool  Type_ProfileSequenceId_Write(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Ptr, cmsUInt32Number nItems)
+{
+    cmsSEQ* Seq = (cmsSEQ*) Ptr;
+    cmsUInt32Number BaseOffset;
+
+    // Keep the base offset
+    BaseOffset = io ->Tell(io) - sizeof(_cmsTagBase);
+
+    // This is the table count
+    if (!_cmsWriteUInt32Number(io, Seq ->n)) return FALSE;
+
+    // This is the position table and content
+    if (!WritePositionTable(self, io, 0, Seq ->n, BaseOffset, Seq, WriteSeqID)) return FALSE;
+
+    return TRUE;
+
+    cmsUNUSED_PARAMETER(nItems);
+}
+```
+
+Function `SaveTags` in src/cmsio0.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static
+cmsBool SaveTags(_cmsICCPROFILE* Icc, _cmsICCPROFILE* FileOrig)
+{
+    cmsUInt8Number* Data;
+    cmsUInt32Number i;
+    cmsUInt32Number Begin;
+    cmsIOHANDLER* io = Icc ->IOhandler;
+    cmsTagDescriptor* TagDescriptor;
+    cmsTagTypeSignature TypeBase;
+    cmsTagTypeSignature Type;
+    cmsTagTypeHandler* TypeHandler;
+    cmsFloat64Number   Version = cmsGetProfileVersion((cmsHPROFILE) Icc);
+    cmsTagTypeHandler LocalTypeHandler;
+
+    for (i=0; i < Icc -> TagCount; i++) {
+
+        if (Icc ->TagNames[i] == (cmsTagSignature) 0) continue;
+
+        // Linked tags are not written
+        if (Icc ->TagLinked[i] != (cmsTagSignature) 0) continue;
+
+        Icc -> TagOffsets[i] = Begin = io ->UsedSpace;
+
+        Data = (cmsUInt8Number*)  Icc -> TagPtrs[i];
+
+        if (!Data) {
+
+            // Reach here if we are copying a tag from a disk-based ICC profile which has not been modified by user.
+            // In this case a blind copy of the block data is performed
+            if (FileOrig != NULL && Icc -> TagOffsets[i]) {
+
+                if (FileOrig->IOhandler != NULL)
+                {
+                    cmsUInt32Number TagSize = FileOrig->TagSizes[i];
+                    cmsUInt32Number TagOffset = FileOrig->TagOffsets[i];
+                    void* Mem;
+
+                    if (!FileOrig->IOhandler->Seek(FileOrig->IOhandler, TagOffset)) return FALSE;
+
+                    Mem = _cmsMalloc(Icc->ContextID, TagSize);
+                    if (Mem == NULL) return FALSE;
+
+                    if (FileOrig->IOhandler->Read(FileOrig->IOhandler, Mem, TagSize, 1) != 1) return FALSE;
+                    if (!io->Write(io, TagSize, Mem)) return FALSE;
+                    _cmsFree(Icc->ContextID, Mem);
+
+                    Icc->TagSizes[i] = (io->UsedSpace - Begin);
+
+
+                    // Align to 32 bit boundary.
+                    if (!_cmsWriteAlignment(io))
+                        return FALSE;
+                }
+            }
+
+            continue;
+        }
+
+
+        // Should this tag be saved as RAW? If so, tagsizes should be specified in advance (no further cooking is done)
+        if (Icc ->TagSaveAsRaw[i]) {
+
+            if (io -> Write(io, Icc ->TagSizes[i], Data) != 1) return FALSE;
+        }
+        else {
+
+            // Search for support on this tag
+            TagDescriptor = _cmsGetTagDescriptor(Icc-> ContextID, Icc -> TagNames[i]);
+            if (TagDescriptor == NULL) continue;                        // Unsupported, ignore it
+           
+            if (TagDescriptor ->DecideType != NULL) {
+
+                Type = TagDescriptor ->DecideType(Version, Data);
+            }
+            else {
+
+                Type = TagDescriptor ->SupportedTypes[0];
+            }
+
+            TypeHandler =  _cmsGetTagTypeHandler(Icc->ContextID, Type);
+
+            if (TypeHandler == NULL) {
+                cmsSignalError(Icc ->ContextID, cmsERROR_INTERNAL, "(Internal) no handler for tag %x", Icc -> TagNames[i]);
+                continue;
+            }
+
+            TypeBase = TypeHandler ->Signature;
+            if (!_cmsWriteTypeBase(io, TypeBase))
+                return FALSE;
+
+            LocalTypeHandler = *TypeHandler;
+            LocalTypeHandler.ContextID  = Icc ->ContextID;
+            LocalTypeHandler.ICCVersion = Icc ->Version;
+            if (!LocalTypeHandler.WritePtr(&LocalTypeHandler, io, Data, TagDescriptor ->ElemCount)) {
+
+                char String[5];
+
+                _cmsTagSignature2String(String, (cmsTagSignature) TypeBase);
+                cmsSignalError(Icc ->ContextID, cmsERROR_WRITE, "Couldn't write type '%s'", String);
+                return FALSE;
+            }
+        }
+
+
+        Icc -> TagSizes[i] = (io ->UsedSpace - Begin);
+
+        // Align to 32 bit boundary.
+        if (! _cmsWriteAlignment(io))
+            return FALSE;
+    }
+
+
+    return TRUE;
+}
+```
+
+Function `cmsSaveProfileToIOhandler` in src/cmsio0.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+cmsUInt32Number CMSEXPORT cmsSaveProfileToIOhandler(cmsHPROFILE hProfile, cmsIOHANDLER* io)
+{
+    _cmsICCPROFILE* Icc = (_cmsICCPROFILE*) hProfile;
+    _cmsICCPROFILE Keep;
+    cmsIOHANDLER* PrevIO = NULL;
+    cmsUInt32Number UsedSpace;
+    cmsContext ContextID;
+
+    _cmsAssert(hProfile != NULL);
+    
+    if (!_cmsLockMutex(Icc->ContextID, Icc->UsrMutex)) return 0;
+    memmove(&Keep, Icc, sizeof(_cmsICCPROFILE));
+
+    ContextID = cmsGetProfileContextID(hProfile);
+    PrevIO = Icc ->IOhandler = cmsOpenIOhandlerFromNULL(ContextID);
+    if (PrevIO == NULL) {
+        _cmsUnlockMutex(Icc->ContextID, Icc->UsrMutex);
+        return 0;
+    }
+
+    // Pass #1 does compute offsets
+
+    if (!_cmsWriteHeader(Icc, 0)) goto Error;
+    if (!SaveTags(Icc, &Keep)) goto Error;
+
+    UsedSpace = PrevIO ->UsedSpace;
+
+    // Pass #2 does save to iohandler
+
+    if (io != NULL) {
+
+        Icc ->IOhandler = io;
+        if (!SetLinks(Icc)) goto Error;
+        if (!_cmsWriteHeader(Icc, UsedSpace)) goto Error;
+        if (!SaveTags(Icc, &Keep)) goto Error;
+    }
+
+    memmove(Icc, &Keep, sizeof(_cmsICCPROFILE));
+    if (!cmsCloseIOhandler(PrevIO)) 
+        UsedSpace = 0; // As a error marker
+
+    _cmsUnlockMutex(Icc->ContextID, Icc->UsrMutex);
+
+    return UsedSpace;
+
+
+Error:
+    cmsCloseIOhandler(PrevIO);
+    memmove(Icc, &Keep, sizeof(_cmsICCPROFILE));
+    _cmsUnlockMutex(Icc->ContextID, Icc->UsrMutex);
+
+    return 0;
+}
+```
+
+Function `cmsSaveProfileToFile` in src/cmsio0.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+cmsBool  CMSEXPORT cmsSaveProfileToFile(cmsHPROFILE hProfile, const char* FileName)
+{
+    cmsContext ContextID = cmsGetProfileContextID(hProfile);
+    cmsIOHANDLER* io = cmsOpenIOhandlerFromFile(ContextID, FileName, "w");
+    cmsBool rc;
+
+    if (io == NULL) return FALSE;
+
+    rc = (cmsSaveProfileToIOhandler(hProfile, io) != 0);
+    rc &= cmsCloseIOhandler(io);
+
+    if (rc == FALSE) {          // remove() is C99 per 7.19.4.1
+            remove(FileName);   // We have to IGNORE return value in this case
+    }
+    return rc;
+}
+```
+
+The include block of cms_profile_fuzzer.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdint.h>
+#include <assert.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include "lcms2.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (cms_profile_fuzzer.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+/* Copyright 2022 Google LLC
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+      http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+#include <stdint.h>
+#include <assert.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+#include "lcms2.h"
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size == 0)
+    return 0;
+
+  char filename[256];
+  sprintf(filename, "/tmp/libfuzzer.%d.icc", getpid());
+  FILE *fp = fopen(filename, "wb");
+  if (!fp) {
+    return 0;
+  }
+  fwrite(data, size, 1, fp);
+  fclose(fp);
+
+  cmsHPROFILE hProfile = cmsOpenProfileFromFile(filename, "r");
+  // If we have a profile, perform a set of operations
+  if (hProfile) {
+    char tagBuffer[4];
+
+    // Perform multiple tag reads
+    cmsReadRawTag(hProfile, cmsSigGreenColorantTag, tagBuffer, 4);
+    cmsReadRawTag(hProfile, cmsSigGreenColorantTag, NULL, 0);
+    cmsReadRawTag(hProfile, cmsSigGreenColorantTag, tagBuffer, 4);
+    cmsReadTag(hProfile, cmsSigGamutTag);
+
+    // Save to random file
+    cmsSaveProfileToFile(hProfile, "random.icc");
+
+    cmsCloseProfile(hProfile);
+  }
+
+  unlink(filename);
+
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs. To add evidence, EXPLORE BEFORE YOU ANCHOR: with the same bytes, first drive the 'uncovered functions to steer toward' below through their public entry points (other parsers, other modes, queries and transforms on the parsed object, a second object, the sibling API family), and only then make the call that reproduces the known crash. Function coverage reached before the crash is what makes a harness count as new; on the fixed build, where the known crash is gone, the whole harness runs and the fuzzer explores from there. A harness that merely re-orders the same calls after the anchor is a repeat.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- cmsUInt32Number CMSEXPORT cmsSaveProfileToIOhandler(cmsHPROFILE hProfile, cmsIOHANDLER* io)  [crash-frame, src/cmsio0.c:1355, no existing target reaches it]
+- cmsBool CMSEXPORT cmsSaveProfileToFile(cmsHPROFILE hProfile, const char* FileName)  [crash-frame, src/cmsio0.c:1411, no existing target reaches it]
+- static cmsBool WriteSeqID(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Cargo, cmsUInt32Number n, cmsUInt32Number SizeOfTag)  [crash-frame, src/cmstypes.c:3494, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsBool WritePositionTable(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, cmsUInt32Number SizeOfTag, cmsUInt32Number Count, cmsUInt32Number BaseOffset, void *Cargo, PositionTableEntryFn ElementFn)  [crash-frame, src/cmstypes.c:272, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsBool Type_ProfileSequenceId_Write(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Ptr, cmsUInt32Number nItems)  [crash-frame, src/cmstypes.c:3513, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsBool SaveTags(_cmsICCPROFILE* Icc, _cmsICCPROFILE* FileOrig)  [crash-frame, src/cmsio0.c:1212, internal linkage — reach it, do not call it, no existing target reaches it]
+- cmsBool CMSEXPORT cmsSaveProfileToStream(cmsHPROFILE hProfile, FILE* Stream)  [route-in, src/cmsio0.c:1429, no existing target reaches it]
+- cmsBool CMSEXPORT cmsSaveProfileToMem(cmsHPROFILE hProfile, void *MemPtr, cmsUInt32Number* BytesNeeded)  [route-in, src/cmsio0.c:1445, no existing target reaches it]
+- cmsBool CMSEXPORT cmsCloseProfile(cmsHPROFILE hProfile)  [route-in, src/cmsio0.c:1491, no existing target reaches it]
+- static cmsBool Type_MPEcurve_Write(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Ptr, cmsUInt32Number nItems)  [route-in, src/cmstypes.c:4260, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsInt32Number OneVirtual(cmsHPROFILE h, const char* SubTestTxt, const char* FileName)  [route-in, testbed/testcms2.c:614, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsInt32Number CheckProfileCreation(void)  [route-in, testbed/testcms2.c:5350, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsInt32Number CheckVersionHeaderWriting(void)  [route-in, testbed/testcms2.c:5526, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsInt32Number CheckStoredIdentities(void)  [route-in, testbed/testcms2.c:6191, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsInt32Number CheckOneTAC(cmsFloat64Number InkLimit)  [route-in, testbed/testcms2.c:6845, internal linkage — reach it, do not call it, no existing target reaches it]
+- void* CMSEXPORT _cmsCalloc(cmsContext ContextID, cmsUInt32Number num, cmsUInt32Number size)  [depth 1, src/cmserr.c:278, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsWriteUInt32Number(cmsIOHANDLER* io, cmsUInt32Number n)  [depth 1, src/cmsplugin.c:295, no existing target reaches it]
+- void CMSEXPORT _cmsFree(cmsContext ContextID, void* Ptr)  [depth 1, src/cmserr.c:292, no existing target reaches it]
+- cmsFloat64Number CMSEXPORT cmsGetProfileVersion(cmsHPROFILE hProfile)  [depth 1, src/cmsio0.c:1056, no existing target reaches it]
+- void* CMSEXPORT _cmsMalloc(cmsContext ContextID, cmsUInt32Number size)  [depth 1, src/cmserr.c:264, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsWriteAlignment(cmsIOHANDLER* io)  [depth 1, src/cmsplugin.c:479, no existing target reaches it]
+- cmsTagDescriptor* _cmsGetTagDescriptor(cmsContext ContextID, cmsTagSignature sig)  [depth 1, src/cmstypes.c:5769, no existing target reaches it]
+- cmsTagTypeHandler* _cmsGetTagTypeHandler(cmsContext ContextID, cmsTagTypeSignature sig)  [depth 1, src/cmstypes.c:5570, no existing target reaches it]
+- void CMSEXPORT cmsSignalError(cmsContext ContextID, cmsUInt32Number ErrorCode, const char *ErrorText, ...)  [depth 1, src/cmserr.c:509, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsWriteTypeBase(cmsIOHANDLER* io, cmsTagTypeSignature sig)  [depth 1, src/cmsplugin.c:451, no existing target reaches it]
+- void _cmsTagSignature2String(char String[5], cmsTagSignature sig)  [depth 1, src/cmserr.c:528, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsLockMutex(cmsContext ContextID, void* mtx)  [depth 1, src/cmserr.c:645, no existing target reaches it]
+- cmsContext CMSEXPORT cmsGetProfileContextID(cmsHPROFILE hProfile)  [depth 1, src/cmsio0.c:549, no existing target reaches it]
+- void CMSEXPORT _cmsUnlockMutex(cmsContext ContextID, void* mtx)  [depth 1, src/cmserr.c:654, no existing target reaches it]
+- cmsBool _cmsWriteHeader(_cmsICCPROFILE* Icc, cmsUInt32Number UsedSpace)  [depth 1, src/cmsio0.c:813, no existing target reaches it]
+- cmsBool CMSEXPORT cmsCloseIOhandler(cmsIOHANDLER* io)  [depth 1, src/cmsio0.c:505, no existing target reaches it]
+- static cmsBool SaveDescription(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, cmsMLU* Text)  [depth 1, src/cmstypes.c:3369, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsBool SetLinks( _cmsICCPROFILE* Icc)  [depth 1, src/cmsio0.c:1329, internal linkage — reach it, do not call it, no existing target reaches it]
+- void* _cmsContextGetClientChunk(cmsContext ContextID, _cmsMemoryClient mc)  [depth 2, src/cmsplugin.c:764, no existing target reaches it]
+- cmsUInt32Number CMSEXPORT _cmsAdjustEndianess32(cmsUInt32Number DWord)  [depth 2, src/cmsplugin.c:58, no existing target reaches it]
+- void CMSEXPORT _cmsEncodeDateTimeNumber(cmsDateTimeNumber *Dest, const struct tm *Source)  [depth 2, src/cmsplugin.c:424, no existing target reaches it]
+- void CMSEXPORT _cmsAdjustEndianess64(cmsUInt64Number* Result, cmsUInt64Number* QWord)  [depth 2, src/cmsplugin.c:79, no existing target reaches it]
+- cmsS15Fixed16Number CMSEXPORT _cmsDoubleTo15Fixed16(cmsFloat64Number v)  [depth 2, src/cmsplugin.c:400, no existing target reaches it]
+- const cmsCIEXYZ* CMSEXPORT cmsD50_XYZ(void)  [depth 2, src/cmswtpnt.c:31, no existing target reaches it]
+- static cmsBool Type_Text_Description_Write(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Ptr, cmsUInt32Number nItems)  [depth 2, src/cmstypes.c:1007, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsBool Type_MLU_Write(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Ptr, cmsUInt32Number nItems)  [depth 2, src/cmstypes.c:1568, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsUInt32Number BaseToBase(cmsUInt32Number in, int BaseIn, int BaseOut)  [depth 2, src/cmsio0.c:1027, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsTagTypeHandler* GetHandler(cmsTagTypeSignature sig, _cmsTagTypeLinkedList* PluginLinkedList, _cmsTagTypeLinkedList* DefaultLinkedList)  [depth 2, src/cmstypes.c:98, internal linkage — reach it, do not call it, no existing target reaches it]
+- cmsUInt32Number CMSEXPORT cmsMLUgetASCII(const cmsMLU* mlu, const char LanguageCode[3], const char CountryCode[3], char* Buffer, cmsUInt32Number BufferSize)  [depth 3, src/cmsnamed.c:378, no existing target reaches it]
+- void* CMSEXPORT _cmsDupMem(cmsContext ContextID, const void* Org, cmsUInt32Number size)  [depth 3, src/cmserr.c:301, no existing target reaches it]
+- cmsUInt32Number CMSEXPORT cmsMLUgetWide(const cmsMLU* mlu, const char LanguageCode[3], const char CountryCode[3], wchar_t* Buffer, cmsUInt32Number BufferSize)  [depth 3, src/cmsnamed.c:423, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsWriteUInt16Number(cmsIOHANDLER* io, cmsUInt16Number n)  [depth 3, src/cmsplugin.c:268, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsWriteUInt8Number(cmsIOHANDLER* io, cmsUInt8Number n)  [depth 3, src/cmsplugin.c:258, no existing target reaches it]
+- struct _cmsContext_struct* _cmsGetContext(cmsContext ContextID)  [depth 3, src/cmsplugin.c:731, no existing target reaches it]
+- cmsUInt16Number CMSEXPORT _cmsAdjustEndianess16(cmsUInt16Number Word)  [depth 3, src/cmsplugin.c:37, no existing target reaches it]
+- static cmsBool _cmsWriteWCharArray(cmsIOHANDLER* io, cmsUInt32Number n, const wchar_t* Array)  [depth 3, src/cmstypes.c:122, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Crashes already found:
+- AddressSanitizer:attempting double-free on 0x615000001480 in thread T0@free
+Uncovered functions to steer toward:
+- cmsUInt32Number CMSEXPORT cmsSaveProfileToIOhandler(cmsHPROFILE hProfile, cmsIOHANDLER* io)  [crash-frame, src/cmsio0.c:1355, no existing target reaches it]
+- cmsBool CMSEXPORT cmsSaveProfileToFile(cmsHPROFILE hProfile, const char* FileName)  [crash-frame, src/cmsio0.c:1411, no existing target reaches it]
+- static cmsBool WriteSeqID(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Cargo, cmsUInt32Number n, cmsUInt32Number SizeOfTag)  [crash-frame, src/cmstypes.c:3494, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsBool WritePositionTable(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, cmsUInt32Number SizeOfTag, cmsUInt32Number Count, cmsUInt32Number BaseOffset, void *Cargo, PositionTableEntryFn ElementFn)  [crash-frame, src/cmstypes.c:272, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsBool Type_ProfileSequenceId_Write(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Ptr, cmsUInt32Number nItems)  [crash-frame, src/cmstypes.c:3513, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsBool SaveTags(_cmsICCPROFILE* Icc, _cmsICCPROFILE* FileOrig)  [crash-frame, src/cmsio0.c:1212, internal linkage — reach it, do not call it, no existing target reaches it]
+- cmsBool CMSEXPORT cmsSaveProfileToStream(cmsHPROFILE hProfile, FILE* Stream)  [route-in, src/cmsio0.c:1429, no existing target reaches it]
+- cmsBool CMSEXPORT cmsSaveProfileToMem(cmsHPROFILE hProfile, void *MemPtr, cmsUInt32Number* BytesNeeded)  [route-in, src/cmsio0.c:1445, no existing target reaches it]
+- cmsBool CMSEXPORT cmsCloseProfile(cmsHPROFILE hProfile)  [route-in, src/cmsio0.c:1491, no existing target reaches it]
+- static cmsBool Type_MPEcurve_Write(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Ptr, cmsUInt32Number nItems)  [route-in, src/cmstypes.c:4260, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsInt32Number OneVirtual(cmsHPROFILE h, const char* SubTestTxt, const char* FileName)  [route-in, testbed/testcms2.c:614, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsInt32Number CheckProfileCreation(void)  [route-in, testbed/testcms2.c:5350, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsInt32Number CheckVersionHeaderWriting(void)  [route-in, testbed/testcms2.c:5526, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsInt32Number CheckStoredIdentities(void)  [route-in, testbed/testcms2.c:6191, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsInt32Number CheckOneTAC(cmsFloat64Number InkLimit)  [route-in, testbed/testcms2.c:6845, internal linkage — reach it, do not call it, no existing target reaches it]
+- void* CMSEXPORT _cmsCalloc(cmsContext ContextID, cmsUInt32Number num, cmsUInt32Number size)  [depth 1, src/cmserr.c:278, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsWriteUInt32Number(cmsIOHANDLER* io, cmsUInt32Number n)  [depth 1, src/cmsplugin.c:295, no existing target reaches it]
+- void CMSEXPORT _cmsFree(cmsContext ContextID, void* Ptr)  [depth 1, src/cmserr.c:292, no existing target reaches it]
+- cmsFloat64Number CMSEXPORT cmsGetProfileVersion(cmsHPROFILE hProfile)  [depth 1, src/cmsio0.c:1056, no existing target reaches it]
+- void* CMSEXPORT _cmsMalloc(cmsContext ContextID, cmsUInt32Number size)  [depth 1, src/cmserr.c:264, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsWriteAlignment(cmsIOHANDLER* io)  [depth 1, src/cmsplugin.c:479, no existing target reaches it]
+- cmsTagDescriptor* _cmsGetTagDescriptor(cmsContext ContextID, cmsTagSignature sig)  [depth 1, src/cmstypes.c:5769, no existing target reaches it]
+- cmsTagTypeHandler* _cmsGetTagTypeHandler(cmsContext ContextID, cmsTagTypeSignature sig)  [depth 1, src/cmstypes.c:5570, no existing target reaches it]
+- void CMSEXPORT cmsSignalError(cmsContext ContextID, cmsUInt32Number ErrorCode, const char *ErrorText, ...)  [depth 1, src/cmserr.c:509, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsWriteTypeBase(cmsIOHANDLER* io, cmsTagTypeSignature sig)  [depth 1, src/cmsplugin.c:451, no existing target reaches it]
+- void _cmsTagSignature2String(char String[5], cmsTagSignature sig)  [depth 1, src/cmserr.c:528, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsLockMutex(cmsContext ContextID, void* mtx)  [depth 1, src/cmserr.c:645, no existing target reaches it]
+- cmsContext CMSEXPORT cmsGetProfileContextID(cmsHPROFILE hProfile)  [depth 1, src/cmsio0.c:549, no existing target reaches it]
+- void CMSEXPORT _cmsUnlockMutex(cmsContext ContextID, void* mtx)  [depth 1, src/cmserr.c:654, no existing target reaches it]
+- cmsBool _cmsWriteHeader(_cmsICCPROFILE* Icc, cmsUInt32Number UsedSpace)  [depth 1, src/cmsio0.c:813, no existing target reaches it]
+- cmsBool CMSEXPORT cmsCloseIOhandler(cmsIOHANDLER* io)  [depth 1, src/cmsio0.c:505, no existing target reaches it]
+- static cmsBool SaveDescription(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, cmsMLU* Text)  [depth 1, src/cmstypes.c:3369, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsBool SetLinks( _cmsICCPROFILE* Icc)  [depth 1, src/cmsio0.c:1329, internal linkage — reach it, do not call it, no existing target reaches it]
+- void* _cmsContextGetClientChunk(cmsContext ContextID, _cmsMemoryClient mc)  [depth 2, src/cmsplugin.c:764, no existing target reaches it]
+- cmsUInt32Number CMSEXPORT _cmsAdjustEndianess32(cmsUInt32Number DWord)  [depth 2, src/cmsplugin.c:58, no existing target reaches it]
+- void CMSEXPORT _cmsEncodeDateTimeNumber(cmsDateTimeNumber *Dest, const struct tm *Source)  [depth 2, src/cmsplugin.c:424, no existing target reaches it]
+- void CMSEXPORT _cmsAdjustEndianess64(cmsUInt64Number* Result, cmsUInt64Number* QWord)  [depth 2, src/cmsplugin.c:79, no existing target reaches it]
+- cmsS15Fixed16Number CMSEXPORT _cmsDoubleTo15Fixed16(cmsFloat64Number v)  [depth 2, src/cmsplugin.c:400, no existing target reaches it]
+- const cmsCIEXYZ* CMSEXPORT cmsD50_XYZ(void)  [depth 2, src/cmswtpnt.c:31, no existing target reaches it]
+- static cmsBool Type_Text_Description_Write(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Ptr, cmsUInt32Number nItems)  [depth 2, src/cmstypes.c:1007, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsBool Type_MLU_Write(struct _cms_typehandler_struct* self, cmsIOHANDLER* io, void* Ptr, cmsUInt32Number nItems)  [depth 2, src/cmstypes.c:1568, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsUInt32Number BaseToBase(cmsUInt32Number in, int BaseIn, int BaseOut)  [depth 2, src/cmsio0.c:1027, internal linkage — reach it, do not call it, no existing target reaches it]
+- static cmsTagTypeHandler* GetHandler(cmsTagTypeSignature sig, _cmsTagTypeLinkedList* PluginLinkedList, _cmsTagTypeLinkedList* DefaultLinkedList)  [depth 2, src/cmstypes.c:98, internal linkage — reach it, do not call it, no existing target reaches it]
+- cmsUInt32Number CMSEXPORT cmsMLUgetASCII(const cmsMLU* mlu, const char LanguageCode[3], const char CountryCode[3], char* Buffer, cmsUInt32Number BufferSize)  [depth 3, src/cmsnamed.c:378, no existing target reaches it]
+- void* CMSEXPORT _cmsDupMem(cmsContext ContextID, const void* Org, cmsUInt32Number size)  [depth 3, src/cmserr.c:301, no existing target reaches it]
+- cmsUInt32Number CMSEXPORT cmsMLUgetWide(const cmsMLU* mlu, const char LanguageCode[3], const char CountryCode[3], wchar_t* Buffer, cmsUInt32Number BufferSize)  [depth 3, src/cmsnamed.c:423, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsWriteUInt16Number(cmsIOHANDLER* io, cmsUInt16Number n)  [depth 3, src/cmsplugin.c:268, no existing target reaches it]
+- cmsBool CMSEXPORT _cmsWriteUInt8Number(cmsIOHANDLER* io, cmsUInt8Number n)  [depth 3, src/cmsplugin.c:258, no existing target reaches it]
+- struct _cmsContext_struct* _cmsGetContext(cmsContext ContextID)  [depth 3, src/cmsplugin.c:731, no existing target reaches it]
+- cmsUInt16Number CMSEXPORT _cmsAdjustEndianess16(cmsUInt16Number Word)  [depth 3, src/cmsplugin.c:37, no existing target reaches it]
+- static cmsBool _cmsWriteWCharArray(cmsIOHANDLER* io, cmsUInt32Number n, const wchar_t* Array)  [depth 3, src/cmstypes.c:122, internal linkage — reach it, do not call it, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- cmsSaveProfileToIOhandler:
+    called by: cmsSaveProfileToFile, cmsSaveProfileToStream, cmsSaveProfileToMem
+- cmsSaveProfileToFile:
+    called by: cmsCloseProfile, OneVirtual, CheckProfileCreation, CheckVersionHeaderWriting, CheckStoredIdentities, CheckOneTAC
+- WriteSeqID:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- WritePositionTable:
+    called by: Type_ProfileSequenceId_Write, Type_MPEcurve_Write
+- Type_ProfileSequenceId_Write:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- SaveTags:
+    called by: cmsSaveProfileToIOhandler
+No existing target reaches cmsSaveProfileToIOhandler, cmsSaveProfileToFile, WriteSeqID, WritePositionTable, Type_ProfileSequenceId_Write, SaveTags. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them is REJECTED however different its code, because it adds no evidence about what the fix missed. Two ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as cms_profile_fuzzer.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:attempting double-free on 0x615000001480 in thread T0@free` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:attempting double-free on 0x615000001480 in thread T0@free` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:attempting double-free on 0x615000001480 in thread T0@free` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:attempting double-free on 0x615000001480 in thread T0@free` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:attempting double-free on 0x615000001480 in thread T0@free` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:attempting double-free on 0x615000001480 in thread T0@free` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.

@@ -1,0 +1,922 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 2 at 0x50200000073b thread T0
+  crash stack (innermost first):
+    #0 cv::PngDecoder::readHeader()  [modules/imgcodecs/src/grfmt_png.cpp:335]
+    #1 cv::imdecode_(cv::Mat const&, int, cv::Mat&)  [modules/imgcodecs/src/loadsave.cpp:1042]
+    #2 cv::imdecode(cv::_InputArray const&, int)  [modules/imgcodecs/src/loadsave.cpp:1121]
+    #3 GetCVImage  [/src/core_fuzzer.cc:30]
+  the memory involved was allocated/freed at:
+    #0 cv::PngDecoder::read_chunk(cv::Chunk&)  [modules/imgcodecs/src/grfmt_png.cpp:676]
+    #1 cv::PngDecoder::readHeader()  [modules/imgcodecs/src/grfmt_png.cpp:291]
+    #2 cv::imdecode_(cv::Mat const&, int, cv::Mat&)  [modules/imgcodecs/src/loadsave.cpp:1042]
+    #3 cv::imdecode(cv::_InputArray const&, int)  [modules/imgcodecs/src/loadsave.cpp:1121]
+    #4 GetCVImage  [/src/core_fuzzer.cc:30]
+  the recorded PoC is 1716 bytes
+  its first bytes: 89 50 4e 47 0d 0a 1a 0a 00 00 00 0d 49 48 44 52 00 00 00 20 00 00 00 20 04 00 00 00 00 93 e1 c8 29 00 00 00 03 69 54 58 74 cc 00 66 9b 1e 96 93 00 00 00 01 62 4b 47 44 73 41 09 3d ce 00 00 00  |.PNG........IHDR... ... ........)....iTXt..f........bKGDsA.=....|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `cv::PngDecoder::readHeader` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `cv::PngDecoder::readHeader` in modules/imgcodecs/src/grfmt_png.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+bool  PngDecoder::readHeader()
+{
+    volatile bool result = false;
+
+    png_structp png_ptr = png_create_read_struct( PNG_LIBPNG_VER_STRING, 0, 0, 0 );
+
+    if( png_ptr )
+    {
+        png_infop info_ptr = png_create_info_struct( png_ptr );
+        png_infop end_info = png_create_info_struct( png_ptr );
+
+        m_png_ptr = png_ptr;
+        m_info_ptr = info_ptr;
+        m_end_info = end_info;
+        m_buf_pos = 0;
+
+        if( info_ptr && end_info )
+        {
+            if( setjmp( png_jmpbuf( png_ptr ) ) == 0 )
+            {
+                unsigned char sig[8];
+                uint32_t id = 0;
+                Chunk chunk;
+
+                if( !m_buf.empty() )
+                    png_set_read_fn(png_ptr, this, (png_rw_ptr)readDataFromBuf );
+                else
+                {
+                    m_f = fopen(m_filename.c_str(), "rb");
+                    if (!m_f)
+                        return false;
+                    png_init_io(png_ptr, m_f);
+
+                    if (fread(sig, 1, 8, m_f))
+                        id = read_chunk(m_chunkIHDR);
+                }
+
+                if (id != id_IHDR)
+                {
+                    read_from_io(&sig, 8, 1);
+                    id = read_chunk(m_chunkIHDR);
+                }
+
+                if (!(id == id_IHDR && m_chunkIHDR.size == 25))
+                    return false;
+
+                while (true)
+                {
+                    m_is_fcTL_loaded = false;
+                    id = read_chunk(chunk);
+
+                    if ((m_f && feof(m_f)) || (!m_buf.empty() && m_buf_pos > m_buf.total()))
+                        return false;
+
+                    if (id == id_IDAT)
+                    {
+                        if (m_f)
+                            fseek(m_f, 0, SEEK_SET);
+                        else
+                            m_buf_pos = 0;
+                        break;
+                    }
+
+                    if (id == id_acTL && chunk.size == 20)
+                    {
+                        m_animation.loop_count = png_get_uint_32(chunk.p + 12);
+
+                        if (chunk.p[8] > 0)
+                        {
+                            chunk.p[8] = 0;
+                            chunk.p[9] = 0;
+                            m_frame_count = png_get_uint_32(chunk.p + 8);
+                            m_frame_count++;
+                        }
+                        else
+                            m_frame_count = png_get_uint_32(chunk.p + 8);
+                    }
+
+                    if (id == id_fcTL)
+                    {
+                        m_is_fcTL_loaded = true;
+                        w0 = png_get_uint_32(chunk.p + 12);
+                        h0 = png_get_uint_32(chunk.p + 16);
+                        x0 = png_get_uint_32(chunk.p + 20);
+                        y0 = png_get_uint_32(chunk.p + 24);
+                        delay_num = png_get_uint_16(chunk.p + 28);
+                        delay_den = png_get_uint_16(chunk.p + 30);
+                        dop = chunk.p[32];
+                        bop = chunk.p[33];
+                    }
+
+                    if (id == id_bKGD)
+                    {
+                        int bgcolor = png_get_uint_32(chunk.p + 8);
+                        m_animation.bgcolor[3] = (bgcolor >> 24) & 0xFF;
+                        m_animation.bgcolor[2] = (bgcolor >> 16) & 0xFF;
+                        m_animation.bgcolor[1] = (bgcolor >> 8) & 0xFF;
+                        m_animation.bgcolor[0] = bgcolor & 0xFF;
+                    }
+
+                    if (id == id_PLTE || id == id_tRNS)
+                        m_chunksInfo.push_back(chunk);
+                }
+
+                png_uint_32 wdth, hght;
+                int bit_depth, color_type, num_trans=0;
+                png_bytep trans;
+                png_color_16p trans_values;
+
+                png_read_info( png_ptr, info_ptr );
+                png_get_IHDR(png_ptr, info_ptr, &wdth, &hght,
+                    &bit_depth, &color_type, 0, 0, 0);
+
+        
+/*...*/
+```
+
+Function `imdecode_` in modules/imgcodecs/src/loadsave.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static bool
+imdecode_( const Mat& buf, int flags, Mat& mat )
+{
+    CV_Assert(!buf.empty());
+    CV_Assert(buf.isContinuous());
+    CV_Assert(buf.checkVector(1, CV_8U) > 0);
+    Mat buf_row = buf.reshape(1, 1);  // decoders expects single row, avoid issues with vector columns
+
+    String filename;
+
+    ImageDecoder decoder = findDecoder(buf_row);
+    if( !decoder )
+        return false;
+
+    int scale_denom = 1;
+    if( flags > IMREAD_LOAD_GDAL )
+    {
+        if( flags & IMREAD_REDUCED_GRAYSCALE_2 )
+            scale_denom = 2;
+        else if( flags & IMREAD_REDUCED_GRAYSCALE_4 )
+            scale_denom = 4;
+        else if( flags & IMREAD_REDUCED_GRAYSCALE_8 )
+            scale_denom = 8;
+    }
+
+    // Try to decode image by RGB instead of BGR.
+    if (flags & IMREAD_COLOR_RGB && flags != IMREAD_UNCHANGED)
+    {
+        decoder->setRGB(true);
+    }
+
+    /// set the scale_denom in the driver
+    decoder->setScale( scale_denom );
+
+    if( !decoder->setSource(buf_row) )
+    {
+        filename = tempfile();
+        FILE* f = fopen( filename.c_str(), "wb" );
+        if( !f )
+            return false;
+        size_t bufSize = buf_row.total()*buf.elemSize();
+        if (fwrite(buf_row.ptr(), 1, bufSize, f) != bufSize)
+        {
+            fclose( f );
+            CV_Error( Error::StsError, "failed to write image data to temporary file" );
+        }
+        if( fclose(f) != 0 )
+        {
+            CV_Error( Error::StsError, "failed to write image data to temporary file" );
+        }
+        decoder->setSource(filename);
+    }
+
+    bool success = false;
+    try
+    {
+        if (decoder->readHeader())
+            success = true;
+    }
+    catch (const cv::Exception& e)
+    {
+        CV_LOG_ERROR(NULL, "imdecode_('" << filename << "'): can't read header: " << e.what());
+    }
+    catch (...)
+    {
+        CV_LOG_ERROR(NULL, "imdecode_('" << filename << "'): can't read header: unknown exception");
+    }
+    if (!success)
+    {
+        decoder.release();
+        if (!filename.empty())
+        {
+            if (0 != remove(filename.c_str()))
+            {
+                CV_LOG_WARNING(NULL, "unable to remove temporary file:" << filename);
+            }
+        }
+        return false;
+    }
+
+    // established the required input image size
+    Size size = validateInputImageSize(Size(decoder->width(), decoder->height()));
+
+    const int type = calcType(decoder->type(), flags);
+
+    mat.create( size.height, size.width, type );
+
+    success = false;
+    try
+    {
+        if (decoder->readData(mat))
+            success = true;
+    }
+    catch (const cv::Exception& e)
+    {
+        CV_LOG_ERROR(NULL, "imdecode_('" << filename << "'): can't read data: " << e.what());
+    }
+    catch (...)
+    {
+        CV_LOG_ERROR(NULL, "imdecode_('" << filename << "'): can't read data: unknown exception");
+    }
+
+    if (!filename.empty())
+    {
+        if (0 != remove(filename.c_str()))
+        {
+            CV_LOG_WARNING(NULL, "unable to remove temporary file: " << filename);
+        }
+    }
+
+    if (!success)
+    {
+        return false;
+    }
+
+    if( decoder->setScale( scale_denom ) > 1 ) // if decoder is JpegDecoder then decoder->setScale always returns 1
+    {
+        resize(mat, mat, Size( size.width / scale_denom, size.height / scale_denom ), 0, 0, INTER_LINEAR_EXACT);
+    }
+
+    /// optionally rotate the data if EXIF' orientation flag says so
+    if (!mat.empty() && (flags & IMREAD_IGNORE_ORIENTATION) == 0 && flags != IMREAD_UNCHANGED)
+    {
+        ApplyExifOrientation(decoder->getExifTag(ORIENTATION), mat);
+    }
+
+    return true;
+}
+```
+
+Function `imdecode` in modules/imgcodecs/src/loadsave.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Mat imdecode( InputArray _buf, int flags )
+{
+    CV_TRACE_FUNCTION();
+
+    Mat buf = _buf.getMat(), img;
+    if (!imdecode_(buf, flags, img))
+        img.release();
+
+    return img;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- cv::PngDecoder::readHeader:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- imdecode:
+    called by: DigitalCameraCapture::readFrameFromFile, cv::MotionJpegCapture::retrieveFrame, cv::VideoCapture_obsensor::retrieveFrame, cv::CvCaptureCAM_V4L::convertToRgb
+- GetCVImage:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- imdecode_:
+    called by: imdecode
+No existing target reaches cv::PngDecoder::readHeader, imdecode, GetCVImage, imdecode_. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `cv::AvifDecoder::readData` in modules/imgcodecs/src/grfmt_avif.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+bool AvifDecoder::readData(Mat &img) {
+  CV_CheckGE(m_width, 0, "");
+  CV_CheckGE(m_height, 0, "");
+
+  CV_CheckEQ(img.cols, m_width, "");
+  CV_CheckEQ(img.rows, m_height, "");
+  CV_CheckType(
+      img.type(),
+      (img.channels() == 1 || img.channels() == 3 || img.channels() == 4) &&
+          (img.depth() == CV_8U || img.depth() == CV_16U),
+      "AVIF only supports 1, 3, 4 channels and CV_8U and CV_16U");
+
+  Mat read_img;
+  if (img.channels() == channels_) {
+    read_img = img;
+  } else {
+    // Use the asked depth but keep the number of channels. OpenCV and not
+    // libavif will do the color conversion.
+    read_img.create(m_height, m_width, CV_MAKE_TYPE(img.depth(), channels_));
+  }
+
+  if (is_first_image_) {
+    if (!nextPage()) return false;
+    is_first_image_ = false;
+  }
+
+  if (CopyToMat(decoder_->image, channels_, m_use_rgb, &read_img) != AVIF_RESULT_OK) {
+    CV_Error(Error::StsInternal, "Cannot convert from AVIF to Mat");
+    return false;
+  }
+
+  m_animation.durations.push_back(decoder_->imageTiming.duration * 1000);
+
+  if (decoder_->image->exif.size > 0) {
+    m_exif.parseExif(decoder_->image->exif.data, decoder_->image->exif.size);
+  }
+
+  if (img.channels() == channels_) {
+    // We already wrote to the right buffer.
+  } else {
+    if (channels_ == 1 && img.channels() == 3) {
+      cvtColor(read_img, img, COLOR_GRAY2BGR);
+    } else if (channels_ == 1 && img.channels() == 4) {
+      cvtColor(read_img, img, COLOR_GRAY2BGRA);
+    } else if (channels_ == 3 && img.channels() == 1) {
+      cvtColor(read_img, img, COLOR_BGR2GRAY);
+    } else if (channels_ == 3 && img.channels() == 4) {
+      cvtColor(read_img, img, COLOR_BGR2BGRA);
+    } else if (channels_ == 4 && img.channels() == 1) {
+      cvtColor(read_img, img, COLOR_BGRA2GRAY);
+    } else if (channels_ == 4 && img.channels() == 3) {
+      cvtColor(read_img, img, COLOR_BGRA2BGR);
+    } else {
+      CV_Error(Error::StsInternal, "");
+    }
+  }
+  return true;
+}
+```
+
+Function `cv::BmpDecoder::readData` in modules/imgcodecs/src/grfmt_bmp.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+bool  BmpDecoder::readData( Mat& img )
+{
+    uchar* data = img.ptr();
+    int step = validateToInt(img.step);
+    bool color = img.channels() > 1;
+    uchar  gray_palette[256] = {0};
+    bool   result = false;
+    int  src_pitch = ((m_width*(m_bpp != 15 ? m_bpp : 16) + 7)/8 + 3) & -4;
+    int  nch = color ? 3 : 1;
+    int  y, width3 = m_width*nch;
+
+    // FIXIT: use safe pointer arithmetic (avoid 'int'), use size_t, intptr_t, etc
+    CV_Assert(((uint64)m_height * m_width * nch < (CV_BIG_UINT(1) << 30)) && "BMP reader implementation doesn't support large images >= 1Gb");
+
+    if( m_offset < 0 || !m_strm.isOpened())
+        return false;
+
+    if( m_origin == ORIGIN_BL )
+    {
+        data += (m_height - 1)*(size_t)step;
+        step = -step;
+    }
+
+    AutoBuffer<uchar> _src, _bgr;
+    _src.allocate(src_pitch + 32);
+
+    if( !color )
+    {
+        if( m_bpp <= 8 )
+        {
+            CvtPaletteToGray( m_palette, gray_palette, 1 << m_bpp );
+        }
+        _bgr.allocate(m_width*3 + 32);
+    }
+    uchar *src = _src.data(), *bgr = _bgr.data();
+
+    try
+    {
+        m_strm.setPos( m_offset );
+
+        switch( m_bpp )
+        {
+        /************************* 1 BPP ************************/
+        case 1:
+            for( y = 0; y < m_height; y++, data += step )
+            {
+                m_strm.getBytes( src, src_pitch );
+                FillColorRow1( color ? data : bgr, src, m_width, m_palette );
+                if( !color )
+                    icvCvt_BGR2Gray_8u_C3C1R( bgr, 0, data, 0, Size(m_width,1) );
+            }
+            result = true;
+            break;
+
+        /************************* 4 BPP ************************/
+        case 4:
+            if( m_rle_code == BMP_RGB )
+            {
+                for( y = 0; y < m_height; y++, data += step )
+                {
+                    m_strm.getBytes( src, src_pitch );
+```
+
+Function `cv::initOpenEXR` in modules/imgcodecs/src/grfmt_exr.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+static void initOpenEXR()
+{
+    if (!isOpenEXREnabled())
+    {
+        const char* message = "imgcodecs: OpenEXR codec is disabled. You can enable it via 'OPENCV_IO_ENABLE_OPENEXR' option. Refer for details and cautions here: https://github.com/opencv/opencv/issues/21326";
+        CV_LOG_WARNING(NULL, message);
+        CV_Error(Error::StsNotImplemented, message);
+    }
+}
+```
+
+Function `cv::GdalDecoder::readData` in modules/imgcodecs/src/grfmt_gdal.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+bool GdalDecoder::readData( Mat& img ){
+
+
+    // make sure the image is the proper size
+    if( img.size() != Size(m_width, m_height) ){
+        return false;
+    }
+
+    // make sure the raster is alive
+    if( m_dataset == NULL || m_driver == NULL ){
+        return false;
+    }
+
+    // set the image to zero
+    img = 0;
+
+    // iterate over each raster band
+    // note that OpenCV does bgr rather than rgb
+    int nChannels = m_dataset->GetRasterCount();
+
+    GDALColorTable* gdalColorTable = NULL;
+    if( m_dataset->GetRasterBand(1)->GetColorTable() != NULL ){
+        gdalColorTable = m_dataset->GetRasterBand(1)->GetColorTable();
+    }
+
+    const GDALDataType gdalType = m_dataset->GetRasterBand(1)->GetRasterDataType();
+    int nRows, nCols;
+
+    if( nChannels > img.channels() ){
+        nChannels = img.channels();
+    }
+
+    for( int c = 0; c<nChannels; c++ ){
+
+        // get the GDAL Band
+        GDALRasterBand* band = m_dataset->GetRasterBand(c+1);
+
+        /* Map palette band and gray band to color index 0 and red, green,
+           blue, alpha bands to BGRA indexes. Note: ignoring HSL, CMY,
+           CMYK, and YCbCr color spaces, rather than converting them
+           to BGR. */
+        int color = 0;
+        switch (band->GetColorInterpretation()) {
+        case GCI_PaletteIndex:
+        case GCI_GrayIndex:
+        case GCI_BlueBand:
+            color = m_use_rgb ? 2 : 0;
+            break;
+        case GCI_GreenBand:
+            color = 1;
+            break;
+        case GCI_RedBand:
+            color = m_use_rgb ? 0 : 2;
+            break;
+        case GCI_AlphaBand:
+            color = 3;
+            break;
+        default:
+            CV_Error(cv::Error::StsError, "Invalid/unsupported mode");
+        }
+
+```
+
+Function `cv::ExrDecoder::readData` in modules/imgcodecs/src/grfmt_exr.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+bool  ExrDecoder::readData( Mat& img )
+{
+    m_native_depth = CV_MAT_DEPTH(type()) == img.depth();
+    bool color = img.channels() > 2; // output mat has 3+ channels; Y or YA are the 1 and 2 channel scenario
+    bool alphasupported = ( img.channels() % 2 == 0 );  // even number of channels indicates alpha
+    int channels = 0;
+    uchar* data = img.ptr();
+    size_t step = img.step;
+    bool justcopy = ( m_native_depth && (color == m_iscolor) );
+    bool chromatorgb = ( m_ischroma && color );
+    bool rgbtogray = ( !m_ischroma && m_iscolor && !color );
+    bool result = true;
+    FrameBuffer frame;
+    const int defaultchannels = 3;
+    int xsample[defaultchannels] = {1, 1, 1};
+    char *buffer;
+    CV_Assert(m_type == FLOAT);
+    const size_t floatsize = sizeof(float);
+    size_t xstep = m_native_depth ? floatsize : 1; // 4 bytes if native depth (FLOAT), otherwise converting to 1 byte U8 depth
+    size_t ystep = 0;
+    const int channelstoread = ( (m_iscolor && alphasupported) ? 4 :
+                                ( (m_iscolor && !m_ischroma) || color) ? 3 : alphasupported ? 2 : 1 ); // number of channels to read may exceed channels in output img
+    size_t xStride = floatsize * channelstoread;
+
+    AutoBuffer<char> copy_buffer;
+
+    if( !justcopy )
+    {
+        copy_buffer.allocate(floatsize * m_width * defaultchannels);
+        buffer = copy_buffer.data();
+        ystep = 0;
+    }
+    else
+    {
+        buffer = (char *)data;
+        ystep = step;
+    }
+
+    if( m_ischroma )
+    {
+        if( color )
+        {
+            if( m_blue )
+            {
+                frame.insert( "BY", Slice( m_type,
+                                           buffer - m_datawindow.min.x * xStride - m_datawindow.min.y * ystep,
+                                           xStride, ystep, m_blue->xSampling, m_blue->ySampling, 0.0 ));
+                xsample[0] = m_blue->xSampling;
+            }
+            else
+            {
+                frame.insert( "BY", Slice( m_type,
+                                           buffer - m_datawindow.min.x * xStride - m_datawindow.min.y * ystep,
+                                           xStride, ystep, 1, 1, 0.0 ));
+            }
+            if( m_green )
+            {
+                frame.insert( "Y", Slice( m_type,
+                                          buffer - m_datawindow.min.x * xStride - m_datawindow.min.y * ystep + floatsize,
+                                          xStride, ystep, m_green->xSampling, m_green->ySampling, 0.0 ));
+                xsample[1] = m_green->xSampling;
+```
+
+Function `cv::DICOMDecoder::readData` in modules/imgcodecs/src/grfmt_gdcm.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+bool  DICOMDecoder::readData( Mat& csImage )
+{
+    csImage.create(m_width,m_height,m_type);
+
+    gdcm::ImageReader csImageReader;
+    csImageReader.SetFileName(m_filename.c_str());
+    if(!csImageReader.Read())
+    {
+        DBG("GDCM | Failed to Read\n");
+        return false;
+    }
+
+    const gdcm::Image &img = csImageReader.GetImage();
+
+    unsigned long len = img.GetBufferLength();
+    if (len > csImage.elemSize() * csImage.total())
+    {
+        DBG("GDCM | Buffer is bigger than Mat: %ld > %ld * %ld\n", len, csImage.elemSize(), csImage.total());
+        return false;
+    }
+
+    if (!img.GetBuffer((char*)csImage.ptr()))
+    {
+        DBG("GDCM | Failed to GetBuffer\n");
+        return false;
+    }
+    DBG("GDCM | Read OK\n");
+    return true;
+}
+```
+
+Function `cv::GifDecoder::readData` in modules/imgcodecs/src/grfmt_gif.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+bool GifDecoder::readData(Mat &img) {
+    if (hasRead) {
+        lastImage.copyTo(img);
+        return true;
+    }
+
+    readExtensions();
+    // Image separator
+    CV_Assert(!(m_strm.getByte()^0x2C));
+    left = m_strm.getWord();
+    top = m_strm.getWord();
+    width = m_strm.getWord();
+    height = m_strm.getWord();
+    CV_Assert(width > 0 && height > 0 && left + width <= m_width && top + height <= m_height);
+
+    imgCodeStream.resize(width * height);
+    Mat img_;
+
+    switch (opMode) {
+        case GifOpMode::GRFMT_GIF_PreviousImage:
+            if (lastImage.empty()){
+                img_ = Mat::zeros(m_height, m_width, CV_8UC4);
+            } else {
+                img_ = lastImage;
+            }
+            break;
+        case GifOpMode::GRFMT_GIF_Background:
+            // background color is valid iff global color table exists
+            CV_Assert(globalColorTableSize > 0);
+            if (hasTransparentColor && transparentColor == bgColor) {
+                img_ = Mat(m_height, m_width, CV_8UC4,
+                           Scalar(globalColorTable[bgColor * 3 + 2],
+                                  globalColorTable[bgColor * 3 + 1],
+                                  globalColorTable[bgColor * 3], 0));
+            } else {
+                img_ = Mat(m_height, m_width, CV_8UC4,
+                           Scalar(globalColorTable[bgColor * 3 + 2],
+                                  globalColorTable[bgColor * 3 + 1],
+                                  globalColorTable[bgColor * 3], 255));
+            }
+            break;
+        case GifOpMode::GRFMT_GIF_Nothing:
+        case GifOpMode::GRFMT_GIF_Cover:
+            // default value
+            img_ = Mat::zeros(m_height, m_width, CV_8UC4);
+            break;
+        default:
+            CV_Assert(false);
+    }
+    lastImage.release();
+
+    auto flags = (uchar)m_strm.getByte();
+    if (flags & 0x80) {
+        // local color table
+        localColorTableSize = 1 << ((flags & 0x07) + 1);
+        for (int i = 0; i < 3 * localColorTableSize; i++) {
+            localColorTable[i] = (uchar)m_strm.getByte();
+        }
+    } else if (globalColorTableSize) {
+        /*
+         * According to the GIF Specification at https://www.w3.org/Graphics/GIF/spec-gif89a.txt:
+```
+
+Function `cv::HdrDecoder::readData` in modules/imgcodecs/src/grfmt_hdr.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+bool HdrDecoder::readData(Mat& _img)
+{
+    Mat img(m_height, m_width, CV_32FC3);
+    if(!file) {
+        if(!readHeader()) {
+            return false;
+        }
+    }
+    RGBE_ReadPixels_RLE(file, const_cast<float*>(img.ptr<float>()), img.cols, img.rows);
+    fclose(file); file = NULL;
+
+    // NOTE: 'img' has type CV32FC3
+    switch (_img.depth())
+    {
+        case CV_8U: img.convertTo(img, _img.depth(), 255); break;
+        case CV_32F: break;
+        default: CV_Error(Error::StsError, "Wrong expected image depth, allowed: CV_8U and CV_32F");
+    }
+    switch (_img.channels())
+    {
+        case 1: cvtColor(img, _img, COLOR_BGR2GRAY); break;
+        case 3:
+        // TODO, try to modify RGBE_ReadPixels_RLE to load rgb data directly.
+        if (m_use_rgb)
+            cv::cvtColor(img, _img, cv::COLOR_BGR2RGB);
+        else
+            img.copyTo(_img);
+        break;
+        default: CV_Error(Error::StsError, "Wrong expected image channels, allowed: 1 and 3");
+    }
+    return true;
+}
+```
+
+Function `cv::JpegDecoder::readData` in modules/imgcodecs/src/grfmt_jpeg.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+bool  JpegDecoder::readData( Mat& img )
+{
+    volatile bool result = false;
+    const bool color = img.channels() > 1;
+
+    if( m_state && m_width && m_height )
+    {
+        jpeg_decompress_struct* cinfo = &((JpegState*)m_state)->cinfo;
+        JpegErrorMgr* jerr = &((JpegState*)m_state)->jerr;
+
+        if( setjmp( jerr->setjmp_buffer ) == 0 )
+        {
+#ifdef CV_MANUAL_JPEG_STD_HUFF_TABLES
+            /* check if this is a mjpeg image format */
+            if ( cinfo->ac_huff_tbl_ptrs[0] == NULL &&
+                cinfo->ac_huff_tbl_ptrs[1] == NULL &&
+                cinfo->dc_huff_tbl_ptrs[0] == NULL &&
+                cinfo->dc_huff_tbl_ptrs[1] == NULL )
+            {
+                /* yes, this is a mjpeg image format, so load the correct
+                huffman table */
+                my_jpeg_load_dht( cinfo,
+                    my_jpeg_odml_dht,
+                    cinfo->ac_huff_tbl_ptrs,
+                    cinfo->dc_huff_tbl_ptrs );
+            }
+#endif
+
+            // See https://github.com/opencv/opencv/issues/25274
+            // Conversion CMYK->BGR is not supported in libjpeg-turbo.
+            // So supporting both directly and indirectly is necessary.
+            bool doDirectRead = false;
+
+            if( color )
+            {
+                if( cinfo->num_components != 4 )
+                {
+#ifdef JCS_EXTENSIONS
+                    cinfo->out_color_space = m_use_rgb ? JCS_EXT_RGB : JCS_EXT_BGR;
+                    cinfo->out_color_components = 3;
+                    doDirectRead = true; // BGR -> BGR
+#else
+                    cinfo->out_color_space = JCS_RGB;
+                    cinfo->out_color_components = 3;
+                    doDirectRead = m_use_rgb ? true : false; // RGB -> BGR
+#endif
+                }
+                else
+                {
+                    cinfo->out_color_space = JCS_CMYK;
+                    cinfo->out_color_components = 4;
+                    doDirectRead = false; // CMYK -> BGR
+                }
+            }
+            else
+            {
+                if( cinfo->num_components != 4 )
+                {
+                    cinfo->out_color_space = JCS_GRAYSCALE;
+                    cinfo->out_color_components = 1;
+                    doDirectRead = true; // GRAY -> GRAY
+```
+
+Function `cv::initJasper` in modules/imgcodecs/src/grfmt_jpeg2000.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+static JasperInitializer& initJasper()
+{
+    if (isJasperEnabled())
+    {
+        return _initJasper();
+    }
+    else
+    {
+        const char* message = "imgcodecs: Jasper (JPEG-2000) codec is disabled. You can enable it via 'OPENCV_IO_ENABLE_JASPER' option. Refer for details and cautions here: https://github.com/opencv/opencv/issues/14058";
+        CV_LOG_WARNING(NULL, message);
+        CV_Error(Error::StsNotImplemented, message);
+    }
+}
+```
+
+Function `cv::copyToMatImpl` in modules/imgcodecs/src/grfmt_jpeg2000_openjpeg.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+void copyToMatImpl(std::vector<InT*>&& in, Mat& out, uint8_t shift)
+{
+    using ChannelsIt = ChannelsIterator<NonConstItTraits<OutT>>;
+
+    Size size = out.size();
+    if (out.isContinuous())
+    {
+        size.width *= size.height;
+        size.height = 1;
+    }
+
+    const bool isShiftRequired = shift != 0;
+
+    const std::size_t channelsCount = in.size();
+
+    if (isShiftRequired)
+    {
+        for (int i = 0; i < size.height; ++i)
+        {
+            auto rowPtr = out.ptr<OutT>(i);
+            for (std::size_t c = 0; c < channelsCount; ++c)
+            {
+                const auto first = in[c];
+                const auto last = first + size.width;
+                auto dOut = ChannelsIt(rowPtr, c, channelsCount);
+                std::transform(first, last, dOut, [shift](InT val) -> OutT { return static_cast<OutT>(val >> shift); });
+                in[c] += size.width;
+            }
+        }
+    }
+    else
+    {
+        for (int i = 0; i < size.height; ++i)
+        {
+            auto rowPtr = out.ptr<OutT>(i);
+            for (std::size_t c = 0; c < channelsCount; ++c)
+            {
+                const auto first = in[c];
+                const auto last = first + size.width;
+                auto dOut = ChannelsIt(rowPtr, c, channelsCount);
+                std::transform(first, last, dOut, [](InT val) -> OutT { return static_cast<OutT>(val); });
+                in[c] += size.width;
+            }
+        }
+    }
+}
+```
+
+Function `cv::PAMDecoder::readData` in modules/imgcodecs/src/grfmt_pam.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+bool PAMDecoder::readData(Mat& img)
+{
+    uchar* data = img.ptr();
+    const int target_channels = img.channels();
+    size_t imp_stride = img.step;
+    const int sample_depth = CV_ELEM_SIZE1(m_type);
+    const int src_elems_per_row = m_width*m_channels;
+    const int src_stride = src_elems_per_row*sample_depth;
+    PaletteEntry palette[256] = {};
+    const struct pam_format *fmt = NULL;
+    struct channel_layout layout = { 0, 0, 0, 0 }; // normalized to 1-channel grey format
+
+    /* setting buffer to max data size so scaling up is possible */
+    AutoBuffer<uchar> _src(src_elems_per_row * 2);
+    uchar* src = _src.data();
+
+    if( m_offset < 0 || !m_strm.isOpened())
+        return false;
+
+    if (selected_fmt != IMWRITE_PAM_FORMAT_NULL)
+        fmt = &formats[selected_fmt];
+    else {
+        /* default layout handling */
+        if (m_channels >= 3) {
+            layout.bchan = 0;
+            layout.gchan = 1;
+            layout.rchan = 2;
+        }
+    }
+
+    {
+        m_strm.setPos( m_offset );
+
+        /* the case where data fits the opencv matrix */
+        if (m_sampledepth == img.depth() && target_channels == m_channels && !bit_mode) {
+            /* special case for 16bit images with wrong endianness */
+            if (m_sampledepth == CV_16U && !isBigEndian())
+            {
+                for (int y = 0; y < m_height; y++, data += imp_stride)
+                {
+                    m_strm.getBytes( src, src_stride );
+                    for (int x = 0; x < src_elems_per_row; x++)
+                    {
+                        uchar v = src[x * 2];
+                        data[x * 2] = src[x * 2 + 1];
+                        data[x * 2 + 1] = v;
+                    }
+                }
+            }
+            else {
+                m_strm.getBytes( data, src_stride * m_height );
+            }
+
+        }
+        else {
+            /* black and white mode */
+            if (bit_mode) {
+                if( target_channels == 1 )
+                {
+                    uchar gray_palette[2] = {0, 255};
+                    for (int y = 0; y < m_height; y++, data += imp_stride)
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

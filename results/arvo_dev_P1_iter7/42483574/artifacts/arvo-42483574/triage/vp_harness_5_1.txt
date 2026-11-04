@@ -1,0 +1,270 @@
+## Bug A
+
+Project: htslib  (original fuzz target hts_open_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 hts_md5_update /src/htslib/md5.c
+  #1 cram_decode_slice  /src/htslib/cram/cram_decode.c:2292
+  #2 cram_decode_slice_mt  /src/htslib/cram/cram_decode.c:2786
+  #3 cram_next_slice  /src/htslib/cram/cram_decode.c:3172
+  #4 cram_get_seq  /src/htslib/cram/cram_decode.c:3269
+  #5 cram_get_bam_seq  /src/htslib/cram/cram_decode.c:3331
+  #6 sam_read1  /src/htslib/sam.c:2895
+  #7 view_sam  /src/htslib/test/fuzz/hts_open_fuzzer.c:73
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6040000008b3 at pc 0x00000051e9b7 bp 0x7f4de55931f0 sp 0x7f4de55929b8
+READ of size 36 at 0x6040000008b3 thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x51e9b6 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x6b80ff in hts_md5_update /src/htslib/md5.c
+    #2 0x611d54 in cram_decode_slice /src/htslib/cram/cram_decode.c:2292:17
+    #3 0x61c0d0 in cram_decode_slice_mt /src/htslib/cram/cram_decode.c:2786:16
+    #4 0x61cceb in cram_next_slice /src/htslib/cram/cram_decode.c:3172:13
+    #5 0x61c442 in cram_get_seq /src/htslib/cram/cram_decode.c:3269:23
+    #6 0x61e14c in cram_get_bam_seq /src/htslib/cram/cram_decode.c:3331:16
+    #7 0x5af3c0 in sam_read1 /src/htslib/sam.c:2895:19
+    #8 0x551c7d in view_sam /src/htslib/test/fuzz/hts_open_fuzzer.c:73:12
+    #9 0x551b66 in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:141:13
+    #10 0x459e91 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #11 0x4451f2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #12 0x44b287 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:776:9
+    #13 0x4738d2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #14 0x7f5701a1b82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #15 0x41f808 in _start (/out/hts_open_fuzzer+0x41f808)
+
+DEDUP_TOKEN: __asan_memcpy--hts_md5_update--cram_decode_slice
+0x6040000008b3 is located 0 bytes to the right of 35-byte region [0x604000000890,0x6040000008b3)
+allocated by thread T0 here:
+    #0 0x51f54d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x652359 in cram_read_block /src/htslib/cram/cram_io.c:951:25
+    #2 0x663d08 in cram_read_slice /src/htslib/cram/cram_io.c:3838:29
+    #3 0x61d4a2 in cram_next_slice /src/htslib/cram/cram_decode.c:3129:44
+    #4 0x61c442 in cram_get_seq /src/htslib/cram/cram_decode.c:3269:23
+    #5 0x61e14c in cram_get_bam_seq /src/htslib/cram/cram_decode.c:3331:16
+    #6 0x5af3c0 in sam_read1 /src/htslib/sam.c:2895:19
+    #7 0x551c7d in view_sam /src/htslib/test/fuzz/hts_open_fuzzer.c:73:12
+    #8 0x551b66 in LLVMFuzzerTestOneInput 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): cram_read_block allocates and fills a buffer of comp_size bytes, but for a RAW (method 0) block it keeps the file-supplied uncomp_size without checking that it equals comp_size. Every consumer then treats uncomp_size as the real length of b->data. In cram_decode_slice, the embedded-reference block (ref_base_id) passes the sanity check `ref_end - ref_start > b->uncomp_size` against the inflated uncomp_size. hts_md5_update then hashes ref_seq_span bytes from a heap buffer that holds only comp_size bytes.
+  H1: cram_byte_array_stop_decode_block — It sets cp_end = b->data + b->uncomp_size foran EXTERNAL block fetched by content_id, trusting uncomp_size as the true length of b->data; if uncomp_size was a RAW block with uncomp_size > comp_size, t
+  H2: cram_read_block — This is the allocation/fill site named in the free/alloc stack: it allocates comp_size bytes but stores a separately-read uncomp_size without validating uncomp_size==comp_size for RAW (method 0) block
+  H3: cram_decode_slice — The crashing frame itself: the embedded-reference branch sets s->ref=BLOCK_DATA(b) and later md5-updates ref_seq_span bytes; the only guard compares against b->uncomp_size which is the untrusted infla
+  H4: cram_copy_slice — A parallel entry point (cram_external.c) that reads blocks via cram_read_block and cram_decode_slice_header, trusting the slice header's num_blocks and block sizes from file; same under-validated unco
+  H5: cram_transcode_rg — Another cram_external.c path that calls cram_read_block and then walks the decoded block with safe_itf8_get bounded by uncomp_size; if uncomp_size overstates the allocation of a RAW block, the cp += i
+  H6: cram_decode_slice_mt — Reaches cram_decode_slice via the thread-pool job path (cram_decode_slice_thread) rather than the inline call; when fd->pool!=NULL the same embedded-ref / external-block overflow occurs in a worker th
+  H7: cram_index_slice — A parallel slice consumer (cram_index.c) that trusts s->hdr fields (ref_seq_id, ref_seq_start, ref_seq_span) and dispatches to cram_index_build_multiref, itself a caller of cram_decode_slice; the same
+  H8: cram_get_seq — After decode, it indexes s->crecs[s->curr_rec] up to max_rec, where crecs was malloc'd for s->hdr->num_records; if num_records (file-controlled) disagrees with the number actually decoded, or apos/aen
+
+## Harness (vp_harness_5)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <config.h>
+
+#include "htslib/hfile.h"
+#include "htslib/hts.h"
+#include "htslib/sam.h"
+#include "htslib/cram.h"
+
+/*
+ * H5: cram_transcode_rg route.
+ *
+ * Root cause: cram_read_block trusts a RAW block's file-supplied uncomp_size
+ * even when uncomp_size > comp_size (the real allocation). cram_transcode_rg
+ * walks the decoded compression-header block bounded by
+ * cram_block_get_uncomp_size(o_blk) using safe_itf8_get / cp += i32, then
+ * cram_block_append copies i32 bytes -- all past the comp_size allocation.
+ *
+ * This harness opens the fuzzed bytes as an input CRAM via the in-memory
+ * hfile API (same bytes->API mapping as the reference harness), opens an
+ * output CRAM, reads the first container, and drives cram_transcode_rg with
+ * a single RG mapping -- a different public entry point than the sam_read1
+ * path used by the PoC, reaching cram_read_block / the uncomp_size walk from
+ * cram/cram_external.c instead of cram/cram_decode.c.
+ */
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 26)
+        return 0;
+
+    /* Build the in-memory input file from the fuzz bytes verbatim. */
+    uint8_t *copy = malloc(size ? size : 1);
+    if (!copy)
+        return 0;
+    memcpy(copy, data, size);
+
+    hFILE *memfile = hopen("mem:", "rb:", copy, size);
+    if (!memfile) {
+        free(copy);
+        return 0;
+    }
+
+    htsFile *in = hts_hopen(memfile, "data", "rb");
+    if (!in) {
+        hclose(memfile);
+        return 0;
+    }
+
+    /* Only a CRAM input is useful for the transcode path. */
+    if (in->format.format != cram) {
+        hts_close(in);
+        return 0;
+    }
+
+    cram_fd *cin = in->fp.cram;
+    if (!cin) {
+        hts_close(in);
+        return 0;
+    }
+
+    /* Output CRAM to /dev/null so the encode side has somewhere to write. */
+    htsFile *out = hts_open("/dev/null", "wc");
+    if (!out) {
+        hts_close(in);
+        return 0;
+    }
+    cram_fd *cout = out->fp.cram;
+    if (!cout) {
+        hts_close(out);
+        hts_close(in);
+        return 0;
+    }
+
+    /* Read the input header so the CRAM machinery is initialised, and
+       mirror it to the output so the encoder is primed. */
+    sam_hdr_t *hdr = sam_hdr_read(in);
+    if (!hdr) {
+        hts_close(out);
+        hts_close(in);
+        return 0;
+    }
+
+    if (cram_set_header(cout, hdr) != 0) {
+        /* Could not set header on output; still safe to tear down. */
+        sam_hdr_destroy(hdr);
+        hts_close(out);
+        hts_close(in);
+        return 0;
+    }
+
+    /* Read the first container from the input file.  The container header
+       and landmarks are file-controlled; the next block read inside
+       cram_transcode_rg is the compression-header block whose uncomp_size
+       may overstate comp_size for a RAW block. */
+    cram_container *c = cram_read_container(cin);
+    if (!c) {
+        sam_hdr_destroy(hdr);
+        hts_close(out);
+        hts_close(in);
+        return 0;
+    }
+
+    /* Single RG mapping, as cram_transcode_rg only supports nrg == 1.
+       Carve the RG id values from the fuzz bytes so the fuzzer owns them;
+       do not clamp them to "safe" values. */
+    int in_rg  = (int)(int8_t)data[size - 1];
+    int out_rg = (int)(int8_t)data[size - 2];
+    int nrg = 1;
+
+    /* Drive the sibling route: this reads the compression-header block via
+       cram_read_block, decodes it, then walks it bounded by uncomp_size and
+       cram_block_append-copies i32 bytes -- the H5 overflow site. */
+    (void) cram_transcode_rg(cin, cout, c, nrg, &in_rg, &out_rg);
+
+    /* c is consumed/owned by the transcode machinery on success; on failure
+       the library may still hold references.  Do not free it ourselves --
+       let hts_close tear everything down. */
+
+    sam_hdr_destroy(hdr);
+    hts_close(out);
+    hts_close(in);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@cram_block_size
+Stack (project frames, innermost first):
+  cram_block_size  /src/htslib/cram/cram_io.c:1001
+  cram_transcode_rg  /src/htslib/cram/cram_external.c:315
+
+Sanitizer report:
+```
+==5117==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x000000607dd7 bp 0x7fe29124a550 sp 0x7fe29124a4c0 T0)
+==5117==The signal is caused by a READ memory access.
+==5117==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x607dd7 in cram_block_size /src/htslib/cram/cram_io.c:1001:16
+    #1 0x5fd306 in cram_transcode_rg /src/htslib/cram/cram_external.c:315:16
+    #2 0x551ded in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:117:12
+    #3 0x459e81 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #4 0x4595c5 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #5 0x45bc17 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:765:7
+    #6 0x45be19 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:794:3
+    #7 0x44b0ee in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:826:6
+    #8 0x4738c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #9 0x7f4347ed482f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #10 0x41f7f8 in _start (/out/hts_open_fuzzer+0x41f7f8)
+
+DEDUP_TOKEN: cram_block_size--cram_transcode_rg--LLVMFuzzerTestOneInput
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/htslib/cram/cram_io.c:1001:16 in cram_block_size
+==5117==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+artifact_prefix='/tmp/vp-art-7gy00uyh/'; Test unit written to /tmp/vp-art-7gy00uyh/crash-41e5c709264067c83205c5eb66e68d2e0d0da763
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/13 LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:31
+UNCOVERED_FUNC: hits: 0 edges: 0/10 hfile_init /src/htslib/hfile.c:106
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hfile_destroy /src/htslib/hfile.c:154
+UNCOVERED_FUNC: hits: 0 edges: 0/4 hfile_init_fixed /src/htslib/hfile.c:134
+UNCOVERED_FUNC: hits: 0 edges: 0/9 hfile_set_blksize /src/htslib/hfile.c:203
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hgetc2 /src/htslib/hfile.c:227
+UNCOVERED_FUNC: hits: 0 edges: 0/9 refill_buffer /src/htslib/hfile.c:170
+UNCOVERED_FUNC: hits: 0 edges: 0/11 hgetdelim /src/htslib/hfile.c:232
+UNCOVERED_FUNC: hits: 0 edges: 0/1 writebuffer_is_nonempty /src/htslib/hfile.c:162
+UNCOVERED_FUNC: hits: 0 edges: 0/4 hgets /src/htslib/hfile.c:282
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hgetln /src/htslib/./htslib/hfile.h:185
+UNCOVERED_FUNC: hits: 0 edges: 0/10 hpeek /src/htslib/hfile.c:291
+UNCOVERED_FUNC: hits: 0 edges: 0/18 hread2 /src/htslib/hfile.c:309
+UNCOVERED_FUNC: hits: 0 edges: 0/5 hflush /src/htslib/hfile.c:368
+UNCOVERED_FUNC: hits: 0 edges: 0/6 flush_buffer /src/htslib/hfile.c:354
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hputc2 /src/htslib/hfile.c:379
+UNCOVERED_FUNC: hits: 0 edges: 0/7 hwrite2 /src/htslib/hfile.c:391
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hputs2 /src/htslib/hfile.c:419
+UNCOVERED_FUNC: hits: 0 edges: 0/25 hseek /src/htslib/hfile.c:424
+UNCOVERED_FUNC: hits: 0 edges: 0/1 htell /src/htslib/./htslib/hfile.h:145
+UNCOVERED_FUNC: hits: 0 edges: 0/8 hclose /src/htslib/hfile.c:481
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hclose_abruptly /src/htslib/hfile.c:496
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hdopen /src/htslib/hfile.c:689
+UNCOVERED_FUNC: hits: 0 edges: 0/3 blksize /src/htslib/hfile.c:608
+UNCOVERED_FUNC: hits: 0 edges: 0/11 hfile_oflags /src/htslib/hfile.c:724
+UNCOVERED_FUNC: hits: 0 edges: 0/4 hfile_mem_get_buffer /src/htslib/hfile.c:844
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hfile_mem_steal_buffer /src/htslib/hfile.c:856
+UNCOVE
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.86, "reason": "cram_transcode_rg calls cram_block_size() on c->comp_hdr_block (line 315), but the harness passes a container straight from cram_read_container without first reading and attaching the compression-header block. That field is therefore NULL. The NULL dereference comes from this API-contract violation, not from the RAW-block uncomp_size defect, and it fires on the unmutated seed (MS: 0)."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.86,
+ "reason": "cram_transcode_rg calls cram_block_size() on c->comp_hdr_block (line 315), but the harness passes a container straight from cram_read_container without first reading and attaching the compression-header block. That field is therefore NULL. The NULL dereference comes from this API-contract violation, not from the RAW-block uncomp_size defect, and it fires on the unmutated seed (MS: 0).",
+ "signature": "AddressSanitizer:SEGV@cram_block_size",
+ "harness": "vp_harness_5",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

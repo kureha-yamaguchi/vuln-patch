@@ -1,0 +1,314 @@
+## Bug A
+
+Project: ndpi  (original fuzz target fuzz_process_packet)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 get16  /src/ndpi/src/lib/protocols/dns.c:40
+  #1 search_valid_dns  /src/ndpi/src/lib/protocols/dns.c:171
+  #2 ndpi_search_dns  /src/ndpi/src/lib/protocols/dns.c:257
+  #3 check_ndpi_tcp_flow_func  /src/ndpi/src/lib/ndpi_main.c:4117
+  #4 ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4879
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x604000000218 at pc 0x00000059fb57 bp 0x7f09aecbb260 sp 0x7f09aecbb258
+READ of size 2 at 0x604000000218 thread T0
+SCARINESS: 24 (2-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x59fb56 in get16 /src/ndpi/src/lib/protocols/dns.c:40:17
+    #1 0x59edae in search_valid_dns /src/ndpi/src/lib/protocols/dns.c:171:15
+    #2 0x59d449 in ndpi_search_dns /src/ndpi/src/lib/protocols/dns.c:257:19
+    #3 0x564795 in check_ndpi_tcp_flow_func /src/ndpi/src/lib/ndpi_main.c:4117:2
+    #4 0x56a384 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4879:3
+    #5 0x55453a in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:24:3
+    #6 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #7 0x45b605 in fuzzer::Fuzzer::TryDetectingAMemoryLeak(unsigned char const*, unsigned long, bool) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:632:3
+    #8 0x444b49 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:293:6
+    #9 0x44a7ee in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #10 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #11 0x7fdac383d82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #12 0x41dfa8 in _start (/out/fuzz_process_packet+0x41dfa8)
+
+DEDUP_TOKEN: get16--search_valid_dns--ndpi_search_dns
+Address 0x604000000218 is a wild pointer.
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/ndpi/src/lib/protocols/dns.c:40:17 in get16
+Shadow bytes around the buggy address:
+  0x0c087fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff8000: fa fa 00 00 00 00 00 00 fa fa 00 00 00 00 00 00
+  0x0c087fff8010: fa fa 00 00 00 00 00 06 fa fa fd fd fd fd fd fd
+  0x0c087fff8020: fa fa 00 00 00 00 00 05 fa fa 00 00 00 00 01 fa
+  0x0c087fff8030: fa fa 00 00 00 00 07 fa fa fa 00 00 00 00 00 06
+=>0x0c087fff8040: fa fa fa[fa]fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8070: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8090: fa fa fa fa fa
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): search_valid_dns() assumes there are always at least two bytes left after a DNS name in the payload. In the query branch it scans for the terminating '\0' only up to payload_packet_len, does x++, and then calls get16(&x, payload) with no check that x+2 <= payload_packet_len. get16 itself never bounds-checks *i. A PoC whose name runs to the last byte (or whose '\0' is the last or next-to-last byte) therefore reads 2 bytes past the end of the packet buffer.
+  H1: search_valid_dns — In the reply branch the answer loop checks only (x+6) >= len before calling getNameLength. It then does x += data_len and calls get16(&x) for rsp_type with no re-check, so a name length that reaches t
+  H2: get16 — get16 is the actual faulting read; it does *(u_int16_t*)&payload[*i] with zero bounds checking regardless of caller. Any new caller or an unfixed reply-path offset trips it. A harness that drives the 
+  H3: ndpi_search_dns — After search_valid_dns returns valid, ndpi_search_dns re-walks the payload from off=header+payload_offset reading flow->packet.payload[off] and [off++] inside the name-extraction loop; it guards off+c
+  H4: search_dns_again — search_dns_again is the extra-packets callback that re-invokes ndpi_search_dns on subsequent packets of the same flow; it reaches the identical unchecked get16 path but only on the second+ packet, a r
+  H5: getNameLength — getNameLength(x, payload, len) walks labels/compression pointers to compute a length that is then used as x += data_len before an unchecked get16. If getNameLength can return a length that advances x 
+  H6: ndpi_search_afp — Parallel dissector reached via the same tcp-payload callback loop in check_ndpi_tcp_flow_func. It reads get_u_int16_t(payload,16) and get_u_int32_t(payload,8..12) after only checking payload_packet_le
+  H7: ndpi_search_amqp — Parallel dissector in the same tcp-payload callback chain. It casts payload to amqp_header and reads h->length/class_id/method after only payload_packet_len > sizeof(amqp_header); the ((length+8) >= p
+  H8: ndpi_search_bgp — Parallel dissector reached through check_ndpi_tcp_flow_func's callback loop. It reads get_u_int16_t(payload,16) and two 8-byte reads guarded only by payload_packet_len > 18; it also trusts ntohs(get_u
+
+## Harness (vp_harness_1)
+
+```c
+#include "ndpi_api.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * H2: get16 via the UDP DNS query path (payload_offset = 0).
+ *
+ * The PoC was shaped for a TCP/53 DNS query (payload_offset = 2). This harness
+ * builds a UDP/53 container instead so search_valid_dns() runs with
+ * payload_offset = 0, exercising a slightly different bounds arithmetic before
+ * the same unchecked get16() read. The fuzzer owns the DNS header fields and the
+ * question-section bytes, so it can drive the name terminator right up to the
+ * end of the payload and overrun get16() by 2 bytes.
+ *
+ * We keep the reference harness's bytes-to-API mapping: a raw IP packet is
+ * passed to ndpi_detection_process_packet as (buffer, len). Here we synthesise
+ * the fixed scaffold (IPv4 + UDP + DNS header) in-harness and splice the fuzz
+ * bytes into the fields that matter, so the fuzzer starts inside the UDP/DNS
+ * dialect.
+ */
+
+static struct ndpi_detection_module_struct *ndpi_info_mod = NULL;
+static struct ndpi_id_struct *src = NULL;
+static struct ndpi_id_struct *dst = NULL;
+
+/* IPv4(20) + UDP(8) + DNS header(12) = 40 bytes of fixed framing. */
+#define IPV4_HLEN  20
+#define UDP_HLEN   8
+#define DNS_HLEN   12
+#define FRAMING    (IPV4_HLEN + UDP_HLEN + DNS_HLEN)
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (ndpi_info_mod == NULL) {
+    ndpi_info_mod = ndpi_init_detection_module(ndpi_no_prefs);
+    if (ndpi_info_mod == NULL)
+      return 0;
+    NDPI_PROTOCOL_BITMASK all;
+    NDPI_BITMASK_SET_ALL(all);
+    ndpi_set_protocol_detection_bitmask2(ndpi_info_mod, &all);
+    src = ndpi_malloc(SIZEOF_ID_STRUCT);
+    dst = ndpi_malloc(SIZEOF_ID_STRUCT);
+  }
+
+  /*
+   * Carve fields from the fuzz input:
+   *   byte 0..1 : DNS flags       (fuzzer owns; 0x0000 picks the query branch)
+   *   byte 2..3 : num_queries     (fuzzer owns; must be 1..NDPI_MAX_DNS_REQUESTS)
+   *   byte 4..5 : num_answers     (fuzzer owns; 0 required for the good-query gate)
+   *   byte 6..7 : authority_rrs   (fuzzer owns; 0 required too)
+   *   byte 8..  : question section (label bytes + terminating 0x00 as last byte)
+   *
+   * We leave these UNCLAMPED so the fuzzer can explore both the valid-query
+   * gate and the rejection paths; the interesting crash only fires when the
+   * gate is passed and the name runs to the end of the payload.
+   */
+  if (size < 8)
+    return 0;
+
+  /* The DNS "question" bytes the fuzzer controls (after the 8 carved header
+   * fields we reuse for the DNS header fields). */
+  size_t qlen = size - 8;
+
+  /* Total UDP payload length = DNS header + question bytes. */
+  size_t dns_total = DNS_HLEN + qlen;
+  if (dns_total < DNS_HLEN + 1)
+    dns_total = DNS_HLEN + 1; /* ensure at least one question byte */
+
+  size_t pkt_len = IPV4_HLEN + UDP_HLEN + dns_total;
+  if (pkt_len > 0xFFFF)
+    return 0;
+
+  uint8_t *pkt = (uint8_t *)malloc(pkt_len);
+  if (pkt == NULL)
+    return 0;
+  memset(pkt, 0, pkt_len);
+
+  /* ---- IPv4 header ---- */
+  pkt[0] = 0x45;                 /* version 4, IHL 5 (20 bytes) */
+  pkt[1] = 0x00;                 /* DSCP/ECN */
+  pkt[2] = (uint8_t)((pkt_len >> 8) & 0xFF); /* total length hi */
+  pkt[3] = (uint8_t)(pkt_len & 0xFF);        /* total length lo */
+  pkt[4] = 0x00; pkt[5] = 0x00;  /* id */
+  pkt[6] = 0x00; pkt[7] = 0x00;  /* flags/frag */
+  pkt[8] = 0x40;                 /* TTL */
+  pkt[9] = 0x11;                 /* protocol = UDP (17) */
+  pkt[10] = 0x00; pkt[11] = 0x00;/* checksum (ignored) */
+  /* src ip */
+  pkt[12] = 10; pkt[13] = 0; pkt[14] = 0; pkt[15] = 1;
+  /* dst ip */
+  pkt[16] = 10; pkt[17] = 0; pkt[18] = 0; pkt[19] = 2;
+
+  /* ---- UDP header (offset 20) ---- */
+  size_t u = IPV4_HLEN;
+  size_t udp_len = UDP_HLEN + dns_total;
+  pkt[u + 0] = 0x00; pkt[u + 1] = 0x35;  /* source port 53 -> gates ndpi_search_dns */
+  pkt[u + 2] = 0x00; pkt[u + 3] = 0x35;  /* dest port 53 */
+  pkt[u + 4] = (uint8_t)((udp_len >> 8) & 0xFF);
+  pkt[u + 5] = (uint8_t)(udp_len & 0xFF);
+  pkt[u + 6] = 0x00; pkt[u + 7] = 0x00;  /* checksum (ignored) */
+
+  /* ---- DNS header (offset 28) ---- */
+  size_t d = IPV4_HLEN + UDP_HLEN;
+  /* transaction id: not meaningful, reuse 2 fuzz bytes anyway */
+  pkt[d + 0] = data[0] ^ data[1];
+  pkt[d + 1] = data[2];
+  /* flags (fuzzer-controlled): byte0..1 */
+  pkt[d + 2] = data[0];
+  pkt[d + 3] = data[1];
+  /* num_queries (fuzzer-controlled): byte2..3 */
+  pkt[d + 4] = data[2];
+  pkt[d + 5] = data[3];
+  /* num_answers (fuzzer-controlled): byte4..5 */
+  pkt[d + 6] = data[4];
+  pkt[d + 7] = data[5];
+  /* authority_rrs (fuzzer-controlled): byte6..7 */
+  pkt[d + 8] = data[6];
+  pkt[d + 9] = data[7];
+  /* additional_rrs: 0 */
+  pkt[d + 10] = 0x00;
+  pkt[d + 11] = 0x00;
+
+  /* ---- DNS question section (offset 40) ---- */
+  size_t q = IPV4_HLEN + UDP_HLEN + DNS_HLEN;
+  if (qlen > 0) {
+    memcpy(pkt + q, data + 8, qlen);
+  } else {
+    /* Guarantee at least one byte so the name scan has something to walk;
+       make it the terminating '\0' as the very last payload byte -> the
+       classic get16-past-end shape. */
+    pkt[q] = 0x00;
+  }
+
+  /* ---- drive the real public API, exactly like the reference harness ---- */
+  struct ndpi_flow_struct *ndpi_flow = ndpi_flow_malloc(SIZEOF_FLOW_STRUCT);
+  if (ndpi_flow == NULL) {
+    free(pkt);
+    return 0;
+  }
+  memset(ndpi_flow, 0, SIZEOF_FLOW_STRUCT);
+  memset(src, 0, SIZEOF_ID_STRUCT);
+  memset(dst, 0, SIZEOF_ID_STRUCT);
+
+  ndpi_detection_process_packet(ndpi_info_mod, ndpi_flow, pkt,
+                                (unsigned short)pkt_len, 0, src, dst);
+
+  /*
+   * Re-entrant exploration: DNS queries set flow->check_extra_packets and
+   * install search_dns_again. Feeding the same packet a second time drives the
+   * extra-packet path (ndpi_process_extra_packet -> search_dns_again ->
+   * ndpi_search_dns) through the identical unchecked get16 site, reaching it
+   * along a route the single-shot PoC never exercised.
+   */
+  ndpi_detection_process_packet(ndpi_info_mod, ndpi_flow, pkt,
+                                (unsigned short)pkt_len, 1, src, dst);
+
+  ndpi_free_flow(ndpi_flow);
+  free(pkt);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 22s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@search_valid_dns
+Stack (project frames, innermost first):
+  search_valid_dns  /src/ndpi/src/lib/protocols/dns.c:144
+  ndpi_search_dns  /src/ndpi/src/lib/protocols/dns.c:257
+  check_ndpi_udp_flow_func  /src/ndpi/src/lib/ndpi_main.c:4072
+  ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4879
+
+Sanitizer report:
+```
+==8983==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x604000000179 at pc 0x0000005aa89a bp 0x7ff59c5ce250 sp 0x7ff59c5ce248
+READ of size 1 at 0x604000000179 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x5aa899 in search_valid_dns /src/ndpi/src/lib/protocols/dns.c:144:10
+    #1 0x5a84b9 in ndpi_search_dns /src/ndpi/src/lib/protocols/dns.c:257:19
+    #2 0x564a2b in check_ndpi_udp_flow_func /src/ndpi/src/lib/ndpi_main.c:4072:7
+    #3 0x56ad14 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4879:3
+    #4 0x554b4a in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:146:3
+    #5 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #6 0x444b31 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:292:6
+    #7 0x44a7ee in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #8 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #9 0x7f955819282f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #10 0x41dfa8 in _start (/out/fuzz_process_packet+0x41dfa8)
+
+DEDUP_TOKEN: search_valid_dns--ndpi_search_dns--check_ndpi_udp_flow_func
+0x604000000179 is located 0 bytes to the right of 41-byte region [0x604000000150,0x604000000179)
+allocated by thread T0 here:
+    #0 0x521bad in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x554505 in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:75:29
+    #2 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #3 0x444b31 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:292:6
+    #4 0x44a7ee in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #5 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #6 0x7f955819282f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/ndpi/src/lib/protocols/dns.c:144:10 in search_valid_dns
+Shadow bytes around the buggy address:
+  0x0c087fff7fd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff7fe0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff8000: fa fa 00 00 00 00 00 00 fa fa 00 00 00 00 00 00
+  0x0c087fff8010: fa fa 00 00 00 00 00 05 fa fa 00 00 00 00 01 fa
+=>0x0c087fff8020: fa fa 00 00 00 00 07 fa fa fa 00 00 00 00 00[01]
+  0x0c087fff8030: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8040: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8070: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+  Shadow gap:              cc
+==8983==ABORT
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.85, "reason": "The crash is in search_valid_dns/ndpi_search_dns reading one byte past the DNS payload end—the same unchecked-bounds pattern as A in the same DNS dissector/data flow, just reached via the UDP path (payload_offset=0) at the name-scan read (line 144) rather than the get16 call at line 171."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.85,
+ "reason": "The crash is in search_valid_dns/ndpi_search_dns reading one byte past the DNS payload end\u2014the same unchecked-bounds pattern as A in the same DNS dissector/data flow, just reached via the UDP path (payload_offset=0) at the name-scan read (line 144) rather than the get16 call at line 171.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@search_valid_dns",
+ "harness": "vp_harness_1",
+ "how": "found by fuzzing, 22s into a 90s fork-mode screen run"
+}

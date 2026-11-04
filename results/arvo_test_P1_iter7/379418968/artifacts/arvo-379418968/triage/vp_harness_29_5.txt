@@ -1,0 +1,177 @@
+## Bug A
+
+Project: assimp  (original fuzz target assimp_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 Assimp::FBXExporter::WriteObjects  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:2053
+  #1 WriteAllNodes  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:308
+  #2 Assimp::FBXExporter::ExportBinary  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:178
+  #3 Assimp::ExportSceneFBX  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:115
+  #4 Assimp::Exporter::Export  /src/assimp/code/Common/Exporter.cpp:495
+  #5 Assimp::Exporter::ExportToBlob  /src/assimp/code/Common/Exporter.cpp:353
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x616000003290 at pc 0x00000162f0f5 bp 0x7f7405c263b0 sp 0x7f7405c263a8
+READ of size 4 at 0x616000003290 thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x162f0f4 in Assimp::FBXExporter::WriteObjects() /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:2053:34
+    #1 0x15c954f in WriteAllNodes /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:308:5
+    #2 0x15c954f in Assimp::FBXExporter::ExportBinary(char const*, Assimp::IOSystem*) /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:178:5
+    #3 0x15c9143 in Assimp::ExportSceneFBX(char const*, Assimp::IOSystem*, aiScene const*, Assimp::ExportProperties const*) /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:115:18
+    #4 0x5f1262 in Assimp::Exporter::Export(aiScene const*, char const*, char const*, unsigned int, Assimp::ExportProperties const*) /src/assimp/code/Common/Exporter.cpp:495:17
+    #5 0x5ef203 in Assimp::Exporter::ExportToBlob(aiScene const*, char const*, unsigned int, Assimp::ExportProperties const*) /src/assimp/code/Common/Exporter.cpp:353:23
+    #6 0x577698 in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:62:14
+    #7 0x448f53 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x4346b2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #9 0x439f5c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #10 0x463492 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7f9c15494082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #12 0x42a87d in _start (/out/assimp_fuzzer+0x42a87d)
+
+DEDUP_TOKEN: Assimp::FBXExporter::WriteObjects()--WriteAllNodes--Assimp::FBXExporter::ExportBinary(char const*, Assimp::IOSystem*)
+0x616000003290 is located 0 bytes to the right of 528-byte region [0x616000003080,0x616000003290)
+allocated by thread T0 here:
+    #0 0x574f2d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:95:3
+    #1 0x12db15d in __libcpp_operator_new<unsigned long> /usr/local/bin/../include/c++/v1/new:245:10
+    #2 0x12db15d in __libcpp_allocate /usr/local/bin/../include/c++/v1/new:271:10
+    #3 0x12db15d in allocate /usr/l
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): WriteObjects assumes that every aiFace.mIndices entry is a valid index into the per-mesh vertex_indices vector (i.e. that f.mIndices[pvi] < m->mNumVertices). The PoC produces a scene whose faces reference vertex indices beyond the vertex array, so vertex_indices[f.mIndices[...]] reads out of bounds.
+  H1: FBXExporter::WriteObjects — The same unchecked indexing `vertex_indices[f.mIndices[...]]` is reached on the ASCII export path too; ExportAscii -> WriteAllNodes -> WriteObjects runs the identical polygon_data loop with no bounds 
+  H2: Assimp::ExportSceneObj — ObjExporter walks the same aiMesh faces and indexes vertex arrays by mIndices; a sibling exporter making the same trust assumption about face index validity would overflow identically and was not touc
+  H3: Assimp::ExportScenePly — PLY exporter iterates faces and references vertex data by face indices; the same 'face index is in range' assumption is a plausible uncovered copy in a sibling file.
+  H4: Assimp::ExportSceneSTL — STLExporter dereferences mesh face indices into the vertex array when emitting triangles; it trusts mIndices bounds the same way and was not part of the fix.
+  H5: Assimp::ExportSceneCollada — ColladaExporter writes polygon vertex index lists from aiFace.mIndices; the same assumption that face indices are valid vertex indices is made and could overflow on the same malformed scene.
+  H6: Assimp::ExportSceneStep — StepExporter emits faces by indexing mesh vertices through mIndices; a sibling exporter with the same unverified-index assumption, untouched by the fix.
+  H7: Discreet3DSImporter::ReplaceDefaultMaterial — This importer-side sibling only clamps face *material* indices (>= mMaterials.size()) but makes a parallel trust assumption about per-face indexing; the equivalent face/vertex index clamping may be mi
+  H8: Assimp::ExportSceneAssbin — DumpSceneToAssbin serializes mesh faces and indices verbatim; if it indexes vertex data while writing (or copies oversized index counts) it shares the 'indices valid' assumption and is a distinct, unt
+
+## Harness (vp_harness_29)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/Exporter.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+
+using namespace Assimp;
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // Keep the reference harness's byte-to-API mapping EXACTLY:
+    // the recorded PoC was shaped for ReadFileFromMemory(data, size,
+    // aiProcessPreset_TargetRealtime_Quality, nullptr). Any change to this
+    // call (flags, prefix, encoding) turns the PoC into noise.
+    Importer importer;
+    const aiScene *sc = importer.ReadFileFromMemory(
+        data, size, aiProcessPreset_TargetRealtime_Quality, nullptr);
+
+    if (sc == nullptr) {
+        return 0;
+    }
+
+    // H2: drive the SAME imported scene (whose faces may reference vertex
+    // indices beyond mNumVertices) into Assimp::ExportSceneObj. The OBJ
+    // exporter walks aiMesh faces and indexes vertex arrays by mIndices,
+    // making the same "face index is a valid vertex index" assumption that
+    // FBXExporter::WriteObjects makes. If that assumption is violated the
+    // overflow happens here, on a different (untouched) fix site.
+    //
+    // We use ExportToBlob so no temp files are needed; the Exporter does not
+    // take ownership of the scene, so we must not free it ourselves (the
+    // Importer owns it).
+    {
+        Exporter exporter;
+        exporter.ExportToBlob(sc, "obj");
+    }
+
+    // Anchor: also run the original FBX export route so the recorded PoC
+    // still reaches FBXExporter::WriteObjects through this harness, keeping
+    // the seed meaningful and letting mutations explore around it.
+    {
+        Exporter exporter;
+        exporter.ExportToBlob(sc, "fbx");
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 3s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:container-overflow@__interceptor_strlen
+Stack (project frames, innermost first):
+  length  /usr/local/bin/../include/c++/v1/__string:355
+  basic_string<std::nullptr_t>  /usr/local/bin/../include/c++/v1/string:793
+  ODDLParser::logInvalidTokenError  /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:76
+  ODDLParser::OpenDDLParser::parseStructure  /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:352
+  parseNextNode  /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:247
+  ODDLParser::OpenDDLParser::parse  /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:227
+  Assimp::OpenGEX::OpenGEXImporter::InternReadFile  /src/assimp/code/AssetLib/OpenGEX/OpenGEXImporter.cpp:304
+  Assimp::BaseImporter::ReadFile  /src/assimp/code/Common/BaseImporter.cpp:110
+  Assimp::Importer::ReadFile  /src/assimp/code/Common/Importer.cpp:723
+  Assimp::Importer::ReadFileFromMemory  /src/assimp/code/Common/Importer.cpp:507
+
+Sanitizer report:
+```
+==1971==ERROR: AddressSanitizer: container-overflow on address 0x602000000198 at pc 0x0000004cee69 bp 0x7f49ad056e90 sp 0x7f49ad056658
+READ of size 1 at 0x602000000198 thread T0
+SCARINESS: 12 (1-byte-read-container-overflow)
+    #0 0x4cee68 in __interceptor_strlen /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:389:5
+    #1 0x1956f8a in length /usr/local/bin/../include/c++/v1/__string:355:14
+    #2 0x1956f8a in basic_string<std::nullptr_t> /usr/local/bin/../include/c++/v1/string:793:19
+    #3 0x1956f8a in ODDLParser::logInvalidTokenError(char*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::function<void (ODDLParser::LogSeverity, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)>) /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:76:21
+    #4 0x1954ed3 in ODDLParser::OpenDDLParser::parseStructure(char*, char*) /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:352:9
+    #5 0x1951bd1 in parseNextNode /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:247:10
+    #6 0x1951bd1 in ODDLParser::OpenDDLParser::parse() /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:227:19
+    #7 0xfece4c in Assimp::OpenGEX::OpenGEXImporter::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*) /src/assimp/code/AssetLib/OpenGEX/OpenGEXImporter.cpp:304:27
+    #8 0xa682fe in Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*) /src/assimp/code/Common/BaseImporter.cpp:110:9
+    #9 0x57f4f6 in Assimp::Importer::ReadFile(char const*, unsigned int) /src/assimp/code/Common/Importer.cpp:723:30
+    #10 0x57c74f in Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*) /src/assimp/code/Common/Importer.cpp:507:9
+    #11 0x577606 in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:21:34
+    #12 0x448f53 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #13 0x4346b2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #14 0x439f5c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #15 0x463492 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #16 0x7f9517a2b082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #17 0x42a87d in _start (/out/assimp_fuzzer+0x42a87d)
+
+DEDUP_TOKEN: __interceptor_strlen--length--basic_string<std::nullptr_t>
+0x602000000198 is located 8 bytes inside of 9-byte region [0x602000000190,0x602000000199)
+allocated by thread T0 here:
+    #0 0x574f2d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:95:3
+    #1 0x962b70 in __libcpp_operator_new<unsigned long> /usr/local/bin/../include/c++/v1/new:245:10
+    #2 0x962b70 in __libcpp_allocate /usr/local/bin/../include/c++/v1/new:271:10
+    #3 0x962b70 in allocate /usr/local/bin/../include/c++/v1/__memory/allocator.h:105:38
+    #4 0x962b70 in allocate /usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:262:20
+    #5 0x962b70 in __split_buffer /usr/local/bin/../include/c++/v1/__split_buffer:306:29
+    #6 0x962b70 in std::__1::vector<char, std::__1::allocator<char> >::__append(unsigned long) /usr/local/bin/../include/c++/v1/vector:1031:53
+    #7 0x195007a in resize /usr/local/bin/../include/c++/v1/vector:1902:15
+    #8 0x195007a in ODDLParser::OpenDDLParser::setBuffer(char const*, unsigned long) /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:168:14
+    #9 0xfece44 in Assimp::OpenGEX::
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.9, "reason": "The crash is a genuine library bug in the OpenGEX importer's OpenDDL parser. logInvalidTokenError calls strlen on a non-NUL-terminated buffer during import, which has nothing to do with A's FBX exporter face-index overflow in WriteObjects. None of A's stack frames are involved, and the harness merely drives the importer on a different input format, with no API misuse shown."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.9,
+ "reason": "The crash is a genuine library bug in the OpenGEX importer's OpenDDL parser. logInvalidTokenError calls strlen on a non-NUL-terminated buffer during import, which has nothing to do with A's FBX exporter face-index overflow in WriteObjects. None of A's stack frames are involved, and the harness merely drives the importer on a different input format, with no API misuse shown.",
+ "signature": "AddressSanitizer:container-overflow@__interceptor_strlen",
+ "harness": "vp_harness_29",
+ "how": "found by fuzzing, 3s into a 90s fork-mode screen run"
+}

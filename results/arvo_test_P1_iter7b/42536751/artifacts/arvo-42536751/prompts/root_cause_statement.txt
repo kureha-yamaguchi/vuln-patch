@@ -1,0 +1,126 @@
+{
+  "root_cause": "gf_hevc_compute_ref_list trusts the reference-picture-set counts (rps->num_negative_pics/num_positive_pics) and the active ref index counts (num_ref_idx_l0_active/l1_active) parsed from the slice header without bounding them against the fixed-size stack arrays (poc_st_curr0/1[16], ref_pocs_l0/l1[32], used_by_curr_pic[]/delta_poc[]) or ensuring num_poc_total != 0 before indexing; a malformed SPS/slice-header RPS makes the loops read/write out of bounds.",
+  "controlled_by": [
+    "HEVC RPS num_negative_pics / num_positive_pics fields in SPS/slice header",
+    "rps->used_by_curr_pic[] and rps->delta_poc[] array contents",
+    "si->num_ref_idx_l0_active / num_ref_idx_l1_active from the slice header",
+    "si->slice_type (I/P/B) and si->nb_lt_ref_pics",
+    "hevc->full_slice_header_parse flag (enables ref-list computation)",
+    "rps->modif_flag_l0/l1 and modif_idx_l0/l1[]"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "gf_hevc_parse_nalu_bs",
+      "why": "This is the direct caller that gates gf_hevc_compute_ref_list behind full_slice_header_parse; it memcpys n_state from s_info with whatever RPS was parsed from a prior SPS, so an SPS NALU followed by a slice NALU reaches the vulnerable loops. The fix did not change it, so any entry that drives full_slice_header_parse hits the same unbounded RPS indexing.",
+      "route": "Build a GPAC filter session with an inspect filter in analyze-bits mode (full_bs_dump>=INSPECT_ANALYZE_BS) fed an HEVC elementary/Annex-B stream; feed (data,size) as the raw track bytes so the demux->inspect path calls gf_inspect_dump_nalu_internal which sets full_slice_header_parse and calls gf_hevc_parse_nalu_bs.",
+      "variant": "same as PoC (HEVC inspect analyze-bitstream path)",
+      "scaffold": "Reference inspect harness: load fin->inspect with mode=analyze; outer container is the AU/NALU framing the demux expects (start code 00 00 01 + nal header), SPS NALU then a slice NALU; fuzzer owns the SPS RPS counts and slice header ref-idx bytes."
+    },
+    {
+      "site": "gf_hevc_parse_nalu",
+      "why": "The non-bitstream sibling entry (full_parse branch in gf_inspect_dump_nalu_internal) also sets hevc->full_slice_header_parse=GF_TRUE and parses slices via gf_hevc_parse_nalu, which internally runs the same compute-ref-list logic; it reads the same RPS counts with no added bound. A different fix site because it's a distinct parse entry point.",
+      "route": "Same inspect filter but with full_bs_dump<INSPECT_ANALYZE_BS and !gf_sys_is_test_mode(), so full_parse path is taken; feed HEVC Annex-B bytes as the PID data.",
+      "variant": "HEVC non-analyze full-parse inspect path",
+      "scaffold": "inspect filter without analyze flag but full dump enabled; SPS + slice NALUs with start codes; fuzzer owns RPS and ref-idx fields."
+    },
+    {
+      "site": "gf_inspect_dump_nalu_internal",
+      "why": "It sets full_slice_header_parse before parsing and only checks ptr_size<=1, never validating that a prior SPS produced a consistent RPS; it hands the attacker-controlled NALU straight into the vulnerable helper. A reachable guard site that the fix bypassed.",
+      "route": "Driven via inspect_dump_packet from inspect_process when a packet carries an HEVC NALU; reached by feeding an HEVC stream through the filter session run loop.",
+      "variant": "HEVC NALU dump via inspect",
+      "scaffold": "Full filter session: source->reframer/demux->inspect(deep/full); input bytes shaped as HEVC AU with SPS then slice; fuzzer owns NALU payloads."
+    },
+    {
+      "site": "naludmx_parse_nal_hevc",
+      "why": "This demux-side caller of gf_hevc_parse_nalu_bs reads the same RPS/slice state to build sample info; it is a parallel caller outside the inspect neighbourhood that would hit the same unbounded ref-list computation when full header parse is enabled. Distinct fix site in the nalu demux file.",
+      "route": "Build a session fin->nalumux/reframe (naludmx) consuming a raw HEVC Annex-B stream; feed (data,size) as the elementary stream so the demuxer parses NALUs.",
+      "variant": "HEVC Annex-B via naludmx reframer",
+      "scaffold": "fin:ext=hvc -> inspect or writer; start-code framed SPS+slice NALUs; fuzzer owns RPS counts in SPS and slice ref-idx."
+    },
+    {
+      "site": "cenc_get_clear_bytes",
+      "why": "Another caller of gf_hevc_parse_nalu_bs (CENC clear-byte scanning) that reuses the shared HEVCState; if full_slice_header_parse is ever set it reaches the same compute path with attacker-controlled RPS. Parallel caller in the crypto path, a separate fix site.",
+      "route": "Build an encrypted/CENC-wrapped ISOBMFF containing HEVC samples and run it through the decrypt filter session (gf_decrypt_file_ex style); feed crafted sample data.",
+      "variant": "CENC-protected HEVC in ISOBMFF",
+      "scaffold": "mp4 box structure with HEVC track and senc/saiz entries; NALU payloads contain crafted SPS+slice; fuzzer owns NALU RPS bytes."
+    },
+    {
+      "site": "mcdec_check_ps_state",
+      "why": "A decoder-side caller of gf_hevc_parse_nalu_bs that inspects parameter-set state and reuses HEVCState; it reads the same RPS counts and can reach the ref-list computation. Parallel caller, separate module, not touched by the fix.",
+      "route": "Load a media decoder filter chain consuming an HEVC stream and route (data,size) through the demux->decoder PID; the decoder checks PS state via this helper.",
+      "variant": "HEVC decoder PS-state check path",
+      "scaffold": "fin->demux->mcdec filter; HEVC Annex-B or mp4 track with SPS+slice; fuzzer owns parameter-set and slice RPS fields."
+    },
+    {
+      "site": "vtbdec_parse_nal_units",
+      "why": "VideoToolbox decoder NAL parsing calls gf_hevc_parse_nalu_bs with a shared HEVCState, re-entering the same unbounded RPS/ref-list code on another decode backend. Distinct platform-specific fix site missed by an inspect-only patch.",
+      "route": "On the macOS/VT build, feed an HEVC stream into a session using the vtbdec decoder filter; (data,size) is the sample payload.",
+      "variant": "HEVC via VideoToolbox decoder backend",
+      "scaffold": "Decoder session selecting vtbdec; HEVC NALU samples with crafted SPS; fuzzer owns RPS counts and ref-idx."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "gf_hevc_compute_ref_list trusts the reference-picture-set counts (rps->num_negative_pics/num_positive_pics) and the active ref index counts (num_ref_idx_l0_active/l1_active) parsed from the slice header without bounding them against the fixed-size stack arrays (poc_st_curr0/1[16], ref_pocs_l0/l1[32], used_by_curr_pic[]/delta_poc[]) or ensuring num_poc_total != 0 before indexing; a malformed SPS/slice-header RPS makes the loops read/write out of bounds.",
+ "controlled_by": [
+  "HEVC RPS num_negative_pics / num_positive_pics fields in SPS/slice header",
+  "rps->used_by_curr_pic[] and rps->delta_poc[] array contents",
+  "si->num_ref_idx_l0_active / num_ref_idx_l1_active from the slice header",
+  "si->slice_type (I/P/B) and si->nb_lt_ref_pics",
+  "hevc->full_slice_header_parse flag (enables ref-list computation)",
+  "rps->modif_flag_l0/l1 and modif_idx_l0/l1[]"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "gf_hevc_parse_nalu_bs",
+   "why": "This is the direct caller that gates gf_hevc_compute_ref_list behind full_slice_header_parse; it memcpys n_state from s_info with whatever RPS was parsed from a prior SPS, so an SPS NALU followed by a slice NALU reaches the vulnerable loops. The fix did not change it, so any entry that drives full_slice_header_parse hits the same unbounded RPS indexing.",
+   "route": "Build a GPAC filter session with an inspect filter in analyze-bits mode (full_bs_dump>=INSPECT_ANALYZE_BS) fed an HEVC elementary/Annex-B stream; feed (data,size) as the raw track bytes so the demux->inspect path calls gf_inspect_dump_nalu_internal which sets full_slice_header_parse and calls gf_hevc_parse_nalu_bs.",
+   "variant": "same as PoC (HEVC inspect analyze-bitstream path)",
+   "scaffold": "Reference inspect harness: load fin->inspect with mode=analyze; outer container is the AU/NALU framing the demux expects (start code 00 00 01 + nal header), SPS NALU then a slice NALU; fuzzer owns the SPS RPS counts and slice header ref-idx bytes."
+  },
+  {
+   "site": "gf_hevc_parse_nalu",
+   "why": "The non-bitstream sibling entry (full_parse branch in gf_inspect_dump_nalu_internal) also sets hevc->full_slice_header_parse=GF_TRUE and parses slices via gf_hevc_parse_nalu, which internally runs the same compute-ref-list logic; it reads the same RPS counts with no added bound. A different fix site because it's a distinct parse entry point.",
+   "route": "Same inspect filter but with full_bs_dump<INSPECT_ANALYZE_BS and !gf_sys_is_test_mode(), so full_parse path is taken; feed HEVC Annex-B bytes as the PID data.",
+   "variant": "HEVC non-analyze full-parse inspect path",
+   "scaffold": "inspect filter without analyze flag but full dump enabled; SPS + slice NALUs with start codes; fuzzer owns RPS and ref-idx fields."
+  },
+  {
+   "site": "gf_inspect_dump_nalu_internal",
+   "why": "It sets full_slice_header_parse before parsing and only checks ptr_size<=1, never validating that a prior SPS produced a consistent RPS; it hands the attacker-controlled NALU straight into the vulnerable helper. A reachable guard site that the fix bypassed.",
+   "route": "Driven via inspect_dump_packet from inspect_process when a packet carries an HEVC NALU; reached by feeding an HEVC stream through the filter session run loop.",
+   "variant": "HEVC NALU dump via inspect",
+   "scaffold": "Full filter session: source->reframer/demux->inspect(deep/full); input bytes shaped as HEVC AU with SPS then slice; fuzzer owns NALU payloads."
+  },
+  {
+   "site": "naludmx_parse_nal_hevc",
+   "why": "This demux-side caller of gf_hevc_parse_nalu_bs reads the same RPS/slice state to build sample info; it is a parallel caller outside the inspect neighbourhood that would hit the same unbounded ref-list computation when full header parse is enabled. Distinct fix site in the nalu demux file.",
+   "route": "Build a session fin->nalumux/reframe (naludmx) consuming a raw HEVC Annex-B stream; feed (data,size) as the elementary stream so the demuxer parses NALUs.",
+   "variant": "HEVC Annex-B via naludmx reframer",
+   "scaffold": "fin:ext=hvc -> inspect or writer; start-code framed SPS+slice NALUs; fuzzer owns RPS counts in SPS and slice ref-idx."
+  },
+  {
+   "site": "cenc_get_clear_bytes",
+   "why": "Another caller of gf_hevc_parse_nalu_bs (CENC clear-byte scanning) that reuses the shared HEVCState; if full_slice_header_parse is ever set it reaches the same compute path with attacker-controlled RPS. Parallel caller in the crypto path, a separate fix site.",
+   "route": "Build an encrypted/CENC-wrapped ISOBMFF containing HEVC samples and run it through the decrypt filter session (gf_decrypt_file_ex style); feed crafted sample data.",
+   "variant": "CENC-protected HEVC in ISOBMFF",
+   "scaffold": "mp4 box structure with HEVC track and senc/saiz entries; NALU payloads contain crafted SPS+slice; fuzzer owns NALU RPS bytes."
+  },
+  {
+   "site": "mcdec_check_ps_state",
+   "why": "A decoder-side caller of gf_hevc_parse_nalu_bs that inspects parameter-set state and reuses HEVCState; it reads the same RPS counts and can reach the ref-list computation. Parallel caller, separate module, not touched by the fix.",
+   "route": "Load a media decoder filter chain consuming an HEVC stream and route (data,size) through the demux->decoder PID; the decoder checks PS state via this helper.",
+   "variant": "HEVC decoder PS-state check path",
+   "scaffold": "fin->demux->mcdec filter; HEVC Annex-B or mp4 track with SPS+slice; fuzzer owns parameter-set and slice RPS fields."
+  },
+  {
+   "site": "vtbdec_parse_nal_units",
+   "why": "VideoToolbox decoder NAL parsing calls gf_hevc_parse_nalu_bs with a shared HEVCState, re-entering the same unbounded RPS/ref-list code on another decode backend. Distinct platform-specific fix site missed by an inspect-only patch.",
+   "route": "On the macOS/VT build, feed an HEVC stream into a session using the vtbdec decoder filter; (data,size) is the sample payload.",
+   "variant": "HEVC via VideoToolbox decoder backend",
+   "scaffold": "Decoder session selecting vtbdec; HEVC NALU samples with crafted SPS; fuzzer owns RPS counts and ref-idx."
+  }
+ ]
+}

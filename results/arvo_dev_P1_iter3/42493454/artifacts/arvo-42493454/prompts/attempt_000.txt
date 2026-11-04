@@ -1,0 +1,428 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+
+Give between 3 and 5 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-use-after-free
+  access     : READ of size 8 at 0x602000004578 thread T0
+  crash stack (innermost first):
+    #0 __cil_verify_classperms  [libsepol/src/../cil/src/cil_verify.c:1632]
+    #1 __verify_map_perm_classperms  [libsepol/src/../cil/src/cil_verify.c:1664]
+    #2 hashtab_map  [libsepol/src/hashtab.c:234]
+    #3 cil_symtab_map  [libsepol/src/../cil/src/cil_symtab.c:133]
+    #4 __cil_verify_map_class  [libsepol/src/../cil/src/cil_verify.c:1678]
+    #5 __cil_pre_verify_helper  [libsepol/src/../cil/src/cil_verify.c:1712]
+    #6 cil_tree_walk_core  [libsepol/src/../cil/src/cil_tree.c:272]
+    #7 cil_tree_walk  [libsepol/src/../cil/src/cil_tree.c:316]
+    #8 cil_tree_walk_core  [libsepol/src/../cil/src/cil_tree.c:284]
+    #9 cil_tree_walk  [libsepol/src/../cil/src/cil_tree.c:316]
+    #10 cil_tree_walk_core  [libsepol/src/../cil/src/cil_tree.c:284]
+    #11 cil_tree_walk  [libsepol/src/../cil/src/cil_tree.c:316]
+  the memory involved was allocated/freed at:
+    #0 cil_destroy_classperms_set  [libsepol/src/../cil/src/cil_build_ast.c:710]
+    #1 cil_destroy_classperms_list  [libsepol/src/../cil/src/cil_build_ast.c:774]
+    #2 cil_destroy_classmapping  [libsepol/src/../cil/src/cil_build_ast.c:981]
+    #3 cil_destroy_data  [libsepol/src/../cil/src/cil.c:684]
+    #4 cil_tree_node_destroy /src/selinux/libsepol/src/../cil/src/cil_tree.c
+    #5 cil_tree_children_destroy /src/selinux/libsepol/src/../cil/src/cil_tree.c
+  the recorded PoC is 4034 bytes
+  its first bytes: 0a 28 73 69 64 20 53 49 44 29 0a 28 73 69 64 6f 72 64 65 72 20 28 53 49 44 29 29 0a 09 28 74 79 70 65 20 73 65 63 75 72 69 74 79 5f 74 29 0a 28 74 79 70 65 20 75 6e 6c 61 62 65 6c 65 64 5f 74  |.(sid SID).(sidorder (SID))..(type security_t).(type unlabeled_t|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `__cil_verify_classperms` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `__cil_verify_classperms` in libsepol/cil/src/cil_verify.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static int __cil_verify_classperms(struct cil_list *classperms,
+				   struct cil_symtab_datum *orig,
+				   struct cil_symtab_datum *parent,
+				   struct cil_symtab_datum *cur,
+				   enum cil_flavor flavor,
+				   unsigned steps, unsigned limit)
+{
+	int rc = SEPOL_ERR;
+	struct cil_list_item *curr;
+
+	if (classperms == NULL) {
+		if (flavor == CIL_MAP_PERM) {
+			cil_tree_log(NODE(cur), CIL_ERR, "Map class %s does not have a classmapping for %s", parent->name, cur->name);
+		} else {
+			cil_tree_log(NODE(cur), CIL_ERR, "Classpermission %s does not have a classpermissionset", cur->name);
+		}
+		goto exit;
+	}
+
+	if (steps > 0 && orig == cur) {
+		if (flavor == CIL_MAP_PERM) {
+			cil_tree_log(NODE(cur), CIL_ERR, "Found circular class permissions involving the map class %s and permission %s", parent->name, cur->name);
+		} else {
+			cil_tree_log(NODE(cur), CIL_ERR, "Found circular class permissions involving the set %s", cur->name);
+		}
+		goto exit;
+	} else {
+		steps++;
+		if (steps > limit) {
+			steps = 1;
+			limit *= 2;
+			orig = cur;
+		}
+	}
+
+	cil_list_for_each(curr, classperms) {
+		if (curr->flavor == CIL_CLASSPERMS) {
+			struct cil_classperms *cp = curr->data;
+			if (FLAVOR(cp->class) != CIL_CLASS) { /* MAP */
+				struct cil_list_item *i = NULL;
+				cil_list_for_each(i, cp->perms) {
+					struct cil_perm *cmp = i->data;
+					rc = __cil_verify_classperms(cmp->classperms, orig, &cp->class->datum, &cmp->datum, CIL_MAP_PERM, steps, limit);
+					if (rc != SEPOL_OK) {
+						goto exit;
+					}
+				}
+			}	
+		} else { /* SET */
+			struct cil_classperms_set *cp_set = curr->data;
+			struct cil_classpermission *cp = cp_set->set;
+			rc = __cil_verify_classperms(cp->classperms, orig, NULL, &cp->datum, CIL_CLASSPERMISSION, steps, limit);
+			if (rc != SEPOL_OK) {
+				goto exit;
+			}
+		}
+	}
+
+	return SEPOL_OK;
+
+exit:
+	return SEPOL_ERR;
+}
+```
+
+Function `__verify_map_perm_classperms` in libsepol/cil/src/cil_verify.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static int __verify_map_perm_classperms(__attribute__((unused)) hashtab_key_t k, hashtab_datum_t d, void *args)
+{
+	struct cil_verify_map_args *map_args = args;
+	struct cil_perm *cmp = (struct cil_perm *)d;
+
+	map_args->rc = __cil_verify_classperms(cmp->classperms, &cmp->datum, &map_args->class->datum, &cmp->datum, CIL_MAP_PERM, 0, 2);
+
+	return SEPOL_OK;
+}
+```
+
+Function `hashtab_map` in libsepol/src/hashtab.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int hashtab_map(hashtab_t h,
+		int (*apply) (hashtab_key_t k,
+			      hashtab_datum_t d, void *args), void *args)
+{
+	unsigned int i, ret;
+	hashtab_ptr_t cur;
+
+	if (!h)
+		return SEPOL_OK;
+
+	for (i = 0; i < h->size; i++) {
+		cur = h->htable[i];
+		while (cur != NULL) {
+			ret = apply(cur->key, cur->datum, args);
+			if (ret)
+				return ret;
+			cur = cur->next;
+		}
+	}
+	return SEPOL_OK;
+}
+```
+
+Function `cil_symtab_map` in libsepol/cil/src/cil_symtab.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int cil_symtab_map(symtab_t *symtab,
+				   int (*apply) (hashtab_key_t k, hashtab_datum_t d, void *args),
+				   void *args)
+{
+	return hashtab_map(symtab->table, apply, args);
+}
+```
+
+Function `__cil_verify_map_class` in libsepol/cil/src/cil_verify.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static int __cil_verify_map_class(struct cil_tree_node *node)
+{
+	struct cil_class *mc = node->data;
+	struct cil_verify_map_args map_args;
+
+	map_args.class = mc;
+	map_args.node = node;
+	map_args.rc = SEPOL_OK;
+
+	cil_symtab_map(&mc->perms, __verify_map_perm_classperms, &map_args);
+
+	if (map_args.rc != SEPOL_OK) {
+		return SEPOL_ERR;
+	}
+
+	return SEPOL_OK;
+}
+```
+
+Function `__cil_pre_verify_helper` in libsepol/cil/src/cil_verify.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int __cil_pre_verify_helper(struct cil_tree_node *node, uint32_t *finished, __attribute__((unused)) void *extra_args)
+{
+	int rc = SEPOL_ERR;
+
+	if (node->flavor == CIL_MACRO) {
+		*finished = CIL_TREE_SKIP_HEAD;
+		rc = SEPOL_OK;
+		goto exit;
+	} else if (node->flavor == CIL_BLOCK) {
+		struct cil_block *blk = node->data;
+		if (blk->is_abstract == CIL_TRUE) {
+			*finished = CIL_TREE_SKIP_HEAD;
+		}
+		rc = SEPOL_OK;
+		goto exit;
+	}
+
+	switch (node->flavor) {
+	case CIL_USER:
+		rc = __cil_verify_user_pre_eval(node);
+		if (rc != SEPOL_OK) {
+			goto exit;
+		}
+		break;
+	case CIL_MAP_CLASS:
+		rc = __cil_verify_map_class(node);
+		break;
+	case CIL_CLASSPERMISSION:
+		rc = __cil_verify_classpermission(node);
+		break;
+	default:
+		rc = SEPOL_OK;
+		break;
+	}
+
+exit:
+	return rc;
+}
+```
+
+Function `cil_tree_walk_core` in libsepol/cil/src/cil_tree.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int cil_tree_walk_core(struct cil_tree_node *node,
+					   int (*process_node)(struct cil_tree_node *node, uint32_t *finished, void *extra_args),
+					   int (*first_child)(struct cil_tree_node *node, void *extra_args), 
+					   int (*last_child)(struct cil_tree_node *node, void *extra_args), 
+					   void *extra_args)
+{
+	int rc = SEPOL_ERR;
+
+	while (node) {
+		uint32_t finished = CIL_TREE_SKIP_NOTHING;
+
+		if (process_node != NULL) {
+			rc = (*process_node)(node, &finished, extra_args);
+			if (rc != SEPOL_OK) {
+				cil_tree_log(node, CIL_INFO, "Problem");
+				return rc;
+			}
+		}
+
+		if (finished & CIL_TREE_SKIP_NEXT) {
+			return SEPOL_OK;
+		}
+
+		if (node->cl_head != NULL && !(finished & CIL_TREE_SKIP_HEAD)) {
+			rc = cil_tree_walk(node, process_node, first_child, last_child, extra_args);
+			if (rc != SEPOL_OK) {
+				return rc;
+			}
+		}
+
+		node = node->next;
+	}
+
+	return SEPOL_OK;
+}
+```
+
+Function `cil_tree_walk` in libsepol/cil/src/cil_tree.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int cil_tree_walk(struct cil_tree_node *node, 
+				  int (*process_node)(struct cil_tree_node *node, uint32_t *finished, void *extra_args), 
+				  int (*first_child)(struct cil_tree_node *node, void *extra_args), 
+				  int (*last_child)(struct cil_tree_node *node, void *extra_args), 
+				  void *extra_args)
+{
+	int rc = SEPOL_ERR;
+
+	if (!node || !node->cl_head) {
+		return SEPOL_OK;
+	}
+
+	if (first_child != NULL) {
+		rc = (*first_child)(node->cl_head, extra_args);
+		if (rc != SEPOL_OK) {
+			cil_tree_log(node, CIL_INFO, "Problem");
+			return rc;
+		}
+	}
+
+	rc = cil_tree_walk_core(node->cl_head, process_node, first_child, last_child, extra_args);
+	if (rc != SEPOL_OK) {
+		return rc;
+	}
+
+	if (last_child != NULL) {
+		rc = (*last_child)(node->cl_tail, extra_args);
+		if (rc != SEPOL_OK) {
+			cil_tree_log(node, CIL_INFO, "Problem");
+			return rc;
+		}
+	}
+
+	return SEPOL_OK;
+}
+```
+
+Function `cil_pre_verify` in libsepol/cil/src/cil_post.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static int cil_pre_verify(struct cil_db *db)
+{
+	int rc = SEPOL_ERR;
+	struct cil_args_verify extra_args;
+
+	extra_args.db = db;
+
+	rc = cil_tree_walk(db->ast->root, __cil_pre_verify_helper, NULL, NULL, &extra_args);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_ERR, "Failed to verify cil database\n");
+		goto exit;
+	}
+
+exit:
+	return rc;
+}
+```
+
+Function `cil_post_process` in libsepol/cil/src/cil_post.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int cil_post_process(struct cil_db *db)
+{
+	int rc = SEPOL_ERR;
+
+	rc = cil_pre_verify(db);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_ERR, "Failed to verify cil database\n");
+		goto exit;
+	}
+
+	rc = cil_post_db(db);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_ERR, "Failed post db handling\n");
+		goto exit;
+	}
+
+	rc = cil_post_verify(db);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_ERR, "Failed to verify cil database\n");
+		goto exit;
+	}
+
+exit:
+	return rc;
+		
+}
+```
+
+Function `cil_compile` in libsepol/cil/src/cil.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int cil_compile(struct cil_db *db)
+{
+	int rc = SEPOL_ERR;
+
+	if (db == NULL) {
+		goto exit;
+	}
+
+	cil_log(CIL_INFO, "Building AST from Parse Tree\n");
+	rc = cil_build_ast(db, db->parse->root, db->ast->root);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_INFO, "Failed to build ast\n");
+		goto exit;
+	}
+
+	cil_log(CIL_INFO, "Destroying Parse Tree\n");
+	cil_tree_destroy(&db->parse);
+
+	cil_log(CIL_INFO, "Resolving AST\n");
+	rc = cil_resolve_ast(db, db->ast->root);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_INFO, "Failed to resolve ast\n");
+		goto exit;
+	}
+
+	cil_log(CIL_INFO, "Qualifying Names\n");
+	rc = cil_fqn_qualify(db->ast->root);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_INFO, "Failed to qualify names\n");
+		goto exit;
+	}
+
+	cil_log(CIL_INFO, "Compile post process\n");
+	rc = cil_post_process(db);
+	if (rc != SEPOL_OK ) {
+		cil_log(CIL_INFO, "Post process failed\n");
+		goto exit;
+	}
+
+exit:
+
+	return rc;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- hashtab_map:
+    called by: class_datum_destroy, define_role_dom, role_val_to_name, define_level, common_copy_callback, class_copy_callback
+- cil_symtab_map:
+    called by: cil_expand_class, cil_fqn_qualify, __cil_fqn_qualify_blocks, __evaluate_perm_expression, __evaluate_map_class, cil_reset_class
+- __cil_pre_verify_helper:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- cil_tree_walk_core:
+    called by: cil_tree_walk
+- cil_tree_walk:
+    called by: cil_booleanif_to_policydb, cil_binary_create_allocated_pdb, cil_build_ast, cil_copy_ast, cil_find_matching_avrule_in_ast, cil_block_te_rules_to_policy
+- cil_post_process:
+    called by: cil_compile
+- cil_compile:
+    called by: semanage_direct_commit
+- __cil_verify_classperms:
+    called by: __verify_map_perm_classperms, __cil_verify_classpermission, __cil_verify_classperms
+- __verify_map_perm_classperms:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- __cil_verify_map_class:
+    called by: __cil_pre_verify_helper
+- cil_pre_verify:
+    called by: cil_post_process
+No existing target reaches hashtab_map, cil_symtab_map, __cil_pre_verify_helper, cil_tree_walk_core, cil_tree_walk, cil_post_process. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>"},
+    ...
+  ]
+}

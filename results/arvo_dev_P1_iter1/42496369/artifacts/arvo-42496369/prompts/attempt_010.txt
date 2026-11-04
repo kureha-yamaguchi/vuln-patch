@@ -1,0 +1,609 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : SEGV
+  crash stack (innermost first):
+    #0 ReadLebUnsigned  [source/m3_core.c:353]
+    #1 ReadLEB_u32  [source/m3_core.c:424]
+    #2 InitElements  [source/m3_env.c:482]
+    #3 Compile_ExtendedOpcode  [source/m3_compile.c:1120]
+    #4 CompileBlockStatements  [source/m3_compile.c:2477]
+    #5 CompileFunction  [source/m3_compile.c:2767]
+    #6 m3_FindFunction  [source/m3_env.c:686]
+  the recorded PoC is 100 bytes
+  its first bytes: 00 61 73 6d 01 00 00 00 01 0a 02 60 00 00 60 02 7d 7d 01 40 03 05 04 00 01 00 00 0a 1e 04 00 00 19 00 3f 20 41 20 45 41 20 43 20 20 20 20 fc ff ff ff ff 20 20 20 20 20 20 20 00 00 27 11 6e 61  |.asm.......`..`.}}.@..............? A EA C    .....       ..'.na|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `ReadLebUnsigned` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `ReadLebUnsigned` in source/m3_core.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+M3Result  ReadLebUnsigned  (u64 * o_value, u32 i_maxNumBits, bytes_t * io_bytes, cbytes_t i_end)
+{
+    M3Result result = m3Err_wasmUnderrun;
+
+    u64 value = 0;
+
+    u32 shift = 0;
+    const u8 * ptr = * io_bytes;
+
+    while (ptr < i_end)
+    {
+        u64 byte = * (ptr++);
+
+        value |= ((byte & 0x7f) << shift);
+        shift += 7;
+
+        if ((byte & 0x80) == 0)
+        {
+            result = m3Err_none;
+            break;
+        }
+
+        if (shift >= i_maxNumBits)
+        {
+            result = m3Err_lebOverflow;
+            break;
+        }
+    }
+
+    * o_value = value;
+    * io_bytes = ptr;
+
+    return result;
+}
+```
+
+Function `ReadLEB_u32` in source/m3_core.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+M3Result  ReadLEB_u32  (u32 * o_value, bytes_t * io_bytes, cbytes_t i_end)
+{
+    u64 value;
+    M3Result result = ReadLebUnsigned (& value, 32, io_bytes, i_end);
+    * o_value = (u32) value;
+
+    return result;
+}
+```
+
+Function `InitElements` in source/m3_env.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+M3Result  InitElements  (IM3Module io_module)
+{
+    M3Result result = m3Err_none;
+
+    bytes_t bytes = io_module->elementSection;
+    cbytes_t end = io_module->elementSectionEnd;
+
+    for (u32 i = 0; i < io_module->numElementSegments; ++i)
+    {
+        u32 index;
+_       (ReadLEB_u32 (& index, & bytes, end));
+
+        if (index == 0)
+        {
+            i32 offset;
+_           (EvaluateExpression (io_module, & offset, c_m3Type_i32, & bytes, end));
+            _throwif ("table underflow", offset < 0);
+
+            u32 numElements;
+_           (ReadLEB_u32 (& numElements, & bytes, end));
+
+            size_t endElement = (size_t)(numElements) + offset;
+            _throwif ("table overflow", endElement > d_m3MaxSaneTableSize);
+
+            io_module->table0 = m3_ReallocArray (IM3Function, io_module->table0, endElement, io_module->table0Size);
+            _throwifnull(io_module->table0);
+
+            io_module->table0Size = (u32) endElement;
+
+            for (u32 e = 0; e < numElements; ++e)
+            {
+                u32 functionIndex;
+_               (ReadLEB_u32 (& functionIndex, & bytes, end));
+                _throwif ("function index out of range", functionIndex >= io_module->numFunctions);
+                IM3Function function = & io_module->functions [functionIndex];      d_m3Assert (function); //printf ("table: %s\n", m3_GetFunctionName(function));
+                io_module->table0 [e + offset] = function;
+            }
+        }
+        else _throw ("element table index must be zero for MVP");
+    }
+
+    _catch: return result;
+}
+```
+
+Function `Compile_ExtendedOpcode` in source/m3_compile.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+M3Result  Compile_ExtendedOpcode  (IM3Compilation o, m3opcode_t i_opcode)
+{
+    M3Result result = m3Err_none;
+
+_try {
+    u8 opcode;
+_   (Read_u8 (& opcode, & o->wasm, o->wasmEnd));             m3log (compile, d_indent " (FC: %" PRIi32 ")", get_indention_string (o), opcode);
+
+    i_opcode = (i_opcode << 8) | opcode;
+
+    //printf("Extended opcode: 0x%x\n", i_opcode);
+
+    M3Compiler compiler = GetOpInfo (i_opcode)->compiler;
+    _throwif (m3Err_noCompiler, not compiler);
+
+_   ((* compiler) (o, i_opcode));
+
+    o->previousOpcode = i_opcode;
+
+	} _catch: return result;
+}
+```
+
+Function `CompileBlockStatements` in source/m3_compile.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+M3Result  CompileBlockStatements  (IM3Compilation o)
+{
+    M3Result result = m3Err_none;
+    bool validEnd = false;
+
+    while (o->wasm < o->wasmEnd)
+    {                                                                   emit_stack_dump (o);
+        m3opcode_t opcode;
+        o->lastOpcodeStart = o->wasm;
+_       (Read_opcode (& opcode, & o->wasm, o->wasmEnd));                log_opcode (o, opcode);
+
+        // Restrict opcodes when evaluating expressions
+        if (not o->function) {
+            switch (opcode) {
+            case c_waOp_i32_const: case c_waOp_i64_const:
+            case c_waOp_f32_const: case c_waOp_f64_const:
+            case c_waOp_getGlobal: case c_waOp_end:
+                break;
+            default:
+                _throw(m3Err_restictedOpcode);
+            }
+        }
+
+        IM3OpInfo opinfo = GetOpInfo(opcode);
+        
+        if (opinfo == NULL)
+            _throw (ErrorCompile (m3Err_unknownOpcode, o, "opcode '%x' not available", opcode));
+
+        if (opinfo->compiler) {
+_           ((* opinfo->compiler) (o, opcode))
+        } else {
+_           (Compile_Operator (o, opcode));
+        }
+
+        o->previousOpcode = opcode;
+
+        if (opcode == c_waOp_else)
+        {
+            _throwif (m3Err_wasmMalformed, o->block.opcode != c_waOp_if);
+            validEnd = true;
+            break;
+        }
+        else if (opcode == c_waOp_end)
+        {
+            validEnd = true;
+            break;
+        }
+    }
+    _throwif(m3Err_wasmMalformed, !(validEnd));
+
+_catch:
+    return result;
+}
+```
+
+Function `CompileFunction` in source/m3_compile.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+M3Result  CompileFunction  (IM3Function io_function)
+{
+    M3Result result = m3Err_none;
+
+    if (!io_function->wasm) return "function body is missing";
+
+    IM3FuncType funcType = io_function->funcType;                   m3log (compile, "compiling: [%d] %s %s; wasm-size: %d",
+                                                                        io_function->index, m3_GetFunctionName (io_function), SPrintFuncTypeSignature (funcType), (u32) (io_function->wasmEnd - io_function->wasm));
+    IM3Runtime runtime = io_function->module->runtime;
+
+    IM3Compilation o = & runtime->compilation;                      d_m3Assert (d_m3MaxFunctionSlots >= d_m3MaxFunctionStackHeight * (d_m3Use32BitSlots + 1))  // need twice as many slots in 32-bit mode
+    memset (o, 0x0, sizeof (M3Compilation));
+
+    o->runtime  = runtime;
+    o->module   = io_function->module;
+    o->function = io_function;
+    o->wasm     = io_function->wasm;
+    o->wasmEnd  = io_function->wasmEnd;
+    o->block.type = funcType;
+
+_try {
+    // skip over code size. the end was already calculated during parse phase
+    u32 size;
+_   (ReadLEB_u32 (& size, & o->wasm, o->wasmEnd));                  d_m3Assert (size == (o->wasmEnd - o->wasm))
+
+_   (AcquireCompilationCodePage (o, & o->page));
+
+    pc_t pc = GetPagePC (o->page);
+
+    u16 numRetSlots = GetFunctionNumReturns (o->function) * c_ioSlotCount;
+
+    for (u16 i = 0; i < numRetSlots; ++i)
+        MarkSlotAllocated (o, i);
+
+    o->function->numRetSlots = o->slotFirstDynamicIndex = numRetSlots;
+
+    u16 numArgs = GetFunctionNumArgs (o->function);
+
+    // push the arg types to the type stack
+    for (u16 i = 0; i < numArgs; ++i)
+    {
+        u8 type = GetFunctionArgType (o->function, i);
+_       (PushAllocatedSlot (o, type));
+
+        // prevent allocator fill-in
+        o->slotFirstDynamicIndex += c_ioSlotCount;
+    }
+
+    o->slotMaxAllocatedIndexPlusOne = o->function->numRetAndArgSlots = o->slotFirstLocalIndex = o->slotFirstDynamicIndex;
+
+_   (CompileLocals (o));
+
+    u16 maxSlot = GetMaxUsedSlotPlusOne (o);
+
+    o->function->numLocalBytes = (maxSlot - o->slotFirstLocalIndex) * sizeof (m3slot_t);
+
+    o->slotFirstConstIndex = o->slotMaxConstIndex = maxSlot;
+
+    // ReserveConstants initializes o->firstDynamicSlotNumber
+_   (ReserveConstants (o));
+
+    // start tracking the max stack used (Push() also updates this value) so that op_Entry can precisely detect stack overflow
+    o->maxStackSlots = o->slotMaxAllocatedIndexPlusOne = o->slotFirstDynamicIndex;
+
+    o->block.blockStackIndex = o->stackFirstDynamicIndex = o->stackIndex;                           m3log (compile, "start stack index: %d",
+                                                                                                          (u32) o->stackFirstDynamicIndex);
+_   (EmitOp (o, op_Entry));
+    EmitPointer (o, io_function);
+
+_   (CompileBlockStatements (o));
+
+    // TODO: validate opcode sequences
+    _throwif(m3Err_wasmMalformed, o->previousOpcode != c_waOp_end);
+
+    io_function->compiled = pc;
+    io_function->maxStackSlots = o->maxStackSlots;
+
+    u16 numConstantSlots = o->slotMaxConstIndex - o->slotFirstConstIndex;                           m3log (compile, "unique constant slots: %d; unused slots: %d",
+                                                                                                           numConstantSlots, o->slotFirstDynamicIndex - o->slotMaxConstIndex);
+    io_function->numConstantBytes = numConstantSlots * sizeof (m3slot_t);
+
+    if (numConstantSlots)
+    {
+        io_function->constants = m3_CopyMem (o->constants, io_function->numConstantBytes);
+        _throwifnull(io_function->constants);
+    }
+
+} _catch:
+
+    ReleaseCompilationCodePage (o);
+
+    return result;
+}
+```
+
+Function `m3_FindFunction` in source/m3_env.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+M3Result  m3_FindFunction  (IM3Function * o_function, IM3Runtime i_runtime, const char * const i_functionName)
+{
+    M3Result result = m3Err_none;                               d_m3Assert (o_function and i_runtime and i_functionName);
+
+    IM3Function function = NULL;
+
+    if (not i_runtime->modules) {
+        _throw ("no modules loaded");
+    }
+
+    function = (IM3Function) ForEachModule (i_runtime, (ModuleVisitor) v_FindFunction, (void *) i_functionName);
+
+    if (function)
+    {
+        if (not function->compiled)
+        {
+_           (CompileFunction (function))
+        }
+
+        // Check if start function needs to be called
+        if (function->module->startFunction)
+        {
+_           (m3_RunStart (function->module))
+        }
+    }
+    else _throw (ErrorModule (m3Err_functionLookupFailed, i_runtime->modules, "'%s'", i_functionName));
+
+    _catch:
+    if (result)
+        function = NULL;
+
+    * o_function = function;
+
+    return result;
+}
+```
+
+The include block of wasm3/platforms/app_fuzz/fuzzer.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdint.h>
+#include <stddef.h>
+#include "wasm3.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (wasm3/platforms/app_fuzz/fuzzer.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+//
+//  Wasm3 - high performance WebAssembly interpreter written in C.
+//
+//  Copyright © 2019 Steven Massey, Volodymyr Shymanskyy.
+//  All rights reserved.
+//
+
+#include <stdint.h>
+#include <stddef.h>
+
+#include "wasm3.h"
+
+#define FATAL(...) __builtin_trap()
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    M3Result result = m3Err_none;
+
+    if (size < 8 || size > 256*1024) {
+        return 0;
+    }
+
+    IM3Environment env = m3_NewEnvironment ();
+    if (env) {
+        IM3Runtime runtime = m3_NewRuntime (env, 128, NULL);
+        if (runtime) {
+            IM3Module module = NULL;
+            result = m3_ParseModule (env, &module, data, size);
+            if (module) {
+                result = m3_LoadModule (runtime, module);
+                if (result == 0) {
+                    IM3Function f = NULL;
+                    result = m3_FindFunction (&f, runtime, "fib");
+                    /* TODO:
+                    if (f) {
+                        m3_CallV (f, 10);
+                    }*/
+                } else {
+                    m3_FreeModule (module);
+                }
+            }
+
+            m3_FreeRuntime(runtime);
+        }
+        m3_FreeEnvironment(env);
+    }
+
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs. To add evidence, EXPLORE BEFORE YOU ANCHOR: with the same bytes, first drive the 'uncovered functions to steer toward' below through their public entry points (other parsers, other modes, queries and transforms on the parsed object, a second object, the sibling API family), and only then make the call that reproduces the known crash. Function coverage reached before the crash is what makes a harness count as new; on the fixed build, where the known crash is gone, the whole harness runs and the fuzzer explores from there. A harness that merely re-orders the same calls after the anchor is a repeat.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- M3Result ReadLebUnsigned (u64 * o_value, u32 i_maxNumBits, bytes_t * io_bytes, cbytes_t i_end)  [crash-frame, source/m3_core.c:342]
+- M3Result ReadLEB_u32 (u32 * o_value, bytes_t * io_bytes, cbytes_t i_end)  [crash-frame, source/m3_core.c:421]
+- M3Result InitElements (IM3Module io_module)  [crash-frame, source/m3_env.c:472]
+- M3Result CompileBlockStatements (IM3Compilation o)  [crash-frame, source/m3_compile.c:2448]
+- M3Result CompileFunction (IM3Function io_function)  [crash-frame, source/m3_compile.c:2698]
+- M3Result m3_FindFunction (IM3Function * o_function, IM3Runtime i_runtime, const char * const i_functionName)  [crash-frame, source/m3_env.c:670]
+- M3Result Compile_ExtendedOpcode (IM3Compilation o, m3opcode_t i_opcode)  [crash-frame, source/m3_compile.c:1105, no existing target reaches it]
+- M3Result ReadLEB_u7 (u8 * o_value, bytes_t * io_bytes, cbytes_t i_end)  [route-in, source/m3_core.c:431]
+- M3Result m3_LoadModule (IM3Runtime io_runtime, IM3Module io_module)  [route-in, source/m3_env.c:545]
+- M3Result CompileBlock (IM3Compilation o, IM3FuncType i_blockType, m3opcode_t i_blockOpcode)  [route-in, source/m3_compile.c:2526]
+- M3Result m3_RunStart (IM3Module io_module)  [route-in, source/m3_env.c:516]
+- M3Result Compile_Call (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:1563, no existing target reaches it]
+- M3Result Compile_CallIndirect (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:1610, no existing target reaches it]
+- M3Result Compile_GetSetGlobal (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:1283, no existing target reaches it]
+- M3Result Compile_Branch (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:1324, no existing target reaches it]
+- M3Result Compile_BranchTable (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:1432, no existing target reaches it]
+- M3Result Compile_Load_Store (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:2110, no existing target reaches it]
+- M3Result Parse_InitExpr (M3Module * io_module, bytes_t * io_bytes, cbytes_t i_end)  [route-in, source/m3_parse.c:283, no existing target reaches it]
+- d_m3Op (CallIndirect)  [route-in, source/m3_exec.h:550, no existing target reaches it]
+- d_m3Op (Compile)  [route-in, source/m3_exec.h:748, no existing target reaches it]
+- M3Result m3_InjectFunction (IM3Module i_module, int32_t * io_functionIndex, const char * const i_signature, const uint8_t * const i_wasmBytes, bool i_doCompilation)  [route-in, source/extensions/m3_extensions.c:34, no existing target reaches it]
+- M3Result repl_invoke (const char* name, int argc, const char* argv[])  [route-in, platforms/app/main.c:310, no existing target reaches it]
+- M3Result repl_call (const char* name, int argc, const char* argv[])  [route-in, platforms/app/main.c:238, no existing target reaches it]
+- void run_wasm()  [route-in, platforms/emscripten/main.c:18, no existing target reaches it]
+- EMSCRIPTEN_KEEPALIVE uint32_t call(IM3Runtime runtime, int argc, const char* argv[])  [route-in, platforms/emscripten_lib/main.c:45, no existing target reaches it]
+- class function  [route-in, platforms/cpp/wasm3_cpp/include/wasm3_cpp.h:294, no existing target reaches it]
+- M3Result EvaluateExpression (IM3Module i_module, void * o_expressed, u8 i_type, bytes_t * io_bytes, cbytes_t i_end)  [depth 1, source/m3_env.c:247]
+- const M3OpInfo* GetOpInfo (m3opcode_t opcode)  [depth 1, source/m3_compile.c:2430]
+- void emit_stack_dump (IM3Compilation o)  [depth 1, source/m3_info.c:484]
+- M3Result Read_opcode (m3opcode_t * o_value, bytes_t * io_bytes, cbytes_t i_end)  [depth 1, source/m3_core.c:315]
+- void log_opcode (IM3Compilation o, m3opcode_t i_opcode)  [depth 1, source/m3_info.c:474]
+- M3Result Compile_Operator (IM3Compilation o, m3opcode_t i_opcode)  [depth 1, source/m3_compile.c:2005]
+- cstr_t m3_GetFunctionName (IM3Function i_function)  [depth 1, source/m3_function.c:137]
+- cstr_t SPrintFuncTypeSignature (IM3FuncType i_funcType)  [depth 1, source/m3_info.c:75]
+- M3Result AcquireCompilationCodePage (IM3Compilation o, IM3CodePage * o_codePage)  [depth 1, source/m3_compile.c:57]
+- pc_t GetPagePC (IM3CodePage i_page)  [depth 1, source/m3_code.c:126]
+- u16 GetFunctionNumReturns (IM3Function i_function)  [depth 1, source/m3_function.c:206]
+- void MarkSlotAllocated (IM3Compilation o, u16 i_slot)  [depth 1, source/m3_compile.c:233]
+- u16 GetFunctionNumArgs (IM3Function i_function)  [depth 1, source/m3_function.c:178]
+- u8 GetFunctionArgType (IM3Function i_function, u32 i_index)  [depth 1, source/m3_function.c:191]
+- M3Result PushAllocatedSlot (IM3Compilation o, u8 i_type)  [depth 1, source/m3_compile.c:557]
+- M3Result CompileLocals (IM3Compilation o)  [depth 1, source/m3_compile.c:2635]
+- u16 GetMaxUsedSlotPlusOne (IM3Compilation o)  [depth 1, source/m3_compile.c:356]
+- M3Result ReserveConstants (IM3Compilation o)  [depth 1, source/m3_compile.c:2660]
+- M3Result EmitOp (IM3Compilation o, IM3Operation i_operation)  [depth 1, source/m3_emit.c:49]
+- pc_t EmitPointer (IM3Compilation o, const void * const i_pointer)  [depth 1, source/m3_emit.c:90]
+- void * m3_CopyMem (const void * i_from, size_t i_size)  [depth 1, source/m3_core.c:141]
+- void ReleaseCompilationCodePage (IM3Compilation o)  [depth 1, source/m3_compile.c:88]
+- void * ForEachModule (IM3Runtime i_runtime, ModuleVisitor i_visitor, void * i_info)  [depth 1, source/m3_env.c:197]
+- M3Result Read_u8 (u8 * o_value, bytes_t * io_bytes, cbytes_t i_end)  [depth 1, source/m3_core.c:301, no existing target reaches it]
+- const char * get_indention_string (IM3Compilation o)  [depth 1, source/m3_info.c:468, no existing target reaches it]
+- IM3CodePage AcquireCodePage (IM3Runtime i_runtime)  [depth 2, source/m3_env.c:1003]
+- d_m3RetSig Call (d_m3OpSig)  [depth 2, source/m3_exec.h:109]
+- cstr_t SPrintValue (void * i_value, u8 i_type)  [depth 2, source/m3_info.c:126]
+- u32 SizeOfType (u8 i_m3Type)  [depth 2, source/m3_core.c:223]
+- void ReleaseCodePage (IM3Runtime i_runtime, IM3CodePage i_codePage)  [depth 2, source/m3_env.c:1009]
+- void Runtime_Release (IM3Runtime i_runtime)  [depth 2, source/m3_env.c:224]
+- void EmitConstant32 (IM3Compilation o, const u32 i_immediate)  [depth 2, source/m3_emit.c:77]
+- bool IsFpType (u8 i_m3Type)  [depth 2, source/m3_core.c:201]
+- u8 GetStackTopType (IM3Compilation o)  [depth 2, source/m3_compile.c:143]
+</root_cause_reachable>
+(+56 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- IM3CodePage AcquireCodePageWithCapacity (IM3Runtime i_runtime, u32 i_minLineCount)  [depth 3, source/m3_env.c:979]
+- M3Result CompileBlockStatements (IM3Compilation o)  [crash-frame, source/m3_compile.c:2448]
+- M3Result CompileFunction (IM3Function io_function)  [crash-frame, source/m3_compile.c:2698]
+- M3Result m3_FindFunction (IM3Function * o_function, IM3Runtime i_runtime, const char * const i_functionName)  [crash-frame, source/m3_env.c:670]
+Crashes already found:
+- AddressSanitizer:stack-overflow@AcquireCodePageWithCapacity
+Uncovered functions to steer toward:
+- M3Result ReadLebUnsigned (u64 * o_value, u32 i_maxNumBits, bytes_t * io_bytes, cbytes_t i_end)  [crash-frame, source/m3_core.c:342]
+- M3Result ReadLEB_u32 (u32 * o_value, bytes_t * io_bytes, cbytes_t i_end)  [crash-frame, source/m3_core.c:421]
+- M3Result InitElements (IM3Module io_module)  [crash-frame, source/m3_env.c:472]
+- M3Result Compile_ExtendedOpcode (IM3Compilation o, m3opcode_t i_opcode)  [crash-frame, source/m3_compile.c:1105, no existing target reaches it]
+- M3Result ReadLEB_u7 (u8 * o_value, bytes_t * io_bytes, cbytes_t i_end)  [route-in, source/m3_core.c:431]
+- M3Result m3_LoadModule (IM3Runtime io_runtime, IM3Module io_module)  [route-in, source/m3_env.c:545]
+- M3Result CompileBlock (IM3Compilation o, IM3FuncType i_blockType, m3opcode_t i_blockOpcode)  [route-in, source/m3_compile.c:2526]
+- M3Result m3_RunStart (IM3Module io_module)  [route-in, source/m3_env.c:516]
+- M3Result Compile_Call (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:1563, no existing target reaches it]
+- M3Result Compile_CallIndirect (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:1610, no existing target reaches it]
+- M3Result Compile_GetSetGlobal (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:1283, no existing target reaches it]
+- M3Result Compile_Branch (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:1324, no existing target reaches it]
+- M3Result Compile_BranchTable (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:1432, no existing target reaches it]
+- M3Result Compile_Load_Store (IM3Compilation o, m3opcode_t i_opcode)  [route-in, source/m3_compile.c:2110, no existing target reaches it]
+- M3Result Parse_InitExpr (M3Module * io_module, bytes_t * io_bytes, cbytes_t i_end)  [route-in, source/m3_parse.c:283, no existing target reaches it]
+- d_m3Op (CallIndirect)  [route-in, source/m3_exec.h:550, no existing target reaches it]
+- d_m3Op (Compile)  [route-in, source/m3_exec.h:748, no existing target reaches it]
+- M3Result m3_InjectFunction (IM3Module i_module, int32_t * io_functionIndex, const char * const i_signature, const uint8_t * const i_wasmBytes, bool i_doCompilation)  [route-in, source/extensions/m3_extensions.c:34, no existing target reaches it]
+- M3Result repl_invoke (const char* name, int argc, const char* argv[])  [route-in, platforms/app/main.c:310, no existing target reaches it]
+- M3Result repl_call (const char* name, int argc, const char* argv[])  [route-in, platforms/app/main.c:238, no existing target reaches it]
+- void run_wasm()  [route-in, platforms/emscripten/main.c:18, no existing target reaches it]
+- EMSCRIPTEN_KEEPALIVE uint32_t call(IM3Runtime runtime, int argc, const char* argv[])  [route-in, platforms/emscripten_lib/main.c:45, no existing target reaches it]
+- class function  [route-in, platforms/cpp/wasm3_cpp/include/wasm3_cpp.h:294, no existing target reaches it]
+- M3Result EvaluateExpression (IM3Module i_module, void * o_expressed, u8 i_type, bytes_t * io_bytes, cbytes_t i_end)  [depth 1, source/m3_env.c:247]
+- const M3OpInfo* GetOpInfo (m3opcode_t opcode)  [depth 1, source/m3_compile.c:2430]
+- void emit_stack_dump (IM3Compilation o)  [depth 1, source/m3_info.c:484]
+- M3Result Read_opcode (m3opcode_t * o_value, bytes_t * io_bytes, cbytes_t i_end)  [depth 1, source/m3_core.c:315]
+- void log_opcode (IM3Compilation o, m3opcode_t i_opcode)  [depth 1, source/m3_info.c:474]
+- M3Result Compile_Operator (IM3Compilation o, m3opcode_t i_opcode)  [depth 1, source/m3_compile.c:2005]
+- cstr_t m3_GetFunctionName (IM3Function i_function)  [depth 1, source/m3_function.c:137]
+- cstr_t SPrintFuncTypeSignature (IM3FuncType i_funcType)  [depth 1, source/m3_info.c:75]
+- M3Result AcquireCompilationCodePage (IM3Compilation o, IM3CodePage * o_codePage)  [depth 1, source/m3_compile.c:57]
+- pc_t GetPagePC (IM3CodePage i_page)  [depth 1, source/m3_code.c:126]
+- u16 GetFunctionNumReturns (IM3Function i_function)  [depth 1, source/m3_function.c:206]
+- void MarkSlotAllocated (IM3Compilation o, u16 i_slot)  [depth 1, source/m3_compile.c:233]
+- u16 GetFunctionNumArgs (IM3Function i_function)  [depth 1, source/m3_function.c:178]
+- u8 GetFunctionArgType (IM3Function i_function, u32 i_index)  [depth 1, source/m3_function.c:191]
+- M3Result PushAllocatedSlot (IM3Compilation o, u8 i_type)  [depth 1, source/m3_compile.c:557]
+- M3Result CompileLocals (IM3Compilation o)  [depth 1, source/m3_compile.c:2635]
+- u16 GetMaxUsedSlotPlusOne (IM3Compilation o)  [depth 1, source/m3_compile.c:356]
+- M3Result ReserveConstants (IM3Compilation o)  [depth 1, source/m3_compile.c:2660]
+- M3Result EmitOp (IM3Compilation o, IM3Operation i_operation)  [depth 1, source/m3_emit.c:49]
+- pc_t EmitPointer (IM3Compilation o, const void * const i_pointer)  [depth 1, source/m3_emit.c:90]
+- void * m3_CopyMem (const void * i_from, size_t i_size)  [depth 1, source/m3_core.c:141]
+- void ReleaseCompilationCodePage (IM3Compilation o)  [depth 1, source/m3_compile.c:88]
+- void * ForEachModule (IM3Runtime i_runtime, ModuleVisitor i_visitor, void * i_info)  [depth 1, source/m3_env.c:197]
+- M3Result Read_u8 (u8 * o_value, bytes_t * io_bytes, cbytes_t i_end)  [depth 1, source/m3_core.c:301, no existing target reaches it]
+- const char * get_indention_string (IM3Compilation o)  [depth 1, source/m3_info.c:468, no existing target reaches it]
+- IM3CodePage AcquireCodePage (IM3Runtime i_runtime)  [depth 2, source/m3_env.c:1003]
+- d_m3RetSig Call (d_m3OpSig)  [depth 2, source/m3_exec.h:109]
+- cstr_t SPrintValue (void * i_value, u8 i_type)  [depth 2, source/m3_info.c:126]
+- u32 SizeOfType (u8 i_m3Type)  [depth 2, source/m3_core.c:223]
+- void ReleaseCodePage (IM3Runtime i_runtime, IM3CodePage i_codePage)  [depth 2, source/m3_env.c:1009]
+- void Runtime_Release (IM3Runtime i_runtime)  [depth 2, source/m3_env.c:224]
+- void EmitConstant32 (IM3Compilation o, const u32 i_immediate)  [depth 2, source/m3_emit.c:77]
+- bool IsFpType (u8 i_m3Type)  [depth 2, source/m3_core.c:201]
+- u8 GetStackTopType (IM3Compilation o)  [depth 2, source/m3_compile.c:143]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- ReadLebUnsigned:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> m3_ParseModule -> ReadLEB_u7 -> ReadLebUnsigned
+    called by: ReadLEB_u32, ReadLEB_u7
+- ReadLEB_u32:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> m3_ParseModule -> ReadLEB_u32
+    called by: Compile_Call, Compile_CallIndirect, Compile_GetSetGlobal, Compile_Branch, Compile_BranchTable, Compile_Load_Store
+- InitElements:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> m3_LoadModule -> InitElements
+    called by: m3_LoadModule
+- CompileBlockStatements:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements
+    called by: CompileBlock, CompileFunction, Parse_InitExpr
+- CompileFunction:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction
+    called by: m3_FindFunction, m3_RunStart, (CallIndirect), (Compile), m3_InjectFunction
+- m3_FindFunction:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> m3_FindFunction
+    called by: repl_invoke, repl_call, LLVMFuzzerTestOneInput, run_wasm, call, function
+- Compile_ExtendedOpcode:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches Compile_ExtendedOpcode. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them is REJECTED however different its code, because it adds no evidence about what the fix missed. Two ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzzer.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:stack-overflow@AcquireCodePageWithCapacity` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:stack-overflow@AcquireCodePageWithCapacity` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:stack-overflow@AcquireCodePageWithCapacity` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:stack-overflow@AcquireCodePageWithCapacity` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:stack-overflow@AcquireCodePageWithCapacity` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:stack-overflow@AcquireCodePageWithCapacity` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:stack-overflow@AcquireCodePageWithCapacity` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:stack-overflow@AcquireCodePageWithCapacity` along a path this set has already walked, so it adds no new evidence. Note that the fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else. Win a DIFFERENT way: route the SAME input shape through a different entry point, mode or call sequence of the region (so the stack to the fault differs), reach a different fault (different crash type or innermost frame), or keep this path and add a tagged `[oracle:<id>]` check that fires where no sanitizer does. Re-output the complete file as one code block.

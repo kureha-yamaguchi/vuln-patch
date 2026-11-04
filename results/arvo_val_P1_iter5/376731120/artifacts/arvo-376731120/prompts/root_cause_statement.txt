@@ -1,0 +1,108 @@
+{
+  "root_cause": "bh_leb_read checks the end-of-buffer condition with the pointer arithmetic '(uintptr_t)buf + offset + 1 > (uintptr_t)buf_end' which permits reading buf[offset] when buf+offset == buf_end (i.e. offset points exactly one past the last valid byte), so the byte read at buf[offset] is one byte past the allocated buffer. The code assumes the bounds check rejects any read beyond buf_end, but an off-by-one allows a 1-byte over-read.",
+  "controlled_by": [
+    "the length / position of the LEB128 field relative to the end of its enclosing section (func->code / func->code_size)",
+    "the raw bytes of the function body in the Code section (whether the last LEB still has its continuation bit set at exactly buf_end)",
+    "section_body_size and the declared code_size from the wasm binary",
+    "maxbits and sign arguments passed by each read_leb caller"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "read_leb",
+      "why": "read_leb is the single wrapper over bh_leb_read; every LEB field in the loader goes through it, so any read_leb call whose source buffer ends exactly at the field boundary hits the same off-by-one. The PoC reaches it from the bytecode-prepare path, but the header/pre-scan LEB reads in wasm_loader hit the identical boundary logic.",
+      "route": "wasm_runtime_load(data,size) -> wasm_runtime_load_ex -> wasm_load -> wasm_loader_load -> load -> load_from_sections -> various section loaders that call read_leb on a buffer ending at buf_end",
+      "variant": "same as PoC (wasm bytecode)",
+      "scaffold": "Valid wasm magic '\\0asm' + version 01 00 00 00, then a section whose body ends with a LEB field whose last byte has the continuation bit (0x80) set exactly at section_body end; fuzzer owns section id, declared sizes, and the trailing LEB bytes."
+    },
+    {
+      "site": "wasm_loader_prepare_bytecode",
+      "why": "This is the PoC's own frame but it issues dozens of distinct read_leb calls (local counts, local_idx, global_idx, mem align/offset, i32/i64/const immediates) each over func->code..func->code+code_size; a different opcode immediate than the one in the PoC reaches the same off-by-one through a sibling read_leb call site.",
+      "route": "wasm_runtime_load(data,size) with a Code section containing a function whose last opcode takes a LEB immediate that runs right up to code_size",
+      "variant": "same as PoC (wasm bytecode) but a different opcode immediate (e.g. memory.load align/offset, i64.const, global.get)",
+      "scaffold": "Type(0x01)+Function(0x03)+Memory(0x05)+Code(0x0a) sections; function body ends with an opcode such as 0x28 (i32.load) or 0x42 (i64.const) whose LEB immediate's last byte sets 0x80 at exactly code end; fuzzer owns opcode and immediate bytes."
+    },
+    {
+      "site": "load_from_sections (AOT)",
+      "why": "The AOT loader walks section bodies with buf/buf_end set to section_body + section_body_size and calls read_leb-equivalent readers; the same off-by-one bound in bh_leb_read applies when an AOT section body ends exactly at a LEB continuation byte. Different file (AOT) means a separate reachability route the wasm fix path may not harden.",
+      "route": "wasm_runtime_load(data,size) where get_package_type returns Wasm_Module_AoT -> aot_load_from_aot_file -> load -> load_from_sections, sections calling read_leb",
+      "variant": "AOT module (Wasm_Module_AoT) instead of bytecode",
+      "scaffold": "AOT magic number + AOT_CURRENT_VERSION, then a minimal section list with a TARGET_INFO section first and a following section whose body ends at a LEB with continuation bit set; fuzzer owns section types, sizes and the trailing LEB."
+    },
+    {
+      "site": "load (aot_loader)",
+      "why": "load uses read_uint32 (read helpers over p..p_end) and then create_sections; the boundary helpers over the AOT top-level buffer share the same 'one byte past end permitted' pattern when the field ends exactly at p_end, reachable via the AOT public entry.",
+      "route": "wasm_runtime_load(data,size) with AOT magic -> aot_load_from_aot_file -> load, feeding a buffer whose readable field ends at buf_end",
+      "variant": "AOT module",
+      "scaffold": "AOT magic + version, truncated so the section-count/size LEB field terminates at buffer end; fuzzer owns size and version bytes."
+    },
+    {
+      "site": "read_leb",
+      "why": "Same wrapper reached through the validation-only public entry (wasm_module_validate -> wasm_runtime_load) which constructs a module and runs the full loader; a fuzzer exercising the validate API drives the identical off-by-one along a distinct public entry point that the loader-only fix may not cover.",
+      "route": "wasm_runtime_full_init then wasm_runtime_load / wasm_module_validate(data,size) on a bytecode module with a boundary-ending LEB",
+      "variant": "same as PoC (wasm bytecode) via the validate entry point",
+      "scaffold": "Same valid wasm bytecode container as the PoC (magic+version+Type+Function+Code) ending in a continuation-bit LEB; harness calls wasm_runtime_load/validate instead of module_new; fuzzer owns the section bytes."
+    },
+    {
+      "site": "wasm_runtime_load_ex",
+      "why": "Reached via the alternate public entry wasm_module_new_ex (C-API / wasm_module_new) rather than wasm_runtime_load; this path sets wasm_binary_freeable differently and still funnels into load -> read_leb, so the same over-read triggers through a different caller that may be hardened independently.",
+      "route": "wasm C-API: wasm_engine_new / wasm_store_new / wasm_module_new(store, &binary) -> wasm_module_new_ex -> wasm_runtime_load_ex -> wasm_load -> ... -> read_leb",
+      "variant": "same as PoC (wasm bytecode) via wasm C-API entry",
+      "scaffold": "wrap (data,size) into a wasm_byte_vec_t without re-encoding; same bytecode container ending at a continuation-bit LEB; fuzzer owns the wasm bytes."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "bh_leb_read checks the end-of-buffer condition with the pointer arithmetic '(uintptr_t)buf + offset + 1 > (uintptr_t)buf_end' which permits reading buf[offset] when buf+offset == buf_end (i.e. offset points exactly one past the last valid byte), so the byte read at buf[offset] is one byte past the allocated buffer. The code assumes the bounds check rejects any read beyond buf_end, but an off-by-one allows a 1-byte over-read.",
+ "controlled_by": [
+  "the length / position of the LEB128 field relative to the end of its enclosing section (func->code / func->code_size)",
+  "the raw bytes of the function body in the Code section (whether the last LEB still has its continuation bit set at exactly buf_end)",
+  "section_body_size and the declared code_size from the wasm binary",
+  "maxbits and sign arguments passed by each read_leb caller"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "read_leb",
+   "why": "read_leb is the single wrapper over bh_leb_read; every LEB field in the loader goes through it, so any read_leb call whose source buffer ends exactly at the field boundary hits the same off-by-one. The PoC reaches it from the bytecode-prepare path, but the header/pre-scan LEB reads in wasm_loader hit the identical boundary logic.",
+   "route": "wasm_runtime_load(data,size) -> wasm_runtime_load_ex -> wasm_load -> wasm_loader_load -> load -> load_from_sections -> various section loaders that call read_leb on a buffer ending at buf_end",
+   "variant": "same as PoC (wasm bytecode)",
+   "scaffold": "Valid wasm magic '\\0asm' + version 01 00 00 00, then a section whose body ends with a LEB field whose last byte has the continuation bit (0x80) set exactly at section_body end; fuzzer owns section id, declared sizes, and the trailing LEB bytes."
+  },
+  {
+   "site": "wasm_loader_prepare_bytecode",
+   "why": "This is the PoC's own frame but it issues dozens of distinct read_leb calls (local counts, local_idx, global_idx, mem align/offset, i32/i64/const immediates) each over func->code..func->code+code_size; a different opcode immediate than the one in the PoC reaches the same off-by-one through a sibling read_leb call site.",
+   "route": "wasm_runtime_load(data,size) with a Code section containing a function whose last opcode takes a LEB immediate that runs right up to code_size",
+   "variant": "same as PoC (wasm bytecode) but a different opcode immediate (e.g. memory.load align/offset, i64.const, global.get)",
+   "scaffold": "Type(0x01)+Function(0x03)+Memory(0x05)+Code(0x0a) sections; function body ends with an opcode such as 0x28 (i32.load) or 0x42 (i64.const) whose LEB immediate's last byte sets 0x80 at exactly code end; fuzzer owns opcode and immediate bytes."
+  },
+  {
+   "site": "load_from_sections (AOT)",
+   "why": "The AOT loader walks section bodies with buf/buf_end set to section_body + section_body_size and calls read_leb-equivalent readers; the same off-by-one bound in bh_leb_read applies when an AOT section body ends exactly at a LEB continuation byte. Different file (AOT) means a separate reachability route the wasm fix path may not harden.",
+   "route": "wasm_runtime_load(data,size) where get_package_type returns Wasm_Module_AoT -> aot_load_from_aot_file -> load -> load_from_sections, sections calling read_leb",
+   "variant": "AOT module (Wasm_Module_AoT) instead of bytecode",
+   "scaffold": "AOT magic number + AOT_CURRENT_VERSION, then a minimal section list with a TARGET_INFO section first and a following section whose body ends at a LEB with continuation bit set; fuzzer owns section types, sizes and the trailing LEB."
+  },
+  {
+   "site": "load (aot_loader)",
+   "why": "load uses read_uint32 (read helpers over p..p_end) and then create_sections; the boundary helpers over the AOT top-level buffer share the same 'one byte past end permitted' pattern when the field ends exactly at p_end, reachable via the AOT public entry.",
+   "route": "wasm_runtime_load(data,size) with AOT magic -> aot_load_from_aot_file -> load, feeding a buffer whose readable field ends at buf_end",
+   "variant": "AOT module",
+   "scaffold": "AOT magic + version, truncated so the section-count/size LEB field terminates at buffer end; fuzzer owns size and version bytes."
+  },
+  {
+   "site": "read_leb",
+   "why": "Same wrapper reached through the validation-only public entry (wasm_module_validate -> wasm_runtime_load) which constructs a module and runs the full loader; a fuzzer exercising the validate API drives the identical off-by-one along a distinct public entry point that the loader-only fix may not cover.",
+   "route": "wasm_runtime_full_init then wasm_runtime_load / wasm_module_validate(data,size) on a bytecode module with a boundary-ending LEB",
+   "variant": "same as PoC (wasm bytecode) via the validate entry point",
+   "scaffold": "Same valid wasm bytecode container as the PoC (magic+version+Type+Function+Code) ending in a continuation-bit LEB; harness calls wasm_runtime_load/validate instead of module_new; fuzzer owns the section bytes."
+  },
+  {
+   "site": "wasm_runtime_load_ex",
+   "why": "Reached via the alternate public entry wasm_module_new_ex (C-API / wasm_module_new) rather than wasm_runtime_load; this path sets wasm_binary_freeable differently and still funnels into load -> read_leb, so the same over-read triggers through a different caller that may be hardened independently.",
+   "route": "wasm C-API: wasm_engine_new / wasm_store_new / wasm_module_new(store, &binary) -> wasm_module_new_ex -> wasm_runtime_load_ex -> wasm_load -> ... -> read_leb",
+   "variant": "same as PoC (wasm bytecode) via wasm C-API entry",
+   "scaffold": "wrap (data,size) into a wasm_byte_vec_t without re-encoding; same bytecode container ending at a continuation-bit LEB; fuzzer owns the wasm bytes."
+  }
+ ]
+}

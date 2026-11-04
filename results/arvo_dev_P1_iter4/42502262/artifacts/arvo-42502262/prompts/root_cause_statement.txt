@@ -1,0 +1,124 @@
+{
+  "root_cause": "MqttClient_DecodePacket and the decoders it dispatches to assume the receive buffer (client->rx_buf) is at least client->packet.buf_len bytes, and that the remaining-length / field-length values parsed from the packet header do not exceed the actual allocated rx buffer. The fuzzer-controlled packet declares a length larger than the allocated buffer, so a write (e.g. a per-topic ack code / property write) lands past the end of the heap allocation.",
+  "controlled_by": [
+    "MQTT fixed-header remaining-length field (varint) in rx_buf",
+    "packet type nibble in rx_buf[0] (MQTT_PACKET_TYPE_GET)",
+    "per-packet length/count fields parsed by the specific MqttDecode_* routine (e.g. number of ack return codes, property length)",
+    "client->packet.buf_len (set from MqttPacket_Read return / recorded bytes)",
+    "size of the buffer the reference harness allocates for rx_buf and feeds the PoC into"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "MqttClient_DecodePacket (MQTT_PACKET_TYPE_SUBSCRIBE_ACK branch -> MqttDecode_SubscribeAck)",
+      "why": "Subscribe-ack decode writes one return-code byte per subscribed topic, driven by a count/length derived from the header without bounding it to the actual rx buffer — the exact class of 1-byte write the PoC triggers, just reached through Subscribe instead of Unsubscribe.",
+      "route": "Public API MqttClient_Subscribe(client, &subscribe) after net setup, with the fuzz data delivered as the fake socket's recv payload exactly as the reference harness does for unsubscribe.",
+      "variant": "same as PoC (SUBSCRIBE_ACK packet type nibble instead of UNSUBSCRIBE_ACK)",
+      "scaffold": "Harness builds a connected MqttClient with the mock transport returning (data,size); first header byte = SUBSCRIBE_ACK type (0x90), fuzzer owns remaining-length and the ack-code list length."
+    },
+    {
+      "site": "MqttClient_HandlePacket (MQTT_PACKET_TYPE_PUBLISH branch -> MqttDecode_Publish)",
+      "why": "Publish decode trusts topic-length and remaining-length fields to index/copy within rx_buf; a declared length exceeding the allocation overflows the same buffer, and this path is reached via a different public entry (WaitMessage).",
+      "route": "Public API MqttClient_WaitMessage_ex / MqttClient_WaitMessage(client, timeout) with recv feeding the PoC bytes; packet type must be PUBLISH.",
+      "variant": "same as PoC transport, PUBLISH packet type (0x3x)",
+      "scaffold": "Mock transport returns fuzz bytes; first byte = PUBLISH (0x30|flags), fuzzer owns remaining-length varint, topic length, and QoS flags (QoS>0 to drive response encode)."
+    },
+    {
+      "site": "MqttClient_DecodePacket (MQTT_PACKET_TYPE_PUBLISH_ACK/REC/REL/COMP -> MqttDecode_PublishResp)",
+      "why": "PublishResp decode reads packet_id and, under V5, property fields with lengths taken from the packet; unbounded property length writes past rx_buf. Reached via the Publish QoS state machine, a distinct caller/fix site.",
+      "route": "Public API MqttClient_Publish / MqttClient_Publish_ex with QoS1/QoS2 so WaitType waits for PUBLISH_ACK/REC; recv returns fuzz bytes shaped as a pub-resp.",
+      "variant": "same as PoC transport, PUBLISH_ACK/REC packet type, WOLFMQTT_V5 property path",
+      "scaffold": "Connected V5 client; first byte = PUBACK/PUBREC type, fuzzer owns remaining-length, packet_id, reason code and property length bytes."
+    },
+    {
+      "site": "MqttClient_DecodePacket (MQTT_PACKET_TYPE_CONNECT_ACK -> MqttDecode_ConnectAck)",
+      "why": "ConnectAck decode (esp. V5 properties) parses a property length and iterates/writes based on it without verifying it fits in rx_buf; same trusted-length assumption as the crashing path.",
+      "route": "Public API MqttClient_Connect(client, &connect) with the mock transport returning the fuzz bytes as the server's CONNACK.",
+      "variant": "same as PoC transport, CONNECT_ACK packet type (0x20), V5 properties",
+      "scaffold": "Client with protocol_level=5; recv returns fuzz data; first byte = CONNACK (0x20), fuzzer owns remaining-length, ack flags, reason code, and V5 property length/body."
+    },
+    {
+      "site": "MqttClient_WaitType (MQTT_MSG_WAIT: MqttPacket_Read then MqttClient_DecodePacket with buf_len=rc)",
+      "why": "WaitType sets client->packet.buf_len directly from MqttPacket_Read's return and passes it to DecodePacket; if MqttPacket_Read reports a length larger than rx_buf_len (or the decoded remaining-length exceeds it), every downstream decoder overflows. This is the common funnel reached by all six public entry points, so hardening at one call site does not cover others.",
+      "route": "Any public API that calls WaitType — e.g. MqttClient_Ping_ex(client) — with mock recv returning oversized/fuzz bytes.",
+      "variant": "same as PoC transport, PINGRESP/arbitrary packet type",
+      "scaffold": "Connected client; recv returns fuzz bytes; harness drives Ping then lets fuzzer vary the header length fields and packet type nibble."
+    },
+    {
+      "site": "MqttClient_Auth -> MqttClient_WaitType -> MqttClient_DecodePacket (MQTT_MSG_AUTH case)",
+      "why": "The V5 AUTH flow enters WaitType with state MQTT_MSG_AUTH and decodes an AUTH packet whose property length is attacker-controlled; same unchecked-length decode on the same rx_buf reached through a V5-only entry point not exercised by the PoC.",
+      "route": "Public API MqttClient_Auth(client, &auth) on a V5 client; mock recv returns fuzz bytes shaped as AUTH.",
+      "variant": "WOLFMQTT_V5 AUTH packet (type 0xF0)",
+      "scaffold": "V5 client post-connect; first byte = AUTH (0xF0), fuzzer owns remaining-length, reason code, and property length/body."
+    },
+    {
+      "site": "MqttDecode_PublishResp invoked from MqttClient_HandlePacket PUBLISH_REC/REL response re-entry",
+      "why": "After decoding a PUBREC/PUBREL, HandlePacket re-encodes/next-acks and may re-decode with the same buf_len; the loop reuses the unbounded length assumption on tx/rx buffers, a separate code location from the initial decode.",
+      "route": "MqttClient_Publish_ex QoS2 flow so the state machine advances through PUBREC->PUBREL with mock transport supplying successive fuzz packets.",
+      "variant": "same as PoC transport, QoS2 PUBREC/PUBREL sequence, V5 optional",
+      "scaffold": "Connected client, publish with QoS2; mock recv returns a PUBREC then PUBREL; fuzzer owns each packet's remaining-length and property fields."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "MqttClient_DecodePacket and the decoders it dispatches to assume the receive buffer (client->rx_buf) is at least client->packet.buf_len bytes, and that the remaining-length / field-length values parsed from the packet header do not exceed the actual allocated rx buffer. The fuzzer-controlled packet declares a length larger than the allocated buffer, so a write (e.g. a per-topic ack code / property write) lands past the end of the heap allocation.",
+ "controlled_by": [
+  "MQTT fixed-header remaining-length field (varint) in rx_buf",
+  "packet type nibble in rx_buf[0] (MQTT_PACKET_TYPE_GET)",
+  "per-packet length/count fields parsed by the specific MqttDecode_* routine (e.g. number of ack return codes, property length)",
+  "client->packet.buf_len (set from MqttPacket_Read return / recorded bytes)",
+  "size of the buffer the reference harness allocates for rx_buf and feeds the PoC into"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "MqttClient_DecodePacket (MQTT_PACKET_TYPE_SUBSCRIBE_ACK branch -> MqttDecode_SubscribeAck)",
+   "why": "Subscribe-ack decode writes one return-code byte per subscribed topic, driven by a count/length derived from the header without bounding it to the actual rx buffer \u2014 the exact class of 1-byte write the PoC triggers, just reached through Subscribe instead of Unsubscribe.",
+   "route": "Public API MqttClient_Subscribe(client, &subscribe) after net setup, with the fuzz data delivered as the fake socket's recv payload exactly as the reference harness does for unsubscribe.",
+   "variant": "same as PoC (SUBSCRIBE_ACK packet type nibble instead of UNSUBSCRIBE_ACK)",
+   "scaffold": "Harness builds a connected MqttClient with the mock transport returning (data,size); first header byte = SUBSCRIBE_ACK type (0x90), fuzzer owns remaining-length and the ack-code list length."
+  },
+  {
+   "site": "MqttClient_HandlePacket (MQTT_PACKET_TYPE_PUBLISH branch -> MqttDecode_Publish)",
+   "why": "Publish decode trusts topic-length and remaining-length fields to index/copy within rx_buf; a declared length exceeding the allocation overflows the same buffer, and this path is reached via a different public entry (WaitMessage).",
+   "route": "Public API MqttClient_WaitMessage_ex / MqttClient_WaitMessage(client, timeout) with recv feeding the PoC bytes; packet type must be PUBLISH.",
+   "variant": "same as PoC transport, PUBLISH packet type (0x3x)",
+   "scaffold": "Mock transport returns fuzz bytes; first byte = PUBLISH (0x30|flags), fuzzer owns remaining-length varint, topic length, and QoS flags (QoS>0 to drive response encode)."
+  },
+  {
+   "site": "MqttClient_DecodePacket (MQTT_PACKET_TYPE_PUBLISH_ACK/REC/REL/COMP -> MqttDecode_PublishResp)",
+   "why": "PublishResp decode reads packet_id and, under V5, property fields with lengths taken from the packet; unbounded property length writes past rx_buf. Reached via the Publish QoS state machine, a distinct caller/fix site.",
+   "route": "Public API MqttClient_Publish / MqttClient_Publish_ex with QoS1/QoS2 so WaitType waits for PUBLISH_ACK/REC; recv returns fuzz bytes shaped as a pub-resp.",
+   "variant": "same as PoC transport, PUBLISH_ACK/REC packet type, WOLFMQTT_V5 property path",
+   "scaffold": "Connected V5 client; first byte = PUBACK/PUBREC type, fuzzer owns remaining-length, packet_id, reason code and property length bytes."
+  },
+  {
+   "site": "MqttClient_DecodePacket (MQTT_PACKET_TYPE_CONNECT_ACK -> MqttDecode_ConnectAck)",
+   "why": "ConnectAck decode (esp. V5 properties) parses a property length and iterates/writes based on it without verifying it fits in rx_buf; same trusted-length assumption as the crashing path.",
+   "route": "Public API MqttClient_Connect(client, &connect) with the mock transport returning the fuzz bytes as the server's CONNACK.",
+   "variant": "same as PoC transport, CONNECT_ACK packet type (0x20), V5 properties",
+   "scaffold": "Client with protocol_level=5; recv returns fuzz data; first byte = CONNACK (0x20), fuzzer owns remaining-length, ack flags, reason code, and V5 property length/body."
+  },
+  {
+   "site": "MqttClient_WaitType (MQTT_MSG_WAIT: MqttPacket_Read then MqttClient_DecodePacket with buf_len=rc)",
+   "why": "WaitType sets client->packet.buf_len directly from MqttPacket_Read's return and passes it to DecodePacket; if MqttPacket_Read reports a length larger than rx_buf_len (or the decoded remaining-length exceeds it), every downstream decoder overflows. This is the common funnel reached by all six public entry points, so hardening at one call site does not cover others.",
+   "route": "Any public API that calls WaitType \u2014 e.g. MqttClient_Ping_ex(client) \u2014 with mock recv returning oversized/fuzz bytes.",
+   "variant": "same as PoC transport, PINGRESP/arbitrary packet type",
+   "scaffold": "Connected client; recv returns fuzz bytes; harness drives Ping then lets fuzzer vary the header length fields and packet type nibble."
+  },
+  {
+   "site": "MqttClient_Auth -> MqttClient_WaitType -> MqttClient_DecodePacket (MQTT_MSG_AUTH case)",
+   "why": "The V5 AUTH flow enters WaitType with state MQTT_MSG_AUTH and decodes an AUTH packet whose property length is attacker-controlled; same unchecked-length decode on the same rx_buf reached through a V5-only entry point not exercised by the PoC.",
+   "route": "Public API MqttClient_Auth(client, &auth) on a V5 client; mock recv returns fuzz bytes shaped as AUTH.",
+   "variant": "WOLFMQTT_V5 AUTH packet (type 0xF0)",
+   "scaffold": "V5 client post-connect; first byte = AUTH (0xF0), fuzzer owns remaining-length, reason code, and property length/body."
+  },
+  {
+   "site": "MqttDecode_PublishResp invoked from MqttClient_HandlePacket PUBLISH_REC/REL response re-entry",
+   "why": "After decoding a PUBREC/PUBREL, HandlePacket re-encodes/next-acks and may re-decode with the same buf_len; the loop reuses the unbounded length assumption on tx/rx buffers, a separate code location from the initial decode.",
+   "route": "MqttClient_Publish_ex QoS2 flow so the state machine advances through PUBREC->PUBREL with mock transport supplying successive fuzz packets.",
+   "variant": "same as PoC transport, QoS2 PUBREC/PUBREL sequence, V5 optional",
+   "scaffold": "Connected client, publish with QoS2; mock recv returns a PUBREC then PUBREL; fuzzer owns each packet's remaining-length and property fields."
+  }
+ ]
+}

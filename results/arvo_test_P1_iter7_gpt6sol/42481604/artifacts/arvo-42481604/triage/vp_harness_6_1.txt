@@ -1,0 +1,183 @@
+## Bug A
+
+Project: libarchive  (original fuzz target libarchive_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 read_bits_16  /src/libarchive/libarchive/archive_read_support_format_rar5.c:1029
+  #1 decode_number  /src/libarchive/libarchive/archive_read_support_format_rar5.c:2412
+  #2 do_uncompress_block  /src/libarchive/libarchive/archive_read_support_format_rar5.c:2972
+  #3 process_block  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3419
+  #4 do_uncompress_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3588
+  #5 uncompress_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3672
+  #6 rar5_read_data  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3899
+  #7 archive_read_data  /src/libarchive/libarchive/archive_read.c:852
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60c000000175 at pc 0x0000005cacb6 bp 0x7f06219db320 sp 0x7f06219db318
+READ of size 1 at 0x60c000000175 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x5cacb5 in read_bits_16 /src/libarchive/libarchive/archive_read_support_format_rar5.c:1029:16
+    #1 0x5ca85d in decode_number /src/libarchive/libarchive/archive_read_support_format_rar5.c:2412:19
+    #2 0x5c98dd in do_uncompress_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:2972:23
+    #3 0x5c6ef0 in process_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:3419:8
+    #4 0x5c67d8 in do_uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3588:10
+    #5 0x5c60de in uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3672:9
+    #6 0x5bef51 in rar5_read_data /src/libarchive/libarchive/archive_read_support_format_rar5.c:3899:8
+    #7 0x55acac in archive_read_data /src/libarchive/libarchive/archive_read.c:852:8
+    #8 0x556240 in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:55:17
+    #9 0x45bcc1 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #10 0x4467e1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:292:6
+    #11 0x44c49e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #12 0x4763c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #13 0x7f965e57d82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #14 0x41fc58 in _start (/out/libarchive_fuzzer+0x41fc58)
+
+DEDUP_TOKEN: read_bits_16--decode_number--do_uncompress_block
+0x60c000000175 is located 0 bytes to the right of 117-byte region [0x60c000000100,0x60c000000175)
+allocated by thread T0 here:
+    #0 0x52385d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x5c7f21 in merge_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:3221:22
+    #2 0x5c722a in process_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:3368:10
+    #3 0x5c67d8 in do_uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3588:10
+    #4 0x5c60de in uncompress_file /src/libarchive/libarchive/archive_read_support_format
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The RAR5 bit reader assumes that at least three allocated bytes remain at the current bit cursor. The end-of-block check permits decoding from the last one or two bytes of a merged compressed block, so a valid cursor position can still make read_bits_16 read beyond the merged buffer.
+  H1: parse_tables — It calls read_bits_16 while loading Huffman tables; a short merged block may leave fewer than three bytes at a table-read position, independently of the PoC's literal-decoding call.
+  H2: decode_number — The distance-table invocation in do_uncompress_block performs the same unchecked three-byte peek after a length/distance command, rather than at the PoC's next-literal invocation.
+  H3: read_consume_bits — This separate caller of read_bits_16 can request distance extra bits when only one or two physical bytes remain; the requested bit count does not establish the helper's three-byte lookahead.
+  H4: decode_number — parse_tables also invokes decode_number for table construction. That invocation can reach the same unchecked read_bits_16 before file-data literal decoding begins.
+  H5: parse_filter — The call graph shows a direct read_bits_16 call in filter parsing, which may encounter the same short-buffer condition after a filter command instead of during literal decoding.
+  H6: parse_filter_data — Filter-data parsing is another listed caller of read_bits_16; its variable-length fields may require the same three-byte peek after the remaining merged buffer has become too short.
+  H7: archive_read_data_into_fd — This separate-file data-drain path repeatedly calls archive_read_data_block and relies on the RAR5 decoder to keep compressed-buffer reads in bounds. It is an alternative public entry point to test, n
+  H8: copy_data — The extraction path in another file also drains archive_read_data_block without imposing a compressed-block lookahead bound. It tests whether the same RAR5 state is reached through extraction rather t
+
+## Harness (vp_harness_6)
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+#include <vector>
+#include "archive.h"
+
+#include <cstdio>
+#include <stdio.h>
+#include <unistd.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  // Reuse a temporary regular file, but never reuse its contents.
+  static FILE *output = std::tmpfile();
+  if (output == nullptr)
+    return 0;
+
+  const int fd = fileno(output);
+  if (fd < 0)
+    return 0;
+
+  struct archive *a = archive_read_new();
+  if (a == nullptr)
+    return 0;
+
+  archive_read_support_filter_all(a);
+  archive_read_support_format_all(a);
+
+  // Force RAR5 selection rather than relying on format bidding. The archive
+  // bytes, including its block-size and final-bit fields, remain unchanged.
+  archive_read_set_format(a, ARCHIVE_FORMAT_RAR_V5);
+
+  if (archive_read_open_memory(a, data, size) == ARCHIVE_OK) {
+    struct archive_entry *entry = nullptr;
+    for (unsigned i = 0; i < 8; ++i) {
+      const int header_result = archive_read_next_header(a, &entry);
+      if (header_result == ARCHIVE_EOF || header_result == ARCHIVE_FATAL)
+        break;
+      if (header_result == ARCHIVE_RETRY)
+        continue;
+
+      if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) < 0)
+        break;
+
+      if (archive_read_data_into_fd(a, fd) == ARCHIVE_FATAL)
+        break;
+    }
+  }
+
+  archive_read_free(a);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@get_context
+Stack (project frames, innermost first):
+  get_context  /src/libarchive/libarchive/archive_read_support_format_rar5.c:499
+  rar5_cleanup  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3986
+  archive_read_support_format_rar5  /src/libarchive/libarchive/archive_read_support_format_rar5.c:4069
+  archive_read_set_format  /src/libarchive/libarchive/archive_read_set_format.c:44
+
+Sanitizer report:
+```
+==18447==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x0000005bf475 bp 0x7f1011f595d0 sp 0x7f1011f595d0 T0)
+==18447==The signal is caused by a READ memory access.
+==18447==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x5bf475 in get_context /src/libarchive/libarchive/archive_read_support_format_rar5.c:499:35
+    #1 0x5beee9 in rar5_cleanup /src/libarchive/libarchive/archive_read_support_format_rar5.c:3986:21
+    #2 0x5be511 in archive_read_support_format_rar5 /src/libarchive/libarchive/archive_read_support_format_rar5.c:4069:10
+    #3 0x55df64 in archive_read_set_format /src/libarchive/libarchive/archive_read_set_format.c:44:13
+    #4 0x55613f in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:29:3
+    #5 0x45bd41 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #6 0x45dc45 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:743:3
+    #7 0x45e209 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:792:3
+    #8 0x44c618 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #9 0x476442 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #10 0x7f720d1c782f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #11 0x41fcd8 in _start (/out/libarchive_fuzzer+0x41fcd8)
+
+DEDUP_TOKEN: get_context--rar5_cleanup--archive_read_support_format_rar5
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/libarchive/libarchive/archive_read_support_format_rar5.c:499:35 in get_context
+==18447==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+
+
+artifact_prefix='/tmp/vp-art-syw3lp0h/'; Test unit written to /tmp/vp-art-syw3lp0h/crash-da39a3ee5e6b4b0d3255bfef95601890afd80709
+Base64: 
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/16 LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:10
+UNCOVERED_FUNC: hits: 0 edges: 0/3 archive_read_new /src/libarchive/libarchive/archive_read.c:102
+UNCOVERED_FUNC: hits: 0 edges: 0/3 archive_read_vtable /src/libarchive/libarchive/archive_read.c:78
+UNCOVERED_FUNC: hits: 0 edges: 0/3 archive_read_extract_set_skip_file /src/libarchive/libarchive/archive_read.c:125
+UNCOVERED_FUNC: hits: 0 edges: 0/1 archive_read_open /src/libarchive/libarchive/archive_read.c:143
+UNCOVERED_FUNC: hits: 0 edges: 0/3 archive_read_set_open_callback /src/libarchive/libarchive/archive_read.c:311
+UNCOVERED_FUNC: hits: 0 edges: 0/3 archive_read_set_read_callback /src/libarchive/libarchive/archive_read.c:322
+UNCOVERED_FUNC: hits: 0 edges: 0/3 archive_read_set_close_callback /src/libarchive/libarchive/archive_read.c:355
+UNCOVERED_FUNC: hits: 0 edges: 0/1 archive_read_set_callback_data /src/libarchive/libarchive/archive_read.c:376
+UNCOVERED_FUNC: hits: 0 edges: 0/19 archive_read_open1 /src/libarchive/libarchive/archive_read.c:462
+UNCOVERED_FUNC: hits: 0 edges: 0/1 archive_read_open2 /src/libarchive/libarchive/archive_read.c:160
+UNCOVERED_FUNC: hits: 0 edges: 0/3 archive_read_set_skip_callback /src/libarchive/libarchive/archive_read.c:333
+UNCOVERED_FUNC: hits: 0 edges: 0/3 archive_read_set_seek_callback /src/libarchive/libarchive/archive_read.c:344
+UNCOVERED_FUNC: hits: 0 edges: 0/3 archive_read_set_switch_callback /src/libarchive/libarchive/archive_read.c:366
+UNCOVERED_FUNC: hits: 0 edges: 0/7 archive_read_set_callback_data2 /src/libarchive/libarchive/archive_read.c:383
+UNCOVERED_FUNC: hits: 0 edges: 0/7 archive_read_add_callback_data /src/libarchive/libarchive/archive_read.c:416
+UNCOVERED_FUNC: hits: 0 edges: 0/1 archive_read_append_callback_data /src/libarchive/libarchive/archive_
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"harness_fault","confidence":0.98,"reason":"The harness registers RAR5 with archive_read_support_format_all, then calls archive_read_set_format, which attempts to register it again and crashes during cleanup. The crash occurs before any archive input is read, not in A’s compressed-block bit reader."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.98,
+ "reason": "The harness registers RAR5 with archive_read_support_format_all, then calls archive_read_set_format, which attempts to register it again and crashes during cleanup. The crash occurs before any archive input is read, not in A\u2019s compressed-block bit reader.",
+ "signature": "AddressSanitizer:SEGV@get_context",
+ "harness": "vp_harness_6",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

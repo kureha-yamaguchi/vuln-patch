@@ -1,0 +1,124 @@
+{
+  "root_cause": "The LEB reader family and their callers assume that when a section/body is dispatched for parsing, the current byte pointer (io_bytes) still lies at or before i_end, so the `while (ptr < i_end)` guard protects the dereference. When a section pointer or bounds pair is left stale/unset (e.g. an element segment whose stored elementSection pointer is NULL or already past elementSectionEnd, or wasm/wasmEnd mismatched), `ptr` can start at a bogus address and the loop either reads out of bounds or dereferences an invalid pointer.",
+  "controlled_by": [
+    "io_module->numElementSegments (count trusted from the element section header)",
+    "io_module->elementSection / elementSectionEnd pointer pair set during parse",
+    "the element-section payload bytes (index / numElements / functionIndex LEBs)",
+    "the code-section function body wasm / wasmEnd bounds",
+    "GetOpInfo dispatch selecting the FC extended-opcode compiler"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "InitElements",
+      "why": "InitElements loops numElementSegments times over elementSection..elementSectionEnd and calls ReadLEB_u32 without verifying the section pointer pair was validly populated; a module whose element segment count is set but whose section bytes were truncated/consumed leaves bytes>=end or a NULL base, making ReadLebUnsigned dereference a stale pointer. This is reached via m3_LoadModule, a different public entry than the crash's compile path.",
+      "route": "LLVMFuzzerTestOneInput -> m3_ParseModule then m3_LoadModule(runtime, module); supply a module with a well-formed element section header declaring segments but a truncated/empty element payload so elementSection advances past elementSectionEnd before the inner ReadLEB_u32 calls.",
+      "variant": "same as PoC (wasm binary with element section, driven through m3_LoadModule)",
+      "scaffold": "\\0asm + version; type section; function section; a minimal code section; and an element section (id 9) whose vector count LEB claims >=1 segment but whose body bytes are short; fuzzer owns the element payload and segment count."
+    },
+    {
+      "site": "ReadLEB_u32",
+      "why": "ReadLEB_u32 forwards io_bytes/i_end straight to ReadLebUnsigned and is called from many Compile_* operator handlers (Compile_Branch, Compile_BranchTable, Compile_Load_Store, Compile_Get/SetLocal, CompileLocals) that all trust o->wasm < o->wasmEnd; any operator reached mid-body with a stale wasm pointer hits the same unguarded dereference along a fix-unhardened path.",
+      "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements -> (operator compiler e.g. Compile_BranchTable) -> ReadLEB_u32; craft a function body ending with a br_table/branch whose immediate LEB is at the very end of the body.",
+      "variant": "same as PoC (code-section body, non-FC opcodes)",
+      "scaffold": "valid type+function+code sections; a single function body containing a branch/branch_table opcode followed by truncated LEB immediates right at wasmEnd; fuzzer owns opcode selection and immediate bytes."
+    },
+    {
+      "site": "CompileLocals",
+      "why": "CompileLocals calls ReadLEB_u32 on the function body to read local declarations and assumes the body bounds are valid; it runs before CompileBlockStatements, so a body whose header LEBs are truncated reaches ReadLebUnsigned with wasm==wasmEnd or beyond on the same unfixed helper.",
+      "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileLocals -> ReadLEB_u32; provide a function whose body declares a locals count but is truncated before the type/count LEBs.",
+      "variant": "same as PoC (function body locals prologue)",
+      "scaffold": "type section with one func type; function section referencing it; code section with a body whose size LEB covers only a partial locals vector; fuzzer owns the locals count/type bytes."
+    },
+    {
+      "site": "Parse_InitExpr",
+      "why": "Parse_InitExpr feeds an init expression into CompileBlockStatements (expression mode, o->function == NULL), driving the same operator compilers and ReadLEB_u32 reads over a bytes/end pair taken from a global/element/data init expression that can be truncated — the same trusted-bounds assumption on a different parse path.",
+      "route": "LLVMFuzzerTestOneInput -> m3_ParseModule/m3_LoadModule -> Parse_InitExpr -> CompileBlockStatements; craft a global section whose init expression body is truncated after a const opcode.",
+      "variant": "wasm with global/element init expression (expression-evaluation mode)",
+      "scaffold": "\\0asm + version; a global section (id 6) with one global whose init expr is a const opcode with missing/truncated LEB operand and no end byte before the section boundary; fuzzer owns the init-expr bytes."
+    },
+    {
+      "site": "Compile_ExtendedOpcode",
+      "why": "This is the exact PoC dispatch frame (0xfc prefix) but it has no indexed caller and is under-fuzzed; after Read_u8 it builds i_opcode and calls GetOpInfo(i_opcode)->compiler via a function pointer with no bounds/NULL discipline on the subsequent compiler's LEB reads — the FC branch reaches equivalent LEB code that the fix did not harden for every FC sub-opcode.",
+      "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements -> (opinfo->compiler for 0xfc) -> Compile_ExtendedOpcode -> (sub-compiler) -> ReadLEB_u32; craft a body whose last opcode is 0xfc with a sub-opcode and truncated immediates.",
+      "variant": "same as PoC (0xfc extended opcode in a function body)",
+      "scaffold": "valid type/function/code sections; function body ending in 0xfc <subop> with the operand LEB(s) running off wasmEnd; fuzzer owns the FC sub-opcode byte and the trailing immediate bytes."
+    },
+    {
+      "site": "CompileFunction",
+      "why": "CompileFunction reads the code size LEB with ReadLEB_u32 over o->wasm/o->wasmEnd set from io_function fields, then only asserts (d_m3Assert, compiled out in release) that size matches the body length; if wasm and wasmEnd were set inconsistently during parse the very first ReadLEB_u32 dereferences a stale pointer.",
+      "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> ReadLEB_u32; provide a function whose stored wasm pointer equals/exceeds wasmEnd (zero-length or mis-sized body in the code section).",
+      "variant": "same as PoC (code section with a degenerate body size)",
+      "scaffold": "type+function sections and a code section whose function body size LEB is zero or larger than the remaining bytes so wasm starts at/after wasmEnd; fuzzer owns the body size LEB."
+    },
+    {
+      "site": "ReadLEB_u7",
+      "why": "ReadLEB_u7 is the other direct caller of ReadLebUnsigned and is used throughout m3_ParseModule to read section ids/counts; it makes the identical `ptr < i_end` bound assumption on the raw module buffer, so a truncated section header reaches the same unfixed dereference during parsing rather than compilation.",
+      "route": "LLVMFuzzerTestOneInput -> m3_ParseModule -> ReadLEB_u7 -> ReadLebUnsigned; feed a module truncated immediately after the magic/version so a section-id or count LEB read runs to the buffer end.",
+      "variant": "same as PoC (raw module parse, pre-compile)",
+      "scaffold": "just \\0asm\\x01\\0\\0\\0 followed by a single section id byte with no length, or a section whose declared length overruns the buffer; fuzzer owns the trailing section-header bytes."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The LEB reader family and their callers assume that when a section/body is dispatched for parsing, the current byte pointer (io_bytes) still lies at or before i_end, so the `while (ptr < i_end)` guard protects the dereference. When a section pointer or bounds pair is left stale/unset (e.g. an element segment whose stored elementSection pointer is NULL or already past elementSectionEnd, or wasm/wasmEnd mismatched), `ptr` can start at a bogus address and the loop either reads out of bounds or dereferences an invalid pointer.",
+ "controlled_by": [
+  "io_module->numElementSegments (count trusted from the element section header)",
+  "io_module->elementSection / elementSectionEnd pointer pair set during parse",
+  "the element-section payload bytes (index / numElements / functionIndex LEBs)",
+  "the code-section function body wasm / wasmEnd bounds",
+  "GetOpInfo dispatch selecting the FC extended-opcode compiler"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "InitElements",
+   "why": "InitElements loops numElementSegments times over elementSection..elementSectionEnd and calls ReadLEB_u32 without verifying the section pointer pair was validly populated; a module whose element segment count is set but whose section bytes were truncated/consumed leaves bytes>=end or a NULL base, making ReadLebUnsigned dereference a stale pointer. This is reached via m3_LoadModule, a different public entry than the crash's compile path.",
+   "route": "LLVMFuzzerTestOneInput -> m3_ParseModule then m3_LoadModule(runtime, module); supply a module with a well-formed element section header declaring segments but a truncated/empty element payload so elementSection advances past elementSectionEnd before the inner ReadLEB_u32 calls.",
+   "variant": "same as PoC (wasm binary with element section, driven through m3_LoadModule)",
+   "scaffold": "\\0asm + version; type section; function section; a minimal code section; and an element section (id 9) whose vector count LEB claims >=1 segment but whose body bytes are short; fuzzer owns the element payload and segment count."
+  },
+  {
+   "site": "ReadLEB_u32",
+   "why": "ReadLEB_u32 forwards io_bytes/i_end straight to ReadLebUnsigned and is called from many Compile_* operator handlers (Compile_Branch, Compile_BranchTable, Compile_Load_Store, Compile_Get/SetLocal, CompileLocals) that all trust o->wasm < o->wasmEnd; any operator reached mid-body with a stale wasm pointer hits the same unguarded dereference along a fix-unhardened path.",
+   "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements -> (operator compiler e.g. Compile_BranchTable) -> ReadLEB_u32; craft a function body ending with a br_table/branch whose immediate LEB is at the very end of the body.",
+   "variant": "same as PoC (code-section body, non-FC opcodes)",
+   "scaffold": "valid type+function+code sections; a single function body containing a branch/branch_table opcode followed by truncated LEB immediates right at wasmEnd; fuzzer owns opcode selection and immediate bytes."
+  },
+  {
+   "site": "CompileLocals",
+   "why": "CompileLocals calls ReadLEB_u32 on the function body to read local declarations and assumes the body bounds are valid; it runs before CompileBlockStatements, so a body whose header LEBs are truncated reaches ReadLebUnsigned with wasm==wasmEnd or beyond on the same unfixed helper.",
+   "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileLocals -> ReadLEB_u32; provide a function whose body declares a locals count but is truncated before the type/count LEBs.",
+   "variant": "same as PoC (function body locals prologue)",
+   "scaffold": "type section with one func type; function section referencing it; code section with a body whose size LEB covers only a partial locals vector; fuzzer owns the locals count/type bytes."
+  },
+  {
+   "site": "Parse_InitExpr",
+   "why": "Parse_InitExpr feeds an init expression into CompileBlockStatements (expression mode, o->function == NULL), driving the same operator compilers and ReadLEB_u32 reads over a bytes/end pair taken from a global/element/data init expression that can be truncated \u2014 the same trusted-bounds assumption on a different parse path.",
+   "route": "LLVMFuzzerTestOneInput -> m3_ParseModule/m3_LoadModule -> Parse_InitExpr -> CompileBlockStatements; craft a global section whose init expression body is truncated after a const opcode.",
+   "variant": "wasm with global/element init expression (expression-evaluation mode)",
+   "scaffold": "\\0asm + version; a global section (id 6) with one global whose init expr is a const opcode with missing/truncated LEB operand and no end byte before the section boundary; fuzzer owns the init-expr bytes."
+  },
+  {
+   "site": "Compile_ExtendedOpcode",
+   "why": "This is the exact PoC dispatch frame (0xfc prefix) but it has no indexed caller and is under-fuzzed; after Read_u8 it builds i_opcode and calls GetOpInfo(i_opcode)->compiler via a function pointer with no bounds/NULL discipline on the subsequent compiler's LEB reads \u2014 the FC branch reaches equivalent LEB code that the fix did not harden for every FC sub-opcode.",
+   "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> CompileBlockStatements -> (opinfo->compiler for 0xfc) -> Compile_ExtendedOpcode -> (sub-compiler) -> ReadLEB_u32; craft a body whose last opcode is 0xfc with a sub-opcode and truncated immediates.",
+   "variant": "same as PoC (0xfc extended opcode in a function body)",
+   "scaffold": "valid type/function/code sections; function body ending in 0xfc <subop> with the operand LEB(s) running off wasmEnd; fuzzer owns the FC sub-opcode byte and the trailing immediate bytes."
+  },
+  {
+   "site": "CompileFunction",
+   "why": "CompileFunction reads the code size LEB with ReadLEB_u32 over o->wasm/o->wasmEnd set from io_function fields, then only asserts (d_m3Assert, compiled out in release) that size matches the body length; if wasm and wasmEnd were set inconsistently during parse the very first ReadLEB_u32 dereferences a stale pointer.",
+   "route": "LLVMFuzzerTestOneInput -> m3_FindFunction -> CompileFunction -> ReadLEB_u32; provide a function whose stored wasm pointer equals/exceeds wasmEnd (zero-length or mis-sized body in the code section).",
+   "variant": "same as PoC (code section with a degenerate body size)",
+   "scaffold": "type+function sections and a code section whose function body size LEB is zero or larger than the remaining bytes so wasm starts at/after wasmEnd; fuzzer owns the body size LEB."
+  },
+  {
+   "site": "ReadLEB_u7",
+   "why": "ReadLEB_u7 is the other direct caller of ReadLebUnsigned and is used throughout m3_ParseModule to read section ids/counts; it makes the identical `ptr < i_end` bound assumption on the raw module buffer, so a truncated section header reaches the same unfixed dereference during parsing rather than compilation.",
+   "route": "LLVMFuzzerTestOneInput -> m3_ParseModule -> ReadLEB_u7 -> ReadLebUnsigned; feed a module truncated immediately after the magic/version so a section-id or count LEB read runs to the buffer end.",
+   "variant": "same as PoC (raw module parse, pre-compile)",
+   "scaffold": "just \\0asm\\x01\\0\\0\\0 followed by a single section id byte with no length, or a section whose declared length overruns the buffer; fuzzer owns the trailing section-header bytes."
+  }
+ ]
+}

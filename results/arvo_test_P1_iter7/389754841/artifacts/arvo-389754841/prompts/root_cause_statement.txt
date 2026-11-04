@@ -1,0 +1,124 @@
+{
+  "root_cause": "parseChallengeMessage validates targetDesc.offset+targetDesc.length and targetInfoDesc.offset+targetInfoDesc.length against size using UInt32 arithmetic that can overflow, so it trusts attacker-supplied offset/length fields to be in-bounds; the later assign/convert reads buffer+offset..offset+length which can point far outside the input buffer (the PoC's 0xC09F02... bufferdesc overflows the check).",
+  "controlled_by": [
+    "targetDesc.offset / targetDesc.length (bytes in the NTLM challenge TargetName BufferDesc)",
+    "targetInfoDesc.offset / targetInfoDesc.length (TargetInfo BufferDesc)",
+    "message.flags (NEGOTIATE_UNICODE / NEGOTIATE_TARGET bits selecting the assign vs convert path)",
+    "size of the base64-decoded challenge buffer",
+    "the WWW-Authenticate: NTLM <base64> header value in the HTTP response"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "Poco::Net::NTLMCredentials::parseChallengeMessage",
+      "why": "The targetInfoDesc branch does the same assign(buffer+offset, buffer+offset+length) with the same overflow-prone bound check; the PoC hits the targetDesc path, but a challenge with NEGOTIATE_TARGET set and a crafted targetInfoDesc reaches an unhardened assign on message.targetInfo.",
+      "route": "LLVMFuzzerTestOneInput builds an HTTPResponse from fuzz bytes, sets WWW-Authenticate: NTLM <base64 challenge>, calls HTTPCredentials::authenticate(request, response); supply flags with NEGOTIATE_TARGET and NTLM2_KEY and an out-of-range targetInfoDesc.",
+      "variant": "same as PoC (HTTP response with NTLM challenge) but with NEGOTIATE_TARGET flag set and crafted targetInfoDesc",
+      "scaffold": "Response text: a status line, 'WWW-Authenticate:NTLM ' + base64 of ('NTLMSSP\\0' + type=2 + valid targetDesc + flags with 0x800000|NTLM2 + 8-byte challenge + 8-byte reserved + oversized targetInfoDesc). Fuzzer owns the two bufferdesc offset/length dwords."
+    },
+    {
+      "site": "Poco::Net::NTLMCredentials::parseChallengeMessage",
+      "why": "The UNICODE path calls TextConverter::convert(buffer+targetDesc.offset, targetDesc.length,...) with the same unchecked offset/length; this is a different read primitive (convert vs string assign) the fix might not cover, reached by setting NEGOTIATE_UNICODE.",
+      "route": "Same HTTP authenticate route, but set NTLM_FLAG_NEGOTIATE_UNICODE in message.flags so the converter.convert branch runs on an out-of-bounds targetDesc.",
+      "variant": "HTTP NTLM challenge with NEGOTIATE_UNICODE flag",
+      "scaffold": "Same base64 challenge scaffold but flags has UNICODE bit set and targetDesc.offset+length overflow; fuzzer owns offset/length and the targetDesc.reserved field."
+    },
+    {
+      "site": "Poco::Net::SMTPClientSession::loginUsingNTLM",
+      "why": "This is the other caller of parseChallengeMessage (parallel entry point in a different file); it passes a server-supplied, base64-decoded challenge into the same vulnerable parser, so the identical OOB read is reachable via SMTP, a path the HTTP fix does not touch.",
+      "route": "Harness drives an SMTP client session (or directly calls loginUsingNTLM with a mocked server response) feeding fuzz bytes as the base64 NTLM challenge from the server.",
+      "variant": "SMTP AUTH NTLM dialect",
+      "scaffold": "Provide an SMTP server response containing a '334 ' base64 NTLM type-2 challenge; the base64 payload (the NTLMSSP challenge with crafted bufferdescs) is owned by the fuzzer."
+    },
+    {
+      "site": "Poco::Net::HTTPNTLMCredentials::createNTLMMessage",
+      "why": "This caller immediately uses challengeMsg.target and challengeMsg.targetInfo after parse returns true; even if parse is made safe, it assumes those members are well-formed and passes them into createNTLMv2Hash/createNTLMv2Response, so a partially-filled or inconsistent ChallengeMessage can propagate an unchecked buffer downstream.",
+      "route": "Same HTTP authenticate route; craft a challenge that parses successfully (bounds pass) but yields degenerate target/targetInfo to exercise the downstream hash/response builders.",
+      "variant": "HTTP NTLM challenge that passes parse with NTLM2_KEY flag",
+      "scaffold": "Valid NTLMSSP type-2 message with NTLM2_KEY flag set and minimal valid bufferdescs; fuzzer owns target/targetInfo contents and lengths within bounds."
+    },
+    {
+      "site": "Poco::Net::HTTPNTLMCredentials::authenticate",
+      "why": "The authenticate(request, response) overload extracts the NTLM params via HTTPAuthenticationParams and forwards substr(5) without validating that a well-formed challenge follows; it is the public entry that feeds attacker bytes straight into createNTLMMessage/parseChallengeMessage.",
+      "route": "Harness constructs HTTPResponse from fuzz data and calls _ntlm.authenticate(request, response) (or the two-arg overload) directly, mirroring the PoC header shape.",
+      "variant": "same as PoC",
+      "scaffold": "Build HTTPResponse with a WWW-Authenticate line whose value starts with 'NTLM '; fuzzer owns the base64 blob after 'NTLM '."
+    },
+    {
+      "site": "Poco::Net::HTTPCredentials::authenticate",
+      "why": "This is the outermost dispatcher reached by the PoC; it selects the NTLM branch via isNTLMCredentials and passes iter->second.substr(5) onward, assuming the header value is a valid scheme+token. It is the natural anchor entry and a different fix site than parseChallengeMessage.",
+      "route": "Harness: HTTPResponse from (data,size), HTTPCredentials creds; creds.authenticate(request, response) — exactly the PoC path.",
+      "variant": "same as PoC",
+      "scaffold": "Reuse the PoC header bytes as the response stream fed to HTTPResponse; fuzzer mutates the WWW-Authenticate value and the base64 payload."
+    },
+    {
+      "site": "Poco::Net::NTLMCredentials::fromBase64",
+      "why": "createNTLMMessage trusts fromBase64 to return a buffer whose size matches content; if fromBase64 can return a shorter-than-expected vector the subsequent &buffer[0]/buffer.size() passed to parseChallengeMessage still underlies the OOB math, so decode-length assumptions are a related unchecked site.",
+      "route": "Same HTTP authenticate route with a base64 value whose decoded length is near the minimum header size needed to pass the signature/type checks.",
+      "variant": "same as PoC with truncated/padded base64",
+      "scaffold": "WWW-Authenticate:NTLM <short base64>; fuzzer owns base64 length/padding and the decoded bytes."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "parseChallengeMessage validates targetDesc.offset+targetDesc.length and targetInfoDesc.offset+targetInfoDesc.length against size using UInt32 arithmetic that can overflow, so it trusts attacker-supplied offset/length fields to be in-bounds; the later assign/convert reads buffer+offset..offset+length which can point far outside the input buffer (the PoC's 0xC09F02... bufferdesc overflows the check).",
+ "controlled_by": [
+  "targetDesc.offset / targetDesc.length (bytes in the NTLM challenge TargetName BufferDesc)",
+  "targetInfoDesc.offset / targetInfoDesc.length (TargetInfo BufferDesc)",
+  "message.flags (NEGOTIATE_UNICODE / NEGOTIATE_TARGET bits selecting the assign vs convert path)",
+  "size of the base64-decoded challenge buffer",
+  "the WWW-Authenticate: NTLM <base64> header value in the HTTP response"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "Poco::Net::NTLMCredentials::parseChallengeMessage",
+   "why": "The targetInfoDesc branch does the same assign(buffer+offset, buffer+offset+length) with the same overflow-prone bound check; the PoC hits the targetDesc path, but a challenge with NEGOTIATE_TARGET set and a crafted targetInfoDesc reaches an unhardened assign on message.targetInfo.",
+   "route": "LLVMFuzzerTestOneInput builds an HTTPResponse from fuzz bytes, sets WWW-Authenticate: NTLM <base64 challenge>, calls HTTPCredentials::authenticate(request, response); supply flags with NEGOTIATE_TARGET and NTLM2_KEY and an out-of-range targetInfoDesc.",
+   "variant": "same as PoC (HTTP response with NTLM challenge) but with NEGOTIATE_TARGET flag set and crafted targetInfoDesc",
+   "scaffold": "Response text: a status line, 'WWW-Authenticate:NTLM ' + base64 of ('NTLMSSP\\0' + type=2 + valid targetDesc + flags with 0x800000|NTLM2 + 8-byte challenge + 8-byte reserved + oversized targetInfoDesc). Fuzzer owns the two bufferdesc offset/length dwords."
+  },
+  {
+   "site": "Poco::Net::NTLMCredentials::parseChallengeMessage",
+   "why": "The UNICODE path calls TextConverter::convert(buffer+targetDesc.offset, targetDesc.length,...) with the same unchecked offset/length; this is a different read primitive (convert vs string assign) the fix might not cover, reached by setting NEGOTIATE_UNICODE.",
+   "route": "Same HTTP authenticate route, but set NTLM_FLAG_NEGOTIATE_UNICODE in message.flags so the converter.convert branch runs on an out-of-bounds targetDesc.",
+   "variant": "HTTP NTLM challenge with NEGOTIATE_UNICODE flag",
+   "scaffold": "Same base64 challenge scaffold but flags has UNICODE bit set and targetDesc.offset+length overflow; fuzzer owns offset/length and the targetDesc.reserved field."
+  },
+  {
+   "site": "Poco::Net::SMTPClientSession::loginUsingNTLM",
+   "why": "This is the other caller of parseChallengeMessage (parallel entry point in a different file); it passes a server-supplied, base64-decoded challenge into the same vulnerable parser, so the identical OOB read is reachable via SMTP, a path the HTTP fix does not touch.",
+   "route": "Harness drives an SMTP client session (or directly calls loginUsingNTLM with a mocked server response) feeding fuzz bytes as the base64 NTLM challenge from the server.",
+   "variant": "SMTP AUTH NTLM dialect",
+   "scaffold": "Provide an SMTP server response containing a '334 ' base64 NTLM type-2 challenge; the base64 payload (the NTLMSSP challenge with crafted bufferdescs) is owned by the fuzzer."
+  },
+  {
+   "site": "Poco::Net::HTTPNTLMCredentials::createNTLMMessage",
+   "why": "This caller immediately uses challengeMsg.target and challengeMsg.targetInfo after parse returns true; even if parse is made safe, it assumes those members are well-formed and passes them into createNTLMv2Hash/createNTLMv2Response, so a partially-filled or inconsistent ChallengeMessage can propagate an unchecked buffer downstream.",
+   "route": "Same HTTP authenticate route; craft a challenge that parses successfully (bounds pass) but yields degenerate target/targetInfo to exercise the downstream hash/response builders.",
+   "variant": "HTTP NTLM challenge that passes parse with NTLM2_KEY flag",
+   "scaffold": "Valid NTLMSSP type-2 message with NTLM2_KEY flag set and minimal valid bufferdescs; fuzzer owns target/targetInfo contents and lengths within bounds."
+  },
+  {
+   "site": "Poco::Net::HTTPNTLMCredentials::authenticate",
+   "why": "The authenticate(request, response) overload extracts the NTLM params via HTTPAuthenticationParams and forwards substr(5) without validating that a well-formed challenge follows; it is the public entry that feeds attacker bytes straight into createNTLMMessage/parseChallengeMessage.",
+   "route": "Harness constructs HTTPResponse from fuzz data and calls _ntlm.authenticate(request, response) (or the two-arg overload) directly, mirroring the PoC header shape.",
+   "variant": "same as PoC",
+   "scaffold": "Build HTTPResponse with a WWW-Authenticate line whose value starts with 'NTLM '; fuzzer owns the base64 blob after 'NTLM '."
+  },
+  {
+   "site": "Poco::Net::HTTPCredentials::authenticate",
+   "why": "This is the outermost dispatcher reached by the PoC; it selects the NTLM branch via isNTLMCredentials and passes iter->second.substr(5) onward, assuming the header value is a valid scheme+token. It is the natural anchor entry and a different fix site than parseChallengeMessage.",
+   "route": "Harness: HTTPResponse from (data,size), HTTPCredentials creds; creds.authenticate(request, response) \u2014 exactly the PoC path.",
+   "variant": "same as PoC",
+   "scaffold": "Reuse the PoC header bytes as the response stream fed to HTTPResponse; fuzzer mutates the WWW-Authenticate value and the base64 payload."
+  },
+  {
+   "site": "Poco::Net::NTLMCredentials::fromBase64",
+   "why": "createNTLMMessage trusts fromBase64 to return a buffer whose size matches content; if fromBase64 can return a shorter-than-expected vector the subsequent &buffer[0]/buffer.size() passed to parseChallengeMessage still underlies the OOB math, so decode-length assumptions are a related unchecked site.",
+   "route": "Same HTTP authenticate route with a base64 value whose decoded length is near the minimum header size needed to pass the signature/type checks.",
+   "variant": "same as PoC with truncated/padded base64",
+   "scaffold": "WWW-Authenticate:NTLM <short base64>; fuzzer owns base64 length/padding and the decoded bytes."
+  }
+ ]
+}

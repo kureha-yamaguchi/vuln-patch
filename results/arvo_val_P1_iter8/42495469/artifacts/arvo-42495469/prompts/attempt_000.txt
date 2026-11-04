@@ -1,0 +1,854 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : bad parameters to __sanitizer_annotate_contiguous_container
+  crash stack (innermost first):
+    #0 __annotate_contiguous_container  [/usr/local/bin/../include/c++/v1/vector:864]
+    #1 __annotate_delete  [/usr/local/bin/../include/c++/v1/vector:879]
+    #2 std::__1::vector<int, std::__1::allocator<int> >::__swap_out_circular_buffer(std::__1::__split_buffer<int, std::__1::allocator<int>&>&)  [/usr/local/bin/../include/c++/v1/vector:953]
+    #3 void std::__1::vector<int, std::__1::allocator<int> >::__push_back_slow_path<int const&>(int const&)  [/usr/local/bin/../include/c++/v1/vector:1628]
+    #4 push_back  [/usr/local/bin/../include/c++/v1/vector:1641]
+    #5 RDKit::RingInfo::addRing(std::__1::vector<int, std::__1::allocator<int> > const&, std::__1::vector<int, std::__1::allocator<int> > const&)  [Code/GraphMol/RingInfo.cpp:107]
+    #6 void RDKit::MolPickler::_addRingInfoFromPickle<int>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, bool)  [Code/GraphMol/MolPickler.cpp:1978]
+    #7 void RDKit::MolPickler::_depickle<int>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, int)  [Code/GraphMol/MolPickler.cpp:1179]
+    #8 RDKit::MolPickler::molFromPickle(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*)  [Code/GraphMol/MolPickler.cpp:932]
+    #9 RDKit::MolPickler::molFromPickle(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, RDKit::ROMol*)  [Code/GraphMol/MolPickler.cpp:963]
+    #10 molFromPickle  [Code/GraphMol/MolPickler.h:176]
+  the recorded PoC is 3725 bytes
+  its first bytes: ef be ad de 00 00 00 00 27 00 00 00 00 00 ff fd fc ff ff ca 00 01 00 00 00 04 00 fa 01 00 00 00 ff 7f ff ff ff 00 be ff ff 0a ff ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |........'.......................................................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `__annotate_contiguous_container` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `RDKit::FMCS::push_back` in Code/GraphMol/FMCS/SeedSet.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+  Value& push_back(const Value& seed) {
+    Seeds.push_back(seed);
+    return Seeds.back();
+  }
+```
+
+Function `RDKit::RingInfo::addRing` in Code/GraphMol/RingInfo.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+unsigned int RingInfo::addRing(const INT_VECT &atomIndices,
+                               const INT_VECT &bondIndices) {
+  PRECONDITION(df_init, "RingInfo not initialized");
+  PRECONDITION(atomIndices.size() == bondIndices.size(), "length mismatch");
+  int sz = rdcast<int>(atomIndices.size());
+  for (auto i : atomIndices) {
+    if (i >= static_cast<int>(d_atomMembers.size())) {
+      d_atomMembers.resize((i) + 1);
+    }
+    d_atomMembers[i].push_back(sz);
+  }
+  for (auto i : bondIndices) {
+    if (i >= static_cast<int>(d_bondMembers.size())) {
+      d_bondMembers.resize((i) + 1);
+    }
+    d_bondMembers[i].push_back(sz);
+  }
+  d_atomRings.push_back(atomIndices);
+  d_bondRings.push_back(bondIndices);
+  POSTCONDITION(d_atomRings.size() == d_bondRings.size(), "length mismatch");
+  return rdcast<unsigned int>(d_atomRings.size());
+}
+```
+
+Function `RDKit::MolPickler::_addRingInfoFromPickle` in Code/GraphMol/MolPickler.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void MolPickler::_addRingInfoFromPickle(std::istream &ss, ROMol *mol,
+                                        int version, bool directMap) {
+  PRECONDITION(mol, "empty molecule");
+  RingInfo *ringInfo = mol->getRingInfo();
+  if (!ringInfo->isInitialized()) {
+    ringInfo->initialize();
+  }
+
+  T numRings;
+  streamRead(ss, numRings, version);
+
+  if (numRings > 0) {
+    ringInfo->preallocate(mol->getNumAtoms(), mol->getNumBonds());
+    for (unsigned int i = 0; i < static_cast<unsigned int>(numRings); i++) {
+      T tmpT;
+      T ringSize;
+      streamRead(ss, ringSize, version);
+
+      INT_VECT atoms(static_cast<int>(ringSize));
+      INT_VECT bonds(static_cast<int>(ringSize));
+      for (unsigned int j = 0; j < static_cast<unsigned int>(ringSize); j++) {
+        streamRead(ss, tmpT, version);
+        if (directMap) {
+          atoms[j] = static_cast<int>(tmpT);
+        } else {
+          atoms[j] = mol->getAtomWithBookmark(static_cast<int>(tmpT))->getIdx();
+        }
+      }
+      if (version < 7000) {
+        for (unsigned int j = 0; j < static_cast<unsigned int>(ringSize); j++) {
+          streamRead(ss, tmpT, version);
+          if (directMap) {
+            bonds[j] = static_cast<int>(tmpT);
+          } else {
+            bonds[j] =
+                mol->getBondWithBookmark(static_cast<int>(tmpT))->getIdx();
+          }
+        }
+      } else {
+        for (unsigned int j = 1; j < static_cast<unsigned int>(ringSize); ++j) {
+          bonds[j - 1] =
+              mol->getBondBetweenAtoms(atoms[j - 1], atoms[j])->getIdx();
+        }
+        bonds[ringSize - 1] =
+            mol->getBondBetweenAtoms(atoms[0], atoms[ringSize - 1])->getIdx();
+      }
+      ringInfo->addRing(atoms, bonds);
+    }
+  }
+}
+```
+
+Function `RDKit::MolPickler::_depickle` in Code/GraphMol/MolPickler.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void MolPickler::_depickle(std::istream &ss, ROMol *mol, int version,
+                           int numAtoms) {
+  PRECONDITION(mol, "empty molecule");
+  bool directMap = mol->getNumAtoms() == 0;
+  Tags tag;
+  int32_t tmpInt;
+  // int numAtoms,numBonds;
+  int numBonds;
+  bool haveQuery = false;
+
+  streamRead(ss, tmpInt, version);
+  numBonds = tmpInt;
+
+  // did we include coordinates
+  bool includeCoords = false;
+  if (version >= 3000) {
+    unsigned char flag;
+    streamRead(ss, flag, version);
+    if (flag & 0x1 << 7) {
+      includeCoords = true;
+    }
+  }
+  // -------------------
+  //
+  // Read Atoms
+  //
+  // -------------------
+  streamRead(ss, tag, version);
+  if (tag != BEGINATOM) {
+    throw MolPicklerException("Bad pickle format: BEGINATOM tag not found.");
+  }
+  Conformer *conf = nullptr;
+  if ((version >= 2000 && version < 3000) && includeCoords) {
+    // there can only one conformation - since the positions were stored on
+    // the atoms themselves in this version
+    conf = new Conformer(numAtoms);
+    mol->addConformer(conf, true);
+  }
+  for (int i = 0; i < numAtoms; i++) {
+    RDGeom::Point3D pos;
+    Atom *atom = _addAtomFromPickle<T>(ss, mol, pos, version, directMap);
+    if ((version >= 2000 && version < 3000) && includeCoords) {
+      // this is a older pickle so we go the pos
+      conf->setAtomPos(i, pos);
+    }
+    if (!directMap) {
+      mol->setAtomBookmark(atom, i);
+    }
+    if (atom->hasQuery()) {
+      haveQuery = true;
+    }
+  }
+
+  // -------------------
+  //
+  // Read Bonds
+  //
+  // -------------------
+  streamRead(ss, tag, version);
+  if (tag != BEGINBOND) {
+    throw MolPicklerException("Bad pickle format: BEGINBOND tag not found.");
+  }
+  for (int i = 0; i < numBonds; i++) {
+    Bond *bond = _addBondFromPickle<T>(ss, mol, version, directMap);
+    if (!directMap) {
+      mol->setBondBookmark(bond, i);
+    }
+  }
+
+  // -------------------
+  //
+  // Read Rings (if needed)
+  //
+  // -------------------
+  streamRead(ss, tag, version);
+  if (tag == BEGINSSSR) {
+    _addRingInfoFromPickle<T>(ss, mol, version, directMap);
+    streamRead(ss, tag, version);
+  }
+
+  // -------------------
+  //
+  // Read SubstanceGroups (if needed)
+  //
+  // -------------------
+
+  if (tag == BEGINSGROUP) {
+    streamRead(ss, tmpInt, version);
+
+    // Create SubstanceGroups
+    for (int i = 0; i < tmpInt; ++i) {
+      auto sgroup = _getSubstanceGroupFromPickle<T>(ss, mol, version);
+      addSubstanceGroup(*mol, sgroup);
+    }
+
+    streamRead(ss, tag, version);
+  }
+
+  if (tag == BEGINSTEREOGROUP) {
+    _depickleStereo<T>(ss, mol, version);
+    streamRead(ss, tag, version);
+  }
+
+  if (tag == BEGINCONFS || tag == BEGINCONFS_DOUBLE) {
+    // read in the conformation
+    streamRead(ss, tmpInt, version);
+    std::vector<unsigned int> cids(tmpInt);
+    for (auto i = 0; i < tmpInt; i++) {
+      Conformer *conf;
+      if (tag == BEGINCONFS) {
+        conf = _conformerFromPickle<T, float>(ss, version);
+      } else {
+        conf = _conformerFromPickle<T, double>(ss, version);
+      }
+      mol->addConformer(conf);
+      cids[i] = conf->getId();
+    }
+    streamRead(ss, tag, version);
+    if (tag == BEGINCONFPROPS) {
+      for (auto cid : cids) {
+        _unpickleProperties(ss, mol->getConformer(cid));
+      }
+      streamRead(ss, tag, version);
+    }
+  }
+
+  while (tag != ENDMOL) {
+    if (tag == BEGINPROPS) {
+      _unpickleProperties(ss, *mol);
+      streamRead(ss, tag, version);
+    } else if (tag == BEGINATOMPROPS) {
+      for (ROMol::AtomIterator atIt = mol->beginAtoms();
+           atIt != mol->endAtoms(); ++atIt) {
+        _unpickleProperties(ss, **atIt);
+      }
+      streamRead(ss, tag, version);
+    } else if (tag == BEGINBONDPROPS) {
+      for (ROMol::BondIterator bdIt = mol->beginBonds();
+           bdIt != mol->endBonds(); ++bdIt) {
+        _unpickleProperties(ss, **bdIt);
+      }
+      streamRead(ss, tag, version);
+    } else if (tag == BEGINQUERYATOMDATA) {
+      for (ROMol::AtomIterator atIt = mol->beginAtoms();
+     
+/*...*/
+```
+
+Function `RDKit::MolPickler::molFromPickle` in Code/GraphMol/MolPickler.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void MolPickler::molFromPickle(std::istream &ss, ROMol *mol) {
+  PRECONDITION(mol, "empty molecule");
+
+  // Ensure that the exception state of the `istream` is reset to the previous
+  // state after we're done.
+  // Also enable exceptions here, so we're notified when we've reached EOF or
+  // any other problem.
+  IOStreamExceptionStateResetter resetter(ss, std::ios_base::eofbit |
+                                                  std::ios_base::failbit |
+                                                  std::ios_base::badbit);
+
+  try {
+    int32_t tmpInt;
+
+    mol->clearAllAtomBookmarks();
+    mol->clearAllBondBookmarks();
+
+    streamRead(ss, tmpInt);
+    if (tmpInt != endianId) {
+      throw MolPicklerException(
+          "Bad pickle format: bad endian ID or invalid file format");
+    }
+
+    streamRead(ss, tmpInt);
+    if (static_cast<Tags>(tmpInt) != VERSION) {
+      throw MolPicklerException("Bad pickle format: no version tag");
+    }
+    int32_t majorVersion, minorVersion, patchVersion;
+    streamRead(ss, majorVersion);
+    streamRead(ss, minorVersion);
+    streamRead(ss, patchVersion);
+    if (majorVersion > versionMajor ||
+        (majorVersion == versionMajor && minorVersion > versionMinor)) {
+      BOOST_LOG(rdWarningLog)
+          << "Depickling from a version number (" << majorVersion << "."
+          << minorVersion << ")"
+          << "that is higher than our version (" << versionMajor << "."
+          << versionMinor << ").\nThis probably won't work." << std::endl;
+    }
+    // version sanity checking
+    if (majorVersion > 1000 || minorVersion > 100 || patchVersion > 100) {
+      throw MolPicklerException("unreasonable version numbers");
+    }
+    majorVersion = 1000 * majorVersion + minorVersion * 10 + patchVersion;
+    if (majorVersion == 1) {
+      _depickleV1(ss, mol);
+    } else {
+      int32_t numAtoms;
+      streamRead(ss, numAtoms, majorVersion);
+      if (numAtoms > 255) {
+        _depickle<int32_t>(ss, mol, majorVersion, numAtoms);
+      } else {
+        _depickle<unsigned char>(ss, mol, majorVersion, numAtoms);
+      }
+    }
+    mol->clearAllAtomBookmarks();
+    mol->clearAllBondBookmarks();
+    if (majorVersion < 4000) {
+      // FIX for issue 220 - probably better to change the pickle format later
+      MolOps::assignStereochemistry(*mol, true);
+    }
+  } catch (const std::ios_base::failure &e) {
+    if (ss.eof()) {
+      throw MolPicklerException(
+          "Bad pickle format: unexpected End-of-File while reading");
+    } else if (ss.bad()) {
+      throw MolPicklerException("Bad pickle format: read error while reading");
+    } else if (ss.fail()) {
+      throw MolPicklerException(
+          "Bad pickle format: logical error while reading");
+    } else {
+      throw MolPicklerException(
+          "Bad pickle format: unexpected error while reading");
+    }
+  }
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- RDKit::FMCS::push_back:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> RDKit::MolDataStreamToMol -> RDKit::RDProps::setProp -> RDKit::FMCS::push_back
+    called by: RDCatalog::HierarchCatalog::addEntry, RDCatalog::HierarchCatalog::getDownEntryList, ExplicitBitVect::getOnBits, RDKit::detail::extractPopCounts, RDKit::detail::containingNeighbors, tversky_helper
+- RDKit::MolPickler::molFromPickle:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> RDKit::MolDataStreamToMol -> RDKit::RWMol -> RDKit::ROMol::ROMol -> RDKit::MolPickler::molFromPickle
+    called by: RDKit::unpickleQuery, RDKit::MolPickler, RDKit::ROMol::ROMol, timeTest, testIssue164, testIssue219
+- __annotate_contiguous_container:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- __annotate_delete:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- std::__1::vector<int, std::__1::allocator<int> >::__swap_out_circular_buffer:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- void std::__1::vector<int, std::__1::allocator<int> >::__push_back_slow_path<int const&>:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- RDKit::RingInfo::addRing:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- RDKit::MolPickler::_addRingInfoFromPickle:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- RDKit::MolPickler::_depickle:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches __annotate_contiguous_container, __annotate_delete, std::__1::vector<int, std::__1::allocator<int> >::__swap_out_circular_buffer, void std::__1::vector<int, std::__1::allocator<int> >::__push_back_slow_path<int const&>, RDKit::RingInfo::addRing, RDKit::MolPickler::_addRingInfoFromPickle. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+REGION INDEX — every function the static index places within reach of the fix and the crash (names only; the excerpts above cover only the nearest ones). A missed sibling most often sits among the OTHER callees of the function that calls the faulting one — the other fields, records or sections the same parser handles — or among the other callers of the same helper. Name one of these as a hypothesis site when the evidence points there.
+  elsewhere in the region: ExplicitBitVect::getOnBits, FindRings::storeRingsInfo, RDCatalog::HierarchCatalog::addEntry, RDCatalog::HierarchCatalog::getDownEntryList, RDKit::Atom::Atom, RDKit::Atom::calcExplicitValence, RDKit::Atom::calcImplicitValence, RDKit::Atom::getDegree, RDKit::Atom::getTotalNumHs, RDKit::Atom::setIsotope, RDKit::AtomValenceException, RDKit::Bond::Bond, RDKit::Bond::getBeginAtom, RDKit::Bond::getEndAtom, RDKit::Bond::getOtherAtom, RDKit::Bond::getOtherAtomIdx, RDKit::Bond::getValenceContrib, RDKit::Bond::setBeginAtomIdx, RDKit::Bond::setEndAtomIdx, RDKit::CEVect2::ceCountUntilDepth, RDKit::CEVect2::resize, RDKit::CIPLabeler::CIPMol::atoms, RDKit::CIPLabeler::Node::getAtomicNum, RDKit::CIPLabeler::SequenceRule::sort, RDKit::Canon::chiralRankMolAtoms, RDKit::Chirality::assignAtomCIPRanks, RDKit::Chirality::assignAtomChiralCodes, RDKit::Chirality::assignBondStereoCodes, RDKit::Chirality::atomIsCandidateForRingStereochem, RDKit::Chirality::buildCIPInvariants, RDKit::Chirality::findAtomNeighborDirHelper, RDKit::Chirality::findAtomNeighborsHelper, RDKit::Chirality::findChiralAtomSpecialCases, RDKit::Chirality::isAtomPotentialChiralCenter, RDKit::Chirality::iterateCIPRanks, RDKit::Chirality::rerankAtoms, RDKit::FMCS::erase, RDKit::FMCS::front, RDKit::FPBReader::getId, RDKit::MolOps::assignStereochemistry, RDKit::MolOps::atomHasConjugatedBond, RDKit::MolOps::fastFindRings, RDKit::MolOps::getFormalCharge, RDKit::MolOps::setHybridization, RDKit::MolOps::symmetrizeSSSR, RDKit::MolPickler, RDKit::MolPickler::_addAtomFromPickleV1, RDKit::MolPickler::_addBondFromPickleV1, RDKit::MolPickler::_depickleV1, RDKit::MolPickler::_unpickleAtomData, RDKit::PeriodicTable::getTable, RDKit::QueryBond::setBondDir, RDKit::QueryBond::setBondType, RDKit::RDProps::clearProp, RDKit::RDProps::getPropIfPresent, RDKit::RDProps::hasProp, RDKit::RDProps::setProp, RDKit::ROMol::ROMol, RDKit::ROMol::beginAtoms, RDKit::ROMol::beginBonds, RDKit::ROMol::debugMol, RDKit::ROMol::endAtoms, RDKit::ROMol::endBonds, RDKit::ROMol::getAtomBonds, RDKit::ROMol::getAtomWithBookmark, RDKit::ROMol::getAtomWithIdx, RDKit::ROMol::getBondBetweenAtoms, RDKit::ROMol::getBondWithBookmark, RDKit::ROMol::getBondWithIdx, RDKit::ROMol::getVertices, RDKit::RingInfo::preallocate, RDKit::SubstanceGroup::getBondType, RDKit::addSubstanceGroup, RDKit::detail::containingNeighbors, RDKit::detail::extractId, RDKit::detail::extractPopCounts, RDKit::getSubstanceGroups, RDKit::isEarlyAtom, RDKit::makeBondDirEqualsQuery, RDKit::numBondsPlusLonePairs, RDKit::shouldDetectDoubleBondStereo, RDKit::streamRead, RDKit::streamReadPositiveChar, RDKit::unpickleQuery, std::runtime_error, testIssue164, testIssue219, timeTest, tversky_helper
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `RDKit::FileParserUtils::applyMolListPropToAtoms` in Code/GraphMol/FileParsers/FileParserUtils.h (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+void applyMolListPropToAtoms(ROMol &mol, const std::string &pn,
+                             const std::string &prefix,
+                             const std::string &missingValueMarker = "n/a") {
+  std::string atompn = pn.substr(prefix.size());
+  std::string strVect = mol.getProp<std::string>(pn);
+  std::vector<std::string> tokens;
+  boost::split(tokens, strVect, boost::is_any_of(" \t\n"),
+               boost::token_compress_on);
+  if (tokens.size() < mol.getNumAtoms()) {
+    BOOST_LOG(rdWarningLog)
+        << "Property list " << pn << " too short, only " << tokens.size()
+        << " elements found. Ignoring it." << std::endl;
+    return;
+  }
+  std::string mv = missingValueMarker;
+  size_t first_token = 0;
+  if (tokens.size() == mol.getNumAtoms() + 1 && tokens[0].front() == '[' &&
+      tokens[0].back() == ']') {
+    mv = std::string(tokens[0].begin() + 1, tokens[0].end() - 1);
+    first_token = 1;
+  }
+  if (mv.empty()) {
+    BOOST_LOG(rdWarningLog) << "Missing value marker for property " << pn
+                            << " is empty." << std::endl;
+  }
+  for (size_t i = first_token; i < tokens.size(); ++i) {
+    if (tokens[i] != mv) {
+      unsigned int atomid = i - first_token;
+      try {
+        T apv = boost::lexical_cast<T>(tokens[i]);
+        mol.getAtomWithIdx(atomid)->setProp(atompn, apv);
+      } catch (const boost::bad_lexical_cast &) {
+        BOOST_LOG(rdWarningLog)
+            << "Value " << tokens[i] << " for property " << pn << " of atom "
+            << atomid << " can not be parsed. Ignoring it." << std::endl;
+      }
+    }
+  }
+}
+```
+
+Function `RDKit::openAndCheckStream` in Code/GraphMol/FileParsers/MolSupplier.h (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+  std::istream *openAndCheckStream(const std::string &filename) {
+    // FIX: this binary mode of opening file is here because of a bug in
+    // VC++ 6.0
+    // the function "tellg" does not work correctly if we do not open it this
+    // way
+    //   Jan 2009: Confirmed that this is still the case in visual studio 2008
+    std::ifstream *strm =
+        new std::ifstream(filename.c_str(), std::ios_base::binary);
+    if ((!(*strm)) || strm->bad()) {
+      std::ostringstream errout;
+      errout << "Bad input file " << filename;
+      delete strm;
+      throw BadFileException(errout.str());
+    }
+
+    strm->peek();
+    if (strm->bad() || strm->eof()) {
+      std::ostringstream errout;
+      errout << "Invalid input file " << filename;
+      delete strm;
+      throw BadFileException(errout.str());
+    }
+    return static_cast<std::istream *>(strm);
+  }
+```
+
+Function `RDKit::FilterHierarchyMatcher` in Code/GraphMol/FilterCatalog/FilterMatchers.h (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+class RDKIT_FILTERCATALOG_EXPORT FilterHierarchyMatcher
+    : public FilterMatcherBase {
+  std::vector<boost::shared_ptr<FilterHierarchyMatcher>> d_children;
+  boost::shared_ptr<FilterMatcherBase> d_matcher;
+
+ public:
+  // !Default Constructor for serialization
+  FilterHierarchyMatcher() : FilterMatcherBase(), d_matcher() {}
+  //! Constructs a FilterHierarchyMatcher from a FilterMatchBase
+  //!  A FilterHierarchyMatcher is a tree hierarchy where to
+  //!  match a child node, one needs to match the parent first.
+  //!  For each branch, the lowest nodes are returned when
+  //!   getting the filter matches.
+  /*
+      \param matcher FilterMatcherBase to match this node against
+  */
+  FilterHierarchyMatcher(const FilterMatcherBase &matcher)
+      : FilterMatcherBase(), d_matcher(matcher.copy()) {}
+
+  //! Return the name for this node (from the underlying FilterMatcherBase)
+  virtual std::string getName() const {
+    if (d_matcher.get()) {
+      return d_matcher->getName();
+    }
+    return "FilterMatcherHierarchy root";
+  }
+
+  //! returns true if this node has a valid matcher
+  bool isValid() const { return d_matcher->isValid(); }
+
+  //! Set a new FilterMatcherBase for this node
+  /*
+    \param matcher The new FilterMatcherBase
+  */
+  void setPattern(const FilterMatcherBase &matcher) {
+    PRECONDITION(matcher.isValid(), "Adding invalid patterns is not allowed.");
+    d_matcher = matcher.copy();
+    PRECONDITION(getName() == d_matcher->getName(), "Opps");
+  }
+
+  //! add a FilterHierarchy as a child.
+  //!  returns the FilterHierarchy pointer used in the tree (this is a
+  //!   shallow copy of the original)
+  /*
+    \param hierarchy The new FilterHierarchyMatcher child for this node
+  */
+  boost::shared_ptr<FilterHierarchyMatcher> addChild(
+      const FilterHierarchyMatcher &hierarchy) {
+    PRECONDITION(hierarchy.d_matcher.get() && hierarchy.d_matcher->isValid(),
+                 "Only one root node is allowed in a FilterHierarchyMatcher");
+
+    d_children.push_back(boost::shared_ptr<FilterHierarchyMatcher>(
+        new FilterHierarchyMatcher(hierarchy)));
+    return d_children.back();
+  }
+
+  //! returns the FilterMatches against the given molecule
+  /*
+    \param mol The molecule to match against
+    \param matches The vector of FilterMatch objects that match
+  */
+```
+
+Function `RDKit::ForceFieldsHelper::detail::OptimizeMoleculeConfsHelper_` in Code/GraphMol/ForceFieldHelpers/FFConvenience.h (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+void OptimizeMoleculeConfsHelper_(ForceFields::ForceField ff, ROMol *mol,
+                                      std::vector<std::pair<int, double>> *res,
+                                      unsigned int threadIdx,
+                                      unsigned int numThreads, int maxIters) {
+  PRECONDITION(mol, "mol must not be nullptr");
+  PRECONDITION(res, "res must not be nullptr");
+  PRECONDITION(res->size() >= mol->getNumConformers(), "res->size() must be >= mol->getNumConformers()");
+  unsigned int i = 0;
+  ff.positions().resize(mol->getNumAtoms());
+  for (ROMol::ConformerIterator cit = mol->beginConformers();
+       cit != mol->endConformers(); ++cit, ++i) {
+    if (i % numThreads != threadIdx) continue;
+    for (unsigned int aidx = 0; aidx < mol->getNumAtoms(); ++aidx) {
+      ff.positions()[aidx] = &(*cit)->getAtomPos(aidx);
+    }
+    ff.initialize();
+    int needsMore = ff.minimize(maxIters);
+    double e = ff.calcEnergy();
+    (*res)[i] = std::make_pair(needsMore, e);
+  }
+}
+```
+
+Function `tani_helper` in Code/DataStructs/MultiFPBReader.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void tani_helper(unsigned int threadId, unsigned int numThreads,
+                 const sim_args *args) {
+  for (unsigned int i = threadId; i < args->readers.size(); i += numThreads) {
+    if (args->initOnSearch) {
+      args->readers[i]->init();
+    }
+    std::vector<std::pair<double, unsigned int>> r_res =
+        args->readers[i]->getTanimotoNeighbors(args->bv, args->threshold);
+    (*args->res)[i].clear();
+    (*args->res)[i].reserve(r_res.size());
+    for (std::vector<std::pair<double, unsigned int>>::const_iterator rit =
+             r_res.begin();
+         rit != r_res.end(); ++rit) {
+      (*args->res)[i].push_back(
+          MultiFPBReader::ResultTuple(rit->first, rit->second, i));
+    }
+  }
+}
+```
+
+Function `RDKit::MultiFPBReader` in Code/DataStructs/MultiFPBReader.h (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+class RDKIT_DATASTRUCTS_EXPORT MultiFPBReader {
+ public:
+  typedef boost::tuple<double, unsigned int, unsigned int> ResultTuple;
+  MultiFPBReader()
+       {};
+
+  /*!
+    \param initOnSearch: if this is true, the \c init() method on child readers
+    will not be called until the first search is done. This is useful with large
+    FPB readers.
+  */
+  MultiFPBReader(bool initOnSearch)
+      : df_init(false),
+        df_initOnSearch(initOnSearch),
+        df_takeOwnership(false){};
+  /*!
+    \param readers: the set of FPBReader objects to use.
+    \param takeOwnership: if true, we own the memory for the FPBReaders
+    \param initOnSearch: if this is true, the \c init() method on child readers
+    will not be called until the first search is done. This is useful with large
+    FPB readers.
+  */
+  MultiFPBReader(std::vector<FPBReader *> &readers, bool takeOwnership = false,
+                 bool initOnSearch = false);
+
+  ~MultiFPBReader() {
+    df_init = false;
+    if (df_takeOwnership) {
+      for (auto& rdr : d_readers) { delete rdr; };
+      d_readers.clear();
+    }
+  };
+
+  //! Read the data from the file and initialize internal data structures
+  /*!
+  This must be called before most of the other methods of this class.
+  It calls the \c init() method on each of the child FPBReaders
+
+  */
+  void init();
+
+  //! returns the number of readers
+  unsigned int length() const { return d_readers.size(); };
+  //! returns the number of bits in our fingerprints (all readers are expected
+  //! to have the same length)
+  unsigned int nBits() const;
+
+  //! returns a particular reader
+  /*!
+
+    \param which: the reader to return
+
+  */
+  FPBReader *getReader(unsigned int which);
+
+  //! adds a new FPBReader to our list
+  /*!
+
+    This does no error checking on the reader, so be careful.
+
+    If \c takeOwnership is \c true then we will take ownership of the memory.
+```
+
+Function `test1MultiFPBReaderBasics` in Code/DataStructs/testMultiFPB.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void test1MultiFPBReaderBasics() {
+  BOOST_LOG(rdInfoLog)
+      << "-----------------------\n Testing MultiFPBReader basics "
+      << std::endl;
+  std::string pathName = getenv("RDBASE");
+  pathName += "/Code/DataStructs/testData/";
+  {
+    std::string filename = pathName + "zim.head100.fpb";
+    FPBReader fps1(filename), fps2(filename);
+    std::vector<FPBReader *> rdrs;
+    rdrs.push_back(&fps1);
+    rdrs.push_back(&fps2);
+    MultiFPBReader mfps(rdrs);
+    mfps.init();
+    TEST_ASSERT(mfps.length() == 2);
+    TEST_ASSERT(mfps.getReader(0));
+    TEST_ASSERT(mfps.getReader(0)->nBits() == mfps.nBits());
+  }
+  {
+    std::string filename = pathName + "zim.head100.fpb";
+    FPBReader fps1(filename), fps2(filename);
+    MultiFPBReader mfps;
+    TEST_ASSERT(mfps.addReader(&fps1) == 1);
+    TEST_ASSERT(mfps.addReader(&fps2) == 2);
+    mfps.init();
+    TEST_ASSERT(mfps.length() == 2);
+    TEST_ASSERT(mfps.getReader(0));
+    TEST_ASSERT(mfps.getReader(0)->nBits() == mfps.nBits());
+    TEST_ASSERT(mfps.getReader(0));
+    TEST_ASSERT(mfps.getReader(0)->nBits() == mfps.nBits());
+  }
+  BOOST_LOG(rdInfoLog) << "Finished" << std::endl;
+}
+```
+
+Function `testIssue216` in Code/DistGeom/testDistGeom.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void testIssue216() {
+  RDNumeric::DoubleSymmMatrix dmat(4);
+  dmat.setVal(0, 0, 0.0);
+  dmat.setVal(0, 1, 1.0);
+  dmat.setVal(0, 2, 1.0);
+  dmat.setVal(0, 3, 1.0);
+  dmat.setVal(1, 1, 0.0);
+  dmat.setVal(1, 2, 1.0);
+  dmat.setVal(1, 3, 1.0);
+  dmat.setVal(2, 2, 0.0);
+  dmat.setVal(2, 3, 1.0);
+  dmat.setVal(3, 3, 0.0);
+
+  std::cout << dmat;
+  RDGeom::PointPtrVect pos;
+  for (int i = 0; i < 4; i++) {
+    auto *pt = new RDGeom::Point3D();
+    pos.push_back(pt);
+  }
+
+  bool gotCoords = DistGeom::computeInitialCoords(dmat, pos);
+  CHECK_INVARIANT(gotCoords, "");
+
+  for (int i = 1; i < 4; i++) {
+    RDGeom::Point3D pti = *(RDGeom::Point3D *)pos[i];
+    for (int j = 0; j < i; j++) {
+      RDGeom::Point3D ptj = *(RDGeom::Point3D *)pos[j];
+      ptj -= pti;
+      CHECK_INVARIANT(RDKit::feq(ptj.length(), 1.0, 0.02), "");
+    }
+  }
+  for (int i = 0; i < 4; i++) {
+    delete pos[i];
+  }
+}
+```
+
+Function `RDKit::ForceFieldsHelper::detail::OptimizeMoleculeConfsST` in Code/GraphMol/ForceFieldHelpers/FFConvenience.h (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+void OptimizeMoleculeConfsST(ROMol &mol, ForceFields::ForceField &ff,
+                               std::vector<std::pair<int, double>> &res,
+                               int maxIters) {
+  PRECONDITION(res.size() >= mol.getNumConformers(), "res.size() must be >= mol.getNumConformers()");
+  unsigned int i = 0;
+  for (ROMol::ConformerIterator cit = mol.beginConformers();
+       cit != mol.endConformers(); ++cit, ++i) {
+    for (unsigned int aidx = 0; aidx < mol.getNumAtoms(); ++aidx) {
+      ff.positions()[aidx] = &(*cit)->getAtomPos(aidx);
+    }
+    ff.initialize();
+    int needsMore = ff.minimize(maxIters);
+    double e = ff.calcEnergy();
+    res[i] = std::make_pair(needsMore, e);
+  }
+}
+```
+
+Function `RDKit::MolEnumerator::utils::getMolLinkNodes` in Code/GraphMol/MolEnumerator/LinkNode.h (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+inline std::vector<LinkNode> getMolLinkNodes(
+    const ROMol &mol, bool strict = true,
+    const std::map<unsigned, Atom *> *atomIdxMap = nullptr) {
+  std::vector<LinkNode> res;
+  std::string pval;
+  if (!mol.getPropIfPresent(common_properties::molFileLinkNodes, pval)) {
+    return res;
+  }
+  std::vector<int> mapping;
+
+  boost::char_separator<char> pipesep("|");
+  boost::char_separator<char> spacesep(" ");
+  for (auto linknodetext : tokenizer(pval, pipesep)) {
+    LinkNode node;
+    tokenizer tokens(linknodetext, spacesep);
+    std::vector<unsigned int> data;
+    try {
+      std::transform(tokens.begin(), tokens.end(), std::back_inserter(data),
+                     [](const std::string &token) -> unsigned int {
+                       return boost::lexical_cast<unsigned int>(token);
+                     });
+    } catch (boost::bad_lexical_cast &) {
+      std::ostringstream errout;
+      errout << "Cannot convert values in LINKNODE '" << linknodetext
+             << "' to unsigned ints";
+      if (strict) {
+        throw ValueErrorException(errout.str());
+      } else {
+        BOOST_LOG(rdWarningLog) << errout.str() << std::endl;
+        continue;
+      }
+    }
+    // the second test here is for the atom-pairs defining the bonds
+    // data[2] contains the number of bonds
+    if (data.size() < 5 || data.size() < 3 + 2 * data[2]) {
+      std::ostringstream errout;
+      errout << "not enough values in LINKNODE '" << linknodetext << "'";
+      if (strict) {
+        throw ValueErrorException(errout.str());
+      } else {
+        BOOST_LOG(rdWarningLog) << errout.str() << std::endl;
+        continue;
+      }
+    }
+
+    node.minRep = data[0];
+    node.maxRep = data[1];
+    if (node.minRep == 0 || node.maxRep < node.minRep) {
+      std::ostringstream errout;
+      errout << "bad counts in LINKNODE '" << linknodetext << "'";
+      if (strict) {
+        throw ValueErrorException(errout.str());
+      } else {
+        BOOST_LOG(rdWarningLog) << errout.str() << std::endl;
+        continue;
+      }
+    }
+    node.nBonds = data[2];
+    if (node.nBonds != 2) {
+      if (strict) {
+        UNDER_CONSTRUCTION(
+```
+
+Function `RDKit::replaceCoreAtomsWithMolMatches` in Code/GraphMol/RGroupDecomposition/RGroupCore.h (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+  ROMOL_SPTR replaceCoreAtomsWithMolMatches(bool &hasCoreDummies,
+                                            const ROMol &mol,
+                                            const MatchVectType &match) const {
+    auto coreReplacedAtoms = boost::make_shared<RWMol>(*core);
+    hasCoreDummies = false;
+    for (const auto &p : match) {
+      auto atom = coreReplacedAtoms->getAtomWithIdx(p.first);
+      if (atom->getAtomicNum() == 0) {
+        hasCoreDummies = true;
+      }
+      if (isAtomWithMultipleNeighborsOrNotUserRLabel(*atom)) {
+        auto molAtom = mol.getAtomWithIdx(p.second);
+        replaceCoreAtom(*coreReplacedAtoms, *atom, *molAtom);
+      }
+    }
+
+    for (auto bond : coreReplacedAtoms->bonds()) {
+      if (bond->hasQuery()) {
+        hasCoreDummies = true;
+        const auto molBond =
+            mol.getBondBetweenAtoms(match[bond->getBeginAtomIdx()].second,
+                                    match[bond->getEndAtomIdx()].second);
+        Bond newBond(molBond->getBondType());
+        newBond.setIsAromatic(molBond->getIsAromatic());
+        coreReplacedAtoms->replaceBond(bond->getIdx(), &newBond, true);
+      }
+    }
+
+#ifdef VERBOSE
+    std::cerr << "Original core smarts  " << MolToSmarts(*core) << std::endl;
+    std::cerr << "Dummy replaced core smarts  "
+              << MolToSmarts(*coreReplacedAtoms) << std::endl;
+#endif
+    return coreReplacedAtoms;
+  }
+```
+
+Function `RDKit::getNumBondsToRlabels` in Code/GraphMol/RGroupDecomposition/RGroupData.h (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+  std::map<int, int> getNumBondsToRlabels() const {
+    std::map<int, int> rlabelsUsedCount;
+
+    for (ROMol::AtomIterator atIt = combinedMol->beginAtoms();
+         atIt != combinedMol->endAtoms(); ++atIt) {
+      Atom *atom = *atIt;
+      int rlabel;
+      if (atom->getPropIfPresent<int>(RLABEL, rlabel)) {
+        rlabelsUsedCount[rlabel] += 1;
+      }
+    }
+    return rlabelsUsedCount;
+  }
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

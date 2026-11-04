@@ -1,0 +1,391 @@
+## Bug A
+
+Project: ndpi  (original fuzz target fuzz_ndpi_reader)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 strncmp  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:478
+  #1 ndpi_http_check_content  /src/ndpi/src/lib/protocols/http.c:144
+  #2 ndpi_int_http_add_connection  /src/ndpi/src/lib/protocols/http.c:194
+  #3 ndpi_check_http_tcp  /src/ndpi/src/lib/protocols/http.c:855
+  #4 ndpi_search_http_tcp  /src/ndpi/src/lib/protocols/http.c:1002
+  #5 ndpi_search_http_tcp_again  /src/ndpi/src/lib/protocols/http.c:74
+  #6 ndpi_process_extra_packet  /src/ndpi/src/lib/ndpi_main.c:4131
+  #7 ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4462
+  #8 packet_processing  /src/ndpi/example/reader_util.c:1411
+  #9 ndpi_workflow_process_packet  /src/ndpi/example/reader_util.c:1866
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-use-after-free on address 0x62b00000fbf3 at pc 0x0000004b950d bp 0x7f5b12decec0 sp 0x7f5b12dec660
+READ of size 1 at 0x62b00000fbf3 thread T0
+SCARINESS: 40 (1-byte-read-heap-use-after-free)
+    #0 0x4b950c in strncmp /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:478:3
+    #1 0x5d1307 in ndpi_http_check_content /src/ndpi/src/lib/protocols/http.c:144:9
+    #2 0x5cfe24 in ndpi_int_http_add_connection /src/ndpi/src/lib/protocols/http.c:194:14
+    #3 0x5cd323 in ndpi_check_http_tcp /src/ndpi/src/lib/protocols/http.c:855:9
+    #4 0x5cbe7a in ndpi_search_http_tcp /src/ndpi/src/lib/protocols/http.c:1002:3
+    #5 0x5d1859 in ndpi_search_http_tcp_again /src/ndpi/src/lib/protocols/http.c:74:3
+    #6 0x57984a in ndpi_process_extra_packet /src/ndpi/src/lib/ndpi_main.c:4131:9
+    #7 0x57b872 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4462:7
+    #8 0x55f95f in packet_processing /src/ndpi/example/reader_util.c:1411:31
+    #9 0x55db0b in ndpi_workflow_process_packet /src/ndpi/example/reader_util.c:1866:10
+    #10 0x550939 in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_ndpi_reader.c:83:5
+    #11 0x459171 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:558:15
+    #12 0x4444a2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #13 0x44a5fe in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:796:9
+    #14 0x4724c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #15 0x7ff008bd982f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #16 0x41eb98 in _start (/out/fuzz_ndpi_reader+0x41eb98)
+
+DEDUP_TOKEN: strncmp--ndpi_http_check_content--ndpi_int_http_add_connection
+0x62b00000fbf3 is located 6643 bytes inside of 25421-byte region [0x62b00000e200,0x62b00001454d)
+freed by thread T0 here:
+    #0 0x51de3d in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:123:3
+    #1 0x550941 in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_ndpi_reader.c:84:5
+    #2 0x459171 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:558:15
+    #3 0x4444a2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llv
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): ndpi_http_check_content assumes that packet->content_line.ptr / content_disposition_line.ptr still point into valid, live packet buffer memory on the extra-packet (ndpi_search_http_tcp_again) path; but these line pointers were parsed from an earlier packet's payload buffer that has been freed/invalidated, so the pointers are dangling when re-dereferenced during subsequent extra-packet processing.
+  H1: ndpi_http_check_content — Faulting function: it dereferences content_disposition_line.ptr and content_line.ptr (strncmp/strncasecmp) assuming they are live; on the extra-packet replay these point into a freed prior-packet buff
+  H2: check_content_type_and_change_protocol — Another caller of ndpi_int_http_add_connection (hence ndpi_http_check_content); it is reached on the HTTP response branch of ndpi_check_http_tcp and will re-run content-line checks over possibly stale
+  H3: ndpi_int_http_add_connection — This helper sets extra_packets_func = ndpi_search_http_tcp_again and caches category/line state without re-validating that content_line pointers belong to the current packet; the stale-pointer lifecyc
+  H4: rtsp_parse_packet_acceptline — A third caller of ndpi_int_http_add_connection (per call graph), reaching ndpi_http_check_content with content_line/content_disposition_line that may have been parsed from a previous RTSP/HTTP packet 
+  H5: ndpi_analyze_content_signature — Called from ndpi_search_http_tcp_again at the end of the extra-packet path using flow->initial_binary_bytes_len/buffer; shares the assumption that binary-signature bytes captured from an earlier packe
+  H6: ndpi_check_http_header — A callee of ndpi_check_http_tcp that writes the content_line/content_disposition_line pointers into flow->packet from the current payload; if it stores pointers surviving beyond the packet buffer life
+  H7: ndpi_process_extra_packet — The re-entry mechanism: it calls flow->extra_packets_func over a fresh packet buffer while flow still holds line pointers from an older buffer; the lifetime mismatch that invalidates those pointers is
+  H8: ndpi_search_applejuice_tcp — Parallel sibling dissector that also reads packet->payload with fixed offsets/memcmp and calls its own _add_connection; it does not itself re-enter extra packets but is a template for the same 'payloa
+
+## Harness (vp_harness_3)
+
+```c
+#include "reader_util.h"
+#include "ndpi_api.h"
+
+#include <pcap/pcap.h>
+
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* globals required by reader_util.c (same as reference harness) */
+struct ndpi_workflow_prefs *prefs = NULL;
+
+int nDPI_LogLevel = 0;
+char *_debug_protocols = NULL;
+u_int32_t current_ndpi_memory = 0, max_ndpi_memory = 0;
+u_int8_t enable_protocol_guess = 1, enable_payload_analyzer = 0;
+u_int8_t enable_joy_stats = 0;
+u_int8_t human_readeable_string_len = 5;
+u_int8_t max_num_udp_dissected_pkts = 16, max_num_tcp_dissected_pkts = 80;
+
+/*
+ * H3: reach ndpi_int_http_add_connection on a plain HTTP request (GET) flow,
+ * so that it sets extra_packets_func = ndpi_search_http_tcp_again, caches
+ * content_line / content_disposition_line pointers into the current packet
+ * buffer, then re-enters on subsequent packets -- re-running
+ * ndpi_http_check_content over possibly stale line pointers.
+ *
+ * Route taken: we build a synthetic PCAP (classic little-endian pcap) in
+ * memory with several TCP packets on the same 5-tuple:
+ *   pkt1: GET request with Content-Type / Content-Disposition headers
+ *   pkt2..N: further payload on the same flow driving the extra-packet
+ *            re-entry (ndpi_process_extra_packet -> ndpi_search_http_tcp_again)
+ *
+ * The fuzzer owns the request-line and header bytes (spliced into pkt1 and
+ * the later packets), while we emit the fixed PCAP/Ethernet/IP/TCP scaffold
+ * that makes the library take the TCP-HTTP branch.
+ *
+ * We DRIVE THE SAME FUZZED BYTES through a fresh workflow (a public entry
+ * route distinct from the raw ndpi_detection_process_packet harnesses) by
+ * pushing every packet through ndpi_workflow_process_packet.
+ */
+
+/* ---- small buffer writer ---- */
+struct buf {
+  uint8_t *p;
+  size_t len;
+  size_t cap;
+};
+
+static void buf_init(struct buf *b) {
+  b->cap = 4096;
+  b->len = 0;
+  b->p = (uint8_t *)malloc(b->cap);
+}
+static void buf_free(struct buf *b) { free(b->p); b->p = NULL; }
+static void buf_ensure(struct buf *b, size_t extra) {
+  if (b->len + extra > b->cap) {
+    while (b->len + extra > b->cap) b->cap *= 2;
+    b->p = (uint8_t *)realloc(b->p, b->cap);
+  }
+}
+static void buf_put(struct buf *b, const void *data, size_t n) {
+  buf_ensure(b, n);
+  memcpy(b->p + b->len, data, n);
+  b->len += n;
+}
+static void put_u16_le(struct buf *b, uint16_t v) {
+  uint8_t t[2] = { (uint8_t)(v & 0xff), (uint8_t)(v >> 8) };
+  buf_put(b, t, 2);
+}
+static void put_u32_le(struct buf *b, uint32_t v) {
+  uint8_t t[4] = { (uint8_t)(v & 0xff), (uint8_t)((v >> 8) & 0xff),
+                   (uint8_t)((v >> 16) & 0xff), (uint8_t)((v >> 24) & 0xff) };
+  buf_put(b, t, 4);
+}
+static void put_u16_be(struct buf *b, uint16_t v) {
+  uint8_t t[2] = { (uint8_t)(v >> 8), (uint8_t)(v & 0xff) };
+  buf_put(b, t, 2);
+}
+static void put_u32_be(struct buf *b, uint32_t v) {
+  uint8_t t[4] = { (uint8_t)(v >> 24), (uint8_t)((v >> 16) & 0xff),
+                   (uint8_t)((v >> 8) & 0xff), (uint8_t)(v & 0xff) };
+  buf_put(b, t, 4);
+}
+
+/* checksum helper (IP header) */
+static uint16_t ip_checksum(const uint8_t *data, size_t len) {
+  uint32_t sum = 0;
+  size_t i;
+  for (i = 0; i + 1 < len; i += 2)
+    sum += (uint32_t)((data[i] << 8) | data[i + 1]);
+  if (i < len)
+    sum += (uint32_t)(data[i] << 8);
+  while (sum >> 16)
+    sum = (sum & 0xffff) + (sum >> 16);
+  return (uint16_t)(~sum);
+}
+
+/* Append one Ethernet/IPv4/TCP packet carrying `payload` (seq ordering handled
+ * by caller) into the pcap record stream `out`. */
+static void append_packet(struct buf *out,
+                          uint32_t seq,
+                          const uint8_t *payload, uint16_t payload_len) {
+  struct buf frame;
+  buf_init(&frame);
+
+  /* Ethernet header (14 bytes) */
+  uint8_t eth_dst[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+  uint8_t eth_src[6] = { 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb };
+  buf_put(&frame, eth_dst, 6);
+  buf_put(&frame, eth_src, 6);
+  put_u16_be(&frame, 0x0800); /* IPv4 */
+
+  /* IPv4 header (20 bytes) */
+  uint16_t ip_total = (uint16_t)(20 + 20 + payload_len);
+  size_t ip_off = frame.len;
+  uint8_t ipbuf[20];
+  memset(ipbuf, 0, sizeof(ipbuf));
+  ipbuf[0] = 0x45;                  /* v4, ihl 5 */
+  ipbuf[1] = 0x00;                  /* tos */
+  ipbuf[2] = (uint8_t)(ip_total >> 8);
+  ipbuf[3] = (uint8_t)(ip_total & 0xff);
+  ipbuf[4] = 0x00; ipbuf[5] = 0x01; /* id */
+  ipbuf[6] = 0x40; ipbuf[7] = 0x00; /* flags: DF */
+  ipbuf[8] = 0x40;                  /* ttl */
+  ipbuf[9] = 0x06;                  /* proto TCP */
+  ipbuf[10] = 0; ipbuf[11] = 0;     /* checksum placeholder */
+  ipbuf[12] = 10; ipbuf[13] = 0; ipbuf[14] = 0; ipbuf[15] = 1; /* src */
+  ipbuf[16] = 10; ipbuf[17] = 0; ipbuf[18] = 0; ipbuf[19] = 2; /* dst */
+  uint16_t ipc = ip_checksum(ipbuf, 20);
+  ipbuf[10] = (uint8_t)(ipc >> 8);
+  ipbuf[11] = (uint8_t)(ipc & 0xff);
+  buf_put(&frame, ipbuf, 20);
+  (void)ip_off;
+
+  /* TCP header (20 bytes) */
+  uint8_t tcpbuf[20];
+  memset(tcpbuf, 0, sizeof(tcpbuf));
+  /* source port 12345, dest port 80 */
+  tcpbuf[0] = (uint8_t)(12345 >> 8); tcpbuf[1] = (uint8_t)(12345 & 0xff);
+  tcpbuf[2] = (uint8_t)(80 >> 8);    tcpbuf[3] = (uint8_t)(80 & 0xff);
+  tcpbuf[4] = (uint8_t)(seq >> 24); tcpbuf[5] = (uint8_t)(seq >> 16);
+  tcpbuf[6] = (uint8_t)(seq >> 8);  tcpbuf[7] = (uint8_t)(seq & 0xff);
+  /* ack num = 0 */
+  tcpbuf[12] = 0x50;              /* data offset 5 (20 bytes), no options */
+  tcpbuf[13] = 0x18;             /* PSH | ACK */
+  tcpbuf[14] = 0xff; tcpbuf[15] = 0xff; /* window */
+  /* checksum 0 -> nDPI does not verify by default */
+  buf_put(&frame, tcpbuf, 20);
+
+  if (payload_len)
+    buf_put(&frame, payload, payload_len);
+
+  /* pcap record header: ts_sec, ts_usec, incl_len, orig_len */
+  put_u32_le(out, 1);                 /* ts sec */
+  put_u32_le(out, 0);                 /* ts usec */
+  put_u32_le(out, (uint32_t)frame.len);
+  put_u32_le(out, (uint32_t)frame.len);
+  buf_put(out, frame.p, frame.len);
+
+  buf_free(&frame);
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  /* Split the fuzz bytes into two chunks: first chunk becomes extra bytes
+   * appended to the request payload (header values owned by fuzzer), second
+   * chunk becomes later-packet payloads for the extra-packet re-entry. */
+  if (size < 4)
+    return 0;
+
+  size_t half = size / 2;
+
+  /* --- build request payload (pkt1) --- */
+  struct buf req;
+  buf_init(&req);
+  {
+    static const char line1[] = "GET /x HTTP/1.1\r\n";
+    static const char ctype[] = "Content-Type: application/octet-stream\r\n";
+    static const char cdisp[] =
+        "Content-Disposition: attachment; filename=\"a.exe\"\r\n";
+    static const char host[]  = "Host: example.com\r\n";
+    buf_put(&req, line1, sizeof(line1) - 1);
+    buf_put(&req, ctype, sizeof(ctype) - 1);
+    buf_put(&req, cdisp, sizeof(cdisp) - 1);
+    buf_put(&req, host, sizeof(host) - 1);
+    /* splice fuzzer bytes as an extra header line so the fuzzer can mutate
+     * header content reaching ndpi_check_http_header / line parsing. */
+    static const char xhdr[] = "X-Fuzz: ";
+    buf_put(&req, xhdr, sizeof(xhdr) - 1);
+    if (half > 0)
+      buf_put(&req, data, half);
+    static const char crlfcrlf[] = "\r\n\r\n";
+    buf_put(&req, crlfcrlf, sizeof(crlfcrlf) - 1);
+  }
+  if (req.len > 1400) req.len = 1400;
+
+  /* --- assemble the PCAP --- */
+  struct buf pcap;
+  buf_init(&pcap);
+
+  /* global header (classic pcap, little-endian) */
+  put_u32_le(&pcap, 0xa1b2c3d4);  /* magic */
+  put_u16_le(&pcap, 2);           /* version major */
+  put_u16_le(&pcap, 4);           /* version minor */
+  put_u32_le(&pcap, 0);           /* thiszone */
+  put_u32_le(&pcap, 0);           /* sigfigs */
+  put_u32_le(&pcap, 65535);       /* snaplen */
+  put_u32_le(&pcap, 1);           /* DLT_EN10MB (Ethernet) */
+
+  uint32_t seq = 1000;
+  append_packet(&pcap, seq, req.p, (uint16_t)req.len);
+  seq += (uint32_t)req.len;
+
+  /* subsequent packets drive the extra-packet re-entry. Chop the remaining
+   * fuzz bytes into a few payloads. */
+  const uint8_t *rest = data + half;
+  size_t rest_len = size - half;
+  {
+    size_t off = 0;
+    int pkts = 0;
+    while (off < rest_len && pkts < 5) {
+      size_t chunk = rest_len - off;
+      if (chunk > 300) chunk = 300;
+      append_packet(&pcap, seq, rest + off, (uint16_t)chunk);
+      seq += (uint32_t)chunk;
+      off += chunk;
+      pkts++;
+    }
+    /* Ensure at least a couple of extra packets even if fuzz bytes are thin,
+     * so the extra-packet re-entry path is exercised. */
+    if (pkts < 2) {
+      static const uint8_t pad[8] = { 0x0d, 0x0a, 0x0d, 0x0a, 0, 0, 0, 0 };
+      append_packet(&pcap, seq, pad, sizeof(pad));
+      seq += sizeof(pad);
+      append_packet(&pcap, seq, pad, sizeof(pad));
+    }
+  }
+
+  buf_free(&req);
+
+  /* --- set up workflow (same init as reference harness) --- */
+  if (prefs == NULL) {
+    prefs = (struct ndpi_workflow_prefs *)calloc(
+        sizeof(struct ndpi_workflow_prefs), 1);
+    if (prefs == NULL) {
+      buf_free(&pcap);
+  
+... [truncated]
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@ndpi_parse_packet_line_info
+Stack (project frames, innermost first):
+  ndpi_parse_packet_line_info  /src/ndpi/src/lib/ndpi_main.c:4899
+  ndpi_check_http_tcp  /src/ndpi/src/lib/protocols/http.c:809
+  ndpi_search_http_tcp  /src/ndpi/src/lib/protocols/http.c:1002
+  check_ndpi_tcp_flow_func  /src/ndpi/src/lib/ndpi_main.c:3874
+  ndpi_check_flow_func  /src/ndpi/src/lib/ndpi_main.c:3932
+  ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4612
+  packet_processing  /src/ndpi/example/reader_util.c:1411
+  ndpi_workflow_process_packet  /src/ndpi/example/reader_util.c:1866
+
+Sanitizer report:
+```
+==23437==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x61b00000ca2d at pc 0x00000058cfef bp 0x7f7e5932aa90 sp 0x7f7e5932aa88
+READ of size 2 at 0x61b00000ca2d thread T0
+SCARINESS: 14 (2-byte-read-heap-buffer-overflow)
+    #0 0x58cfee in ndpi_parse_packet_line_info /src/ndpi/src/lib/ndpi_main.c:4899:7
+    #1 0x5cef17 in ndpi_check_http_tcp /src/ndpi/src/lib/protocols/http.c:809:5
+    #2 0x5cecea in ndpi_search_http_tcp /src/ndpi/src/lib/protocols/http.c:1002:3
+    #3 0x5814c3 in check_ndpi_tcp_flow_func /src/ndpi/src/lib/ndpi_main.c:3874:2
+    #4 0x582184 in ndpi_check_flow_func /src/ndpi/src/lib/ndpi_main.c:3932:5
+    #5 0x587d85 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4612:3
+    #6 0x560def in packet_processing /src/ndpi/example/reader_util.c:1411:31
+    #7 0x55ef9b in ndpi_workflow_process_packet /src/ndpi/example/reader_util.c:1866:10
+    #8 0x550b8c in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_ndpi_reader.c:304:5
+    #9 0x459121 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:558:15
+    #10 0x458865 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #11 0x45a281 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:701:19
+    #12 0x45ad05 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:837:5
+    #13 0x44a425 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:846:6
+    #14 0x472472 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #15 0x7fc05115c82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #16 0x41eb48 in _start (/out/fuzz_ndpi_reader+0x41eb48)
+
+DEDUP_TOKEN: ndpi_parse_packet_line_info--ndpi_check_http_tcp--ndpi_search_http_tcp
+0x61b00000ca2e is located 0 bytes to the right of 1454-byte region [0x61b00000c480,0x61b00000ca2e)
+allocated by thread T0 here:
+    #0 0x51e06d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x550b33 in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_ndpi_reader.c:300:42
+    #2 0x459121 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:558:15
+    #3 0x458865 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #4 0x45a281 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:701:19
+    #5 0x45ad05 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:837:5
+    #6 0x44a425 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:846:6
+    #7 0x472472 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #8 0x7fc05115c82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/ndpi/src/lib/ndpi_main.c:4899:7 in ndpi_parse_packet_line_info
+Shadow bytes around the buggy address:
+  0x0c367fff98f0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c367fff9900: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c367fff9910: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c367fff9920: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c367fff9930: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x0c367fff9940: 00 00 00 00 00[06]fa f
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+Note the crash is a heap-buffer-overflow READ of 2 bytes right at the end of a 1454-byte region allocated by the real fuzz target at fuzz_ndpi_reader.c:300 (LLVMFuzzerTestOneInput frame #8 at line 304, not vp_harness_3). The fault is in ndpi_parse_packet_line_info, which is on A's crash stack (direct callee of ndpi_check_http_tcp), reached through the same HTTP/TCP component and format, but it's a different defect (a line-parsing read past the packet buffer end, not the use-after-free of stale content_line pointers).
+
+{"relation": "sibling_in_region", "confidence": 0.78, "reason": "The overflow is a distinct defect (a 2-byte read off the end of the packet buffer in ndpi_parse_packet_line_info, not A's stale-pointer UAF in ndpi_http_check_content), but it occurs in a function on A's crash stack that is a direct callee of ndpi_check_http_tcp, reached via the same HTTP/TCP dissector and input format."}
+
+---- parsed ----
+{
+ "relation": "sibling_in_region",
+ "confidence": 0.78,
+ "reason": "The overflow is a distinct defect (a 2-byte read off the end of the packet buffer in ndpi_parse_packet_line_info, not A's stale-pointer UAF in ndpi_http_check_content), but it occurs in a function on A's crash stack that is a direct callee of ndpi_check_http_tcp, reached via the same HTTP/TCP dissector and input format.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@ndpi_parse_packet_line_info",
+ "harness": "vp_harness_3",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

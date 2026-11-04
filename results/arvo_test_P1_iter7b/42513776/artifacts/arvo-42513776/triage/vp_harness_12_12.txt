@@ -1,0 +1,179 @@
+## Bug A
+
+Project: assimp  (original fuzz target assimp_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 SkipSpacesAndLineEnd  /src/assimp/code/AssetLib/MD5/MD5Parser.h:453
+  #1 Assimp::MD5::MD5Parser::ParseHeader  /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:130
+  #2 Assimp::MD5::MD5Parser::MD5Parser  /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:74
+  #3 Assimp::MD5Importer::LoadMD5MeshFile  /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:355
+  #4 Assimp::MD5Importer::InternReadFile  /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:158
+  #5 Assimp::BaseImporter::ReadFile  /src/assimp/code/Common/BaseImporter.cpp:111
+  #6 Assimp::Importer::ReadFile  /src/assimp/code/Common/Importer.cpp:675
+  #7 Assimp::Importer::ReadFileFromMemory  /src/assimp/code/Common/Importer.cpp:512
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60300000083c at pc 0x0000009a915d bp 0x7fd373dae010 sp 0x7fd373dae008
+READ of size 1 at 0x60300000083c thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x9a915c in SkipSpacesAndLineEnd /src/assimp/code/AssetLib/MD5/MD5Parser.h:436:17
+    #1 0x9a915c in SkipSpacesAndLineEnd /src/assimp/code/AssetLib/MD5/MD5Parser.h:453:16
+    #2 0x9a915c in Assimp::MD5::MD5Parser::ParseHeader() /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:130:5
+    #3 0x9a7dd3 in Assimp::MD5::MD5Parser::MD5Parser(char*, unsigned int) /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:74:5
+    #4 0x99afa0 in Assimp::MD5Importer::LoadMD5MeshFile() /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:355:20
+    #5 0x994027 in Assimp::MD5Importer::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*) /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:158:13
+    #6 0x156344c in Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*) /src/assimp/code/Common/BaseImporter.cpp:111:9
+    #7 0x61cbca in Assimp::Importer::ReadFile(char const*, unsigned int) /src/assimp/code/Common/Importer.cpp:675:30
+    #8 0x61b00c in Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*) /src/assimp/code/Common/Importer.cpp:512:5
+    #9 0x560312 in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:53:34
+    #10 0x459773 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) cxa_noexception.cpp
+    #11 0x4450d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #12 0x44ab4d in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) cxa_noexception.cpp
+    #13 0x473ac2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #14 0x7fa2924280b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #15 0x4222dd in _start (/out/assimp_fuzzer+0x4222dd)
+
+DEDUP_TOKEN: SkipSpacesAndLineEnd--SkipSpacesAndLineEnd--Assimp::MD5::MD5Parser::ParseHeader()
+0x60300000083c is located 0 bytes to the right of 28-byte region [0x603000000820,0x60300000083c)
+allocated by thread T0 here:
+    #0 0x55dcfd in operator new[](unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:98:3
+
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The MD5 parser assumes the in-memory buffer is NUL-terminated and/or that line-end/space scanning stops within bounds; SkipSpacesAndLineEnd (and the manual `while (!IsLineEnd(*buffer++))` loop in ParseHeader) walks past the end of the heap buffer when the file ends mid-token without a terminating newline, because no bound against fileSize/bufferEnd is enforced.
+  H1: MD5Parser::ParseHeader — The faulting SkipSpacesAndLineEnd is reached from here; the preceding manual loop `while (!IsLineEnd(*buffer++))` also lacks any bufferEnd check and reads past the buffer when the version line has no 
+  H2: MD5Importer::LoadMD5AnimFile — The anim loader constructs the same MD5Parser over a raw buffer and calls ParseHeader, hitting the identical unbounded SkipSpacesAndLineEnd; the non-md5camera default path in InternReadFile calls Load
+  H3: MD5Importer::LoadMD5CameraFile — The camera loader also builds an MD5Parser and runs ParseHeader on an unterminated raw buffer, reaching the same overrun; this is a distinct InternReadFile branch (extension=='md5camera') that the MD5
+  H4: MD5Parser::MD5Parser — The constructor stores buffer/fileSize but never establishes a bufferEnd sentinel used by the Skip* helpers; every section parse after ParseHeader (ParseSection loop) uses the same unbounded scanning 
+  H5: SkipSpacesAndLineEnd — The helper itself is the recursive/self-calling (436 and 453 in the stack) unbounded scanner; any caller that reaches it with buffer at end-of-data overruns. A harness that reaches it via a crafted se
+  H6: AcSkipToNextToken — Parallel sibling in the AC3D loader: it calls SkipSpaces on a raw buffer only logging (not stopping) on EOF, so parsing continues past end-of-data — the same 'scan trusts a terminator that may be abse
+  H7: Discreet3DSImporter::ReadChunk — Parallel sibling in the 3DS loader: it trusts a file-supplied Size field and computes `Size - sizeof(Chunk)` which underflows for small Size, and the remaining-size comparison can be bypassed — the sa
+  H8: Discreet3DSImporter::ParseObjectChunk — Parallel sibling: the CHUNK_OBJBLOCK/CHUNK_BIT_MAP cases scan `while (stream->GetI1()) ++cnt;` over a stream assuming a NUL terminator exists before end-of-data, the same unbounded string scan as the 
+
+## Harness (vp_harness_12)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+
+using namespace Assimp;
+
+// H6: AcSkipToNextToken in the AC3D (.ac) text loader is a parallel site to the
+// MD5 header's unbounded scan: SkipSpaces()/token scanning over a raw buffer that
+// is not guaranteed to be NUL-terminated or bounded by fileSize. We drive the
+// fuzz bytes into the AC3D dialect (hint "ac") so the AC3D InternReadFile runs
+// its token scanner at end-of-data.
+//
+// ANCHOR: we must still feed the recorded PoC (an MD5 file, hint=nullptr) to
+// ReadFileFromMemory exactly the way the reference harness does, so the seeded
+// PoC still reproduces the known crash path. We do that first (the anchor), then
+// EXPLORE the AC3D sibling route with a container we build in the harness.
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size == 0) {
+        return 0;
+    }
+
+    // ---- ANCHOR: reproduce the reference harness byte-to-API mapping exactly ----
+    // Same call, same arguments, same hint (nullptr) -> the PoC routes to MD5
+    // and hits the recorded SkipSpacesAndLineEnd overrun on the vulnerable build.
+    {
+        Importer importer;
+        importer.ReadFileFromMemory(data, size,
+            aiProcessPreset_TargetRealtime_Quality, nullptr);
+    }
+
+    // ---- EXPLORE: open the AC3D (.ac) route (H6) ----
+    // Build a minimal AC3D container in the harness: fixed magic header line
+    // "AC3Db\n", then splice the fuzz bytes as the remaining text so the loader's
+    // token scanner (AcSkipToNextToken / SkipSpaces) runs over them and may walk
+    // to end-of-data when the final token has no trailing whitespace/EOL.
+    {
+        static const char kMagic[] = "AC3Db\n";
+        const size_t magicLen = sizeof(kMagic) - 1; // exclude trailing NUL
+
+        // Note: we intentionally do NOT append a trailing newline or NUL into
+        // the logical length passed to the API; the fuzzer owns the tail bytes
+        // and we want the buffer to end mid-token to exercise the unbounded scan.
+        size_t total = magicLen + size;
+        char *buf = (char *)malloc(total);
+        if (buf) {
+            memcpy(buf, kMagic, magicLen);
+            memcpy(buf + magicLen, data, size);
+
+            Importer importer;
+            // hint "ac" forces the AC3D importer branch.
+            importer.ReadFileFromMemory(buf, total,
+                aiProcessPreset_TargetRealtime_Quality, "ac");
+
+            free(buf);
+        }
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 6s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  Assimp::defaultAiAssertHandler  /src/assimp/code/Common/AssertHandler.cpp:56
+  Assimp::aiAssertViolation  /src/assimp/code/Common/AssertHandler.cpp:71
+  Assimp::RemoveRedundantMatsProcess::Execute  /src/assimp/code/PostProcessing/RemoveRedundantMaterials.cpp:175
+  Assimp::BaseProcess::ExecuteOnScene  /src/assimp/code/Common/BaseProcess.cpp:78
+  Assimp::Importer::ApplyPostProcessing  /src/assimp/code/Common/Importer.cpp:807
+  Assimp::Importer::ReadFile  /src/assimp/code/Common/Importer.cpp:717
+  Assimp::Importer::ReadFileFromMemory  /src/assimp/code/Common/Importer.cpp:512
+
+Sanitizer report:
+```
+==6982==ERROR: AddressSanitizer: ABRT on unknown address 0x000000001b46 (pc 0x7fdd48ff018b bp 0x7fa7247fa280 sp 0x7fa7247fa010 T0)
+SCARINESS: 10 (signal)
+    #0 0x7fdd48ff018b in raise (/lib/x86_64-linux-gnu/libc.so.6+0x4618b)
+    #1 0x7fdd48fcf858 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x25858)
+    #2 0x58b0b6 in Assimp::defaultAiAssertHandler(char const*, char const*, int) /src/assimp/code/Common/AssertHandler.cpp:56:5
+    #3 0x58b3a5 in Assimp::aiAssertViolation(char const*, char const*, int) /src/assimp/code/Common/AssertHandler.cpp:71:5
+    #4 0x63c21b in Assimp::RemoveRedundantMatsProcess::Execute(aiScene*) /src/assimp/code/PostProcessing/RemoveRedundantMaterials.cpp:175:13
+    #5 0x5c1917 in Assimp::BaseProcess::ExecuteOnScene(Assimp::Importer*) /src/assimp/code/Common/BaseProcess.cpp:78:9
+    #6 0x56d497 in Assimp::Importer::ApplyPostProcessing(unsigned int) /src/assimp/code/Common/Importer.cpp:807:22
+    #7 0x5681c1 in Assimp::Importer::ReadFile(char const*, unsigned int) /src/assimp/code/Common/Importer.cpp:717:13
+    #8 0x56590c in Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*) /src/assimp/code/Common/Importer.cpp:512:5
+    #9 0x5602cd in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:35:18
+    #10 0x459773 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) cxa_noexception.cpp
+    #11 0x4450d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #12 0x44ab4d in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) cxa_noexception.cpp
+    #13 0x473ac2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #14 0x7fdd48fd10b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #15 0x4222dd in _start (/out/assimp_fuzzer+0x4222dd)
+
+DEDUP_TOKEN: raise--abort--Assimp::defaultAiAssertHandler(char const*, char const*, int)
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x4618b) in raise
+==6982==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.88, "reason": "The crash is an ai_assert violation in RemoveRedundantMatsProcess during post-processing, a different subsystem entirely from the MD5 parser's unbounded scan; none of A's stack functions are involved and it is reached via the post-processing stage rather than A's buffer-scanning defect."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.88,
+ "reason": "The crash is an ai_assert violation in RemoveRedundantMatsProcess during post-processing, a different subsystem entirely from the MD5 parser's unbounded scan; none of A's stack functions are involved and it is reached via the post-processing stage rather than A's buffer-scanning defect.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_12",
+ "how": "found by fuzzing, 6s into a 90s fork-mode screen run"
+}

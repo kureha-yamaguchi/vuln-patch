@@ -1,0 +1,93 @@
+{
+  "root_cause": "decode_preR13_entities trusts the entity section size (entities_end - entities_start, derived from header fields blocks_size/extras_size/dwg_size) and the resulting read lengths without validating them against dat->size, so a per-entity memcpy copies a length that extends past the end of the input buffer.",
+  "controlled_by": ["dwg->header.entities_start / entities_end (from dwg_size header var)", "dwg->header.blocks_start / blocks_size", "dwg->header.extras_start / extras_size", "size argument passed to decode_preR13_entities", "per-entity size/length fields read from dat inside the entity loop", "magic/version code (AC1006 => preR13 path)"],
+  "sibling_hypotheses": [
+    {"site": "decode_preR13_entities", "why": "This is the faulting helper reached through the BLOCKS_SECTION_INDEX / EXTRAS_SECTION_INDEX branches via decode_preR13_section, which compute size from blocks_size/extras_size — the same unvalidated size assumption but a different entity_section argument and a different sentinel branch; the fix at the entities path may not cover these.", "route": "dwg_read_file -> dwg_decode -> decode_preR13 -> decode_preR13_section(SECTION_BLOCK/SECTION_EXTRA) -> decode_preR13_entities with BLOCKS_SECTION_INDEX/EXTRAS_SECTION_INDEX", "variant": "preR13 (AC1006+) but with non-zero blocks_start/blocks_size or extras_start/extras_size so the blocks/extras section decode runs past the entities-only return", "scaffold": "Keep the AC1006 magic header; build a DWG header large enough (>=0x1f0) with valid section headers and CRC, set entities_start==entities_end (so the entities path returns cleanly, since PRE(R_2_0b) returns early) only if targeting R_11; otherwise set version >= R_11 and populate blocks_start/blocks_size header fields with fuzzer-owned values that make blocks_end exceed dat->size."},
+    {"site": "decode_preR13", "why": "decode_preR13 computes blocks_end/extras_end = start + size and masks size to 0xffffff but never checks start+size against dat->size before passing the span to decode_preR13_entities; the overflow originates from this trusted arithmetic.", "route": "dwg_read_file -> dwg_decode -> decode_preR13 (anchor path, PoC's own driver)", "variant": "same as PoC (AC1006 preR13)", "scaffold": "The PoC itself; let the fuzzer mutate the header dwg_size/blocks_size/extras_size bytes that feed the start/size computation while keeping the AC1006 magic and minimum size (>=0x1f0, >=58) intact."},
+    {"site": "encode_preR13_entities", "why": "The encoder is the mirror of the faulting decoder and iterates dwg->num_objects writing entity data by trusted sizes; a round-trip (decode then encode) exercises the same per-entity size assumption on the write side with no re-validation.", "route": "dwg_read_file -> dwg_decode (decode preR13) then call dwg_encode / the encode API to re-emit, driving encode_preR13_entities over the decoded objects", "variant": "preR13 (AC1006) decode followed by preR13 encode", "scaffold": "AC1006 header + minimal valid preR13 body so decode populates dwg->object[]; harness then invokes dwg_encode with a preR13 target version; fuzzer owns the entity count/size fields that survive into the encode loop."},
+    {"site": "decode_entity_preR13", "why": "This per-entity decoder reads common_entity_data.spec fields (sizes, handle sizes) from dat relative to obj->address with no explicit bound against dat->size, the same trust in file-provided entity lengths that overflows the parent loop's memcpy.", "route": "dwg_read_file -> dwg_decode -> decode_preR13 -> decode_preR13_entities -> decode_entity_preR13 per object", "variant": "preR13 with version >= R_11 (sentinel + per-entity decode path taken)", "scaffold": "AC1006 (or later preR11.x) magic that maps to R_11, valid header + CRC + entities sentinel, then one entity record whose embedded size/handle fields are fuzzer-controlled to exceed the remaining buffer."},
+    {"site": "dwg_decode_preR13_handleref", "why": "A sibling helper in the same file that reads RS/RC from dat by a size argument without checking dat has that many bytes remaining; called during preR13 entity/table decode with a trusted size.", "route": "dwg_read_file -> dwg_decode -> decode_preR13 -> (section/entity decode) -> dwg_decode_preR13_handleref(dat, size, dwg)", "variant": "preR13 (AC1006+) where a handle reference with size 2 is read near end-of-buffer", "scaffold": "AC1006 header, valid enough preR13 structure to reach a handle-ref read, with the trailing bytes truncated so the RS read runs past dat->size; fuzzer owns the ref size selector byte."},
+    {"site": "read_data_section", "why": "Parallel r2007 decoder that allocates max_decomp_size from section->data_size and writes decompressed pages into it; the same pattern of trusting a file-declared size to bound a copy, only guarded by a loose 790Mb cap.", "route": "dwg_read_file -> dwg_decode -> decode_R2004/decode_R2007 -> read_data_section", "variant": "R2004/R2007 (AC1018/AC1021/AC1024) — a different dialect than the PoC's AC1006, so the harness must build the r2004 section map container", "scaffold": "AC1018/AC1021 magic and the r2004 file header + section locator + compressed section info so read_data_section is reached; fuzzer owns section->data_size and page sizes to drive the decomp buffer vs copy mismatch."},
+    {"site": "decompress_r2007", "why": "r2007 LZ-style decompressor copies length bytes via copy_compressed_bytes bounded only by dst_end/src_end that derive from file-declared sizes; sibling to the overflowing memcpy and reached from the same top-level decode via a different version branch.", "route": "dwg_read_file -> dwg_decode -> decode_R2007/decode_R2004 -> read_*_section -> decompress_r2007", "variant": "R2007 (AC1021) compressed section", "scaffold": "AC1021 magic + r2007 file/section headers that reach a compressed page, with fuzzer-controlled src_size/dst_size and opcode/length bytes in the compressed stream."},
+    {"site": "read_system_page", "why": "Another r2007 size-driven allocation/copy path (bit_chain_init_dat of size_uncomp+page_size) where sizes come from the file; uses asserts rather than returns in some builds, a sibling instance of trusting declared sizes for a buffer.", "route": "dwg_read_file -> dwg_decode -> decode_R2007 -> read_r2007_section_map / page reads -> read_system_page", "variant": "R2007 (AC1021) system page", "scaffold": "AC1021 magic + r2007 system section page descriptor with fuzzer-controlled size_comp/size_uncomp/repeat_count so the page_size math produces a copy larger than the input."},
+    {"site": "obj_string_stream", "why": "Computes str->size and data_size from obj->bitsize and reads RS values with only a partial overflow guard; a parallel decode helper that trusts an object-declared bit size to position within a buffer.", "route": "dwg_read_file -> dwg_decode -> decode_R2007/R2004 object decode -> obj_string_stream", "variant": "R2007/R2010 object with string stream (AC1021/AC1024)", "scaffold": "AC1021 magic + enough r2007 object section to decode one object whose bitsize field (fuzzer-owned) exceeds the available string-stream buffer."}
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "decode_preR13_entities trusts the entity section size (entities_end - entities_start, derived from header fields blocks_size/extras_size/dwg_size) and the resulting read lengths without validating them against dat->size, so a per-entity memcpy copies a length that extends past the end of the input buffer.",
+ "controlled_by": [
+  "dwg->header.entities_start / entities_end (from dwg_size header var)",
+  "dwg->header.blocks_start / blocks_size",
+  "dwg->header.extras_start / extras_size",
+  "size argument passed to decode_preR13_entities",
+  "per-entity size/length fields read from dat inside the entity loop",
+  "magic/version code (AC1006 => preR13 path)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "decode_preR13_entities",
+   "why": "This is the faulting helper reached through the BLOCKS_SECTION_INDEX / EXTRAS_SECTION_INDEX branches via decode_preR13_section, which compute size from blocks_size/extras_size \u2014 the same unvalidated size assumption but a different entity_section argument and a different sentinel branch; the fix at the entities path may not cover these.",
+   "route": "dwg_read_file -> dwg_decode -> decode_preR13 -> decode_preR13_section(SECTION_BLOCK/SECTION_EXTRA) -> decode_preR13_entities with BLOCKS_SECTION_INDEX/EXTRAS_SECTION_INDEX",
+   "variant": "preR13 (AC1006+) but with non-zero blocks_start/blocks_size or extras_start/extras_size so the blocks/extras section decode runs past the entities-only return",
+   "scaffold": "Keep the AC1006 magic header; build a DWG header large enough (>=0x1f0) with valid section headers and CRC, set entities_start==entities_end (so the entities path returns cleanly, since PRE(R_2_0b) returns early) only if targeting R_11; otherwise set version >= R_11 and populate blocks_start/blocks_size header fields with fuzzer-owned values that make blocks_end exceed dat->size."
+  },
+  {
+   "site": "decode_preR13",
+   "why": "decode_preR13 computes blocks_end/extras_end = start + size and masks size to 0xffffff but never checks start+size against dat->size before passing the span to decode_preR13_entities; the overflow originates from this trusted arithmetic.",
+   "route": "dwg_read_file -> dwg_decode -> decode_preR13 (anchor path, PoC's own driver)",
+   "variant": "same as PoC (AC1006 preR13)",
+   "scaffold": "The PoC itself; let the fuzzer mutate the header dwg_size/blocks_size/extras_size bytes that feed the start/size computation while keeping the AC1006 magic and minimum size (>=0x1f0, >=58) intact."
+  },
+  {
+   "site": "encode_preR13_entities",
+   "why": "The encoder is the mirror of the faulting decoder and iterates dwg->num_objects writing entity data by trusted sizes; a round-trip (decode then encode) exercises the same per-entity size assumption on the write side with no re-validation.",
+   "route": "dwg_read_file -> dwg_decode (decode preR13) then call dwg_encode / the encode API to re-emit, driving encode_preR13_entities over the decoded objects",
+   "variant": "preR13 (AC1006) decode followed by preR13 encode",
+   "scaffold": "AC1006 header + minimal valid preR13 body so decode populates dwg->object[]; harness then invokes dwg_encode with a preR13 target version; fuzzer owns the entity count/size fields that survive into the encode loop."
+  },
+  {
+   "site": "decode_entity_preR13",
+   "why": "This per-entity decoder reads common_entity_data.spec fields (sizes, handle sizes) from dat relative to obj->address with no explicit bound against dat->size, the same trust in file-provided entity lengths that overflows the parent loop's memcpy.",
+   "route": "dwg_read_file -> dwg_decode -> decode_preR13 -> decode_preR13_entities -> decode_entity_preR13 per object",
+   "variant": "preR13 with version >= R_11 (sentinel + per-entity decode path taken)",
+   "scaffold": "AC1006 (or later preR11.x) magic that maps to R_11, valid header + CRC + entities sentinel, then one entity record whose embedded size/handle fields are fuzzer-controlled to exceed the remaining buffer."
+  },
+  {
+   "site": "dwg_decode_preR13_handleref",
+   "why": "A sibling helper in the same file that reads RS/RC from dat by a size argument without checking dat has that many bytes remaining; called during preR13 entity/table decode with a trusted size.",
+   "route": "dwg_read_file -> dwg_decode -> decode_preR13 -> (section/entity decode) -> dwg_decode_preR13_handleref(dat, size, dwg)",
+   "variant": "preR13 (AC1006+) where a handle reference with size 2 is read near end-of-buffer",
+   "scaffold": "AC1006 header, valid enough preR13 structure to reach a handle-ref read, with the trailing bytes truncated so the RS read runs past dat->size; fuzzer owns the ref size selector byte."
+  },
+  {
+   "site": "read_data_section",
+   "why": "Parallel r2007 decoder that allocates max_decomp_size from section->data_size and writes decompressed pages into it; the same pattern of trusting a file-declared size to bound a copy, only guarded by a loose 790Mb cap.",
+   "route": "dwg_read_file -> dwg_decode -> decode_R2004/decode_R2007 -> read_data_section",
+   "variant": "R2004/R2007 (AC1018/AC1021/AC1024) \u2014 a different dialect than the PoC's AC1006, so the harness must build the r2004 section map container",
+   "scaffold": "AC1018/AC1021 magic and the r2004 file header + section locator + compressed section info so read_data_section is reached; fuzzer owns section->data_size and page sizes to drive the decomp buffer vs copy mismatch."
+  },
+  {
+   "site": "decompress_r2007",
+   "why": "r2007 LZ-style decompressor copies length bytes via copy_compressed_bytes bounded only by dst_end/src_end that derive from file-declared sizes; sibling to the overflowing memcpy and reached from the same top-level decode via a different version branch.",
+   "route": "dwg_read_file -> dwg_decode -> decode_R2007/decode_R2004 -> read_*_section -> decompress_r2007",
+   "variant": "R2007 (AC1021) compressed section",
+   "scaffold": "AC1021 magic + r2007 file/section headers that reach a compressed page, with fuzzer-controlled src_size/dst_size and opcode/length bytes in the compressed stream."
+  },
+  {
+   "site": "read_system_page",
+   "why": "Another r2007 size-driven allocation/copy path (bit_chain_init_dat of size_uncomp+page_size) where sizes come from the file; uses asserts rather than returns in some builds, a sibling instance of trusting declared sizes for a buffer.",
+   "route": "dwg_read_file -> dwg_decode -> decode_R2007 -> read_r2007_section_map / page reads -> read_system_page",
+   "variant": "R2007 (AC1021) system page",
+   "scaffold": "AC1021 magic + r2007 system section page descriptor with fuzzer-controlled size_comp/size_uncomp/repeat_count so the page_size math produces a copy larger than the input."
+  },
+  {
+   "site": "obj_string_stream",
+   "why": "Computes str->size and data_size from obj->bitsize and reads RS values with only a partial overflow guard; a parallel decode helper that trusts an object-declared bit size to position within a buffer.",
+   "route": "dwg_read_file -> dwg_decode -> decode_R2007/R2004 object decode -> obj_string_stream",
+   "variant": "R2007/R2010 object with string stream (AC1021/AC1024)",
+   "scaffold": "AC1021 magic + enough r2007 object section to decode one object whose bitsize field (fuzzer-owned) exceeds the available string-stream buffer."
+  }
+ ]
+}

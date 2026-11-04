@@ -1,0 +1,281 @@
+## Bug A
+
+Project: wasm3  (original fuzz target fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 ReadLebUnsigned  /src/wasm3/source/m3_core.c:353
+  #1 ReadLEB_u32  /src/wasm3/source/m3_core.c:424
+  #2 InitElements  /src/wasm3/source/m3_env.c:482
+  #3 Compile_ExtendedOpcode  /src/wasm3/source/m3_compile.c:1120
+  #4 CompileBlockStatements  /src/wasm3/source/m3_compile.c:2477
+  #5 CompileFunction  /src/wasm3/source/m3_compile.c:2767
+  #6 m3_FindFunction  /src/wasm3/source/m3_env.c:686
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: SEGV on unknown address 0x000120000000 (pc 0x0000005ab82f bp 0x7ff3fc729b40 sp 0x7f6bdcb270f0 T0)
+==11==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x5ab82f in ReadLebUnsigned /src/wasm3/source/m3_core.c:353:20
+    #1 0x5ab82f in ReadLEB_u32 /src/wasm3/source/m3_core.c:424:23
+    #2 0x55a8d6 in InitElements /src/wasm3/source/m3_env.c:482:1
+    #3 0x572a7a in Compile_ExtendedOpcode /src/wasm3/source/m3_compile.c:1120:1
+    #4 0x5a5579 in CompileBlockStatements /src/wasm3/source/m3_compile.c:2477:1
+    #5 0x5a7aa6 in CompileFunction /src/wasm3/source/m3_compile.c:2767:1
+    #6 0x55d17c in m3_FindFunction /src/wasm3/source/m3_env.c:686:1
+    #7 0x556e36 in LLVMFuzzerTestOneInput /src/wasm3/platforms/app_fuzz/fuzzer.c:33:30
+    #8 0x459c43 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #9 0x443a52 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #10 0x44989a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #11 0x475582 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7ff3fb6dc83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #13 0x41e738 in _start (/out/fuzzer+0x41e738)
+
+DEDUP_TOKEN: ReadLebUnsigned--ReadLEB_u32--InitElements
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/wasm3/source/m3_core.c:353:20 in ReadLebUnsigned
+==11==ABORTING
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): ReadLebUnsigned advances a raw pointer through [*io_bytes, i_end) with no check that *io_bytes is non-NULL and lies within a valid buffer; callers assume the section/wasm bounds (bytes/end here the module->elementSection / elementSectionEnd) were set up and validated, but when the element segment data is malformed or the bounds are stale/unset, the loop dereferences an out-of-range or NULL pointer.
+  H1: InitElements — The faulting path: InitElements feeds module->elementSection/elementSectionEnd into ReadLEB_u32 and trusts numElementSegments and inner numElements counts; if the element section bytes/end are mis-set
+  H2: Compile_Load_Store — Another caller of ReadLEB_u32 using o->wasm/o->wasmEnd; it reads two LEBs (alignHint, memoryOffset) with no re-check that o->wasm < o->wasmEnd beyond ReadLebUnsigned's own loop, so a load/store opcode
+  H3: Compile_BranchTable — Caller of ReadLEB_u32 that reads targetCount and then loops targetCount+1 times reading a target LEB each iteration from o->wasm/o->wasmEnd; a large/truncated targetCount drives repeated unguarded LEB
+  H4: Read_utf8 — Caller of ReadLEB_u32 for utf8Length during parsing; while it bounds-checks end<=i_end afterward, the initial ReadLEB_u32 relies on the same io_bytes/i_end window being valid, and ParseSection paths c
+  H5: ParseSection_Import — Directly calls ReadLEB_u32 for numImports, typeIndex and reads globals' LEBs with only a sanity cap on numImports; the per-import sub-reads trust the i_bytes/i_end window supplied by the section dispa
+  H6: CompileFunction — Reads the code size LEB from o->wasm/o->wasmEnd at function entry; if io_function->wasm/wasmEnd were set to a zero-length or stale window during parse, this first ReadLEB_u32 dereferences a pointer th
+  H7: Compile_ExtendedOpcode — The under-fuzzed FC-prefix dispatcher: no existing target reaches it; it reads a sub-opcode via Read_u8 then dispatches to a compiler that may read further LEBs. Opening this route (FC-prefixed opcode
+  H8: Compile_GetSetGlobal — Named in the ReadLEB_u32 caller list; reads a global index LEB from o->wasm/o->wasmEnd and trusts the window, reaching ReadLebUnsigned with the same unchecked pointer assumption when a get/set_global 
+
+## Harness (vp_harness_1)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include "wasm3.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * H2: Compile_Load_Store sibling route.
+ *
+ * Root cause: ReadLebUnsigned advances *io_bytes through [*io_bytes, i_end)
+ * trusting that the window was validated; a load/store opcode at the tail of a
+ * truncated code body reaches ReadLEB_u32 (alignHint, memoryOffset) with
+ * o->wasm at/near o->wasmEnd and no further guard.
+ *
+ * Strategy: build a minimal-but-valid wasm module container in the harness
+ * (magic/version, type section, function section, code section) and splice the
+ * fuzz bytes into the *code body* of function "fib". That way m3_ParseModule
+ * accepts the module, m3_LoadModule succeeds, and m3_FindFunction triggers
+ * CompileFunction -> CompileBlockStatements -> (* opinfo->compiler) with
+ * fuzzer-controlled opcodes/immediates driving the load/store branch.
+ *
+ * The fuzzer owns the code-body bytes entirely (opcodes, LEB immediates,
+ * truncation), so it can place e.g. 0x28 (i32.load) with no following
+ * immediates at the very end of the body.
+ */
+
+/* append a byte */
+static size_t put8(uint8_t *buf, size_t pos, uint8_t v) {
+    buf[pos] = v;
+    return pos + 1;
+}
+
+/* append an unsigned LEB128 value */
+static size_t putleb(uint8_t *buf, size_t pos, uint32_t v) {
+    do {
+        uint8_t b = v & 0x7f;
+        v >>= 7;
+        if (v) b |= 0x80;
+        buf[pos++] = b;
+    } while (v);
+    return pos;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size < 1 || size > 128 * 1024)
+        return 0;
+
+    /* The fuzzed bytes become the inner code body expression of the function.
+     * We cap to keep per-exec work bounded. */
+    size_t bodyExprLen = size;
+
+    /* Build module into a heap buffer sized generously. */
+    size_t cap = bodyExprLen + 256;
+    uint8_t *mod = (uint8_t *) malloc(cap);
+    if (!mod)
+        return 0;
+
+    size_t p = 0;
+
+    /* ---- wasm header: magic + version ---- */
+    p = put8(mod, p, 0x00); p = put8(mod, p, 0x61);
+    p = put8(mod, p, 0x73); p = put8(mod, p, 0x6d);
+    p = put8(mod, p, 0x01); p = put8(mod, p, 0x00);
+    p = put8(mod, p, 0x00); p = put8(mod, p, 0x00);
+
+    /* ---- Type section (id 1) ----
+     * one type: () -> () : 0x60 0x00 0x00
+     */
+    p = put8(mod, p, 0x01);          /* section id */
+    p = put8(mod, p, 0x04);          /* section size */
+    p = put8(mod, p, 0x01);          /* count = 1 */
+    p = put8(mod, p, 0x60);          /* func form */
+    p = put8(mod, p, 0x00);          /* num params */
+    p = put8(mod, p, 0x00);          /* num results */
+
+    /* ---- Function section (id 3) ----
+     * one function, type index 0
+     */
+    p = put8(mod, p, 0x03);          /* section id */
+    p = put8(mod, p, 0x02);          /* section size */
+    p = put8(mod, p, 0x01);          /* count = 1 */
+    p = put8(mod, p, 0x00);          /* type index 0 */
+
+    /* ---- Export section (id 7) ----
+     * export function 0 as "fib" so m3_FindFunction locates it.
+     */
+    {
+        /* body: count(1) | name_len(3) "fib" | kind(0=func) | index(0) */
+        p = put8(mod, p, 0x07);      /* section id */
+        p = put8(mod, p, 0x07);      /* section size = 1+1+3+1+1 */
+        p = put8(mod, p, 0x01);      /* export count = 1 */
+        p = put8(mod, p, 0x03);      /* name length */
+        p = put8(mod, p, 'f');
+        p = put8(mod, p, 'i');
+        p = put8(mod, p, 'b');
+        p = put8(mod, p, 0x00);      /* export kind: func */
+        p = put8(mod, p, 0x00);      /* func index 0 */
+    }
+
+    /* ---- Code section (id 10) ----
+     * one code entry. The entry = body_size LEB + body.
+     * The body = locals_count LEB (0) + <fuzzed expression bytes>.
+     *
+     * We hand the fuzzer the expression bytes directly, so it can end the
+     * function body with a load/store opcode (e.g. 0x28 i32.load) followed by
+     * truncated / absent LEB immediates, exercising Compile_Load_Store's
+     * unguarded ReadLEB_u32 reads against o->wasm/o->wasmEnd.
+     */
+    {
+        /* Inner body: locals_count (1 byte, value 0) + expression */
+        size_t innerLen = 1 + bodyExprLen;
+
+        /* We need the code section size = size(body_size LEB) + innerLen,
+         * and the code section itself is preceded by count(1). Compute via a
+         * temp so the LEB widths are correct. */
+
+        /* First, lay down code section header with a placeholder we fix up. */
+        p = put8(mod, p, 0x0a);      /* section id = 10 */
+
+        /* Compute code section content length:
+         *   count(1 byte) + bodySizeLEB + innerLen
+         * bodySize = innerLen
+         */
+        uint8_t bodySizeLeb[5];
+        size_t bsl = 0;
+        {
+            uint32_t v = (uint32_t) innerLen;
+            do {
+                uint8_t b = v & 0x7f;
+                v >>= 7;
+                if (v) b |= 0x80;
+                bodySizeLeb[bsl++] = b;
+            } while (v);
+        }
+
+        size_t codeContentLen = 1 /*count*/ + bsl + innerLen;
+
+        p = putleb(mod, p, (uint32_t) codeContentLen);  /* section size */
+        p = put8(mod, p, 0x01);      /* code count = 1 */
+
+        /* body size LEB */
+        for (size_t i = 0; i < bsl; ++i)
+            p = put8(mod, p, bodySizeLeb[i]);
+
+        /* locals vector count = 0 */
+        p = put8(mod, p, 0x00);
+
+        /* fuzzed expression bytes (owned entirely by the fuzzer) */
+        memcpy(mod + p, data, bodyExprLen);
+        p += bodyExprLen;
+    }
+
+    /* ---- run through the real API ---- */
+    IM3Environment env = m3_NewEnvironment();
+    if (env) {
+        IM3Runtime runtime = m3_NewRuntime(env, 128, NULL);
+        if (runtime) {
+            IM3Module module = NULL;
+            M3Result result = m3_ParseModule(env, &module, mod, (uint32_t) p);
+            if (module) {
+                result = m3_LoadModule(runtime, module);
+                if (result == m3Err_none) {
+                    /* Drive CompileFunction -> CompileBlockStatements ->
+                     * Compile_Load_Store via the fuzzed code body. */
+                    IM3Function f = NULL;
+                    (void) m3_FindFunction(&f, runtime, "fib");
+                } else {
+                    m3_FreeModule(module);
+                }
+            }
+            m3_FreeRuntime(runtime);
+        }
+        m3_FreeEnvironment(env);
+    }
+
+    free(mod);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 4s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:SEGV@m3_FindFunction
+Stack (project frames, innermost first):
+  m3_FindFunction  /src/wasm3/source/m3_env.c:695
+  CompileBlockStatements  /src/wasm3/source/m3_compile.c:2477
+  CompileFunction  /src/wasm3/source/m3_compile.c:2767
+  m3_FindFunction  /src/wasm3/source/m3_env.c:686
+
+Sanitizer report:
+```
+==832==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x00000055f3bd bp 0x7fb4397582b0 sp 0x7fb439758218 T0)
+==832==The signal is caused by a READ memory access.
+==832==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x55f3bd in m3_FindFunction /src/wasm3/source/m3_env.c:695:10
+    #1 0x5a9a5a in CompileBlockStatements /src/wasm3/source/m3_compile.c:2477:1
+    #2 0x5ac04b in CompileFunction /src/wasm3/source/m3_compile.c:2767:1
+    #3 0x55f8e2 in m3_FindFunction /src/wasm3/source/m3_env.c:686:1
+    #4 0x5571a5 in LLVMFuzzerTestOneInput /src/wasm3/platforms/app_fuzz/fuzzer.c:168:28
+    #5 0x459c43 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #6 0x443a52 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #7 0x44989a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #8 0x475582 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f7ab5e9383f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #10 0x41e738 in _start (/out/fuzzer+0x41e738)
+
+DEDUP_TOKEN: m3_FindFunction--CompileBlockStatements--CompileFunction
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/wasm3/source/m3_env.c:695:10 in m3_FindFunction
+==832==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.6, "reason": "The crash is a NULL read in m3_env.c code reached from the opcode-compiler dispatch in CompileBlockStatements:2477, which is the same dispatch site A goes through (Compile_ExtendedOpcode → InitElements → ReadLEB). A's seed carries the FC-prefixed opcode, and the harness-built module has no element section, so the same unvalidated element-section pointer (now NULL rather than stale) is the likely cause. The odd symbolization (m3_FindFunction:695) matches the column-1, inlined frame attribution already seen in A's own stack."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.6,
+ "reason": "The crash is a NULL read in m3_env.c code reached from the opcode-compiler dispatch in CompileBlockStatements:2477, which is the same dispatch site A goes through (Compile_ExtendedOpcode \u2192 InitElements \u2192 ReadLEB). A's seed carries the FC-prefixed opcode, and the harness-built module has no element section, so the same unvalidated element-section pointer (now NULL rather than stale) is the likely cause. The odd symbolization (m3_FindFunction:695) matches the column-1, inlined frame attribution already seen in A's own stack.",
+ "signature": "AddressSanitizer:SEGV@m3_FindFunction",
+ "harness": "vp_harness_1",
+ "how": "found by fuzzing, 4s into a 90s fork-mode screen run"
+}

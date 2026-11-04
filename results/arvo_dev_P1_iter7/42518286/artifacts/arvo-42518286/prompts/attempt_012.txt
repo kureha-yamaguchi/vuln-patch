@@ -1,0 +1,388 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : attempting double-free on 0x604000000110 in thread T0
+  crash stack (innermost first):
+    #0 dwg_free  [src/free.c:1553]
+  the memory involved was allocated/freed at:
+    #0 dwg_free_preR13_header_vars  [src/./header_variables_r11.spec:252]
+    #1 dwg_free  [src/free.c:1505]
+    #2 dwg_new_ref  [src/decode.c:4027]
+    #3 dwg_add_handleref  [src/dwg.c:2019]
+    #4 dwg_add_Document  [src/dwg_api.c:22338]
+    #5 decode_preR13  [src/decode_r11.c:669]
+  the recorded PoC is 58 bytes
+  its first bytes: 41 43 31 30 31 30 20 ff ff ff ff 20 ff ff ff ff 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20  |AC1010 .... ....                                          |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `dwg_free` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : The pre-R13 header variable handles stored in dwg->header_vars are freed by dwg_free_preR13_header_vars, but those same handleref pointers were already inserted into dwg->object_ref (via dwg_new_ref / dwg_add_handleref during decode) and are freed again later in dwg_free; the code assumes a handleref is owned by exactly one container, which is violated when the header-variable handle and the global object_ref table alias the same allocation.
+  controlled by: DWG version magic in the first 6 bytes ("AC1010" selects pre-R13 decode); the handle values parsed by dwg_free_preR13_header_vars (header_variables_r11.spec) e.g. the 0xffffffff bytes; dwg->num_object_refs and the dwg->object_ref[] table populated by dwg_add_handleref/dwg_new_ref; dwg->header.version < R_13 branch selector in dwg_free
+  sibling hypotheses (other sites that make the same assumption):
+    H1. dwg_free_preR13_header_vars [same as PoC (pre-R13, AC1010)] — This is the allocation/first-free site named in the report; it frees header-variable handlerefs that also live in dwg->object_ref, so any pre-R13 header field holding a handle produces the same aliasing double-free, not just the one the PoC hits.
+    H2. dwg_free_header_vars [R13..R2000 DWG (AC1012/AC1014/AC1015 magic)] — The R13+ branch of dwg_free frees header variable handles via the same ownership model; if those handles are also added to object_ref the identical double-free exists on the post-R13 path which the fix for the pre-R13 spec may not have touched.
+    H3. dwg_new_ref [same as PoC and R13+ (any version reaching dwg_new_ref)] — dwg_new_ref (decode.c) both allocates the ref and registers it into the global object_ref table; it is the common producer of the aliased pointer, so any other caller that keeps a second copy of the returned ref reproduces the double-free with a different owning struct.
+    H4. dwg_add_handleref [same as PoC (pre-R13)] — dwg_add_handleref (dwg.c) returns a ref that is simultaneously stored in object_ref and in the caller's field; callers that do not deep-copy assume single ownership — the same assumption is unchecked for every add_handleref call site, not only the header-vars one.
+    H5. dwg_add_Document [programmatic add API path (pre-R13 document)] — dwg_add_Document (dwg_api.c) is on the call chain and constructs document state while inserting handlerefs; it is a public-ish API-level entry whose produced Dwg_Data, when passed to dwg_free, hits the same aliased object_ref free.
+    H6. decode_preR13 [pre-R13 with populated entity/table section] — decode_preR13 (decode_r11.c) orchestrates the pre-R13 parse that both fills header_vars and populates object_ref; a different pre-R13 record type decoded here can register the same handle into two owners, giving the same double-free from a non-header field.
+    H7. dwg_free_object [same as PoC (pre-R13) and R13+] — dwg_free in a later loop frees control/non-control objects which may carry handlerefs identical to entries in object_ref; the single-ownership assumption for object handles is also unchecked here, a parallel free site to the header-vars one.
+    H8. bmp_free_dwg [same as PoC (pre-R13) via bmp extraction entry] — bmp_free_dwg is the only other caller of dwg_free in the call graph; it reaches the identical free sequence, so a harness using the thumbnail/bmp extraction path exercises the same double-free through a different public entry.
+
+THIS HARNESS IS ASSIGNED H6: decode_preR13.
+  route: Public read API with AC1010 magic but mutate a different pre-R13 section (entity/table records) so the duplicate-ownership arises outside header_variables_r11.spec.
+  variant: pre-R13 with populated entity/table section
+  scaffold: AC1010 magic + minimal pre-R13 table/entity bytes; fuzzer owns record handle fields.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `dwg_free` in src/free.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void
+dwg_free (Dwg_Data *dwg)
+{
+  BITCODE_BL i;
+  if (dwg)
+    {
+      pdat.version = dwg->header.version;
+      pdat.from_version = dwg->header.from_version;
+      if (dwg->opts)
+        {
+          loglevel = dwg->opts & DWG_OPTS_LOGLEVEL;
+          pdat.opts = dwg->opts;
+        }
+#ifdef USE_TRACING
+      /* Before starting, set the logging level, but only do so once.  */
+      if (!env_var_checked_p)
+        {
+          char *probe = getenv ("LIBREDWG_TRACE");
+          if (probe)
+            loglevel = atoi (probe);
+          env_var_checked_p = 1;
+        }
+#endif /* USE_TRACING */
+      LOG_INFO ("\n============\ndwg_free\n")
+      // copied table fields have duplicate pointers, but are freed only once
+      for (i = 0; i < dwg->num_objects; ++i)
+        {
+          if (!dwg_obj_is_control (&dwg->object[i]))
+            dwg_free_object (&dwg->object[i]);
+        }
+      if (dwg->header.version < R_13)
+        dwg_free_preR13_header_vars (dwg);
+      else
+        dwg_free_header_vars (dwg);
+      dwg_free_summaryinfo (dwg);
+      FREE_IF (dwg->thumbnail.chain);
+      if (dwg->header.section_infohdr.num_desc)
+        {
+          for (i = 0; i < dwg->header.section_infohdr.num_desc; ++i)
+            FREE_IF (dwg->header.section_info[i].sections);
+          FREE_IF (dwg->header.section_info);
+        }
+      dwg_free_appinfo (dwg);
+      dwg_free_filedeplist (dwg);
+      dwg_free_security (dwg);
+      dwg_free_acds (dwg);
+
+      FREE_IF (dwg->vbaproject.unknown_bits);
+      FREE_IF (dwg->revhistory.histories);
+      FREE_IF (dwg->appinfohistory.unknown_bits);
+      //FREE_IF (dwg->objfreespace...);
+      FREE_IF (dwg->Template.description);
+      FREE_IF (dwg->header.section);
+      for (i = 0; i < dwg->second_header.num_handlers; i++)
+        FREE_IF (dwg->second_header.handlers[i].data);
+      // auxheader has no strings
+      for (i = 0; i < dwg->num_objects; ++i)
+        {
+          if (dwg_obj_is_control (&dwg->object[i]))
+            dwg_free_object (&dwg->object[i]);
+        }
+      if (dwg->num_classes && dwg->dwg_class)
+        {
+          for (i = 0; i < dwg->num_classes; ++i)
+            {
+              FREE_IF (dwg->dwg_class[i].appname);
+              FREE_IF (dwg->dwg_class[i].cppname);
+              FREE_IF (dwg->dwg_class[i].dxfname);
+              if (dwg->header.from_version >= R_2007)
+                FREE_IF (dwg->dwg_class[i].dxfname_u);
+            }
+        }
+      FREE_IF (dwg->dwg_class);
+      if (dwg->object_ref)
+        {
+          LOG_HANDLE ("free %d global refs\n", dwg->num_object_refs)
+          for (i = 0; i < dwg->num_object_refs; ++i)
+            {
+              //LOG_HANDLE ("free ref %d\n", i)
+              FREE_IF (dwg->object_ref[i]);
+            }
+        }
+      FREE_IF (dwg->object_ref);
+      for (i = 0; i < dwg->num_acis_sab_hdl; ++i)
+        {
+          FREE_IF (dwg->acis_sab_hdl[i]);
+        }
+      FREE_IF (dwg->acis_sab_hdl);
+      FREE_IF (dwg->object);
+      if (dwg->object_map)
+        {
+          hash_free (dwg->object_map);
+          dwg->object_map = NULL;
+        }
+      dwg->num_objects = dwg->num_classes = dwg->num_object_refs = 0;
+#undef FREE_IF
+    }
+}
+```
+
+The include block of libredwg/examples/llvmfuzz.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+#include <sys/stat.h>
+#include <dwg.h>
+#include "common.h"
+#include "decode.h"
+#include "encode.h"
+#include "bits.h"
+#  include "out_dxf.h"
+#    include "in_json.h"
+#    include "out_json.h"
+#  include "in_dxf.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (libredwg/examples/llvmfuzz.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+/*****************************************************************************/
+/*  LibreDWG - free implementation of the DWG file format                    */
+/*                                                                           */
+/*  Copyright (C) 2021 Free Software Foundation, Inc.                        */
+/*                                                                           */
+/*  This library is free software, licensed under the terms of the GNU       */
+/*  General Public License as published by the Free Software Foundation,     */
+/*  either version 3 of the License, or (at your option) any later version.  */
+/*  You should have received a copy of the GNU General Public License        */
+/*  along with this program.  If not, see <http://www.gnu.org/licenses/>.    */
+/*****************************************************************************/
+
+/*
+ * llvmfuzz.c: libfuzzer testing, esp. for oss-fuzz. with libfuzzer or standalone
+ * written by Reini Urban
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+//#include <unistd.h>
+#include <sys/stat.h>
+
+#include <dwg.h>
+#include "common.h"
+#include "decode.h"
+#include "encode.h"
+#include "bits.h"
+#ifndef DISABLE_DXF
+#  include "out_dxf.h"
+#  ifndef DISABLE_JSON
+#    include "in_json.h"
+#    include "out_json.h"
+#  endif
+#  include "in_dxf.h"
+#endif
+
+extern int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size);
+
+// libfuzzer limitation:
+// Enforce NULL-termination of the input buffer, to avoid bugus reports. copy it.
+// Problematic is mostly strtol(3) which also works with \n termination.
+static int enforce_null_termination(Bit_Chain *dat, bool enforce)
+{
+    unsigned char *copy;
+    unsigned char c;
+    if (!dat->size)
+      return 0;
+    c = dat->chain[dat->size - 1];
+    // Allow \n termination without \0 in DXF? No, still crashes
+    if (!enforce && ((c == '\n' && c+1 == '\0') || c == '\0'))
+      return 0;
+#ifdef STANDALONE
+    fprintf (stderr, "llvmfuzz_standalone: enforce libfuzzer buffer NULL termination\n");
+#endif
+    copy = malloc (dat->size + 1);
+    memcpy (copy, dat->chain, dat->size);
+    copy[dat->size] = '\0';
+    dat->chain = copy;
+    return 1;
+}
+
+int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size) {
+    Dwg_Data dwg;
+    Bit_Chain dat = { NULL, 0, 0, 0, 0 };
+    Bit_Chain out_dat = { NULL, 0, 0, 0, 0 };
+    int copied = 0;
+    struct ly_ctx *ctx = NULL;
+    unsigned int possible_outputformats;
+    int out;
+
+    static char tmp_file[256];
+    dat.chain = (unsigned char *)data;
+    dat.size = size;
+    memset (&dwg, 0, sizeof (dwg));
+
+    possible_outputformats =
+#ifdef DISABLE_DXF
+# ifdef DISABLE_JSON
+        1;
+# else
+        3;
+# endif
+#else
+        5;
+#endif
+
+    // Detect the input format: DWG, DXF or JSON
+    if (dat.size > 2 && dat.chain[0] == 'A' && dat.chain[1] == 'C')
+      {
+        if (dwg_decode (&dat, &dwg) >= DWG_ERR_CRITICAL)
+          {
+            dwg_free (&dwg);
+            return 0;
+          }
+      }
+#ifndef DISABLE_JSON
+    else if (dat.size > 1 && dat.chain[0] == '{')
+      {
+        copied = enforce_null_termination(&dat, true);
+        if (dwg_read_json (&dat, &dwg) >= DWG_ERR_CRITICAL)
+          {
+            if (copied)
+              bit_chain_free (&dat);
+            dwg_free (&dwg);
+            return 0;
+          }
+        dat.opts |= DWG_OPTS_INJSON;
+        dwg.opts |= DWG_OPTS_INJSON;
+      }
+#endif
+#ifndef DISABLE_DXF
+    else
+      {
+        copied = enforce_null_termination(&dat, false);
+        if (dwg_read_dxf (&dat, &dwg) >= DWG_ERR_CRITICAL)
+          {
+            if (copied)
+              bit_chain_free (&dat);
+            dwg_free (&dwg);
+            return 0;
+          }
+      }
+#else
+    else
+      return 0;
+#endif
+
+    memset (&out_dat, 0, sizeof (out_dat));
+    bit_chain_set_version (&out_dat, &dat);
+    if (copied)
+      bit_chain_free (&dat);
+
+#if 0
+    snprintf (tmp_file, 255, "/tmp/llvmfuzzer%d.out", getpid());
+    tmp_file[255] = '\0';
+#elif defined
+/* ...truncated */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- void dwg_free (Dwg_Data *dwg)  [crash-frame, src/free.c:1474, no existing target reaches it]
+- int main (int argc, char *argv[])  [route-in, programs/dwg2SVG.c:870, no existing target reaches it]
+- static void bmp_free_dwg (Dwg_Data *dwg)  [route-in, programs/dwgbmp.c:75, internal linkage — reach it, do not call it, no existing target reaches it]
+- EXPORT int dwg_obj_is_control (const Dwg_Object *obj)  [depth 1, src/dwg.c:1482, no existing target reaches it]
+- EXPORT void dwg_free_object (Dwg_Object *obj)  [depth 1, src/free.c:807, no existing target reaches it]
+- void hash_free (dwg_inthash *hash)  [depth 1, src/hash.c:187, no existing target reaches it]
+- static int dwg_free_preR13_header_vars (Dwg_Data *dwg)  [depth 1, src/free.c:1376, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dwg_free_header_vars (Dwg_Data *dwg)  [depth 1, src/free.c:1394, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dwg_free_summaryinfo (Dwg_Data *dwg)  [depth 1, src/free.c:1408, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dwg_free_appinfo (Dwg_Data *dwg)  [depth 1, src/free.c:1421, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dwg_free_filedeplist (Dwg_Data *dwg)  [depth 1, src/free.c:1433, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dwg_free_security (Dwg_Data *dwg)  [depth 1, src/free.c:1446, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int dwg_free_acds (Dwg_Data *dwg)  [depth 1, src/free.c:1459, internal linkage — reach it, do not call it, no existing target reaches it]
+- int dwg_free_variable_type (Dwg_Data *restrict dwg, Dwg_Object *restrict obj)  [depth 2, src/free.c:511, no existing target reaches it]
+- static void free_preR13_object (Dwg_Object *obj)  [depth 2, src/free.c:595, internal linkage — reach it, do not call it, no existing target reaches it]
+- const char *dwg_type_name (const Dwg_Object_Type type)  [depth 3, src/classes.c:371, no existing target reaches it]
+- int dwg_free_variable_no_class (Dwg_Data *restrict dwg, Dwg_Object *restrict obj)  [depth 3, src/free.c:475, no existing target reaches it]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- void dwg_free (Dwg_Data *dwg)  [crash-frame, src/free.c:1474, no existing target reaches it]
+- static int dwg_free_preR13_header_vars (Dwg_Data *dwg)  [depth 1, src/free.c:1376, internal linkage — reach it, do not call it, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:attempting double-free on 0x604000000150 in thread T0@__interceptor_free
+Region functions not yet exercised by this set (pick a different entry point among these):
+- int main (int argc, char *argv[])
+- static void bmp_free_dwg (Dwg_Data *dwg)
+- EXPORT int dwg_obj_is_control (const Dwg_Object *obj)
+- EXPORT void dwg_free_object (Dwg_Object *obj)
+- void hash_free (dwg_inthash *hash)
+- static int dwg_free_header_vars (Dwg_Data *dwg)
+- static int dwg_free_summaryinfo (Dwg_Data *dwg)
+- static int dwg_free_appinfo (Dwg_Data *dwg)
+- static int dwg_free_filedeplist (Dwg_Data *dwg)
+- static int dwg_free_security (Dwg_Data *dwg)
+(+5 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- dwg_free:
+    called by: main, bmp_free_dwg
+No existing target reaches dwg_free. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as llvmfuzz.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: dwg_decode, dwg_free, dwg_add_Document, dwg_new_ref, dwg_obj_is_control, dwg_read_json, dwg_read_dxf. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness crashed the vulnerable build 2s into a longer run (besides the crash it was accepted for), but the crash [AddressSanitizer:heap-buffer-overflow@decode_preR13_section_hdr] is an unrelated bug: A is an ownership/aliasing double-free during teardown (dwg_free → dwg_free_preR13_header_vars freeing handlerefs also held in object_ref). This crash is a 4-byte heap-buffer-overflow write in decode_preR13_section_hdr during parsing, past a 256-byte array allocated in decode_preR13: a missing bounds check in a different stage that shares no functions with A's crash stack. The harness only sets a valid AC1010 magic and passes bytes through the public dwg_decode API, so this is a genuine library bug, not harness misuse. It is in logic the harness merely drives on the way, not the root cause this set is built around, and it would be found on any build. Steer the harness away from that path (do not drive that stage, format or teardown; return early before it, or constrain the input shape) so its crashes come from the region's unchecked assumption, and re-output the complete file as one code block.

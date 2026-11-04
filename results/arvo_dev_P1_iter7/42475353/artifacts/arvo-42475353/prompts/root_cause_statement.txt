@@ -1,0 +1,150 @@
+{
+  "root_cause": "bin_pe_get_certificate trusts the SECURITY data-directory Size field: it computes the read length as `size - 8` without verifying that size >= 8, so when the certificate directory Size is between 1 and 7 the expression underflows and is passed as a huge/negative size_t to r_buf_read, which then does memset(buf + r, ..., len - r) with a negative-size parameter.",
+  "controlled_by": [
+    "PE data_directory[PE_IMAGE_DIRECTORY_ENTRY_SECURITY].Size (0 < Size < 8)",
+    "PE data_directory[PE_IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress (must satisfy vaddr+size <= bin->size)",
+    "bin->size / total file size from the loaded buffer",
+    "r_buf_read len argument / its return value r vs len"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "bin_pe_get_certificate",
+      "why": "This is the faulting site: it subtracts a fixed 8-byte header from the file-controlled SECURITY directory Size with no `size >= 8` guard, so a Size of 1..7 underflows the length passed to r_buf_read_at -> r_buf_read.",
+      "route": "libFuzzer passes (data,size) as an in-memory buffer opened via r_core / r_bin_open_buffer so the PE plugin's load_buffer -> Pe32_r_bin_pe_new_buf -> bin_pe_init -> bin_pe_get_certificate runs; the fuzzer mutates the PE optional header's SECURITY data directory Size field to a small nonzero value.",
+      "variant": "same as PoC (32-bit PE, MZ magic, valid-enough NT headers so nt_headers != NULL)",
+      "scaffold": "Emit 'MZ' DOS header with e_lfanew pointing at a PE\\0\\0 signature, a PE32 optional header with a data_directory array; fix the SECURITY entry present and let the fuzzer own its Size (make small, 1..7) and VirtualAddress fields."
+    },
+    {
+      "site": "bin_pe_init",
+      "why": "Same object, but the PE64 (Pe64) branch of the generic PE template reaches the identical bin_pe_get_certificate via the 64-bit instantiation; the size-8 underflow is present in both template instantiations and a fix to one copy may miss the other.",
+      "route": "Harness opens a PE32+ (64-bit) image through r_bin_open_buffer so Pe64_r_bin_pe_new_buf -> bin_pe_init -> bin_pe_get_certificate executes; fuzzer sets the SECURITY directory Size to 1..7.",
+      "variant": "PE32+ / 64-bit optional header (Magic 0x20b)",
+      "scaffold": "Same MZ+PE scaffold but optional header Magic = 0x20b and the larger PE32+ optional header layout, so the data_directory offset is correct; fuzzer owns SECURITY Size/VirtualAddress."
+    },
+    {
+      "site": "r_buf_read",
+      "why": "r_buf_read itself never validates that len is non-negative before doing `memset(buf + r, ..., len - r)`; any caller that passes an underflowed/negative length triggers the same negative-size-param. Reaching it through a different helper exposes whether the fix hardened the callee or only one caller.",
+      "route": "Drive any r_buf_read caller with an attacker-chosen length, e.g. open a FLIRT or wasm or PDB buffer through the appropriate plugin so r_buf_read is called with a file-derived count.",
+      "variant": "generic RBuffer consumer (independent of PE)",
+      "scaffold": "Build a RBuffer from the fuzz bytes and invoke a public parser that forwards a file-derived length into r_buf_read; fuzzer owns the length field in that container."
+    },
+    {
+      "site": "pdb7_parse",
+      "why": "Same assumption that a file-derived count passed to r_buf_read is sane: `4 * num_root_index_pages` and other read lengths are computed from file fields (root_size/page_size) and can overflow/underflow into a bad size_t for r_buf_read.",
+      "route": "Harness feeds the fuzz buffer to the PDB parser via r_bin_pdb/r_pdb public API (or `idp`/PDB load path); fuzzer mutates page_size/root_size so num_root_index_pages produces an out-of-range read length.",
+      "variant": "PDB7 container (PDB7 signature)",
+      "scaffold": "Emit the PDB7 signature bytes then the page_size/alloc_tbl_ptr/num_file_pages/root_size/reserved int fields; fuzzer owns root_size and page_size that drive count_pages."
+    },
+    {
+      "site": "r_sign_is_flirt",
+      "why": "Another direct caller of r_buf_read; it reads header fields whose sizes are fixed but the flirt_parse path (also a r_buf_read caller per call graph) reads variable lengths derived from the header into r_buf_read without the callee validating negative len.",
+      "route": "Load a FLIRT signature buffer via the public zignature/FLIRT load API (r_sign_load / anal flirt loader) with the fuzz bytes; fuzzer mutates the version/length header fields.",
+      "variant": "IDA FLIRT signature (magic 'IDASGN')",
+      "scaffold": "Emit 'IDASGN' magic + version byte then the idasig header; fuzzer owns the subsequent size/count fields that feed r_buf_read in flirt_parse."
+    },
+    {
+      "site": "check_bytes_buf",
+      "why": "A plugin-level r_buf_read caller (wasm); while it uses a fixed 4-byte read, the wasm plugin's subsequent section parsing reads LEB-decoded lengths through r_buf_read. It is a sibling consumer of the unhardened r_buf_read reached through a different bin plugin entry point.",
+      "route": "Open the fuzz buffer with the wasm plugin forced (pluginname='wasm') via r_bin_open_buffer so check_bytes_buf then section parsing run; fuzzer mutates wasm section size LEBs.",
+      "variant": "WebAssembly binary (\\0asm magic)",
+      "scaffold": "Emit the 4-byte WASM magic + version then section id/size fields; fuzzer owns the section size varints that become read lengths."
+    },
+    {
+      "site": "r_buf_insert_bytes",
+      "why": "Caller computes `sz - addr` and passes it to r_buf_read; if addr > sz (attacker-influenced seek) this underflows to a huge size_t, the same negative/huge length into r_buf_read that the callee does not reject.",
+      "route": "Reach a write/insert path (e.g. 'w'/'wx' style buffer-insert commands or r_io write APIs) with an addr beyond buffer size after opening the fuzz buffer; fuzzer owns the insert address.",
+      "variant": "same as PoC data but exercised via buffer-write/insert API",
+      "scaffold": "Open the fuzz bytes as a writable RBuffer/RIO and call r_buf_insert_bytes with addr > current size; fuzzer owns addr and length."
+    },
+    {
+      "site": "r_bin_object_new",
+      "why": "The load_bytes fallback branch computes `bytes_sz - offset` and `malloc(sz)` / `r_buf_read_at(..., offset, bytes, sz)` from caller-supplied sz/offset without ensuring offset <= bytes_sz, a parallel size-arithmetic assumption that can underflow into r_buf_read.",
+      "route": "Open a buffer with a plugin that lacks load_buffer but has load_bytes, with a nonzero offset (r_bin_open_io with opt.offset set, as cmd_open_bin 'oba' does); fuzzer controls offset and size.",
+      "variant": "bin plugin using legacy load_bytes with offset != 0",
+      "scaffold": "Build a container matched by a load_bytes-only plugin and invoke r_bin_open_io with opt.offset larger than the buffer; fuzzer owns offset/sz."
+    },
+    {
+      "site": "bin_pe_versioninfo",
+      "why": "Parallel PE sibling: consumes PE-derived version/resource fields from sdb produced during PE parsing; it trusts counts (num_version/num_stringtable/num_string) and sdb-stored sizes without validation, a copy of the 'trust the file-stated size/count' assumption in a different file (cbin.c).",
+      "route": "After opening the PE buffer, invoke the info/version print path (r_core_bin print mode, e.g. 'iV') so bin_pe_versioninfo walks the sdb; fuzzer mutates PE resource/version structures.",
+      "variant": "PE with VS_VERSIONINFO resource directory",
+      "scaffold": "PE scaffold (MZ+PE) with a .rsrc section containing a VS_VERSIONINFO structure; fuzzer owns the version/stringtable counts and string lengths."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "bin_pe_get_certificate trusts the SECURITY data-directory Size field: it computes the read length as `size - 8` without verifying that size >= 8, so when the certificate directory Size is between 1 and 7 the expression underflows and is passed as a huge/negative size_t to r_buf_read, which then does memset(buf + r, ..., len - r) with a negative-size parameter.",
+ "controlled_by": [
+  "PE data_directory[PE_IMAGE_DIRECTORY_ENTRY_SECURITY].Size (0 < Size < 8)",
+  "PE data_directory[PE_IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress (must satisfy vaddr+size <= bin->size)",
+  "bin->size / total file size from the loaded buffer",
+  "r_buf_read len argument / its return value r vs len"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "bin_pe_get_certificate",
+   "why": "This is the faulting site: it subtracts a fixed 8-byte header from the file-controlled SECURITY directory Size with no `size >= 8` guard, so a Size of 1..7 underflows the length passed to r_buf_read_at -> r_buf_read.",
+   "route": "libFuzzer passes (data,size) as an in-memory buffer opened via r_core / r_bin_open_buffer so the PE plugin's load_buffer -> Pe32_r_bin_pe_new_buf -> bin_pe_init -> bin_pe_get_certificate runs; the fuzzer mutates the PE optional header's SECURITY data directory Size field to a small nonzero value.",
+   "variant": "same as PoC (32-bit PE, MZ magic, valid-enough NT headers so nt_headers != NULL)",
+   "scaffold": "Emit 'MZ' DOS header with e_lfanew pointing at a PE\\0\\0 signature, a PE32 optional header with a data_directory array; fix the SECURITY entry present and let the fuzzer own its Size (make small, 1..7) and VirtualAddress fields."
+  },
+  {
+   "site": "bin_pe_init",
+   "why": "Same object, but the PE64 (Pe64) branch of the generic PE template reaches the identical bin_pe_get_certificate via the 64-bit instantiation; the size-8 underflow is present in both template instantiations and a fix to one copy may miss the other.",
+   "route": "Harness opens a PE32+ (64-bit) image through r_bin_open_buffer so Pe64_r_bin_pe_new_buf -> bin_pe_init -> bin_pe_get_certificate executes; fuzzer sets the SECURITY directory Size to 1..7.",
+   "variant": "PE32+ / 64-bit optional header (Magic 0x20b)",
+   "scaffold": "Same MZ+PE scaffold but optional header Magic = 0x20b and the larger PE32+ optional header layout, so the data_directory offset is correct; fuzzer owns SECURITY Size/VirtualAddress."
+  },
+  {
+   "site": "r_buf_read",
+   "why": "r_buf_read itself never validates that len is non-negative before doing `memset(buf + r, ..., len - r)`; any caller that passes an underflowed/negative length triggers the same negative-size-param. Reaching it through a different helper exposes whether the fix hardened the callee or only one caller.",
+   "route": "Drive any r_buf_read caller with an attacker-chosen length, e.g. open a FLIRT or wasm or PDB buffer through the appropriate plugin so r_buf_read is called with a file-derived count.",
+   "variant": "generic RBuffer consumer (independent of PE)",
+   "scaffold": "Build a RBuffer from the fuzz bytes and invoke a public parser that forwards a file-derived length into r_buf_read; fuzzer owns the length field in that container."
+  },
+  {
+   "site": "pdb7_parse",
+   "why": "Same assumption that a file-derived count passed to r_buf_read is sane: `4 * num_root_index_pages` and other read lengths are computed from file fields (root_size/page_size) and can overflow/underflow into a bad size_t for r_buf_read.",
+   "route": "Harness feeds the fuzz buffer to the PDB parser via r_bin_pdb/r_pdb public API (or `idp`/PDB load path); fuzzer mutates page_size/root_size so num_root_index_pages produces an out-of-range read length.",
+   "variant": "PDB7 container (PDB7 signature)",
+   "scaffold": "Emit the PDB7 signature bytes then the page_size/alloc_tbl_ptr/num_file_pages/root_size/reserved int fields; fuzzer owns root_size and page_size that drive count_pages."
+  },
+  {
+   "site": "r_sign_is_flirt",
+   "why": "Another direct caller of r_buf_read; it reads header fields whose sizes are fixed but the flirt_parse path (also a r_buf_read caller per call graph) reads variable lengths derived from the header into r_buf_read without the callee validating negative len.",
+   "route": "Load a FLIRT signature buffer via the public zignature/FLIRT load API (r_sign_load / anal flirt loader) with the fuzz bytes; fuzzer mutates the version/length header fields.",
+   "variant": "IDA FLIRT signature (magic 'IDASGN')",
+   "scaffold": "Emit 'IDASGN' magic + version byte then the idasig header; fuzzer owns the subsequent size/count fields that feed r_buf_read in flirt_parse."
+  },
+  {
+   "site": "check_bytes_buf",
+   "why": "A plugin-level r_buf_read caller (wasm); while it uses a fixed 4-byte read, the wasm plugin's subsequent section parsing reads LEB-decoded lengths through r_buf_read. It is a sibling consumer of the unhardened r_buf_read reached through a different bin plugin entry point.",
+   "route": "Open the fuzz buffer with the wasm plugin forced (pluginname='wasm') via r_bin_open_buffer so check_bytes_buf then section parsing run; fuzzer mutates wasm section size LEBs.",
+   "variant": "WebAssembly binary (\\0asm magic)",
+   "scaffold": "Emit the 4-byte WASM magic + version then section id/size fields; fuzzer owns the section size varints that become read lengths."
+  },
+  {
+   "site": "r_buf_insert_bytes",
+   "why": "Caller computes `sz - addr` and passes it to r_buf_read; if addr > sz (attacker-influenced seek) this underflows to a huge size_t, the same negative/huge length into r_buf_read that the callee does not reject.",
+   "route": "Reach a write/insert path (e.g. 'w'/'wx' style buffer-insert commands or r_io write APIs) with an addr beyond buffer size after opening the fuzz buffer; fuzzer owns the insert address.",
+   "variant": "same as PoC data but exercised via buffer-write/insert API",
+   "scaffold": "Open the fuzz bytes as a writable RBuffer/RIO and call r_buf_insert_bytes with addr > current size; fuzzer owns addr and length."
+  },
+  {
+   "site": "r_bin_object_new",
+   "why": "The load_bytes fallback branch computes `bytes_sz - offset` and `malloc(sz)` / `r_buf_read_at(..., offset, bytes, sz)` from caller-supplied sz/offset without ensuring offset <= bytes_sz, a parallel size-arithmetic assumption that can underflow into r_buf_read.",
+   "route": "Open a buffer with a plugin that lacks load_buffer but has load_bytes, with a nonzero offset (r_bin_open_io with opt.offset set, as cmd_open_bin 'oba' does); fuzzer controls offset and size.",
+   "variant": "bin plugin using legacy load_bytes with offset != 0",
+   "scaffold": "Build a container matched by a load_bytes-only plugin and invoke r_bin_open_io with opt.offset larger than the buffer; fuzzer owns offset/sz."
+  },
+  {
+   "site": "bin_pe_versioninfo",
+   "why": "Parallel PE sibling: consumes PE-derived version/resource fields from sdb produced during PE parsing; it trusts counts (num_version/num_stringtable/num_string) and sdb-stored sizes without validation, a copy of the 'trust the file-stated size/count' assumption in a different file (cbin.c).",
+   "route": "After opening the PE buffer, invoke the info/version print path (r_core_bin print mode, e.g. 'iV') so bin_pe_versioninfo walks the sdb; fuzzer mutates PE resource/version structures.",
+   "variant": "PE with VS_VERSIONINFO resource directory",
+   "scaffold": "PE scaffold (MZ+PE) with a .rsrc section containing a VS_VERSIONINFO structure; fuzzer owns the version/stringtable counts and string lengths."
+  }
+ ]
+}

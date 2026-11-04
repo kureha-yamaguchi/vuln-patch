@@ -1,0 +1,164 @@
+{
+  "root_cause": "cil_reset_classpermission (and the classperms-set/list reset code) assumes that a classpermission datum referenced through a classperms_set or classmapping is still live, but when an anonymous classpermission declared inside an optional block is disabled and destroyed during resolution, the set's ->set pointer (and the list items pointing at it) are left dangling; cil_reset_ast then walks them and dereferences freed memory.",
+  "controlled_by": [
+    "CIL statements placing a classpermission/classmap inside a (optional ...) block that gets disabled",
+    "the classperms_set ->set pointer resolved to a classpermission that is later destroyed",
+    "the classmapping ->classperms list referencing the freed classpermission",
+    "the resolution pass loop in cil_resolve_ast that calls cil_reset_ast after disabling an optional"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "cil_reset_classpermission",
+      "why": "This is the exact faulting frame: it dereferences cp->classperms of a classpermission that was freed when an optional containing it was disabled. The fix did not change it, so the dangling-pointer read persists on any path reaching it.",
+      "route": "LLVMFuzzerTestOneInput builds a cil_db, parses the (data,size) buffer as CIL via cil_add_file/cil_compile, letting the input declare a classpermission inside an optional referenced by a classmapping; cil_compile->cil_resolve_ast disables the optional, calls cil_reset_ast which walks to cil_reset_classpermission.",
+      "variant": "same as PoC",
+      "scaffold": "Harness: cil_db_init(&db); cil_add_file(db, \"poc\", data, size); cil_compile(db). Fuzzer owns the full CIL text; keep the (optional ...(classpermission ...)(classmap ...)) shape from the PoC."
+    },
+    {
+      "site": "cil_reset_classperms_set",
+      "why": "Reads cp_set->set unconditionally and passes it to cil_reset_classpermission; the set pointer can reference a classpermission freed when its enclosing optional was disabled. A classperms_set (SET flavor) rather than an inline classperms reaches here via a different list-item flavor branch.",
+      "route": "Same cil_compile path, but input uses a named classpermissionset / classperms_set reference inside an optional that is disabled, so cil_reset_classperms_list takes the CIL_CLASSPERMS_SET branch.",
+      "variant": "classperms_set (SET) reference instead of inline classperms",
+      "scaffold": "cil_db_init/cil_add_file/cil_compile; fuzz text declares (classpermissionset ...) and references it from a classmap inside an (optional...) that gets disabled."
+    },
+    {
+      "site": "cil_reset_classperms_list",
+      "why": "Iterates list items and dispatches on flavor without checking whether curr->data still points at live memory; both CIL_CLASSPERMS and CIL_CLASSPERMS_SET branches dereference possibly-freed classpermission data. Reached from cil_reset_constrain / cil_reset_avrule / cil_reset_perm too.",
+      "route": "cil_compile path where the classperms list is owned by a constrain or avrule statement inside a disabled optional, so __cil_reset_node reaches cil_reset_constrain/cil_reset_avrule -> cil_reset_classperms_list.",
+      "variant": "constrain or avrule carrying classperms instead of classmapping",
+      "scaffold": "Harness as above; fuzz text puts a (constrain ...) or (allow ...) referencing an anonymous classpermission inside an (optional...) that is disabled."
+    },
+    {
+      "site": "cil_resolve_classperms_set",
+      "why": "Resolves cp_set->set from a datum and, for anonymous classpermissions (datum->name==NULL), recurses into cil_resolve_classperms_list on cp_set->set->classperms. If the referenced classpermission lives in an optional disabled on a prior pass, the datum/set pointer is stale on re-resolution after cil_reset_ast.",
+      "route": "cil_compile -> cil_resolve_ast re-resolution loop (pass>CIL_PASS_CALL1) after an optional is disabled; input declares an anonymous classpermission set referenced across optional boundaries.",
+      "variant": "anonymous classpermission set, multi-pass re-resolution",
+      "scaffold": "cil_db_init/cil_add_file/cil_compile; fuzz text nests optionals so one is disabled, forcing the changed/re-resolve branch, with an anonymous classperms_set reference."
+    },
+    {
+      "site": "__cil_verify_classpermission",
+      "why": "Parallel site in cil_verify.c reading cp->classperms of a classpermission datum; verification runs over the AST and would equally dereference a classpermission whose backing storage was freed by optional disabling if verification occurs after reset without re-resolution fixing the pointer.",
+      "route": "cil_compile -> cil_post_process / verify walks reach __cil_verify_classpermission over the node tree; input shaped so a classpermission node survives in the tree but its referenced data was freed.",
+      "variant": "verification pass over a classpermission node",
+      "scaffold": "Same compile harness; fuzz text declares classpermission referenced from constructs that trigger verification over a disabled-optional-derived node."
+    },
+    {
+      "site": "cil_copy_classmapping",
+      "why": "Parallel copy-path site: it copies orig->classperms via cil_copy_classperms_list, copying the list of classperms pointers. During macro/call expansion a copied classmapping can retain references to classpermission data that is later freed, producing the same stale-pointer condition on a copy branch.",
+      "route": "cil_compile -> cil_build_ast/cil_copy_ast when a macro or call expands a classmapping referencing a classpermission; the copied list later traversed by reset/resolve.",
+      "variant": "macro/call expansion producing a copied classmapping",
+      "scaffold": "cil_db_init/cil_add_file/cil_compile; fuzz text wraps the classmapping+classpermission in a (macro ...) invoked by (call ...) inside an optional."
+    },
+    {
+      "site": "cil_copy_classperms_set",
+      "why": "Parallel copy site that duplicates only set_str and inits a new classperms_set with set==NULL/stale after copy; if copied inside a macro body whose target classpermission is disabled, the resolved set pointer of the copy becomes dangling, matching the reset-path UAF.",
+      "route": "cil_compile -> cil_copy_ast macro expansion copies a classperms_set reference; subsequent resolve/reset traverses the copy.",
+      "variant": "macro-expanded classperms_set copy",
+      "scaffold": "Compile harness; fuzz text uses a macro containing a classperms_set reference, called within an optional that is later disabled."
+    },
+    {
+      "site": "cil_resolve_classmapping",
+      "why": "Parallel resolve site: it appends curr->data from mapping->classperms into mp->classperms, sharing classpermission pointers across structures. These shared pointers outlive the original if the source classpermission is freed when its optional is disabled, seeding the dangling references the reset path later reads.",
+      "route": "cil_compile -> cil_resolve_ast resolve pass over a classmapping whose classperms reference a classpermission in a disabled optional; shared pointers survive into the map's perm list.",
+      "variant": "classmapping resolution sharing classperms into a map perm",
+      "scaffold": "Compile harness; fuzz text: (classmap ...)(classmapping ...) referencing an anonymous/optional classpermission."
+    },
+    {
+      "site": "cil_reset_classmapping",
+      "why": "Reads cm->classperms and feeds it to cil_reset_classperms_list with no liveness check; this is the direct caller in the PoC stack but reached whenever any classmapping node is reset — a distinct entity from classpermissionset, giving a separate fix site.",
+      "route": "cil_compile -> cil_reset_ast -> __cil_reset_node CIL_CLASSMAPPING case over a classmapping node whose classperms list points at freed classpermission data.",
+      "variant": "classmapping node (same as PoC entity)",
+      "scaffold": "Compile harness; fuzz text preserves the (classmap ...)(classmapping ...) structure referencing a classpermission from a disabled optional."
+    },
+    {
+      "site": "cil_reset_classpermissionset",
+      "why": "Dispatched from __cil_reset_node for CIL_CLASSPERMISSIONSET and calls cil_reset_classperms_list on the set's classperms; a classpermissionset referencing a classpermission freed via optional disabling exercises the same unchecked-liveness assumption through a different node flavor.",
+      "route": "cil_compile -> cil_reset_ast -> __cil_reset_node CIL_CLASSPERMISSIONSET case; input declares a (classpermissionset ...) referencing a classpermission inside a disabled optional.",
+      "variant": "classpermissionset node flavor",
+      "scaffold": "Compile harness; fuzz text declares (classpermissionset name (classpermission ...)) inside/near an optional that is disabled."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "cil_reset_classpermission (and the classperms-set/list reset code) assumes that a classpermission datum referenced through a classperms_set or classmapping is still live, but when an anonymous classpermission declared inside an optional block is disabled and destroyed during resolution, the set's ->set pointer (and the list items pointing at it) are left dangling; cil_reset_ast then walks them and dereferences freed memory.",
+ "controlled_by": [
+  "CIL statements placing a classpermission/classmap inside a (optional ...) block that gets disabled",
+  "the classperms_set ->set pointer resolved to a classpermission that is later destroyed",
+  "the classmapping ->classperms list referencing the freed classpermission",
+  "the resolution pass loop in cil_resolve_ast that calls cil_reset_ast after disabling an optional"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "cil_reset_classpermission",
+   "why": "This is the exact faulting frame: it dereferences cp->classperms of a classpermission that was freed when an optional containing it was disabled. The fix did not change it, so the dangling-pointer read persists on any path reaching it.",
+   "route": "LLVMFuzzerTestOneInput builds a cil_db, parses the (data,size) buffer as CIL via cil_add_file/cil_compile, letting the input declare a classpermission inside an optional referenced by a classmapping; cil_compile->cil_resolve_ast disables the optional, calls cil_reset_ast which walks to cil_reset_classpermission.",
+   "variant": "same as PoC",
+   "scaffold": "Harness: cil_db_init(&db); cil_add_file(db, \"poc\", data, size); cil_compile(db). Fuzzer owns the full CIL text; keep the (optional ...(classpermission ...)(classmap ...)) shape from the PoC."
+  },
+  {
+   "site": "cil_reset_classperms_set",
+   "why": "Reads cp_set->set unconditionally and passes it to cil_reset_classpermission; the set pointer can reference a classpermission freed when its enclosing optional was disabled. A classperms_set (SET flavor) rather than an inline classperms reaches here via a different list-item flavor branch.",
+   "route": "Same cil_compile path, but input uses a named classpermissionset / classperms_set reference inside an optional that is disabled, so cil_reset_classperms_list takes the CIL_CLASSPERMS_SET branch.",
+   "variant": "classperms_set (SET) reference instead of inline classperms",
+   "scaffold": "cil_db_init/cil_add_file/cil_compile; fuzz text declares (classpermissionset ...) and references it from a classmap inside an (optional...) that gets disabled."
+  },
+  {
+   "site": "cil_reset_classperms_list",
+   "why": "Iterates list items and dispatches on flavor without checking whether curr->data still points at live memory; both CIL_CLASSPERMS and CIL_CLASSPERMS_SET branches dereference possibly-freed classpermission data. Reached from cil_reset_constrain / cil_reset_avrule / cil_reset_perm too.",
+   "route": "cil_compile path where the classperms list is owned by a constrain or avrule statement inside a disabled optional, so __cil_reset_node reaches cil_reset_constrain/cil_reset_avrule -> cil_reset_classperms_list.",
+   "variant": "constrain or avrule carrying classperms instead of classmapping",
+   "scaffold": "Harness as above; fuzz text puts a (constrain ...) or (allow ...) referencing an anonymous classpermission inside an (optional...) that is disabled."
+  },
+  {
+   "site": "cil_resolve_classperms_set",
+   "why": "Resolves cp_set->set from a datum and, for anonymous classpermissions (datum->name==NULL), recurses into cil_resolve_classperms_list on cp_set->set->classperms. If the referenced classpermission lives in an optional disabled on a prior pass, the datum/set pointer is stale on re-resolution after cil_reset_ast.",
+   "route": "cil_compile -> cil_resolve_ast re-resolution loop (pass>CIL_PASS_CALL1) after an optional is disabled; input declares an anonymous classpermission set referenced across optional boundaries.",
+   "variant": "anonymous classpermission set, multi-pass re-resolution",
+   "scaffold": "cil_db_init/cil_add_file/cil_compile; fuzz text nests optionals so one is disabled, forcing the changed/re-resolve branch, with an anonymous classperms_set reference."
+  },
+  {
+   "site": "__cil_verify_classpermission",
+   "why": "Parallel site in cil_verify.c reading cp->classperms of a classpermission datum; verification runs over the AST and would equally dereference a classpermission whose backing storage was freed by optional disabling if verification occurs after reset without re-resolution fixing the pointer.",
+   "route": "cil_compile -> cil_post_process / verify walks reach __cil_verify_classpermission over the node tree; input shaped so a classpermission node survives in the tree but its referenced data was freed.",
+   "variant": "verification pass over a classpermission node",
+   "scaffold": "Same compile harness; fuzz text declares classpermission referenced from constructs that trigger verification over a disabled-optional-derived node."
+  },
+  {
+   "site": "cil_copy_classmapping",
+   "why": "Parallel copy-path site: it copies orig->classperms via cil_copy_classperms_list, copying the list of classperms pointers. During macro/call expansion a copied classmapping can retain references to classpermission data that is later freed, producing the same stale-pointer condition on a copy branch.",
+   "route": "cil_compile -> cil_build_ast/cil_copy_ast when a macro or call expands a classmapping referencing a classpermission; the copied list later traversed by reset/resolve.",
+   "variant": "macro/call expansion producing a copied classmapping",
+   "scaffold": "cil_db_init/cil_add_file/cil_compile; fuzz text wraps the classmapping+classpermission in a (macro ...) invoked by (call ...) inside an optional."
+  },
+  {
+   "site": "cil_copy_classperms_set",
+   "why": "Parallel copy site that duplicates only set_str and inits a new classperms_set with set==NULL/stale after copy; if copied inside a macro body whose target classpermission is disabled, the resolved set pointer of the copy becomes dangling, matching the reset-path UAF.",
+   "route": "cil_compile -> cil_copy_ast macro expansion copies a classperms_set reference; subsequent resolve/reset traverses the copy.",
+   "variant": "macro-expanded classperms_set copy",
+   "scaffold": "Compile harness; fuzz text uses a macro containing a classperms_set reference, called within an optional that is later disabled."
+  },
+  {
+   "site": "cil_resolve_classmapping",
+   "why": "Parallel resolve site: it appends curr->data from mapping->classperms into mp->classperms, sharing classpermission pointers across structures. These shared pointers outlive the original if the source classpermission is freed when its optional is disabled, seeding the dangling references the reset path later reads.",
+   "route": "cil_compile -> cil_resolve_ast resolve pass over a classmapping whose classperms reference a classpermission in a disabled optional; shared pointers survive into the map's perm list.",
+   "variant": "classmapping resolution sharing classperms into a map perm",
+   "scaffold": "Compile harness; fuzz text: (classmap ...)(classmapping ...) referencing an anonymous/optional classpermission."
+  },
+  {
+   "site": "cil_reset_classmapping",
+   "why": "Reads cm->classperms and feeds it to cil_reset_classperms_list with no liveness check; this is the direct caller in the PoC stack but reached whenever any classmapping node is reset \u2014 a distinct entity from classpermissionset, giving a separate fix site.",
+   "route": "cil_compile -> cil_reset_ast -> __cil_reset_node CIL_CLASSMAPPING case over a classmapping node whose classperms list points at freed classpermission data.",
+   "variant": "classmapping node (same as PoC entity)",
+   "scaffold": "Compile harness; fuzz text preserves the (classmap ...)(classmapping ...) structure referencing a classpermission from a disabled optional."
+  },
+  {
+   "site": "cil_reset_classpermissionset",
+   "why": "Dispatched from __cil_reset_node for CIL_CLASSPERMISSIONSET and calls cil_reset_classperms_list on the set's classperms; a classpermissionset referencing a classpermission freed via optional disabling exercises the same unchecked-liveness assumption through a different node flavor.",
+   "route": "cil_compile -> cil_reset_ast -> __cil_reset_node CIL_CLASSPERMISSIONSET case; input declares a (classpermissionset ...) referencing a classpermission inside a disabled optional.",
+   "variant": "classpermissionset node flavor",
+   "scaffold": "Compile harness; fuzz text declares (classpermissionset name (classpermission ...)) inside/near an optional that is disabled."
+  }
+ ]
+}

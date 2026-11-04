@@ -1,0 +1,142 @@
+```json
+{
+  "root_cause": "The CHUNK_SEND path assumes that `chunk_size` in the `spdm_chunk_send_request_t` header always describes bytes that are actually present in the request buffer. The reference fuzz driver computes `request_size` as `sizeof(hdr)+4+chunk_size` and checks `chunk_size` only against `bytes_total`, ignoring the 12/16-byte header and bytes already consumed. It then hands `libspdm_get_response_chunk_send` a request_size larger than the allocated input. The responder's `chunk_size <= request_size - hdr` check passes because request_size itself was derived from chunk_size. At line 121, `libspdm_copy_mem(scratch+offset, ..., chunk, chunk_size)` therefore reads past the end of the `allocate_zero_pool` input buffer. The library also never cross-checks `chunk_size` against the declared `large_message_size` or the remaining bytes, so request_size is the only guard.",
+  "controlled_by": [
+    "spdm_chunk_send_request_t.chunk_size (bytes 8..11 of each chunk record)",
+    "large_message_size (uint32 after the first chunk header)",
+    "chunk_seq_no and param1 LAST_CHUNK attribute",
+    "header.spdm_version (must be 0x12 to pass the version gate)",
+    "total fuzz input length vs. the sum of chunk_size + header sizes",
+    "local_context.capability.data_transfer_size / max_spdm_msg_size, set by the harness from chunk_size"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "libspdm_get_response_chunk_send",
+      "why": "Non-first chunks (`chunk_seq_no != 0`, `send_info->chunk_in_use`) copy `chunk_size` bytes from `(spdm_request + 1)` into the scratch large-message buffer at `chunk_bytes_transferred`. The bound is only request_size minus the 12-byte header, and nothing checks that `chunk_bytes_transferred + chunk_size <= large_message_size`. A fix that only hardened the first-chunk branch or the driver leaves a source over-read here, and possibly a scratch-buffer over-write.",
+      "route": "Same driver loop as case1: first record is a valid seq0 chunk with a small large_message_size; second record has seq_no=1, chunk_size larger than the remaining input and/or exceeding large_message_size minus bytes so far, passed to libspdm_get_response_chunk_send with request_size derived from chunk_size.",
+      "variant": "multi-chunk transfer (chunk_seq_no >= 1, non-first branch)",
+      "scaffold": "Record0: 12 00 ee 00 | 00 00 | 00 00 | chunk_size(LE32) | large_message_size(LE32) | payload. Record1: 12 00 ee 00 | 01 00 | 00 00 | chunk_size(LE32) | payload. Set CHUNK_CAP on both sides, connection_version 1.2 and state AFTER_CAPABILITIES. Fuzzer owns both chunk_size values, large_message_size, the payloads and the record count."
+    },
+    {
+      "site": "libspdm_get_response_chunk_send",
+      "why": "In the LAST_CHUNK branch the assembled large message is treated as complete and passed on with size `chunk_bytes_transferred`. If the last chunk's chunk_size makes the total differ from large_message_size, either the copy overruns or the downstream handler reads uninitialised or out-of-range scratch bytes.",
+      "route": "Chain of CHUNK_SEND records where the driver sets param1=LAST_CHUNK on the final record. The final chunk_size should push the total above or below large_message_size.",
+      "variant": "multi-chunk transfer ending with LAST_CHUNK attribute (param1 bit0 set)",
+      "scaffold": "As above, with the last record's byte1-of-header param1=0x01. The embedded large message starts with a real SPDM request header (e.g. 12 81 ...) so dispatch proceeds. Fuzzer owns the chunk sizes and the large_message_size mismatch."
+    },
+    {
+      "site": "libspdm_get_response_chunk_get",
+      "why": "This is the mirror of the chunk-send handler. It copies `min(data_transfer_size - hdr, large_message_size - chunk_bytes_transferred)` bytes out of the stored large response into `response`. It trusts `get_info->large_message_size` and `chunk_bytes_transferred` to stay consistent with the response buffer and with `*response_size`. There is no independent check against the real allocation, which is the same trusted-length assumption.",
+      "route": "Set `chunk_context.get.chunk_in_use = true` with a large_message pointer/size taken from fuzz bytes (as unit_test chunk_get does). Then call libspdm_get_response_chunk_get with a CHUNK_GET request (12 86 00 handle | chunk_seq_no) from fuzz data and a small data_transfer_size.",
+      "variant": "CHUNK_GET responder (large response delivery) rather than CHUNK_SEND",
+      "scaffold": "Request bytes: 12 86 <handle> 00 <seq_no LE16>. The harness allocates a large_message buffer of fuzz-chosen size, sets get_info fields (chunk_handle and large_message_size from fuzz), and sets CHUNK_CAP plus connection version 1.2. Fuzzer owns the seq_no, handle, data_transfer_size and large_message_size."
+    },
+    {
+      "site": "libspdm_get_response_chunk_send",
+      "why": "The same handler is reachable without the unit-test driver through libspdm_process_request / responder dispatch. There the transport layer's request_size is accurate, but chunk_size is still checked only against request_size and not against large_message_size. The `scratch_buffer` offset arithmetic is therefore the only guard.",
+      "route": "libspdm_init_context + set_data (CAPABILITY_FLAGS with CHUNK_CAP, DATA_TRANSFER_SIZE, MAX_SPDM_MSG_SIZE), connection_state=AFTER_CAPABILITIES, version 1.2. Then call libspdm_process_request / libspdm_get_response_func dispatch with the fuzz buffer as an SPDM message whose opcode is 0x85 (CHUNK_SEND).",
+      "variant": "dispatch path via responder message handler (opcode 0x85) instead of direct call",
+      "scaffold": "The harness copies fuzz data after a fixed 12 85 prefix, or relies on the PoC's own 12 00 header with byte1 forced to 0x85. Context setup is fixed. Fuzzer owns chunk_size, large_message_size and the payload."
+    },
+    {
+      "site": "libspdm_append_managed_buffer",
+      "why": "Reassembled chunk messages are appended to transcripts (message_a/b/c/m...). The function trusts the `buffer_size` argument to describe readable bytes at `buffer`. If the large-message size from chunk reassembly disagrees with the real data, the copy_mem source over-reads here instead.",
+      "route": "Complete a CHUNK_SEND transfer (LAST_CHUNK) whose embedded large message is e.g. GET_VERSION/GET_CAPABILITIES. The responder handler then appends request_size bytes to the transcript via libspdm_append_message_a, which calls libspdm_append_managed_buffer.",
+      "variant": "chunked large request carrying a transcript-recorded opcode",
+      "scaffold": "Multi-record CHUNK_SEND whose concatenated payload begins with 12 84 00 00 ... (GET_CAPABILITIES) or 12 E3 ... (NEGOTIATE_ALGORITHMS). Fuzzer owns the chunk sizes and the body length."
+    },
+    {
+      "site": "libspdm_append_msg_log",
+      "why": "When msg_log is enabled, every request and response, including the reassembled large message, is copied with `message_size` trusted to match the readable bytes at `message`. The truncation branch also copies `max_buffer_size - buffer_size` bytes from `message` regardless of message length, which over-reads when message_size is smaller.",
+      "route": "libspdm_init_msg_log + libspdm_set_msg_log_mode(ENABLE) on the responder context. Then drive the CHUNK_SEND sequence (or any request) through libspdm_process_request with a mismatched chunk/large size.",
+      "variant": "message-logging mode enabled",
+      "scaffold": "The harness allocates a small msg_log buffer (fuzz-chosen size from a trailing byte is optional; keep the main input unchanged) and enables logging. The CHUNK_SEND records follow the PoC layout; fuzzer owns all chunk fields."
+    },
+    {
+      "site": "libspdm_append_message_f",
+      "why": "During session finish after a chunked request, message_f appends `message_size` bytes from the reassembled request without validating it against the actual chunk data. It falls back to append_message_k/managed_buffer with the same trusted length.",
+      "route": "Establish a session (KEY_EXCHANGE done, state set by harness as in unit tests), then deliver a FINISH request via chunked CHUNK_SEND records with chunk_size/large_message_size mismatches.",
+      "variant": "session (FINISH) message delivered via chunking",
+      "scaffold": "Pre-seeded session_info with use_psk=0 and digest contexts set up by the harness. Chunk records wrap 12 E5 ... (FINISH). Fuzzer owns the chunk sizes and the FINISH body."
+    },
+    {
+      "site": "libspdm_asym_verify_hash_ex",
+      "why": "This is another copy_mem caller that trusts a caller-supplied length (`hash_size`) to fit the source. It is reached when a large chunked message containing a signature is verified. A hash_size or sig_size derived from negotiated algorithms that are inconsistent with buffer contents reproduces the same trusted-length copy.",
+      "route": "Responder processing of a chunk-reassembled request that verifies a signature (e.g. mutual-auth FINISH, or encap CHALLENGE_AUTH in PROCESSING_ENCAP state) with a fuzz-controlled signature length.",
+      "variant": "SPDM 1.2 signing context path (version >= 1.2, encap/mut-auth)",
+      "scaffold": "Set connection version 1.2, negotiated base_asym/base_hash algorithms, and response_state PROCESSING_ENCAP for the encap route. Chunked request bytes follow the PoC layout; fuzzer owns the signature bytes and length."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "The CHUNK_SEND path assumes that `chunk_size` in the `spdm_chunk_send_request_t` header always describes bytes that are actually present in the request buffer. The reference fuzz driver computes `request_size` as `sizeof(hdr)+4+chunk_size` and checks `chunk_size` only against `bytes_total`, ignoring the 12/16-byte header and bytes already consumed. It then hands `libspdm_get_response_chunk_send` a request_size larger than the allocated input. The responder's `chunk_size <= request_size - hdr` check passes because request_size itself was derived from chunk_size. At line 121, `libspdm_copy_mem(scratch+offset, ..., chunk, chunk_size)` therefore reads past the end of the `allocate_zero_pool` input buffer. The library also never cross-checks `chunk_size` against the declared `large_message_size` or the remaining bytes, so request_size is the only guard.",
+ "controlled_by": [
+  "spdm_chunk_send_request_t.chunk_size (bytes 8..11 of each chunk record)",
+  "large_message_size (uint32 after the first chunk header)",
+  "chunk_seq_no and param1 LAST_CHUNK attribute",
+  "header.spdm_version (must be 0x12 to pass the version gate)",
+  "total fuzz input length vs. the sum of chunk_size + header sizes",
+  "local_context.capability.data_transfer_size / max_spdm_msg_size, set by the harness from chunk_size"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "libspdm_get_response_chunk_send",
+   "why": "Non-first chunks (`chunk_seq_no != 0`, `send_info->chunk_in_use`) copy `chunk_size` bytes from `(spdm_request + 1)` into the scratch large-message buffer at `chunk_bytes_transferred`. The bound is only request_size minus the 12-byte header, and nothing checks that `chunk_bytes_transferred + chunk_size <= large_message_size`. A fix that only hardened the first-chunk branch or the driver leaves a source over-read here, and possibly a scratch-buffer over-write.",
+   "route": "Same driver loop as case1: first record is a valid seq0 chunk with a small large_message_size; second record has seq_no=1, chunk_size larger than the remaining input and/or exceeding large_message_size minus bytes so far, passed to libspdm_get_response_chunk_send with request_size derived from chunk_size.",
+   "variant": "multi-chunk transfer (chunk_seq_no >= 1, non-first branch)",
+   "scaffold": "Record0: 12 00 ee 00 | 00 00 | 00 00 | chunk_size(LE32) | large_message_size(LE32) | payload. Record1: 12 00 ee 00 | 01 00 | 00 00 | chunk_size(LE32) | payload. Set CHUNK_CAP on both sides, connection_version 1.2 and state AFTER_CAPABILITIES. Fuzzer owns both chunk_size values, large_message_size, the payloads and the record count."
+  },
+  {
+   "site": "libspdm_get_response_chunk_send",
+   "why": "In the LAST_CHUNK branch the assembled large message is treated as complete and passed on with size `chunk_bytes_transferred`. If the last chunk's chunk_size makes the total differ from large_message_size, either the copy overruns or the downstream handler reads uninitialised or out-of-range scratch bytes.",
+   "route": "Chain of CHUNK_SEND records where the driver sets param1=LAST_CHUNK on the final record. The final chunk_size should push the total above or below large_message_size.",
+   "variant": "multi-chunk transfer ending with LAST_CHUNK attribute (param1 bit0 set)",
+   "scaffold": "As above, with the last record's byte1-of-header param1=0x01. The embedded large message starts with a real SPDM request header (e.g. 12 81 ...) so dispatch proceeds. Fuzzer owns the chunk sizes and the large_message_size mismatch."
+  },
+  {
+   "site": "libspdm_get_response_chunk_get",
+   "why": "This is the mirror of the chunk-send handler. It copies `min(data_transfer_size - hdr, large_message_size - chunk_bytes_transferred)` bytes out of the stored large response into `response`. It trusts `get_info->large_message_size` and `chunk_bytes_transferred` to stay consistent with the response buffer and with `*response_size`. There is no independent check against the real allocation, which is the same trusted-length assumption.",
+   "route": "Set `chunk_context.get.chunk_in_use = true` with a large_message pointer/size taken from fuzz bytes (as unit_test chunk_get does). Then call libspdm_get_response_chunk_get with a CHUNK_GET request (12 86 00 handle | chunk_seq_no) from fuzz data and a small data_transfer_size.",
+   "variant": "CHUNK_GET responder (large response delivery) rather than CHUNK_SEND",
+   "scaffold": "Request bytes: 12 86 <handle> 00 <seq_no LE16>. The harness allocates a large_message buffer of fuzz-chosen size, sets get_info fields (chunk_handle and large_message_size from fuzz), and sets CHUNK_CAP plus connection version 1.2. Fuzzer owns the seq_no, handle, data_transfer_size and large_message_size."
+  },
+  {
+   "site": "libspdm_get_response_chunk_send",
+   "why": "The same handler is reachable without the unit-test driver through libspdm_process_request / responder dispatch. There the transport layer's request_size is accurate, but chunk_size is still checked only against request_size and not against large_message_size. The `scratch_buffer` offset arithmetic is therefore the only guard.",
+   "route": "libspdm_init_context + set_data (CAPABILITY_FLAGS with CHUNK_CAP, DATA_TRANSFER_SIZE, MAX_SPDM_MSG_SIZE), connection_state=AFTER_CAPABILITIES, version 1.2. Then call libspdm_process_request / libspdm_get_response_func dispatch with the fuzz buffer as an SPDM message whose opcode is 0x85 (CHUNK_SEND).",
+   "variant": "dispatch path via responder message handler (opcode 0x85) instead of direct call",
+   "scaffold": "The harness copies fuzz data after a fixed 12 85 prefix, or relies on the PoC's own 12 00 header with byte1 forced to 0x85. Context setup is fixed. Fuzzer owns chunk_size, large_message_size and the payload."
+  },
+  {
+   "site": "libspdm_append_managed_buffer",
+   "why": "Reassembled chunk messages are appended to transcripts (message_a/b/c/m...). The function trusts the `buffer_size` argument to describe readable bytes at `buffer`. If the large-message size from chunk reassembly disagrees with the real data, the copy_mem source over-reads here instead.",
+   "route": "Complete a CHUNK_SEND transfer (LAST_CHUNK) whose embedded large message is e.g. GET_VERSION/GET_CAPABILITIES. The responder handler then appends request_size bytes to the transcript via libspdm_append_message_a, which calls libspdm_append_managed_buffer.",
+   "variant": "chunked large request carrying a transcript-recorded opcode",
+   "scaffold": "Multi-record CHUNK_SEND whose concatenated payload begins with 12 84 00 00 ... (GET_CAPABILITIES) or 12 E3 ... (NEGOTIATE_ALGORITHMS). Fuzzer owns the chunk sizes and the body length."
+  },
+  {
+   "site": "libspdm_append_msg_log",
+   "why": "When msg_log is enabled, every request and response, including the reassembled large message, is copied with `message_size` trusted to match the readable bytes at `message`. The truncation branch also copies `max_buffer_size - buffer_size` bytes from `message` regardless of message length, which over-reads when message_size is smaller.",
+   "route": "libspdm_init_msg_log + libspdm_set_msg_log_mode(ENABLE) on the responder context. Then drive the CHUNK_SEND sequence (or any request) through libspdm_process_request with a mismatched chunk/large size.",
+   "variant": "message-logging mode enabled",
+   "scaffold": "The harness allocates a small msg_log buffer (fuzz-chosen size from a trailing byte is optional; keep the main input unchanged) and enables logging. The CHUNK_SEND records follow the PoC layout; fuzzer owns all chunk fields."
+  },
+  {
+   "site": "libspdm_append_message_f",
+   "why": "During session finish after a chunked request, message_f appends `message_size` bytes from the reassembled request without validating it against the actual chunk data. It falls back to append_message_k/managed_buffer with the same trusted length.",
+   "route": "Establish a session (KEY_EXCHANGE done, state set by harness as in unit tests), then deliver a FINISH request via chunked CHUNK_SEND records with chunk_size/large_message_size mismatches.",
+   "variant": "session (FINISH) message delivered via chunking",
+   "scaffold": "Pre-seeded session_info with use_psk=0 and digest contexts set up by the harness. Chunk records wrap 12 E5 ... (FINISH). Fuzzer owns the chunk sizes and the FINISH body."
+  },
+  {
+   "site": "libspdm_asym_verify_hash_ex",
+   "why": "This is another copy_mem caller that trusts a caller-supplied length (`hash_size`) to fit the source. It is reached when a large chunked message containing a signature is verified. A hash_size or sig_size derived from negotiated algorithms that are inconsistent with buffer contents reproduces the same trusted-length copy.",
+   "route": "Responder processing of a chunk-reassembled request that verifies a signature (e.g. mutual-auth FINISH, or encap CHALLENGE_AUTH in PROCESSING_ENCAP state) with a fuzz-controlled signature length.",
+   "variant": "SPDM 1.2 signing context path (version >= 1.2, encap/mut-auth)",
+   "scaffold": "Set connection version 1.2, negotiated base_asym/base_hash algorithms, and response_state PROCESSING_ENCAP for the encap route. Chunked request bytes follow the PoC layout; fuzzer owns the signature bytes and length."
+  }
+ ]
+}

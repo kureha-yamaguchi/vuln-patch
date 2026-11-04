@@ -1,0 +1,128 @@
+{
+  "root_cause": "AffixMgr::compound_check assumes every split position i it tries, and every neighbouring index it derives from i (i-1, i+1, i plus a pattern length), lies inside the caller's `word`. In fact cmin/cmax and `len` come from aff-file data: COMPOUNDMIN (cpdmin) and CHECKCOMPOUNDPATTERN replacements grow `len`/`st` and then reset cmax = len - cpdmin + 1. So i can run past word.size() while the code still reads `word[...]` (or `st` at an index meant for `word`), which here is the short candidate string that swapchar copied. Nothing re-checks i (or i+1) against word.size() before the read.",
+  "controlled_by": [
+    "aff COMPOUNDMIN value (cpdmin; 0, 1 or a large value changes cmin/cmax)",
+    "aff CHECKCOMPOUNDPATTERN entries (pattern/pattern2/pattern3 lengths change len and st)",
+    "aff COMPOUNDFLAG / COMPOUNDBEGIN / COMPOUNDRULE presence (get_compound() gates cpdsuggest==1)",
+    "aff CHECKCOMPOUNDTRIPLE / SIMPLIFIEDTRIPLE / CHECKCOMPOUNDCASE / CHECKCOMPOUNDDUP options (they read word[i-1], word[i], word[i+1])",
+    "aff SET encoding (UTF-8 vs 8-bit picks the swapchar_utf/u8 paths and the utf8 continuation-skip loop)",
+    "dic entries carrying the compound flags so the first/second-word lookups succeed",
+    "the word passed to suggest/spell (length relative to cpdmin; characters matching pattern3)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "HunspellImpl::checkword",
+      "why": "Calls AffixMgr::compound_check directly with is_sug=0 on the cleaned input word. It runs the same cmin/cmax and CHECKCOMPOUNDPATTERN index arithmetic, but without the suggestion layer, so a fix placed only in SuggestMgr::checkword or the suggestion loop leaves this path open.",
+      "route": "Same aff/dic split as the reference harness, then Hunspell::spell(word) on every word line instead of (or before) suggest; the word length is about cpdmin and contains pattern3.",
+      "variant": "same as PoC (8-bit aff), spell path instead of suggest",
+      "scaffold": "Keep the reference harness byte mapping (aff part / dic part / word list from the fuzz data). Additionally call spell() on each word. The fuzzer owns COMPOUNDMIN, the CHECKCOMPOUNDPATTERN lines and the words."
+    },
+    {
+      "site": "SuggestMgr::swapchar_utf",
+      "why": "UTF-8 twin of swapchar. Its candidates are re-encoded with u16_u8 and sent through testsug/checkword(cpdsuggest=1) into compound_check. There, the utf8 branch `for (; (st[i] & 0xc0)==0x80; i++)` advances i with no bound except cmax, which is derived from a len that pattern replacement may have grown.",
+      "route": "Hunspell constructed from an aff containing `SET UTF-8` plus a compound flag. Then Hunspell::suggest(word) with a multibyte, misspelled word so swapchar_utf runs in the cpdsuggest=1 pass.",
+      "variant": "UTF-8 dictionary (SET UTF-8)",
+      "scaffold": "The aff text must start with `SET UTF-8\\n` and `COMPOUNDFLAG X\\n` plus a small dic header count line. The fuzzer owns COMPOUNDMIN, the CHECKCOMPOUNDPATTERN entries, the dic stems and the UTF-8 word bytes."
+    },
+    {
+      "site": "AffixMgr::compound_check",
+      "why": "Recursive call for the second word, plus the COMPOUNDRULE path (words!=NULL, onlycpdrule=1). Here wordnum>0 and i is offset by the first-word length, so reads of word[i+...] in the second-word / defcpd_check section can again exceed word.size() when len was enlarged by the pattern replacement.",
+      "route": "aff with COMPOUNDRULE (e.g. `COMPOUNDRULE 1\\nCOMPOUNDRULE AB*`) plus CHECKCOMPOUNDPATTERN. Hunspell::suggest(word) with three or more compound parts, so the recursion and the rwords buffer from SuggestMgr::checkword are used.",
+      "variant": "COMPOUNDRULE dialect instead of COMPOUNDFLAG",
+      "scaffold": "Emit an aff with a COMPOUNDRULE count line and a rule, plus dic stems flagged A/B. The fuzzer owns the rule string, the pattern table and the word."
+    },
+    {
+      "site": "SuggestMgr::checkword",
+      "why": "Reached from the other suggestion generators (replchars, mapchars, longswapchar, badcharkey, extrachar, forgotchar, movechar, doubletwochars, capchars). Each builds candidates of different lengths: forgotchar makes +1, extrachar makes -1. A length-1 or length-2 candidate against a COMPOUNDMIN of 1 hits the same compound_check index assumption, and a fix keyed to swapchar would not cover them.",
+      "route": "Hunspell::suggest(word) where the swap candidates are not compound but a shorter/longer candidate is. Use aff options REP / MAP / KEY / TRY so those generators run.",
+      "variant": "8-bit aff with REP/MAP/TRY tables",
+      "scaffold": "Use the reference harness mapping. The aff must include `TRY abc...`, `REP` and `MAP` tables plus the compound options. The fuzzer owns the table contents and the word."
+    },
+    {
+      "site": "SuggestMgr::suggest",
+      "why": "The NOCAP abbv path calls suggest again on scw+'.', and the INITCAP/HUHCAP paths call it on lowercased variants. Lowercasing (mkallsmall2) and ICONV conversion can change byte length relative to the original. Each resulting word drives compound_check with a different len/cmax.",
+      "route": "Hunspell::suggest on a capitalised or mixed-case word, or one ending with '.'. Put ICONV entries in the aff so suggest_internal converts the input before cleanword2.",
+      "variant": "ICONV input conversion / capitalised input",
+      "scaffold": "The aff includes `ICONV 1\\nICONV x yy` and the compound options. The fuzzer owns the ICONV pairs and the case of the word."
+    },
+    {
+      "site": "HunspellImpl::suggest",
+      "why": "The KEEPCASE/FORBIDDENWORD post-filter calls spell() on every suggestion and its lowercased or initcap forms. That re-enters HunspellImpl::checkword -> compound_check on strings derived from suggestions, which can be shorter than the original word.",
+      "route": "aff with KEEPCASE or FORBIDDENWORD plus compound options. Hunspell::suggest(word) on an ALLCAP or INITCAP word so the INITCAP/ALLCAP filter loop runs.",
+      "variant": "KEEPCASE/FORBIDDENWORD with capitalised input",
+      "scaffold": "The aff must include `FORBIDDENWORD !` or `KEEPCASE K` plus COMPOUNDFLAG. The fuzzer owns the dic flags and the word casing."
+    },
+    {
+      "site": "SuggestMgr::testsug",
+      "why": "Complex-prefix mode reverses the word before suggestion (reverseword / reverseword_utf). compound_check then indexes a reversed candidate, while the pattern3 comparisons assume forward order, which gives different overflow offsets.",
+      "route": "aff with the COMPLEXPREFIXES directive plus compound options. Call Hunspell::suggest(word).",
+      "variant": "COMPLEXPREFIXES mode",
+      "scaffold": "The aff includes a `COMPLEXPREFIXES` line plus COMPOUNDFLAG / CHECKCOMPOUNDPATTERN. The fuzzer owns the patterns and the word."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "AffixMgr::compound_check assumes every split position i it tries, and every neighbouring index it derives from i (i-1, i+1, i plus a pattern length), lies inside the caller's `word`. In fact cmin/cmax and `len` come from aff-file data: COMPOUNDMIN (cpdmin) and CHECKCOMPOUNDPATTERN replacements grow `len`/`st` and then reset cmax = len - cpdmin + 1. So i can run past word.size() while the code still reads `word[...]` (or `st` at an index meant for `word`), which here is the short candidate string that swapchar copied. Nothing re-checks i (or i+1) against word.size() before the read.",
+ "controlled_by": [
+  "aff COMPOUNDMIN value (cpdmin; 0, 1 or a large value changes cmin/cmax)",
+  "aff CHECKCOMPOUNDPATTERN entries (pattern/pattern2/pattern3 lengths change len and st)",
+  "aff COMPOUNDFLAG / COMPOUNDBEGIN / COMPOUNDRULE presence (get_compound() gates cpdsuggest==1)",
+  "aff CHECKCOMPOUNDTRIPLE / SIMPLIFIEDTRIPLE / CHECKCOMPOUNDCASE / CHECKCOMPOUNDDUP options (they read word[i-1], word[i], word[i+1])",
+  "aff SET encoding (UTF-8 vs 8-bit picks the swapchar_utf/u8 paths and the utf8 continuation-skip loop)",
+  "dic entries carrying the compound flags so the first/second-word lookups succeed",
+  "the word passed to suggest/spell (length relative to cpdmin; characters matching pattern3)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "HunspellImpl::checkword",
+   "why": "Calls AffixMgr::compound_check directly with is_sug=0 on the cleaned input word. It runs the same cmin/cmax and CHECKCOMPOUNDPATTERN index arithmetic, but without the suggestion layer, so a fix placed only in SuggestMgr::checkword or the suggestion loop leaves this path open.",
+   "route": "Same aff/dic split as the reference harness, then Hunspell::spell(word) on every word line instead of (or before) suggest; the word length is about cpdmin and contains pattern3.",
+   "variant": "same as PoC (8-bit aff), spell path instead of suggest",
+   "scaffold": "Keep the reference harness byte mapping (aff part / dic part / word list from the fuzz data). Additionally call spell() on each word. The fuzzer owns COMPOUNDMIN, the CHECKCOMPOUNDPATTERN lines and the words."
+  },
+  {
+   "site": "SuggestMgr::swapchar_utf",
+   "why": "UTF-8 twin of swapchar. Its candidates are re-encoded with u16_u8 and sent through testsug/checkword(cpdsuggest=1) into compound_check. There, the utf8 branch `for (; (st[i] & 0xc0)==0x80; i++)` advances i with no bound except cmax, which is derived from a len that pattern replacement may have grown.",
+   "route": "Hunspell constructed from an aff containing `SET UTF-8` plus a compound flag. Then Hunspell::suggest(word) with a multibyte, misspelled word so swapchar_utf runs in the cpdsuggest=1 pass.",
+   "variant": "UTF-8 dictionary (SET UTF-8)",
+   "scaffold": "The aff text must start with `SET UTF-8\\n` and `COMPOUNDFLAG X\\n` plus a small dic header count line. The fuzzer owns COMPOUNDMIN, the CHECKCOMPOUNDPATTERN entries, the dic stems and the UTF-8 word bytes."
+  },
+  {
+   "site": "AffixMgr::compound_check",
+   "why": "Recursive call for the second word, plus the COMPOUNDRULE path (words!=NULL, onlycpdrule=1). Here wordnum>0 and i is offset by the first-word length, so reads of word[i+...] in the second-word / defcpd_check section can again exceed word.size() when len was enlarged by the pattern replacement.",
+   "route": "aff with COMPOUNDRULE (e.g. `COMPOUNDRULE 1\\nCOMPOUNDRULE AB*`) plus CHECKCOMPOUNDPATTERN. Hunspell::suggest(word) with three or more compound parts, so the recursion and the rwords buffer from SuggestMgr::checkword are used.",
+   "variant": "COMPOUNDRULE dialect instead of COMPOUNDFLAG",
+   "scaffold": "Emit an aff with a COMPOUNDRULE count line and a rule, plus dic stems flagged A/B. The fuzzer owns the rule string, the pattern table and the word."
+  },
+  {
+   "site": "SuggestMgr::checkword",
+   "why": "Reached from the other suggestion generators (replchars, mapchars, longswapchar, badcharkey, extrachar, forgotchar, movechar, doubletwochars, capchars). Each builds candidates of different lengths: forgotchar makes +1, extrachar makes -1. A length-1 or length-2 candidate against a COMPOUNDMIN of 1 hits the same compound_check index assumption, and a fix keyed to swapchar would not cover them.",
+   "route": "Hunspell::suggest(word) where the swap candidates are not compound but a shorter/longer candidate is. Use aff options REP / MAP / KEY / TRY so those generators run.",
+   "variant": "8-bit aff with REP/MAP/TRY tables",
+   "scaffold": "Use the reference harness mapping. The aff must include `TRY abc...`, `REP` and `MAP` tables plus the compound options. The fuzzer owns the table contents and the word."
+  },
+  {
+   "site": "SuggestMgr::suggest",
+   "why": "The NOCAP abbv path calls suggest again on scw+'.', and the INITCAP/HUHCAP paths call it on lowercased variants. Lowercasing (mkallsmall2) and ICONV conversion can change byte length relative to the original. Each resulting word drives compound_check with a different len/cmax.",
+   "route": "Hunspell::suggest on a capitalised or mixed-case word, or one ending with '.'. Put ICONV entries in the aff so suggest_internal converts the input before cleanword2.",
+   "variant": "ICONV input conversion / capitalised input",
+   "scaffold": "The aff includes `ICONV 1\\nICONV x yy` and the compound options. The fuzzer owns the ICONV pairs and the case of the word."
+  },
+  {
+   "site": "HunspellImpl::suggest",
+   "why": "The KEEPCASE/FORBIDDENWORD post-filter calls spell() on every suggestion and its lowercased or initcap forms. That re-enters HunspellImpl::checkword -> compound_check on strings derived from suggestions, which can be shorter than the original word.",
+   "route": "aff with KEEPCASE or FORBIDDENWORD plus compound options. Hunspell::suggest(word) on an ALLCAP or INITCAP word so the INITCAP/ALLCAP filter loop runs.",
+   "variant": "KEEPCASE/FORBIDDENWORD with capitalised input",
+   "scaffold": "The aff must include `FORBIDDENWORD !` or `KEEPCASE K` plus COMPOUNDFLAG. The fuzzer owns the dic flags and the word casing."
+  },
+  {
+   "site": "SuggestMgr::testsug",
+   "why": "Complex-prefix mode reverses the word before suggestion (reverseword / reverseword_utf). compound_check then indexes a reversed candidate, while the pattern3 comparisons assume forward order, which gives different overflow offsets.",
+   "route": "aff with the COMPLEXPREFIXES directive plus compound options. Call Hunspell::suggest(word).",
+   "variant": "COMPLEXPREFIXES mode",
+   "scaffold": "The aff includes a `COMPLEXPREFIXES` line plus COMPOUNDFLAG / CHECKCOMPOUNDPATTERN. The fuzzer owns the patterns and the word."
+  }
+ ]
+}

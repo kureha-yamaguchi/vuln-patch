@@ -1,0 +1,156 @@
+```json
+{
+  "root_cause": "The string decoders in encoding.c dereference `decoder->current` without first checking `current < end`. They rely on every caller to have checked `text_decoder_eof()` before each read. ReadClause and its helpers break that assumption: they call GetC() several times in a row, or again right after the clause's last character, without an Eof() check (the SSML tag scan `c1 = GetC()`, the post-loop `c2 = GetC()`, look-ahead after punctuation). A short input such as \"<w\" therefore drives GetC → string_decoder_getc_utf_8 one byte past the copied input buffer.",
+  "controlled_by": [
+    "input text length and content: the position of the last byte relative to '<', '&', punctuation or newline triggers that make ReadClause look ahead",
+    "flags argument to espeak_Synth: espeakSSML enables the tag/entity scanners; espeakCHARS_* selects which decoder ->get is installed (utf_8 / auto / wchar / codepage)",
+    "translator->encoding of the selected voice (decides the 8-bit codepage decoder when espeakCHARS_8BIT/AUTO falls back)",
+    "ungot_char / ungot_char2 / ungot_string_ix state carried between clauses (Eof() returns false while these are set)",
+    "espeakPUNCTUATION parameter (enables AnnouncePunctuation, which calls GetC)",
+    "position / position_type / end_position (skip_characters path calls UngetC and returns mid-stream)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "ReadClause",
+      "why": "In the SSML '&' entity branch, the loop `while (!Eof() && ...) c1 = GetC();` is followed by an unconditional `c2 = GetC();` that has no Eof() check. Input ending in \"&abc\" reads one char past end, separate from the '<' tag-scanner path the PoC used.",
+      "route": "espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS) + espeak_SetVoiceByName(\"en\"); copy (data,size) into a NUL-terminated buffer exactly like the reference harness; espeak_Synth(buf, size+1, 0, POS_CHARACTER, 0, espeakCHARS_AUTO|espeakSSML, NULL, NULL)",
+      "variant": "SSML mode, character-entity reference at end of text",
+      "scaffold": "No fixed bytes. Harness sets the espeakSSML flag; the fuzzer owns all text, e.g. mutating the PoC toward '&' + letters/'#' at end."
+    },
+    {
+      "site": "string_decoder_getc_wchar",
+      "why": "This wchar_t decoder does the same unchecked `*decoder->current++` read. If any ReadClause path reads at EOF, a 4-byte over-read occurs on a wchar_t buffer. A fix that only guarded the UTF-8 path or the char* copy would miss it.",
+      "route": "Convert fuzz bytes to a wchar_t array (memcpy of size&~3 bytes plus a terminating 0) and call espeak_Synth(wbuf, bytes, 0, POS_CHARACTER, 0, espeakCHARS_WCHAR|espeakSSML, NULL, NULL). Also keep the main anchor call with the raw bytes.",
+      "variant": "espeakCHARS_WCHAR input encoding",
+      "scaffold": "wchar_t buffer built by memcpy from fuzz data, NUL-terminated, no transcoding; the fuzzer owns the content."
+    },
+    {
+      "site": "string_decoder_getc_codepage",
+      "why": "The 8-bit codepage decoder (ISO-8859-x per voice encoding) indexes `*decoder->current++` without an end check, so the same look-ahead over-read applies.",
+      "route": "espeak_SetVoiceByName with a voice whose translator->encoding is not UTF-8 (e.g. \"ru\" KOI8-R or default ISO-8859-1), then espeak_Synth(buf, size+1, ..., espeakCHARS_8BIT|espeakSSML, ...)",
+      "variant": "espeakCHARS_8BIT with codepage voice",
+      "scaffold": "NUL-terminated byte copy of the fuzz data; voice name optionally selected from the first fuzz byte via a small table; flags fixed."
+    },
+    {
+      "site": "string_decoder_getc_auto",
+      "why": "The auto decoder tries UTF-8 and falls back to the codepage decoder. Invalid lead bytes (0xC0-0xF7) near the end make it re-read `current` after a failed sequence and go past end on the fallback.",
+      "route": "espeak_Synth(buf, size+1, 0, POS_CHARACTER, 0, espeakCHARS_AUTO, NULL, NULL), with fuzz data ending in a truncated multibyte lead byte after '<'/'&'",
+      "variant": "espeakCHARS_AUTO, non-SSML and SSML",
+      "scaffold": "Same NUL-terminated copy as the reference harness; the fuzzer owns the bytes, especially high-bit tail bytes."
+    },
+    {
+      "site": "AnnouncePunctuation",
+      "why": "This readclause.c caller of GetC reads ahead to count repeated punctuation (`while ((c2 = GetC()) == c1 ...)`) without checking Eof(). Input ending in punctuation reads past end.",
+      "route": "espeak_SetParameter(espeakPUNCTUATION, espeakPUNCT_ALL, 0); espeak_Synth(buf, size+1, ..., espeakCHARS_AUTO, ...) with text ending in punctuation, e.g. \"a..\"",
+      "variant": "punctuation-announcement mode",
+      "scaffold": "Harness enables the punctuation parameter before synth; the fuzzer owns the text."
+    },
+    {
+      "site": "TranslateClause",
+      "why": "TranslateClause is reached via espeak_TextToPhonemes, which installs its own decoder over the caller's string and calls ReadClause repeatedly. There the end-of-text state is driven by the textptr update rather than by Synthesize's loop, so a read past end is reachable through a different entry point.",
+      "route": "espeak_TextToPhonemes(&ptr, espeakCHARS_AUTO, espeakPHONEMES_IPA) in a loop while ptr != NULL, using the same NUL-terminated buffer",
+      "variant": "text-to-phonemes API (no synthesis)",
+      "scaffold": "const void *ptr = buf; loop up to N iterations; the fuzzer owns the text."
+    },
+    {
+      "site": "Synthesize",
+      "why": "espeak_Synth_Mark (sync_espeak_Synth_Mark) runs the same Synthesize/ReadClause loop with a skip-to-SSML-mark state. Clause returns mid-tag with ungot state set keep Eof() false and allow a GetC at end.",
+      "route": "espeak_Synth_Mark(buf, size+1, \"m\", 0, espeakSSML|espeakCHARS_AUTO, NULL, NULL)",
+      "variant": "SSML with index_mark skipping",
+      "scaffold": "Fixed mark name; the fuzzer owns the text, which may contain <mark name=\"m\"/>."
+    },
+    {
+      "site": "ReadClause",
+      "why": "The skip_characters / end_character_position paths call UngetC(c2) and return early. Leftover ungot_char at end of text makes the loop condition true while the decoder is already at end, so the next GetC over-reads.",
+      "route": "espeak_Synth(buf, size+1, position=data[0]%size, POS_CHARACTER, end_position=data[1], espeakCHARS_AUTO|espeakSSML, ...)",
+      "variant": "positioned synthesis (POS_CHARACTER / POS_WORD / POS_SENTENCE)",
+      "scaffold": "Position and type derived from fuzz bytes only in a secondary call; the main call keeps the reference mapping."
+    },
+    {
+      "site": "Synthesize",
+      "why": "espeak_Char and espeak_Key enter Synthesize with tiny internally built strings. If GetC look-ahead ignores end, these short buffers are over-read too.",
+      "route": "espeak_Char(wchar from fuzz bytes) and espeak_Key(buf) after the main synth",
+      "variant": "single character/key synthesis",
+      "scaffold": "The fuzzer owns the character value and the key string."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "The string decoders in encoding.c dereference `decoder->current` without first checking `current < end`. They rely on every caller to have checked `text_decoder_eof()` before each read. ReadClause and its helpers break that assumption: they call GetC() several times in a row, or again right after the clause's last character, without an Eof() check (the SSML tag scan `c1 = GetC()`, the post-loop `c2 = GetC()`, look-ahead after punctuation). A short input such as \"<w\" therefore drives GetC \u2192 string_decoder_getc_utf_8 one byte past the copied input buffer.",
+ "controlled_by": [
+  "input text length and content: the position of the last byte relative to '<', '&', punctuation or newline triggers that make ReadClause look ahead",
+  "flags argument to espeak_Synth: espeakSSML enables the tag/entity scanners; espeakCHARS_* selects which decoder ->get is installed (utf_8 / auto / wchar / codepage)",
+  "translator->encoding of the selected voice (decides the 8-bit codepage decoder when espeakCHARS_8BIT/AUTO falls back)",
+  "ungot_char / ungot_char2 / ungot_string_ix state carried between clauses (Eof() returns false while these are set)",
+  "espeakPUNCTUATION parameter (enables AnnouncePunctuation, which calls GetC)",
+  "position / position_type / end_position (skip_characters path calls UngetC and returns mid-stream)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "ReadClause",
+   "why": "In the SSML '&' entity branch, the loop `while (!Eof() && ...) c1 = GetC();` is followed by an unconditional `c2 = GetC();` that has no Eof() check. Input ending in \"&abc\" reads one char past end, separate from the '<' tag-scanner path the PoC used.",
+   "route": "espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS) + espeak_SetVoiceByName(\"en\"); copy (data,size) into a NUL-terminated buffer exactly like the reference harness; espeak_Synth(buf, size+1, 0, POS_CHARACTER, 0, espeakCHARS_AUTO|espeakSSML, NULL, NULL)",
+   "variant": "SSML mode, character-entity reference at end of text",
+   "scaffold": "No fixed bytes. Harness sets the espeakSSML flag; the fuzzer owns all text, e.g. mutating the PoC toward '&' + letters/'#' at end."
+  },
+  {
+   "site": "string_decoder_getc_wchar",
+   "why": "This wchar_t decoder does the same unchecked `*decoder->current++` read. If any ReadClause path reads at EOF, a 4-byte over-read occurs on a wchar_t buffer. A fix that only guarded the UTF-8 path or the char* copy would miss it.",
+   "route": "Convert fuzz bytes to a wchar_t array (memcpy of size&~3 bytes plus a terminating 0) and call espeak_Synth(wbuf, bytes, 0, POS_CHARACTER, 0, espeakCHARS_WCHAR|espeakSSML, NULL, NULL). Also keep the main anchor call with the raw bytes.",
+   "variant": "espeakCHARS_WCHAR input encoding",
+   "scaffold": "wchar_t buffer built by memcpy from fuzz data, NUL-terminated, no transcoding; the fuzzer owns the content."
+  },
+  {
+   "site": "string_decoder_getc_codepage",
+   "why": "The 8-bit codepage decoder (ISO-8859-x per voice encoding) indexes `*decoder->current++` without an end check, so the same look-ahead over-read applies.",
+   "route": "espeak_SetVoiceByName with a voice whose translator->encoding is not UTF-8 (e.g. \"ru\" KOI8-R or default ISO-8859-1), then espeak_Synth(buf, size+1, ..., espeakCHARS_8BIT|espeakSSML, ...)",
+   "variant": "espeakCHARS_8BIT with codepage voice",
+   "scaffold": "NUL-terminated byte copy of the fuzz data; voice name optionally selected from the first fuzz byte via a small table; flags fixed."
+  },
+  {
+   "site": "string_decoder_getc_auto",
+   "why": "The auto decoder tries UTF-8 and falls back to the codepage decoder. Invalid lead bytes (0xC0-0xF7) near the end make it re-read `current` after a failed sequence and go past end on the fallback.",
+   "route": "espeak_Synth(buf, size+1, 0, POS_CHARACTER, 0, espeakCHARS_AUTO, NULL, NULL), with fuzz data ending in a truncated multibyte lead byte after '<'/'&'",
+   "variant": "espeakCHARS_AUTO, non-SSML and SSML",
+   "scaffold": "Same NUL-terminated copy as the reference harness; the fuzzer owns the bytes, especially high-bit tail bytes."
+  },
+  {
+   "site": "AnnouncePunctuation",
+   "why": "This readclause.c caller of GetC reads ahead to count repeated punctuation (`while ((c2 = GetC()) == c1 ...)`) without checking Eof(). Input ending in punctuation reads past end.",
+   "route": "espeak_SetParameter(espeakPUNCTUATION, espeakPUNCT_ALL, 0); espeak_Synth(buf, size+1, ..., espeakCHARS_AUTO, ...) with text ending in punctuation, e.g. \"a..\"",
+   "variant": "punctuation-announcement mode",
+   "scaffold": "Harness enables the punctuation parameter before synth; the fuzzer owns the text."
+  },
+  {
+   "site": "TranslateClause",
+   "why": "TranslateClause is reached via espeak_TextToPhonemes, which installs its own decoder over the caller's string and calls ReadClause repeatedly. There the end-of-text state is driven by the textptr update rather than by Synthesize's loop, so a read past end is reachable through a different entry point.",
+   "route": "espeak_TextToPhonemes(&ptr, espeakCHARS_AUTO, espeakPHONEMES_IPA) in a loop while ptr != NULL, using the same NUL-terminated buffer",
+   "variant": "text-to-phonemes API (no synthesis)",
+   "scaffold": "const void *ptr = buf; loop up to N iterations; the fuzzer owns the text."
+  },
+  {
+   "site": "Synthesize",
+   "why": "espeak_Synth_Mark (sync_espeak_Synth_Mark) runs the same Synthesize/ReadClause loop with a skip-to-SSML-mark state. Clause returns mid-tag with ungot state set keep Eof() false and allow a GetC at end.",
+   "route": "espeak_Synth_Mark(buf, size+1, \"m\", 0, espeakSSML|espeakCHARS_AUTO, NULL, NULL)",
+   "variant": "SSML with index_mark skipping",
+   "scaffold": "Fixed mark name; the fuzzer owns the text, which may contain <mark name=\"m\"/>."
+  },
+  {
+   "site": "ReadClause",
+   "why": "The skip_characters / end_character_position paths call UngetC(c2) and return early. Leftover ungot_char at end of text makes the loop condition true while the decoder is already at end, so the next GetC over-reads.",
+   "route": "espeak_Synth(buf, size+1, position=data[0]%size, POS_CHARACTER, end_position=data[1], espeakCHARS_AUTO|espeakSSML, ...)",
+   "variant": "positioned synthesis (POS_CHARACTER / POS_WORD / POS_SENTENCE)",
+   "scaffold": "Position and type derived from fuzz bytes only in a secondary call; the main call keeps the reference mapping."
+  },
+  {
+   "site": "Synthesize",
+   "why": "espeak_Char and espeak_Key enter Synthesize with tiny internally built strings. If GetC look-ahead ignores end, these short buffers are over-read too.",
+   "route": "espeak_Char(wchar from fuzz bytes) and espeak_Key(buf) after the main synth",
+   "variant": "single character/key synthesis",
+   "scaffold": "The fuzzer owns the character value and the key string."
+  }
+ ]
+}

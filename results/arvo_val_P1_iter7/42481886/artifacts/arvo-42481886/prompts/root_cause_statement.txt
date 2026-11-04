@@ -1,0 +1,144 @@
+```json
+{
+  "root_cause": "search_valid_dns() assumes that once it has walked to a name terminator (query path) or skipped a name with getNameLength() (answer path), at least two more bytes of payload remain. It then calls get16(), which reads payload[x..x+1] with no `x+2 <= payload_packet_len` check. A DNS question whose name ends with '\\0' in the last byte, or one byte before the end, makes get16 read past the heap-allocated packet copy. In the PoC this is DNS-over-TCP from source port 53, where payload_offset is 2.",
+  "controlled_by": [
+    "IPv4 total length / packetlen passed to ndpi_detection_process_packet (sets payload_packet_len)",
+    "L4 protocol byte (6=TCP gives payload_offset 2, 17=UDP gives payload_offset 0)",
+    "TCP/UDP source or destination port (53, or 5355 for LLMNR)",
+    "DNS flags (QR bit selects the query or reply branch; 0x2800 selects dynamic update)",
+    "num_queries / num_answers / authority_rrs / additional_rrs counts",
+    "position of the first 0x00 byte after the 12-byte DNS header relative to thepacket end",
+    "data_len/getNameLength values that advance x in the answer loop"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "search_valid_dns",
+      "why": "Same function, different branch: the DNS-reply path (QR=1) reaches get16 for rsp_type and data_len after advancing x past a name and `x += 4`, guarded only by partial bounds (`x+6`, `x+12`) that do not cover every get16; crafting the reply branch can overflow where the query branch cannot.",
+      "route": "Public API ndpi_detection_process_packet(ndpi_str, flow, packet, packetlen, tick, src, dst); build IPv4+TCP header with sport/dport 53 and a DNS payload whose flags have QR=1 (0x8000), num_queries>0 and num_answers in 1..NDPI_MAX_DNS_REQUESTS; place name/length so x lands near packet end before a get16.",
+      "variant": "DNS reply over TCP (QR=1), same container as PoC",
+      "scaffold": "20-byte IPv4 header (version/IHL 0x45, protocol=6, total length consistent), 20-byte TCP header with source port 53, then TCP 2-byte length prefix + 12-byte DNS header with flags 0x8000 and non-zero num_answers; fuzzer owns the name bytes, counts and data_len fields."
+    },
+    {
+      "site": "ndpi_search_dns",
+      "why": "Same file: after search_valid_dns returns, ndpi_search_dns walks flow->packet.payload[off] to extract host_server_name; the inner loop reads payload[off++] with a bound that is checked before the increment but the `off + cl >= len` guard uses cl read from the packet, and the compressed-name / label-length handling trusts attacker-controlled label lengths. A different off/cl layout than the PoC can over-read.",
+      "route": "Same public entry ndpi_detection_process_packet with a valid DNS query (QR=0, num_queries>0, num_answers=0, authority_rrs=0) so search_valid_dns returns valid and the host-name extraction loop runs.",
+      "variant": "DNS query over UDP or TCP, same container as PoC",
+      "scaffold": "IPv4+UDP (protocol=17) or IPv4+TCP header with port 53; 12-byte DNS header flags 0x0000, num_queries=1; fuzzer owns the label length bytes (cl) and name content following the header."
+    },
+    {
+      "site": "search_valid_dns",
+      "why": "Same query branch as the PoC but reached via the LLMNR port (d_port==5355) rather than 53; the same unguarded get16 fires, and a fix that special-cased port 53 would miss the 5355 route.",
+      "route": "ndpi_detection_process_packet with IPv4+UDP, dest port 5355, DNS query header flags 0x0000, num_queries=1; name ends at/near payload end so get16 over-reads.",
+      "variant": "LLMNR (port 5355) query over UDP",
+      "scaffold": "20-byte IPv4 header protocol=17, UDP header dest port 5355, 12-byte DNS/LLMNR header flags 0x0000 num_queries=1; fuzzer owns name terminator position."
+    },
+    {
+      "site": "ndpi_search_afp",
+      "why": "Parallel dissector reached through the same check_ndpi_tcp_flow_func callback table; it casts packet->payload to struct afpHeader and reads multiple get_u_int16/32 at fixed offsets guarded only by `payload_packet_len >= sizeof(afpHeader)` — the OpenSession branch reads up to offset 16+2 but the >=22 check is only inside one if, so other reads may exceed the buffer for short payloads.",
+      "route": "ndpi_detection_process_packet with IPv4+TCP to an AFP/DSI port so the AFP callback runs; payload exactly sizeof(struct afpHeader) long to hit fixed-offset reads.",
+      "variant": "AFP/DSI over TCP",
+      "scaffold": "IPv4 (protocol=6) + TCP header with AFP port; TCP payload of length == sizeof(afpHeader) with flags/command bytes chosen to pass the h->flags<=1 / command 1..8 checks; fuzzer owns header fields."
+    },
+    {
+      "site": "ndpi_search_bgp",
+      "why": "Parallel dissector in the same callback table that indexes packet->payload[18] and get_u_int64_t at offsets 0,8,16 guarded by `payload_packet_len > 18`; `>18` guarantees index 18 but a short-circuit ordering issue or the 16-byte read overlapping end could over-read if payload is exactly 19 bytes while 64-bit reads at offset 16 need 24 bytes — classic trusted-offset read.",
+      "route": "ndpi_detection_process_packet with IPv4+TCP to port 179; payload length 19..23 bytes.",
+      "variant": "BGP over TCP",
+      "scaffold": "IPv4 protocol=6 + TCP header with source or dest port 179; TCP payload 19 bytes starting with 16 x 0xFF marker; fuzzer owns length and marker bytes."
+    },
+    {
+      "site": "ndpi_search_amqp",
+      "why": "Parallel dissector: casts payload to struct amqp_header and reads length/class_id/method at fixed offsets guarded only by `payload_packet_len > sizeof(amqp_header)`; the `(length+8) >= payload_packet_len` check trusts an attacker length and subsequent class_id/method reads assume full header present — short payloads reach fixed-offset reads.",
+      "route": "ndpi_detection_process_packet with IPv4+TCP to an AMQP port; payload just over sizeof(amqp_header).",
+      "variant": "AMQP over TCP",
+      "scaffold": "IPv4 protocol=6 + TCP header with AMQP port 5672; TCP payload length == sizeof(amqp_header)+1 with ptype<=3; fuzzer owns the header length/class/method fields."
+    },
+    {
+      "site": "ndpi_search_ciscovpn",
+      "why": "Parallel dissector in the same callback table that dereferences packet->payload[0..4] with no payload_packet_len guard at all before reading up to offset 4 — any short or empty payload that reaches the callback over-reads.",
+      "route": "ndpi_detection_process_packet with IPv4+TCP to port 443/80/8008/8009/10000 and a payload shorter than 5 bytes.",
+      "variant": "CiscoVPN over TCP",
+      "scaffold": "IPv4 protocol=6 + TCP header with dest port 443; TCP payload of 1-4 bytes; fuzzer owns the few payload bytes and port."
+    },
+    {
+      "site": "ndpi_search_bittorrent",
+      "why": "Parallel dissector reached via the callback table that reads payload[0],[1],[12..15],[17],[18] under a `payload_packet_len >= 23` gate in one branch but other branches (uTP v0/v1) read fixed offsets; a 4-byte window read `*((u_int32_t*)&payload[12])` plus is_utp_pkt assume a minimum length that a crafted UDP payload may not satisfy.",
+      "route": "ndpi_detection_process_packet with IPv4+UDP, high ports, payload around 17-22 bytes to hit v0/v1 offset reads before the length gate.",
+      "variant": "BitTorrent uTP over UDP",
+      "scaffold": "IPv4 protocol=17 + UDP header with both ports >1024; UDP payload ~18 bytes; fuzzer owns payload bytes to steer v0/v1 branch selection."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "search_valid_dns() assumes that once it has walked to a name terminator (query path) or skipped a name with getNameLength() (answer path), at least two more bytes of payload remain. It then calls get16(), which reads payload[x..x+1] with no `x+2 <= payload_packet_len` check. A DNS question whose name ends with '\\0' in the last byte, or one byte before the end, makes get16 read past the heap-allocated packet copy. In the PoC this is DNS-over-TCP from source port 53, where payload_offset is 2.",
+ "controlled_by": [
+  "IPv4 total length / packetlen passed to ndpi_detection_process_packet (sets payload_packet_len)",
+  "L4 protocol byte (6=TCP gives payload_offset 2, 17=UDP gives payload_offset 0)",
+  "TCP/UDP source or destination port (53, or 5355 for LLMNR)",
+  "DNS flags (QR bit selects the query or reply branch; 0x2800 selects dynamic update)",
+  "num_queries / num_answers / authority_rrs / additional_rrs counts",
+  "position of the first 0x00 byte after the 12-byte DNS header relative to thepacket end",
+  "data_len/getNameLength values that advance x in the answer loop"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "search_valid_dns",
+   "why": "Same function, different branch: the DNS-reply path (QR=1) reaches get16 for rsp_type and data_len after advancing x past a name and `x += 4`, guarded only by partial bounds (`x+6`, `x+12`) that do not cover every get16; crafting the reply branch can overflow where the query branch cannot.",
+   "route": "Public API ndpi_detection_process_packet(ndpi_str, flow, packet, packetlen, tick, src, dst); build IPv4+TCP header with sport/dport 53 and a DNS payload whose flags have QR=1 (0x8000), num_queries>0 and num_answers in 1..NDPI_MAX_DNS_REQUESTS; place name/length so x lands near packet end before a get16.",
+   "variant": "DNS reply over TCP (QR=1), same container as PoC",
+   "scaffold": "20-byte IPv4 header (version/IHL 0x45, protocol=6, total length consistent), 20-byte TCP header with source port 53, then TCP 2-byte length prefix + 12-byte DNS header with flags 0x8000 and non-zero num_answers; fuzzer owns the name bytes, counts and data_len fields."
+  },
+  {
+   "site": "ndpi_search_dns",
+   "why": "Same file: after search_valid_dns returns, ndpi_search_dns walks flow->packet.payload[off] to extract host_server_name; the inner loop reads payload[off++] with a bound that is checked before the increment but the `off + cl >= len` guard uses cl read from the packet, and the compressed-name / label-length handling trusts attacker-controlled label lengths. A different off/cl layout than the PoC can over-read.",
+   "route": "Same public entry ndpi_detection_process_packet with a valid DNS query (QR=0, num_queries>0, num_answers=0, authority_rrs=0) so search_valid_dns returns valid and the host-name extraction loop runs.",
+   "variant": "DNS query over UDP or TCP, same container as PoC",
+   "scaffold": "IPv4+UDP (protocol=17) or IPv4+TCP header with port 53; 12-byte DNS header flags 0x0000, num_queries=1; fuzzer owns the label length bytes (cl) and name content following the header."
+  },
+  {
+   "site": "search_valid_dns",
+   "why": "Same query branch as the PoC but reached via the LLMNR port (d_port==5355) rather than 53; the same unguarded get16 fires, and a fix that special-cased port 53 would miss the 5355 route.",
+   "route": "ndpi_detection_process_packet with IPv4+UDP, dest port 5355, DNS query header flags 0x0000, num_queries=1; name ends at/near payload end so get16 over-reads.",
+   "variant": "LLMNR (port 5355) query over UDP",
+   "scaffold": "20-byte IPv4 header protocol=17, UDP header dest port 5355, 12-byte DNS/LLMNR header flags 0x0000 num_queries=1; fuzzer owns name terminator position."
+  },
+  {
+   "site": "ndpi_search_afp",
+   "why": "Parallel dissector reached through the same check_ndpi_tcp_flow_func callback table; it casts packet->payload to struct afpHeader and reads multiple get_u_int16/32 at fixed offsets guarded only by `payload_packet_len >= sizeof(afpHeader)` \u2014 the OpenSession branch reads up to offset 16+2 but the >=22 check is only inside one if, so other reads may exceed the buffer for short payloads.",
+   "route": "ndpi_detection_process_packet with IPv4+TCP to an AFP/DSI port so the AFP callback runs; payload exactly sizeof(struct afpHeader) long to hit fixed-offset reads.",
+   "variant": "AFP/DSI over TCP",
+   "scaffold": "IPv4 (protocol=6) + TCP header with AFP port; TCP payload of length == sizeof(afpHeader) with flags/command bytes chosen to pass the h->flags<=1 / command 1..8 checks; fuzzer owns header fields."
+  },
+  {
+   "site": "ndpi_search_bgp",
+   "why": "Parallel dissector in the same callback table that indexes packet->payload[18] and get_u_int64_t at offsets 0,8,16 guarded by `payload_packet_len > 18`; `>18` guarantees index 18 but a short-circuit ordering issue or the 16-byte read overlapping end could over-read if payload is exactly 19 bytes while 64-bit reads at offset 16 need 24 bytes \u2014 classic trusted-offset read.",
+   "route": "ndpi_detection_process_packet with IPv4+TCP to port 179; payload length 19..23 bytes.",
+   "variant": "BGP over TCP",
+   "scaffold": "IPv4 protocol=6 + TCP header with source or dest port 179; TCP payload 19 bytes starting with 16 x 0xFF marker; fuzzer owns length and marker bytes."
+  },
+  {
+   "site": "ndpi_search_amqp",
+   "why": "Parallel dissector: casts payload to struct amqp_header and reads length/class_id/method at fixed offsets guarded only by `payload_packet_len > sizeof(amqp_header)`; the `(length+8) >= payload_packet_len` check trusts an attacker length and subsequent class_id/method reads assume full header present \u2014 short payloads reach fixed-offset reads.",
+   "route": "ndpi_detection_process_packet with IPv4+TCP to an AMQP port; payload just over sizeof(amqp_header).",
+   "variant": "AMQP over TCP",
+   "scaffold": "IPv4 protocol=6 + TCP header with AMQP port 5672; TCP payload length == sizeof(amqp_header)+1 with ptype<=3; fuzzer owns the header length/class/method fields."
+  },
+  {
+   "site": "ndpi_search_ciscovpn",
+   "why": "Parallel dissector in the same callback table that dereferences packet->payload[0..4] with no payload_packet_len guard at all before reading up to offset 4 \u2014 any short or empty payload that reaches the callback over-reads.",
+   "route": "ndpi_detection_process_packet with IPv4+TCP to port 443/80/8008/8009/10000 and a payload shorter than 5 bytes.",
+   "variant": "CiscoVPN over TCP",
+   "scaffold": "IPv4 protocol=6 + TCP header with dest port 443; TCP payload of 1-4 bytes; fuzzer owns the few payload bytes and port."
+  },
+  {
+   "site": "ndpi_search_bittorrent",
+   "why": "Parallel dissector reached via the callback table that reads payload[0],[1],[12..15],[17],[18] under a `payload_packet_len >= 23` gate in one branch but other branches (uTP v0/v1) read fixed offsets; a 4-byte window read `*((u_int32_t*)&payload[12])` plus is_utp_pkt assume a minimum length that a crafted UDP payload may not satisfy.",
+   "route": "ndpi_detection_process_packet with IPv4+UDP, high ports, payload around 17-22 bytes to hit v0/v1 offset reads before the length gate.",
+   "variant": "BitTorrent uTP over UDP",
+   "scaffold": "IPv4 protocol=17 + UDP header with both ports >1024; UDP payload ~18 bytes; fuzzer owns payload bytes to steer v0/v1 branch selection."
+  }
+ ]
+}

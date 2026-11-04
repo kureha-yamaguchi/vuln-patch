@@ -1,0 +1,152 @@
+{
+  "root_cause": "Mat_H5ReadNextReferenceData assumes that for a MAT_C_CELL (or a group of references), each child pointer — cells[i] / fields[i] — and its internal structure are non-NULL and fully initialized before dereferencing cells[i]->internal->id. A malformed HDF5/MAT73 container can leave a cell/field element NULL or with a NULL internal, so the recursive dereference faults.",
+  "controlled_by": [
+    "matvar->class_type (MAT_C_CELL vs MAT_C_STRUCT vs numeric)",
+    "matvar->data (the cells[]/fields[] array populated from the HDF5 group)",
+    "number of cell elements from Mat_MulDims (dims)",
+    "fields[i]->internal and fields[i]->internal->id / hdf5_ref",
+    "matvar->nbytes / matvar->data_size that determine nelems in the group branch"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "Mat_H5ReadNextReferenceData",
+      "why": "The cell branch indexes cells[i]->internal->id without checking cells[i] or cells[i]->internal for NULL — this is the exact faulting dereference reached via the recursive cell loop.",
+      "route": "MatioRead(file) -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73 -> Mat_H5ReadNextReferenceData on a cell variable",
+      "variant": "same as PoC (MAT 7.3 / HDF5 container with a cell array)",
+      "scaffold": "Pass (data,size) to Mat_Open-backed MatioRead unchanged; the fuzzer owns the HDF5 bytes that define a cell dataset whose element count exceeds/mismatches the allocated cells array."
+    },
+    {
+      "site": "Mat_H5ReadNextReferenceData",
+      "why": "The H5I_GROUP branch iterates fields[i] and dereferences fields[i]->internal->hdf5_ref / ->id; a NULL internal on a field element faults the same way through the struct-of-references path (a different branch reading the same child-pointer assumption).",
+      "route": "MatioRead(file) -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73 -> Mat_H5ReadNextReferenceData where H5Iget_type==H5I_GROUP on a struct variable",
+      "variant": "MAT 7.3 HDF5 group holding a struct with reference fields",
+      "scaffold": "Same (data,size) entry; fuzzer owns HDF5 group bytes defining struct fields with nbytes/data_size producing more nelems than real field pointers."
+    },
+    {
+      "site": "Mat_VarRead73",
+      "why": "The MAT_C_STRUCT case dereferences fields=(matvar_t**)matvar->data and iterates nelems_x_nfields without validating each fields[i] non-NULL before later use, trusting the count/data pairing from the file just like the faulting helper.",
+      "route": "MatioRead(file) -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73 with class_type==MAT_C_STRUCT",
+      "variant": "MAT 7.3 HDF5 struct variable",
+      "scaffold": "Same byte-to-API as PoC; fuzzer owns HDF5 bytes creating a struct with num_fields and dims that over-count the fields array."
+    },
+    {
+      "site": "Mat_VarReadDataLinear73",
+      "why": "Reached as another public read path for MAT73 variables; it trusts matvar->rank, dims and internal->id/hdf5_name derived from the file and allocates points using rank*edge without validating the same dimension/pointer state the faulting function relies on.",
+      "route": "MatioRead variant / Mat_VarReadDataLinear(mat,matvar,...) driving linear read of a MAT73 numeric variable after Mat_VarReadNextInfo",
+      "variant": "MAT 7.3 HDF5 numeric dataset, linear-read mode",
+      "scaffold": "Build a MAT73 file via Mat_Open on fuzz bytes, then add a Mat_VarReadDataLinear call in the harness over the parsed matvar; fuzzer owns dims/rank bytes."
+    },
+    {
+      "site": "Mat_VarRead",
+      "why": "Alternative public entry that also calls ReadData->Mat_VarRead73 for MAT73 via a named variable, reaching the same child-pointer dereference through Mat_VarReadInfo-produced state without the GetDir/Rewind path.",
+      "route": "harness: Mat_Open -> for each name from Mat_GetDir call Mat_VarRead(mat,name)",
+      "variant": "MAT 7.3 HDF5, read-by-name path",
+      "scaffold": "After Mat_Open on PoC bytes, enumerate directory names and call Mat_VarRead(mat,name); fuzzer owns the HDF5 variable structure."
+    },
+    {
+      "site": "Mat_VarReadDataLinear5",
+      "why": "Parallel sibling implementation for MAT5 that reads data for a variable trusting matvar->internal and class/data_type from the file; the same 'child/internal pointer assumed valid' assumption appears in the MAT5 dialect and was not hardened.",
+      "route": "Mat_Open on a MAT5 file -> Mat_VarReadNextInfo -> Mat_VarReadDataLinear(mat,matvar,...)",
+      "variant": "MAT5 (binary, not HDF5)",
+      "scaffold": "Harness must build a MAT5 container header (version 0x0100, MAT5 magic) so mat->version==MAT_FT_MAT5; fuzzer owns matrix tag/dims/data bytes."
+    },
+    {
+      "site": "Mat_VarReadDataLinear4",
+      "why": "MAT4 sibling reads data using dims/stride from the file and computes nelems with Mat_MulDims then seeks/reads; same assumption that dims and data pointers are consistent with the declared edge/stride, in a different format branch.",
+      "route": "Mat_Open on a MAT4 file -> Mat_VarReadNextInfo -> Mat_VarReadDataLinear(mat,matvar,...)",
+      "variant": "MAT4 (level 4 binary)",
+      "scaffold": "Harness emits a MAT4 Fmatrix header so mat->version==MAT_FT_MAT4; fuzzer owns mrows/ncols/type/namelen and data payload."
+    },
+    {
+      "site": "Mat_VarDuplicate",
+      "why": "Copies in->internal->fieldnames and child state assuming num_fields matches the actual fieldnames array and that in->dims/rank are consistent; a malformed variable passed through a duplicate-using API dereferences the same unvalidated child/internal arrays.",
+      "route": "Mat_Open -> Mat_VarReadNextInfo -> Mat_VarDuplicate(matvar,1) in harness",
+      "variant": "any format (MAT73/MAT5) with a struct variable",
+      "scaffold": "After parsing, call Mat_VarDuplicate on the matvar; fuzzer owns the num_fields vs fieldnames mismatch bytes."
+    },
+    {
+      "site": "Mat_VarPrint",
+      "why": "Indexes fields[i] and class_type_desc[matvar->class_type]/data_type arrays trusting class_type and num_fields from the file; an out-of-range class_type or NULL fields[i] (same unchecked child-pointer/count assumption) faults when printing.",
+      "route": "Mat_Open -> Mat_VarReadNextInfo -> Mat_VarReadDataAll -> Mat_VarPrint(matvar,1) in harness",
+      "variant": "same as PoC (MAT73) or MAT5 with struct/cell",
+      "scaffold": "Add Mat_VarPrint call after reading data; fuzzer owns class_type and field-array bytes to drive out-of-range index or NULL element."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "Mat_H5ReadNextReferenceData assumes that for a MAT_C_CELL (or a group of references), each child pointer \u2014 cells[i] / fields[i] \u2014 and its internal structure are non-NULL and fully initialized before dereferencing cells[i]->internal->id. A malformed HDF5/MAT73 container can leave a cell/field element NULL or with a NULL internal, so the recursive dereference faults.",
+ "controlled_by": [
+  "matvar->class_type (MAT_C_CELL vs MAT_C_STRUCT vs numeric)",
+  "matvar->data (the cells[]/fields[] array populated from the HDF5 group)",
+  "number of cell elements from Mat_MulDims (dims)",
+  "fields[i]->internal and fields[i]->internal->id / hdf5_ref",
+  "matvar->nbytes / matvar->data_size that determine nelems in the group branch"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "Mat_H5ReadNextReferenceData",
+   "why": "The cell branch indexes cells[i]->internal->id without checking cells[i] or cells[i]->internal for NULL \u2014 this is the exact faulting dereference reached via the recursive cell loop.",
+   "route": "MatioRead(file) -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73 -> Mat_H5ReadNextReferenceData on a cell variable",
+   "variant": "same as PoC (MAT 7.3 / HDF5 container with a cell array)",
+   "scaffold": "Pass (data,size) to Mat_Open-backed MatioRead unchanged; the fuzzer owns the HDF5 bytes that define a cell dataset whose element count exceeds/mismatches the allocated cells array."
+  },
+  {
+   "site": "Mat_H5ReadNextReferenceData",
+   "why": "The H5I_GROUP branch iterates fields[i] and dereferences fields[i]->internal->hdf5_ref / ->id; a NULL internal on a field element faults the same way through the struct-of-references path (a different branch reading the same child-pointer assumption).",
+   "route": "MatioRead(file) -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73 -> Mat_H5ReadNextReferenceData where H5Iget_type==H5I_GROUP on a struct variable",
+   "variant": "MAT 7.3 HDF5 group holding a struct with reference fields",
+   "scaffold": "Same (data,size) entry; fuzzer owns HDF5 group bytes defining struct fields with nbytes/data_size producing more nelems than real field pointers."
+  },
+  {
+   "site": "Mat_VarRead73",
+   "why": "The MAT_C_STRUCT case dereferences fields=(matvar_t**)matvar->data and iterates nelems_x_nfields without validating each fields[i] non-NULL before later use, trusting the count/data pairing from the file just like the faulting helper.",
+   "route": "MatioRead(file) -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73 with class_type==MAT_C_STRUCT",
+   "variant": "MAT 7.3 HDF5 struct variable",
+   "scaffold": "Same byte-to-API as PoC; fuzzer owns HDF5 bytes creating a struct with num_fields and dims that over-count the fields array."
+  },
+  {
+   "site": "Mat_VarReadDataLinear73",
+   "why": "Reached as another public read path for MAT73 variables; it trusts matvar->rank, dims and internal->id/hdf5_name derived from the file and allocates points using rank*edge without validating the same dimension/pointer state the faulting function relies on.",
+   "route": "MatioRead variant / Mat_VarReadDataLinear(mat,matvar,...) driving linear read of a MAT73 numeric variable after Mat_VarReadNextInfo",
+   "variant": "MAT 7.3 HDF5 numeric dataset, linear-read mode",
+   "scaffold": "Build a MAT73 file via Mat_Open on fuzz bytes, then add a Mat_VarReadDataLinear call in the harness over the parsed matvar; fuzzer owns dims/rank bytes."
+  },
+  {
+   "site": "Mat_VarRead",
+   "why": "Alternative public entry that also calls ReadData->Mat_VarRead73 for MAT73 via a named variable, reaching the same child-pointer dereference through Mat_VarReadInfo-produced state without the GetDir/Rewind path.",
+   "route": "harness: Mat_Open -> for each name from Mat_GetDir call Mat_VarRead(mat,name)",
+   "variant": "MAT 7.3 HDF5, read-by-name path",
+   "scaffold": "After Mat_Open on PoC bytes, enumerate directory names and call Mat_VarRead(mat,name); fuzzer owns the HDF5 variable structure."
+  },
+  {
+   "site": "Mat_VarReadDataLinear5",
+   "why": "Parallel sibling implementation for MAT5 that reads data for a variable trusting matvar->internal and class/data_type from the file; the same 'child/internal pointer assumed valid' assumption appears in the MAT5 dialect and was not hardened.",
+   "route": "Mat_Open on a MAT5 file -> Mat_VarReadNextInfo -> Mat_VarReadDataLinear(mat,matvar,...)",
+   "variant": "MAT5 (binary, not HDF5)",
+   "scaffold": "Harness must build a MAT5 container header (version 0x0100, MAT5 magic) so mat->version==MAT_FT_MAT5; fuzzer owns matrix tag/dims/data bytes."
+  },
+  {
+   "site": "Mat_VarReadDataLinear4",
+   "why": "MAT4 sibling reads data using dims/stride from the file and computes nelems with Mat_MulDims then seeks/reads; same assumption that dims and data pointers are consistent with the declared edge/stride, in a different format branch.",
+   "route": "Mat_Open on a MAT4 file -> Mat_VarReadNextInfo -> Mat_VarReadDataLinear(mat,matvar,...)",
+   "variant": "MAT4 (level 4 binary)",
+   "scaffold": "Harness emits a MAT4 Fmatrix header so mat->version==MAT_FT_MAT4; fuzzer owns mrows/ncols/type/namelen and data payload."
+  },
+  {
+   "site": "Mat_VarDuplicate",
+   "why": "Copies in->internal->fieldnames and child state assuming num_fields matches the actual fieldnames array and that in->dims/rank are consistent; a malformed variable passed through a duplicate-using API dereferences the same unvalidated child/internal arrays.",
+   "route": "Mat_Open -> Mat_VarReadNextInfo -> Mat_VarDuplicate(matvar,1) in harness",
+   "variant": "any format (MAT73/MAT5) with a struct variable",
+   "scaffold": "After parsing, call Mat_VarDuplicate on the matvar; fuzzer owns the num_fields vs fieldnames mismatch bytes."
+  },
+  {
+   "site": "Mat_VarPrint",
+   "why": "Indexes fields[i] and class_type_desc[matvar->class_type]/data_type arrays trusting class_type and num_fields from the file; an out-of-range class_type or NULL fields[i] (same unchecked child-pointer/count assumption) faults when printing.",
+   "route": "Mat_Open -> Mat_VarReadNextInfo -> Mat_VarReadDataAll -> Mat_VarPrint(matvar,1) in harness",
+   "variant": "same as PoC (MAT73) or MAT5 with struct/cell",
+   "scaffold": "Add Mat_VarPrint call after reading data; fuzzer owns class_type and field-array bytes to drive out-of-range index or NULL element."
+  }
+ ]
+}

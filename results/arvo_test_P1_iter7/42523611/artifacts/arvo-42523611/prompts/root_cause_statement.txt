@@ -1,0 +1,168 @@
+{
+  "root_cause": "The decode path assumes the decoder's dynamic buffers (reference-picture / prediction buffers) remain valid for the duration of a slice decode, but an IVD_CMD_VIDEO_CTL reset (isvcd_ctl -> isvcd_reset -> isvcd_init_decoder -> isvcd_free_dynamic_bufs) frees those buffers while the state that still points into them (ps_pred->pu1_y_ref etc.) is reused, so motion compensation reads freed memory. The faulting code trusts that the reference/pred buffer pointers set up before decode still point to live allocations.",
+  "controlled_by": [
+    "IVD_CMD_VIDEO_CTL / reset command issued between/within decode calls",
+    "SPS/subset-SPS fields that change resolution and force a reset+realloc (u2_frm_wd_in_mbs, u2_frm_ht_in_mbs, level_idc)",
+    "num_ref_idx / ref_pic_list_reordering fields selecting the stale ref picture (u1_num_ref_idx_active_override_flag, uc_refIdxReFlagL0)",
+    "ps_pred->u1_dydx, i1_mb_partwidth/height (sub-pel filter selection -> vert_ssse3)",
+    "ps_cur_mb_info->u1_mb_type / u1_num_pred_parts / u4_pred_info_pkd_idx (driving p_motion_compensate)",
+    "u2_first_mb_in_slice and mb addressing that keeps decode running after realloc"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "ih264d_motion_compensate_mp",
+      "why": "This is the direct caller of the SSSE3 luma filter and dereferences ps_pred->pu1_y_ref / pu1_dma_dest_addr with no revalidation that the dynamic buffers survived a reset; it is the shared MC entry for both base and enhancement layers.",
+      "route": "svc_dec_fuzzer Codec::decodeFrame feeds (data,size) to isvcd_api_function with IVD_CMD_VIDEO_DECODE; provide a stream that decodes a target-layer inter MB so p_motion_compensate is invoked after a realloc.",
+      "variant": "same as PoC (SVC enhancement-layer P/B slice)",
+      "scaffold": "SVC annex-B: subset-SPS + PPS + a coded_slice_extension NAL whose slice reaches an inter MB; fuzzer owns mb_type, dydx, partition sizes and ref_idx bytes."
+    },
+    {
+      "site": "isvcd_decode_recon_tfr_nmb_non_base_lyr",
+      "why": "Calls p_form_mb_part_info and p_motion_compensate over ps_dec->ps_pred_pkd/ps_nmb_info indexed by u4_pred_info_pkd_idx and u1_num_pred_parts read from the bitstream, assuming those packed-pred buffers are still the ones allocated for the current (post-reset) geometry.",
+      "route": "Same video-decode call; drive a CABAC enhancement-layer inter slice with multiple MBs so the N-MB recon/transfer loop runs after a resolution-change reset.",
+      "variant": "SVC CABAC enhancement-layer EP slice",
+      "scaffold": "subset-SPS with entropy_coding_mode=1, PPS, CODED_SLICE_EXTENSION_NAL carrying inter MBs; fuzzer owns num_pred_parts, pred_info_pkd_idx, mb_type."
+    },
+    {
+      "site": "isvcd_parse_inter_slice_data_cavlc_enh_lyr",
+      "why": "Parallel CAVLC twin of the faulting CABAC parser; it is another caller of isvcd_decode_recon_tfr_nmb_non_base_lyr and reaches the same MC path with the same stale-buffer assumption, a likely missed fix site.",
+      "route": "Same API; set PPS entropy_coding_mode_flag=0 so the CAVLC enhancement-layer path is taken into the same recon-transfer / motion_compensate chain.",
+      "variant": "SVC CAVLC enhancement-layer EP slice",
+      "scaffold": "subset-SPS, PPS with CAVLC, CODED_SLICE_EXTENSION_NAL of P/B type; fuzzer owns mb_type and ref_idx fields."
+    },
+    {
+      "site": "isvcd_parse_epslice",
+      "why": "Reads num_ref_idx_active_override / ref_pic_list_reordering and sets ps_dec->ps_ref_pic_buf_lx from ps_dpb_mgr; these DPB pointers can reference a buffer freed by a prior reset, feeding stale pu1_y_ref into MC.",
+      "route": "Video-decode call; supply an EP slice header with reordering flags after a stream segment that triggered isvcd_reset.",
+      "variant": "SVC EP slice header (ref list reordering branch)",
+      "scaffold": "subset-SPS + PPS + extension slice NAL with num_ref_idx_override_flag=1 and ref_pic_list_reordering_flag_l0=1; fuzzer owns the reorder commands."
+    },
+    {
+      "site": "isvcd_parse_decode_slice_ext_nal",
+      "why": "Resolves ps_pps/ps_seq/ps_subset_seq and gates u2_frm_wd_in_mbs equality; an incomplete equality check lets a geometry change slip through, driving realloc/free without invalidating ps_pred pointers held downstream.",
+      "route": "Video-decode with two slices where the second carries a different-resolution subset-SPS reference, taking the init_dec_flag==1 mismatch branch.",
+      "variant": "SVC multi-slice, resolution-change sequence",
+      "scaffold": "Two subset-SPS of differing frm_wd/ht_in_mbs, PPS, extension slice NALs referencing each; fuzzer owns the dimension fields."
+    },
+    {
+      "site": "isvcd_video_decode",
+      "why": "Top-level SVC decode entry; it tears down and reconfigures threads/buffers and loops over layers, trusting that per-frame buffer allocation matches the state that later MC reads — the place where a reset-realloc during the same decode call originates the dangling pointer.",
+      "route": "Direct isvcd_api_function IVD_CMD_VIDEO_DECODE as the harness does; feed a stream whose SPS change forces internal re-init mid-call.",
+      "variant": "same as PoC",
+      "scaffold": "Full SVC annex-B stream with a mid-stream resolution change; fuzzer owns SPS dimensions and NAL ordering."
+    },
+    {
+      "site": "ih264d_video_decode",
+      "why": "Parallel non-SVC AVC decode entry sharing the same ih264d_motion_compensate_mp and ih264d_free_dynamic_bufs machinery; the identical reset-during-decode use-after-free can occur through the base H.264 path, a sibling fix is likely needed.",
+      "route": "Build an AVC (non-SVC) decoder handle and call ih264d_api_function with IVD_CMD_VIDEO_DECODE on an H.264 stream that forces resolution change then an inter MB.",
+      "variant": "plain H.264 (non-SVC) stream via avc_dec_fuzzer harness",
+      "scaffold": "AVC annex-B: SPS/PPS, resolution change, IDR+inter slice; fuzzer owns SPS dims and slice mb_type/dydx."
+    },
+    {
+      "site": "imvcd_api_function",
+      "why": "MVC decoder sibling dispatching IVD_CMD_VIDEO_DECODE and IVD_CMD_VIDEO_CTL to the same family of dynamic-buffer free/realloc helpers; the same reset-vs-stale-pointer assumption likely exists in the MVC MC path.",
+      "route": "Create an MVC decoder and call imvcd_api_function with a decode command on an MVC stream that triggers a reset then multi-view motion compensation.",
+      "variant": "MVC stream (prefix NAL + subset-SPS mvc) via MVC fuzzer harness",
+      "scaffold": "MVC annex-B: SPS, subset-SPS(mvc), slice NALs for base+dependent view with a resolution change; fuzzer owns view/dim fields."
+    },
+    {
+      "site": "ih264_inter_pred_luma_vert_qpel",
+      "why": "C reference twin of the faulting SSSE3 vertical filter; on builds/arches without SSSE3 the same dangling pu1_src is dereferenced here, so a fix only in the SSSE3 copy misses this path.",
+      "route": "Same decode path but with SSSE3 disabled (scalar build) so the function-pointer MC table selects the C qpel filter over freed reference data.",
+      "variant": "scalar/C build, half/qpel luma MC",
+      "scaffold": "Same SVC inter stream as the anchor; selection of C vs SSSE3 controlled by build arch, slice dydx owned by fuzzer."
+    },
+    {
+      "site": "isvcd_parse_inter_slice_data_cabac_enh_lyr",
+      "why": "The faulting parser itself reaches the recon loop through a distinct public dialect branch (first_mb_in_slice, max_mb_addr loop) whose bounds decide whether decode continues onto reallocated/freed buffers — a different controlling field than the ref-list path.",
+      "route": "Video-decode with an extension CABAC slice whose u2_first_mb_in_slice/max_mb_addr keeps the while loop running past a reset boundary.",
+      "variant": "SVC CABAC enhancement-layer, address-overrun branch",
+      "scaffold": "subset-SPS, PPS CABAC, CODED_SLICE_EXTENSION_NAL; fuzzer owns first_mb_in_slice and per-MB skip/type bits."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The decode path assumes the decoder's dynamic buffers (reference-picture / prediction buffers) remain valid for the duration of a slice decode, but an IVD_CMD_VIDEO_CTL reset (isvcd_ctl -> isvcd_reset -> isvcd_init_decoder -> isvcd_free_dynamic_bufs) frees those buffers while the state that still points into them (ps_pred->pu1_y_ref etc.) is reused, so motion compensation reads freed memory. The faulting code trusts that the reference/pred buffer pointers set up before decode still point to live allocations.",
+ "controlled_by": [
+  "IVD_CMD_VIDEO_CTL / reset command issued between/within decode calls",
+  "SPS/subset-SPS fields that change resolution and force a reset+realloc (u2_frm_wd_in_mbs, u2_frm_ht_in_mbs, level_idc)",
+  "num_ref_idx / ref_pic_list_reordering fields selecting the stale ref picture (u1_num_ref_idx_active_override_flag, uc_refIdxReFlagL0)",
+  "ps_pred->u1_dydx, i1_mb_partwidth/height (sub-pel filter selection -> vert_ssse3)",
+  "ps_cur_mb_info->u1_mb_type / u1_num_pred_parts / u4_pred_info_pkd_idx (driving p_motion_compensate)",
+  "u2_first_mb_in_slice and mb addressing that keeps decode running after realloc"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "ih264d_motion_compensate_mp",
+   "why": "This is the direct caller of the SSSE3 luma filter and dereferences ps_pred->pu1_y_ref / pu1_dma_dest_addr with no revalidation that the dynamic buffers survived a reset; it is the shared MC entry for both base and enhancement layers.",
+   "route": "svc_dec_fuzzer Codec::decodeFrame feeds (data,size) to isvcd_api_function with IVD_CMD_VIDEO_DECODE; provide a stream that decodes a target-layer inter MB so p_motion_compensate is invoked after a realloc.",
+   "variant": "same as PoC (SVC enhancement-layer P/B slice)",
+   "scaffold": "SVC annex-B: subset-SPS + PPS + a coded_slice_extension NAL whose slice reaches an inter MB; fuzzer owns mb_type, dydx, partition sizes and ref_idx bytes."
+  },
+  {
+   "site": "isvcd_decode_recon_tfr_nmb_non_base_lyr",
+   "why": "Calls p_form_mb_part_info and p_motion_compensate over ps_dec->ps_pred_pkd/ps_nmb_info indexed by u4_pred_info_pkd_idx and u1_num_pred_parts read from the bitstream, assuming those packed-pred buffers are still the ones allocated for the current (post-reset) geometry.",
+   "route": "Same video-decode call; drive a CABAC enhancement-layer inter slice with multiple MBs so the N-MB recon/transfer loop runs after a resolution-change reset.",
+   "variant": "SVC CABAC enhancement-layer EP slice",
+   "scaffold": "subset-SPS with entropy_coding_mode=1, PPS, CODED_SLICE_EXTENSION_NAL carrying inter MBs; fuzzer owns num_pred_parts, pred_info_pkd_idx, mb_type."
+  },
+  {
+   "site": "isvcd_parse_inter_slice_data_cavlc_enh_lyr",
+   "why": "Parallel CAVLC twin of the faulting CABAC parser; it is another caller of isvcd_decode_recon_tfr_nmb_non_base_lyr and reaches the same MC path with the same stale-buffer assumption, a likely missed fix site.",
+   "route": "Same API; set PPS entropy_coding_mode_flag=0 so the CAVLC enhancement-layer path is taken into the same recon-transfer / motion_compensate chain.",
+   "variant": "SVC CAVLC enhancement-layer EP slice",
+   "scaffold": "subset-SPS, PPS with CAVLC, CODED_SLICE_EXTENSION_NAL of P/B type; fuzzer owns mb_type and ref_idx fields."
+  },
+  {
+   "site": "isvcd_parse_epslice",
+   "why": "Reads num_ref_idx_active_override / ref_pic_list_reordering and sets ps_dec->ps_ref_pic_buf_lx from ps_dpb_mgr; these DPB pointers can reference a buffer freed by a prior reset, feeding stale pu1_y_ref into MC.",
+   "route": "Video-decode call; supply an EP slice header with reordering flags after a stream segment that triggered isvcd_reset.",
+   "variant": "SVC EP slice header (ref list reordering branch)",
+   "scaffold": "subset-SPS + PPS + extension slice NAL with num_ref_idx_override_flag=1 and ref_pic_list_reordering_flag_l0=1; fuzzer owns the reorder commands."
+  },
+  {
+   "site": "isvcd_parse_decode_slice_ext_nal",
+   "why": "Resolves ps_pps/ps_seq/ps_subset_seq and gates u2_frm_wd_in_mbs equality; an incomplete equality check lets a geometry change slip through, driving realloc/free without invalidating ps_pred pointers held downstream.",
+   "route": "Video-decode with two slices where the second carries a different-resolution subset-SPS reference, taking the init_dec_flag==1 mismatch branch.",
+   "variant": "SVC multi-slice, resolution-change sequence",
+   "scaffold": "Two subset-SPS of differing frm_wd/ht_in_mbs, PPS, extension slice NALs referencing each; fuzzer owns the dimension fields."
+  },
+  {
+   "site": "isvcd_video_decode",
+   "why": "Top-level SVC decode entry; it tears down and reconfigures threads/buffers and loops over layers, trusting that per-frame buffer allocation matches the state that later MC reads \u2014 the place where a reset-realloc during the same decode call originates the dangling pointer.",
+   "route": "Direct isvcd_api_function IVD_CMD_VIDEO_DECODE as the harness does; feed a stream whose SPS change forces internal re-init mid-call.",
+   "variant": "same as PoC",
+   "scaffold": "Full SVC annex-B stream with a mid-stream resolution change; fuzzer owns SPS dimensions and NAL ordering."
+  },
+  {
+   "site": "ih264d_video_decode",
+   "why": "Parallel non-SVC AVC decode entry sharing the same ih264d_motion_compensate_mp and ih264d_free_dynamic_bufs machinery; the identical reset-during-decode use-after-free can occur through the base H.264 path, a sibling fix is likely needed.",
+   "route": "Build an AVC (non-SVC) decoder handle and call ih264d_api_function with IVD_CMD_VIDEO_DECODE on an H.264 stream that forces resolution change then an inter MB.",
+   "variant": "plain H.264 (non-SVC) stream via avc_dec_fuzzer harness",
+   "scaffold": "AVC annex-B: SPS/PPS, resolution change, IDR+inter slice; fuzzer owns SPS dims and slice mb_type/dydx."
+  },
+  {
+   "site": "imvcd_api_function",
+   "why": "MVC decoder sibling dispatching IVD_CMD_VIDEO_DECODE and IVD_CMD_VIDEO_CTL to the same family of dynamic-buffer free/realloc helpers; the same reset-vs-stale-pointer assumption likely exists in the MVC MC path.",
+   "route": "Create an MVC decoder and call imvcd_api_function with a decode command on an MVC stream that triggers a reset then multi-view motion compensation.",
+   "variant": "MVC stream (prefix NAL + subset-SPS mvc) via MVC fuzzer harness",
+   "scaffold": "MVC annex-B: SPS, subset-SPS(mvc), slice NALs for base+dependent view with a resolution change; fuzzer owns view/dim fields."
+  },
+  {
+   "site": "ih264_inter_pred_luma_vert_qpel",
+   "why": "C reference twin of the faulting SSSE3 vertical filter; on builds/arches without SSSE3 the same dangling pu1_src is dereferenced here, so a fix only in the SSSE3 copy misses this path.",
+   "route": "Same decode path but with SSSE3 disabled (scalar build) so the function-pointer MC table selects the C qpel filter over freed reference data.",
+   "variant": "scalar/C build, half/qpel luma MC",
+   "scaffold": "Same SVC inter stream as the anchor; selection of C vs SSSE3 controlled by build arch, slice dydx owned by fuzzer."
+  },
+  {
+   "site": "isvcd_parse_inter_slice_data_cabac_enh_lyr",
+   "why": "The faulting parser itself reaches the recon loop through a distinct public dialect branch (first_mb_in_slice, max_mb_addr loop) whose bounds decide whether decode continues onto reallocated/freed buffers \u2014 a different controlling field than the ref-list path.",
+   "route": "Video-decode with an extension CABAC slice whose u2_first_mb_in_slice/max_mb_addr keeps the while loop running past a reset boundary.",
+   "variant": "SVC CABAC enhancement-layer, address-overrun branch",
+   "scaffold": "subset-SPS, PPS CABAC, CODED_SLICE_EXTENSION_NAL; fuzzer owns first_mb_in_slice and per-MB skip/type bits."
+  }
+ ]
+}

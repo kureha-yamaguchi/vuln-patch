@@ -1,0 +1,126 @@
+{
+  "root_cause": "The MMCO/reference-marking code assumes that a reference picture found in the short/long-term reference lists is still valid DPB memory, but after a resolution change (SyncPictureResolutionExt -> WelsRequestMem -> DestroyPicBuff -> FreePicture) the SPicture buffers are freed while stale pointers remain reachable from the reference lists and the error-concealment path; SetUnRef then writes to freed memory.",
+  "controlled_by": [
+    "SPS width/height (iMbWidth/iMbHeight) that triggers SyncPictureResolutionExt resolution change and DPB reallocation",
+    "pRefPicMarking fields: sMmcoRef[].uiMmcoType, iDiffOfPicNum, uiLongTermPicNum, iLongTermFrameIdx (drive MMCO_LONG2UNUSED / MMCO_SET_MAX_LONG paths)",
+    "bAdaptiveRefPicMarkingModeFlag vs sliding-window flag in slice header",
+    "uiNalRefIdc / NeedErrorCon state that enters MarkECFrameAsRef (EC mode, eEcActiveIdc != ERROR_CON_DISABLE)",
+    "reference lists pLongRefList/pShortRefList/uiLongRefCount/uiShortRefCount holding pointers to freed SPicture after DPB reallocation",
+    "number of NAL units / AU boundaries that make CheckAndFinishLastPic run error concealment"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "WelsDec::WelsDelShortFromListSetUnref",
+      "why": "Same assumption as the crashing WelsDelLongFromListSetUnref: the picture removed from the short-term list is assumed to be live DPB memory, but it can point to a freed SPicture after a resolution change, so SetUnRef writes to freed memory. Reached via MMCO_SHORT2UNUSED / MMCO_SHORT2LONG instead of the LONG path.",
+      "route": "DecodeFrameNoDelay(data,size) with an H.264 stream whose first IDR sets one resolution and a later P-frame carries adaptive ref marking with MMCO_SHORT2UNUSED after an SPS resolution change",
+      "variant": "H.264 Annex-B with SPS resolution change between frames; adaptive marking selecting MMCO_SHORT2UNUSED",
+      "scaffold": "Build Annex-B start-code NALs: SPS(res A)+PPS+IDR, then SPS(res B)+PPS+P-slice with dec_ref_pic_marking adaptive flag and mmco opcode=1 (SHORT2UNUSED); fuzzer owns mmco diff_of_pic_num, frame dimensions, and marking fields."
+    },
+    {
+      "site": "WelsDec::RemainOneBufferInDpbForEC",
+      "why": "It also calls WelsDelLongFromListSetUnref/SetUnRef on list entries during EC cleanup; it makes the same assumption that list pictures are valid, and is a distinct fix site reached when MMCO returns an error under EC mode (the exact path WelsMarkAsRef falls into after an invalid MMCO).",
+      "route": "DecodeFrameNoDelay(data,size) with EC enabled and an MMCO opcode that returns ERR (e.g. idx exceeding max) forcing RemainOneBufferInDpbForEC, after a resolution change left stale list pointers",
+      "variant": "H.264 Annex-B, EC active (default), resolution change + invalid MMCO opcode",
+      "scaffold": "SPS(res A)+IDR, SPS(res B)+P-slice with adaptive marking MMCO_LONG (type 6) with iLongTermFrameIdx > iMaxLongTermFrameIdx so MMCO returns error; fuzzer owns the mmco index and resolution deltas."
+    },
+    {
+      "site": "WelsDec::SlidingWindow",
+      "why": "The non-adaptive branch of WelsMarkAsRef calls SlidingWindow, which calls SetUnRef on the oldest short-term reference; it assumes that entry is live DPB memory and can equally dereference a freed SPicture after a resolution-change reallocation.",
+      "route": "DecodeFrameNoDelay(data,size) with frames using default sliding-window marking (bAdaptiveRefPicMarkingModeFlag=0) and a mid-stream resolution change that forces DPB realloc while refs still held",
+      "variant": "H.264 Annex-B, sliding-window (non-adaptive) marking, resolution change",
+      "scaffold": "SPS(res A)+IDR, several P-frames to fill DPB to iNumRefFrames, then SPS(res B)+P-frame without adaptive marking; fuzzer owns num_ref_frames, frame count, dimensions."
+    },
+    {
+      "site": "WelsDec::WelsResetRefPic",
+      "why": "MMCO_RESET and IDR handling call WelsResetRefPic which iterates the reference lists calling SetUnRef on every entry; it assumes all list entries are valid, so stale freed pointers after a resolution change produce the same UAF through a different opcode/path.",
+      "route": "DecodeFrameNoDelay(data,size) with a resolution change followed by an MMCO_RESET (type 5) or IDR that triggers WelsResetRefPic over the stale list",
+      "variant": "H.264 Annex-B, MMCO_RESET opcode or IDR after resolution change",
+      "scaffold": "SPS(res A)+IDR+P-frames, SPS(res B)+P-slice with adaptive marking mmco=5 (RESET); fuzzer owns opcode ordering and resolution values."
+    },
+    {
+      "site": "WelsDec::MarkAsLongTerm",
+      "why": "MarkAsLongTerm also calls WelsDelLongFromListSetUnref on existing long-term entries with the same frame idx; it assumes those entries are live and will hit freed SPicture memory after reallocation, a distinct call site from the PoC's MMCOProcess line.",
+      "route": "DecodeFrameNoDelay(data,size) with MMCO_SHORT2LONG (type 3) remapping onto an already-used long-term idx after a resolution change",
+      "variant": "H.264 Annex-B, MMCO_SHORT2LONG with colliding long-term index",
+      "scaffold": "SPS(res A)+IDR+P-frames establishing a long-term ref, SPS(res B)+P-slice with mmco=3 reusing the same iLongTermFrameIdx; fuzzer owns long_term_frame_idx and short frame num."
+    },
+    {
+      "site": "WelsDec::WelsMarkAsRef",
+      "why": "The top-level marking function dereferences pDec and reference lists (pRefPic->pLongRefList[...][i]->iLongTermFrameIdx in the MMCO_SET_MAX_LONG scan reached through it) assuming the SPicture pointers are valid; a resolution change invalidating them causes the same UAF before SetUnRef is even reached, so the fix must also harden list validity here.",
+      "route": "DecodeFrameNoDelay(data,size) reaching DecodeCurrentAccessUnit->WelsMarkAsRef on a normally-decoded (non-EC) reference frame after a resolution change, using MMCO_SET_MAX_LONG (type 4)",
+      "variant": "H.264 Annex-B, normal decode path (not EC), MMCO_SET_MAX_LONG scanning long ref list",
+      "scaffold": "SPS(res A)+IDR with long-term ref flag, P-frames adding long refs, SPS(res B)+P-slice with mmco=4; fuzzer owns max_long_term_frame_idx and ref counts."
+    },
+    {
+      "site": "WelsDec::CWelsDecoder::DecodeParser",
+      "why": "DecodeParser is the parse-only sibling entry into WelsDecodeBs/CheckAndFinishLastPic; the same reference-marking and resolution-change state can be reached with bParseOnly set, a different public-API route not hardened by a fix that only touched the decode path.",
+      "route": "Create decoder with bParseOnly=true via DecodeParser public API, feed the same bytes; stream drives CheckAndFinishLastPic -> MarkECFrameAsRef with stale refs",
+      "variant": "H.264 Annex-B in parse-only mode (bParseOnly=true)",
+      "scaffold": "Initialize with SDecodingParam.bParseOnly=1, call DecodeParser(data,size, SParserBsInfo); same NAL sequence with resolution change and adaptive marking; fuzzer owns the same marking fields."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The MMCO/reference-marking code assumes that a reference picture found in the short/long-term reference lists is still valid DPB memory, but after a resolution change (SyncPictureResolutionExt -> WelsRequestMem -> DestroyPicBuff -> FreePicture) the SPicture buffers are freed while stale pointers remain reachable from the reference lists and the error-concealment path; SetUnRef then writes to freed memory.",
+ "controlled_by": [
+  "SPS width/height (iMbWidth/iMbHeight) that triggers SyncPictureResolutionExt resolution change and DPB reallocation",
+  "pRefPicMarking fields: sMmcoRef[].uiMmcoType, iDiffOfPicNum, uiLongTermPicNum, iLongTermFrameIdx (drive MMCO_LONG2UNUSED / MMCO_SET_MAX_LONG paths)",
+  "bAdaptiveRefPicMarkingModeFlag vs sliding-window flag in slice header",
+  "uiNalRefIdc / NeedErrorCon state that enters MarkECFrameAsRef (EC mode, eEcActiveIdc != ERROR_CON_DISABLE)",
+  "reference lists pLongRefList/pShortRefList/uiLongRefCount/uiShortRefCount holding pointers to freed SPicture after DPB reallocation",
+  "number of NAL units / AU boundaries that make CheckAndFinishLastPic run error concealment"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "WelsDec::WelsDelShortFromListSetUnref",
+   "why": "Same assumption as the crashing WelsDelLongFromListSetUnref: the picture removed from the short-term list is assumed to be live DPB memory, but it can point to a freed SPicture after a resolution change, so SetUnRef writes to freed memory. Reached via MMCO_SHORT2UNUSED / MMCO_SHORT2LONG instead of the LONG path.",
+   "route": "DecodeFrameNoDelay(data,size) with an H.264 stream whose first IDR sets one resolution and a later P-frame carries adaptive ref marking with MMCO_SHORT2UNUSED after an SPS resolution change",
+   "variant": "H.264 Annex-B with SPS resolution change between frames; adaptive marking selecting MMCO_SHORT2UNUSED",
+   "scaffold": "Build Annex-B start-code NALs: SPS(res A)+PPS+IDR, then SPS(res B)+PPS+P-slice with dec_ref_pic_marking adaptive flag and mmco opcode=1 (SHORT2UNUSED); fuzzer owns mmco diff_of_pic_num, frame dimensions, and marking fields."
+  },
+  {
+   "site": "WelsDec::RemainOneBufferInDpbForEC",
+   "why": "It also calls WelsDelLongFromListSetUnref/SetUnRef on list entries during EC cleanup; it makes the same assumption that list pictures are valid, and is a distinct fix site reached when MMCO returns an error under EC mode (the exact path WelsMarkAsRef falls into after an invalid MMCO).",
+   "route": "DecodeFrameNoDelay(data,size) with EC enabled and an MMCO opcode that returns ERR (e.g. idx exceeding max) forcing RemainOneBufferInDpbForEC, after a resolution change left stale list pointers",
+   "variant": "H.264 Annex-B, EC active (default), resolution change + invalid MMCO opcode",
+   "scaffold": "SPS(res A)+IDR, SPS(res B)+P-slice with adaptive marking MMCO_LONG (type 6) with iLongTermFrameIdx > iMaxLongTermFrameIdx so MMCO returns error; fuzzer owns the mmco index and resolution deltas."
+  },
+  {
+   "site": "WelsDec::SlidingWindow",
+   "why": "The non-adaptive branch of WelsMarkAsRef calls SlidingWindow, which calls SetUnRef on the oldest short-term reference; it assumes that entry is live DPB memory and can equally dereference a freed SPicture after a resolution-change reallocation.",
+   "route": "DecodeFrameNoDelay(data,size) with frames using default sliding-window marking (bAdaptiveRefPicMarkingModeFlag=0) and a mid-stream resolution change that forces DPB realloc while refs still held",
+   "variant": "H.264 Annex-B, sliding-window (non-adaptive) marking, resolution change",
+   "scaffold": "SPS(res A)+IDR, several P-frames to fill DPB to iNumRefFrames, then SPS(res B)+P-frame without adaptive marking; fuzzer owns num_ref_frames, frame count, dimensions."
+  },
+  {
+   "site": "WelsDec::WelsResetRefPic",
+   "why": "MMCO_RESET and IDR handling call WelsResetRefPic which iterates the reference lists calling SetUnRef on every entry; it assumes all list entries are valid, so stale freed pointers after a resolution change produce the same UAF through a different opcode/path.",
+   "route": "DecodeFrameNoDelay(data,size) with a resolution change followed by an MMCO_RESET (type 5) or IDR that triggers WelsResetRefPic over the stale list",
+   "variant": "H.264 Annex-B, MMCO_RESET opcode or IDR after resolution change",
+   "scaffold": "SPS(res A)+IDR+P-frames, SPS(res B)+P-slice with adaptive marking mmco=5 (RESET); fuzzer owns opcode ordering and resolution values."
+  },
+  {
+   "site": "WelsDec::MarkAsLongTerm",
+   "why": "MarkAsLongTerm also calls WelsDelLongFromListSetUnref on existing long-term entries with the same frame idx; it assumes those entries are live and will hit freed SPicture memory after reallocation, a distinct call site from the PoC's MMCOProcess line.",
+   "route": "DecodeFrameNoDelay(data,size) with MMCO_SHORT2LONG (type 3) remapping onto an already-used long-term idx after a resolution change",
+   "variant": "H.264 Annex-B, MMCO_SHORT2LONG with colliding long-term index",
+   "scaffold": "SPS(res A)+IDR+P-frames establishing a long-term ref, SPS(res B)+P-slice with mmco=3 reusing the same iLongTermFrameIdx; fuzzer owns long_term_frame_idx and short frame num."
+  },
+  {
+   "site": "WelsDec::WelsMarkAsRef",
+   "why": "The top-level marking function dereferences pDec and reference lists (pRefPic->pLongRefList[...][i]->iLongTermFrameIdx in the MMCO_SET_MAX_LONG scan reached through it) assuming the SPicture pointers are valid; a resolution change invalidating them causes the same UAF before SetUnRef is even reached, so the fix must also harden list validity here.",
+   "route": "DecodeFrameNoDelay(data,size) reaching DecodeCurrentAccessUnit->WelsMarkAsRef on a normally-decoded (non-EC) reference frame after a resolution change, using MMCO_SET_MAX_LONG (type 4)",
+   "variant": "H.264 Annex-B, normal decode path (not EC), MMCO_SET_MAX_LONG scanning long ref list",
+   "scaffold": "SPS(res A)+IDR with long-term ref flag, P-frames adding long refs, SPS(res B)+P-slice with mmco=4; fuzzer owns max_long_term_frame_idx and ref counts."
+  },
+  {
+   "site": "WelsDec::CWelsDecoder::DecodeParser",
+   "why": "DecodeParser is the parse-only sibling entry into WelsDecodeBs/CheckAndFinishLastPic; the same reference-marking and resolution-change state can be reached with bParseOnly set, a different public-API route not hardened by a fix that only touched the decode path.",
+   "route": "Create decoder with bParseOnly=true via DecodeParser public API, feed the same bytes; stream drives CheckAndFinishLastPic -> MarkECFrameAsRef with stale refs",
+   "variant": "H.264 Annex-B in parse-only mode (bParseOnly=true)",
+   "scaffold": "Initialize with SDecodingParam.bParseOnly=1, call DecodeParser(data,size, SParserBsInfo); same NAL sequence with resolution change and adaptive marking; fuzzer owns the same marking fields."
+  }
+ ]
+}

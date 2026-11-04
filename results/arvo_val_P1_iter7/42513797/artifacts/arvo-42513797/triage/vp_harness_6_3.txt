@@ -1,0 +1,317 @@
+## Bug A
+
+Project: lcms  (original fuzz target cms_profile_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 WriteSeqID  /src/lcms/src/cmstypes.c:3506
+  #1 WritePositionTable  /src/lcms/src/cmstypes.c:309
+  #2 Type_ProfileSequenceId_Write  /src/lcms/src/cmstypes.c:3526
+  #3 SaveTags  /src/lcms/src/cmsio0.c:1305
+  #4 cmsSaveProfileToIOhandler  /src/lcms/src/cmsio0.c:1378
+  #5 cmsSaveProfileToFile  /src/lcms/src/cmsio0.c:1419
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x607000000108 at pc 0x0000005b295b bp 0x7fed849a0350 sp 0x7fed849a0348
+READ of size 8 at 0x607000000108 thread T0
+SCARINESS: 33 (8-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x5b295a in WriteSeqID /src/lcms/src/cmstypes.c:3506:49
+    #1 0x5b19e1 in WritePositionTable /src/lcms/src/cmstypes.c:309:14
+    #2 0x5a59a8 in Type_ProfileSequenceId_Write /src/lcms/src/cmstypes.c:3526:10
+    #3 0x564597 in SaveTags /src/lcms/src/cmsio0.c:1305:18
+    #4 0x563517 in cmsSaveProfileToIOhandler /src/lcms/src/cmsio0.c:1378:10
+    #5 0x564aea in cmsSaveProfileToFile /src/lcms/src/cmsio0.c:1419:11
+    #6 0x55d131 in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:45:5
+    #7 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #9 0x44676c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #10 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7ff409608082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082)
+    #12 0x41f74d in _start (/out/cms_profile_fuzzer+0x41f74d)
+
+DEDUP_TOKEN: WriteSeqID--WritePositionTable--Type_ProfileSequenceId_Write
+0x607000000108 is located 48 bytes to the right of 72-byte region [0x607000000090,0x6070000000d8)
+allocated by thread T0 here:
+    #0 0x523b7d in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:129:3
+    #1 0x5c8cbc in _cmsMallocDefaultFn /src/lcms/src/cmserr.c:97:20
+    #2 0x5c8d27 in _cmsMalloc /src/lcms/src/cmserr.c:267:12
+    #3 0x5c8d27 in _cmsMallocZeroDefaultFn /src/lcms/src/cmserr.c:106:16
+    #4 0x5c988b in _cmsMallocZero /src/lcms/src/cmserr.c:274:12
+    #5 0x5f47ad in cmsPipelineAlloc /src/lcms/src/cmslut.c:1376:32
+    #6 0x598e58 in Type_LUT8_Read /src/lcms/src/cmstypes.c:1824:14
+    #7 0x565b0c in cmsReadTag /src/lcms/src/cmsio0.c:1637:25
+    #8 0x55d124 in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:42:5
+    #9 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #10 0x440f22 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsi
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): When cmsReadTag finds a tag already cooked in memory (TagPtrs[n] is set, typically reached through a link created because two directory entries share the same offset), it returns that cached object without checking that the object's type (here a cmsPipeline from Type_LUT8_Read) is a type the requested signature (psid) supports. The object is then stored or saved under the requesting signature. SaveTags picks the writer from that signature's descriptor (Type_ProfileSequenceId_Write) and casts the pipeline to cmsSEQ. Seq->n and Seq->seq are read from pipeline fields, so WriteSeqID reads past the pipeline allocation.
+  H1: SaveTags — SaveTags trusts that TagPtrs[i] matches the descriptor of TagNames[i]. Any aliasing pair whose destination signature has a different type gives the same type confusion in a different writer. Examples:
+  H2: WriteSeqID — Same confusion reached through a different save entry point. cmsSaveProfileToMem runs SaveTags twice (NULL handler, then a memory handler). The fix belongs in cmsReadTag, and the save path is never ha
+  H3: Type_MPEcurve_Write — The other caller of WritePositionTable. It casts Ptr to a cmsStage/curve set and writes per-element data via its own ElementFn, reading an element count it trusts. If a tag whose type is Type_MPE (mAB
+  H4: SaveTags — The blind-copy branch (Data==NULL, FileOrig set) trusts FileOrig->TagSizes[i] and TagOffsets[i] from the parsed file, mallocs TagSize and seeks TagOffset without validating they lie within the source 
+  H5: SaveTags — The TagSaveAsRaw[i] branch calls io->Write(io, TagSizes[i], Data) trusting TagSizes[i] set when the tag was read as RAW via cmsReadRawTag. A TagSize larger than the Data buffer over-reads. Same assump
+  H6: Type_ProfileSequenceId_Write — This function reads Seq->n directly and passes it as Count to WritePositionTable. If a legitimately-typed cmsSEQ is built with n larger than the allocated seq[] array (e.g. via cmsAllocProfileSequence
+  H7: cmsSaveProfileToIOhandler — Top-level entry reachable from cmsSaveProfileToStream and cmsCloseProfile (write-mode) besides ToFile. cmsCloseProfile auto-saves a profile opened 'w' that has cached type-confused tags, hitting the s
+  H8: CheckLinking — Reference test driver that round-trips cmsReadTag -> cmsWriteTag -> cmsSaveProfileToFile for a linked AToB tag; this is exactly the cooked-tag-then-save pattern. A harness modelled on it exercises the
+
+## Harness (vp_harness_6)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "lcms2.h"
+
+/* H3: Type_MPEcurve_Write route.
+ *
+ * Root cause under test: cmsReadTag returns a cached in-memory object without
+ * verifying that the object's actual type matches a type the requested tag
+ * signature supports. When the profile is later saved, SaveTags selects the
+ * writer from the tag descriptor and casts the cached object to the expected
+ * type, over-reading a differently-typed allocation.
+ *
+ * This harness drives the input through a DIFFERENT writer than the recorded
+ * PoC (Type_ProfileSequenceId_Write). We cook multiProcessElement / AToB style
+ * tags (DToB0/AToB0) whose writers reach WritePositionTable via
+ * Type_MPEcurve_Write, then re-attach and save to an in-memory handler.
+ *
+ * The container header is emitted by the harness so the fuzzer starts inside
+ * the ICC dialect; the fuzzer owns the tag-directory fields, the body type
+ * signature and the element-count fields that control the over-read.
+ */
+
+static int g_init = 0;
+
+/* Build a minimal ICC container around attacker-controlled bytes.
+ * Layout:
+ *   [0..127]   128-byte header (magic 'acsp' at offset 36)
+ *   [128..131] tag count (big-endian)
+ *   then for each tag: sig(4) offset(4) size(4)
+ *   then tag bodies.
+ *
+ * We carve the tag directory and bodies from the fuzz input so the fuzzer can
+ * create aliasing entries (equal offsets) and mistyped bodies freely.
+ */
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v);
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (!g_init) {
+        g_init = 1;
+    }
+
+    if (size == 0)
+        return 0;
+
+    /* Carve a control byte for the number of synthetic directory entries and
+     * which tag signatures we exercise. Keep the rest as the raw ICC payload. */
+
+    /* First byte: number of extra directory entries (0..3). */
+    uint32_t extra = data[0] & 0x3u;
+
+    const uint8_t *payload = data + 1;
+    size_t payload_size = size - 1;
+    if (payload_size == 0)
+        return 0;
+
+    /* Tag signatures that reach the MPE / AToB writers (the H3 route),
+     * plus the psid anchor so the recorded PoC still hits its site. */
+    static const cmsTagSignature sigs[] = {
+        cmsSigDToB0Tag,
+        cmsSigAToB0Tag,
+        cmsSigBToA0Tag,
+        cmsSigDToB1Tag
+    };
+    const int nsigs = (int)(sizeof(sigs) / sizeof(sigs[0]));
+
+    /* Compose an ICC container:
+     *   header(128) + tagcount(4) + extra entries + payload-as-bodies
+     * We splice the raw payload as the body area and point directory entries
+     * into it at offsets carved from the payload, letting the fuzzer create
+     * aliasing (equal-offset) entries into mistyped bodies. */
+
+    uint32_t tagcount = extra;
+    size_t dir_bytes = (size_t)tagcount * 12u;
+    size_t body_off = 128u + 4u + dir_bytes;
+    size_t total = body_off + payload_size;
+
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf)
+        return 0;
+    memset(buf, 0, body_off);
+
+    /* --- Header --- */
+    put_be32(buf + 0, (uint32_t)total);         /* profile size */
+    /* 'acsp' magic at offset 36 */
+    buf[36] = 'a'; buf[37] = 'c'; buf[38] = 's'; buf[39] = 'p';
+    /* profile version at offset 8: use 0x04300000 (v4) */
+    put_be32(buf + 8, 0x04300000u);
+    /* device class / color space left as carved-from-payload zeros is fine;
+     * put some plausible values to pass loose checks. */
+    buf[12]='m';buf[13]='n';buf[14]='t';buf[15]='r';  /* 'mntr' */
+    buf[16]='R';buf[17]='G';buf[18]='B';buf[19]=' ';  /* 'RGB ' */
+    buf[20]='X';buf[21]='Y';buf[22]='Z';buf[23]=' ';  /* PCS 'XYZ ' */
+
+    /* --- Tag count --- */
+    put_be32(buf + 128, tagcount);
+
+    /* --- Directory entries --- */
+    for (uint32_t i = 0; i < tagcount; i++) {
+        uint8_t *e = buf + 132 + (size_t)i * 12u;
+
+        /* Choose signature from the fuzz input where available. */
+        uint8_t sel = (uint8_t)((payload_size > i) ? payload[i] : 0);
+        cmsTagSignature sig = sigs[sel % nsigs];
+
+        /* Offset into body area. Let the fuzzer pick it (mod payload size)
+         * so two entries can collapse onto the same offset -> aliasing. */
+        uint32_t off_sel = 0;
+        if (payload_size >= (size_t)(i + 1) * 2) {
+            off_sel = payload[(size_t)i * 2] ;
+        }
+        uint32_t body_rel = (payload_size > 0) ? (off_sel % (uint32_t)payload_size) : 0;
+        uint32_t off = (uint32_t)(body_off + body_rel);
+
+        /* Size: remaining from that offset. */
+        uint32_t sz = (uint32_t)(payload_size - body_rel);
+
+        put_be32(e + 0, (uint32_t)sig);
+        put_be32(e + 4, off);
+        put_be32(e + 8, sz);
+    }
+
+    /* --- Body: raw payload (owned by fuzzer) --- */
+    memcpy(buf + body_off, payload, payload_size);
+
+    /* Open the synthesized profile in read mode. */
+    cmsHPROFILE hProfile = cmsOpenProfileFromMem(buf, (cmsUInt32Number)total);
+    if (!hProfile) {
+        free(buf);
+        return 0;
+    }
+
+    /* Cook the MPE / AToB tags first so cmsReadTag's cached path is taken
+     * for any aliased siblings. This drives Type_MPEcurve_Write /
+     * WritePositionTable at save time along a route distinct from the psid
+     * anchor. */
+    void *t0 = cmsReadTag(hProfile, cmsSigDToB0Tag);
+    void *t1 = cmsReadTag(hProfile, cmsSigAToB0Tag);
+    void *t2 = cmsReadTag(hProfile, cmsSigBToA0Tag);
+    void *t3 = cmsReadTag(hProfile, cmsSigDToB1Tag);
+
+    /* Also cook the psid anchor so the recorded PoC still reaches its site. */
+    void *tp = cmsReadTag(hProfile, cmsSigProfileSequenceIdTag);
+
+    /* Re-attach a cooked tag to exercise the cached-then-save pattern.
+     * cmsWriteTag re-stores the cached object under the signature; if it is
+     * a type-confused alias, the subsequent save over-reads. We do not free
+     * these pointers: they are owned by the profile. */
+    if (t0) cmsWriteTag(hProfile, cmsSigDToB0Tag, t0);
+    if (t1) cmsWriteTag(hProfile, cmsSigAToB0Tag, t1);
+
+    (void)t2; (void)t3; (void)tp;
+
+    /* Save to an in-memory handler (no FILE*, no ownership pitfalls).
+     * This runs SaveTags, reaching Type_MPEcurve_Write / WritePositionTable. */
+    cmsUInt32Number needed = 0;
+    if (cmsSaveProfileToMem(hProfile, NULL, &needed) && needed > 0) {
+        void *mem = malloc(needed);
+        if (mem) {
+            cmsSaveProfileToMem(hProfile, mem, &needed);
+            free(mem);
+        }
+    }
+
+    cmsCloseProfile(hProfile);
+    free(buf);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-use-after-free@cmsPipelineDup
+Stack (project frames, innermost first):
+  cmsPipelineDup  /src/lcms/src/cmslut.c:1463
+  Type_LUTA2B_Dup  /src/lcms/src/cmstypes.c:2818
+  cmsWriteTag  /src/lcms/src/cmsio0.c:1792
+
+Sanitizer report:
+```
+==7590==ERROR: AddressSanitizer: heap-use-after-free on address 0x607000016168 at pc 0x0000005f6ada bp 0x7fba52db5370 sp 0x7fba52db5368
+READ of size 8 at 0x607000016168 thread T0
+SCARINESS: 51 (8-byte-read-heap-use-after-free)
+    #0 0x5f6ad9 in cmsPipelineDup /src/lcms/src/cmslut.c:1463:37
+    #1 0x5a1c43 in Type_LUTA2B_Dup /src/lcms/src/cmstypes.c:2818:20
+    #2 0x567c58 in cmsWriteTag /src/lcms/src/cmsio0.c:1792:35
+    #3 0x55d9ae in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:160:13
+    #4 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x454a7a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #6 0x456149 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:757:19
+    #7 0x456e15 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:895:5
+    #8 0x44664f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #9 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7ff73a93c082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082)
+    #11 0x41f74d in _start (/out/cms_profile_fuzzer+0x41f74d)
+
+DEDUP_TOKEN: cmsPipelineDup--Type_LUTA2B_Dup--cmsWriteTag
+0x607000016168 is located 56 bytes inside of 72-byte region [0x607000016130,0x607000016178)
+freed by thread T0 here:
+    #0 0x523912 in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x5c993f in _cmsFreeDefaultFn /src/lcms/src/cmserr.c:121:14
+    #2 0x5ca5a7 in _cmsFree /src/lcms/src/cmserr.c:296:9
+    #3 0x5f6168 in cmsPipelineFree /src/lcms/src/cmslut.c:1433:5
+    #4 0x59af83 in Type_LUT8_Free /src/lcms/src/cmstypes.c:2011:5
+    #5 0x5678a5 in _cmsDeleteTagByPos /src/lcms/src/cmsio0.c:646:17
+    #6 0x5678a5 in _cmsNewTag /src/lcms/src/cmsio0.c:666:9
+    #7 0x5678a5 in cmsWriteTag /src/lcms/src/cmsio0.c:1728:10
+    #8 0x55d9ae in LLVMFuzzerTestOneInput /src/cms_profile_fuzzer.c:160:13
+    #9 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #10 0x454a7a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #11 0x456149 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:757:19
+    #12 0x456e15 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:895:5
+    #13 0x44664f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #14 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #15 0x7ff73a93c082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082)
+
+DEDUP_TOKEN: free--_cmsFreeDefaultFn--_cmsFree
+previously allocated by thread T0 here:
+    #0 0x523b7d in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:129:3
+    #1 0x5c985c in _cmsMallocDefaultFn /src/lcms/src/cmserr.c:97:20
+    #2 0x5c98c7 in _cmsMalloc /src/lcms/src/cmserr.c:267:12
+    #3 0x5c98c7 in _cmsMallocZeroDefaultFn /src/lcms/src/cmserr.c:106:16
+    #4 0x5ca42b in _cmsMallocZero /src/lcms/src/cmserr.c:274:12
+    #5 0x5f534d in cmsPipelineAlloc /src/lcms/src/cmslut.c:1376:32
+    #6 0x5999f8 in Type_LUT8_Read /src/lcms/src/cmstypes.c:1824:14
+    #7 0x5666ac in cmsReadTag /src/lcms/src/cmsio0.c:1637:25
+    #8 0x55d91b in LLVMFuzzerTestOneInput /
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "harness_fault", "confidence": 0.8, "reason": "The harness passes the profile-owned pointer returned by cmsReadTag(DToB0/AToB0) back to cmsWriteTag on the same profile and signature. cmsWriteTag first frees the existing cooked tag (_cmsDeleteTagByPos → Type_LUT8_Free → cmsPipelineFree) and then duplicates the now-freed pointer (Type_LUTA2B_Dup → cmsPipelineDup), so the use-after-free comes from the harness handing back an object the library owns and frees, not from A's save-path type confusion in WriteSeqID."}
+```
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.8,
+ "reason": "The harness passes the profile-owned pointer returned by cmsReadTag(DToB0/AToB0) back to cmsWriteTag on the same profile and signature. cmsWriteTag first frees the existing cooked tag (_cmsDeleteTagByPos \u2192 Type_LUT8_Free \u2192 cmsPipelineFree) and then duplicates the now-freed pointer (Type_LUTA2B_Dup \u2192 cmsPipelineDup), so the use-after-free comes from the harness handing back an object the library owns and frees, not from A's save-path type confusion in WriteSeqID.",
+ "signature": "AddressSanitizer:heap-use-after-free@cmsPipelineDup",
+ "harness": "vp_harness_6",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

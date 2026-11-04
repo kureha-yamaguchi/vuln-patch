@@ -1,0 +1,164 @@
+{
+  "root_cause": "get_utf_8_string assumes the caller-supplied length matches the readable extent of the ptr buffer and that a multibyte sequence's lead byte will be followed by enough bytes within that buffer; but get_form_key_value returns a NUL-terminated heap string whose allocation is sized to the key/value length, while the length passed (next_offset - offset) and the per-byte walk can read the continuation byte(s) of a truncated multibyte sequence one past the end of that allocation.",
+  "controlled_by": [
+    "the decoded key/value bytes produced by get_form_key_value (packet-http-urlencoded.c:64 g_malloc buffer)",
+    "length argument = next_offset - offset in dissect_form_urlencoded",
+    "position of a UTF-8 lead byte (0xc2..0xf4) at the final byte of the key/value",
+    "the WSP -> media-type urlencoded dispatch (match_string / match_uint selecting the urlencoded dissector)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "dissect_form_urlencoded",
+      "why": "The same function also decodes the VALUE with get_utf_8_string(pinfo->pool, value, next_offset - offset); a value ending in a truncated multibyte lead byte reaches the identical over-read on a different allocation than the key path the PoC hit.",
+      "route": "Build a capture that reaches the urlencoded media-type dissector (via WSP as in the PoC, or directly via a media_type table match) whose body has a valid 'key=' then a value ending in a lone 0xc2..0xf4 lead byte.",
+      "variant": "same as PoC (WSP->urlencoded), but trigger on the value field instead of the key",
+      "scaffold": "Reuse the reference harness's (data,size)->tvb path; emit the WSP outer bytes that select urlencoded, then fuzz the urlencoded body as 'K=<truncated-multibyte>'."
+    },
+    {
+      "site": "tvb_get_utf_8_string",
+      "why": "This is another caller of get_utf_8_string that passes a length taken from a tvb field; any dissector requesting a UTF-8 string whose declared length extends to a lead byte at the tvb edge drives the same continuation-byte over-read, but through a different public helper not touched by the fix.",
+      "route": "Any dissector that calls tvb_get_utf_8_string with a length field read from the packet; shape the packet so the string's last byte is 0xc2..0xf4 with no continuation byte available.",
+      "variant": "same helper family, tvb-backed string instead of heap-backed urlencoded buffer",
+      "scaffold": "Pick a reachable dissector in the default dissection chain that uses ENC_UTF_8 strings with a packet-controlled length; fuzzer owns the length field and trailing lead byte."
+    },
+    {
+      "site": "tvb_get_utf_8_stringz",
+      "why": "NUL-terminated variant also forwards a computed length into get_utf_8_string; a string whose terminator arrives just after a lead byte yields the same assumption that a continuation byte is readable.",
+      "route": "Reach a dissector using ENC_UTF_8 null-terminated string extraction near a tvb boundary.",
+      "variant": "null-terminated UTF-8 extraction path",
+      "scaffold": "Craft a tvb where the UTF-8 field is terminated right after a multibyte lead byte; fuzzer owns the string contents and terminator placement."
+    },
+    {
+      "site": "dissect_coap_payload",
+      "why": "Another caller of dissector_try_string into the media_type table that can route a tvb to the urlencoded dissector with a media_str; reaching urlencoded via CoAP exercises the same get_utf_8_string over-read along a path the WSP-seeded fuzzer never mutates into.",
+      "route": "Build a CoAP packet (UDP) with a Content-Format/uri that yields a media type dispatched to urlencoded, body ending in a truncated multibyte lead byte.",
+      "variant": "CoAP->media_type->urlencoded instead of WSP->media_type->urlencoded",
+      "scaffold": "Harness constructs a minimal CoAP header (version/type/code), Content-Format option mapping to urlencoded, then fuzzes the payload bytes."
+    },
+    {
+      "site": "dissect_dcp_etsi",
+      "why": "Calls dissector_try_string on dcp_dissector_table with a 2-byte sync string taken directly from the tvb; the string it passes is tvb_get_string_enc with fixed length 2, and the downstream media dissectors reached can again hit get_utf_8_string on truncated sequences.",
+      "route": "Build a DCP (ETSI) frame (>=11 bytes, valid sync) that dispatches into a sub-dissector decoding UTF-8 payload ending in a lead byte.",
+      "variant": "DCP ETSI dispatch dialect",
+      "scaffold": "Emit the 11+ byte DCP header with a sync that matches a registered entry; fuzzer owns the remaining payload."
+    },
+    {
+      "site": "dissect_value_x5cert",
+      "why": "Another dissector_try_string caller (COSE) that routes a bstr tvb to the media table; reaching a UTF-8 decoding media dissector through COSE is a different entry into the same helper family and is wrapped in TRY/CATCH that would NOT catch an ASAN over-read.",
+      "route": "Build a COSE structure (CBOR) containing an x5cert bstr whose dispatched media dissector decodes UTF-8 near the buffer end.",
+      "variant": "COSE/CBOR dialect",
+      "scaffold": "Harness emits minimal CBOR for the COSE x5cert array element with a bstr; fuzzer owns the bstr bytes."
+    },
+    {
+      "site": "dissect_wsp_common",
+      "why": "The frame directly above urlencoded in the PoC; it computes the media string/parameters and the content-type that selects urlencoded. A bad or truncated multipart/content-type length here can hand a shorter-than-expected buffer to the string dissector, so the same 'length matches readable extent' assumption lives here too.",
+      "route": "Feed WSP PDUs that vary the content-type and multipart part lengths so the media body handed to urlencoded is truncated at a multibyte lead byte.",
+      "variant": "WSP content-type/multipart variant (same outer transport as PoC)",
+      "scaffold": "Keep the PoC's WSP framing; fuzzer owns content-type field, parameter lengths, and the part payload."
+    },
+    {
+      "site": "dissect_FORM_REL",
+      "why": "A parallel 'FORM' dissector (spoolss) that reads a relstr name whose length/pointer come from the wire via dissect_spoolss_relstr; it trusts a struct_start-relative offset and a name length the same way, so a short buffer with a truncated trailing byte over-reads when the name is later formatted.",
+      "route": "Build a DCERPC/spoolss request carrying a FORM container reaching dissect_FORM_REL with a crafted relstr offset/length.",
+      "variant": "DCERPC spoolss dialect",
+      "scaffold": "Harness emits a DCERPC bind + spoolss opnum that invokes the FORM path; fuzzer owns the relstr length and bytes."
+    },
+    {
+      "site": "dissect_FORM_1",
+      "why": "Sibling FORM level handler that dissects a Name string pointer with a wire-controlled length; same unchecked assumption that the declared string length fits the available bytes.",
+      "route": "DCERPC spoolss FORM_CTR level 1 path with a crafted name pointer/length.",
+      "variant": "DCERPC spoolss level-1 branch",
+      "scaffold": "Emit DCERPC spoolss FORM_CTR with level=1; fuzzer owns the NDR string length/content."
+    },
+    {
+      "site": "get_form_key_value",
+      "why": "The allocator whose buffer is over-read: it sizes a g_malloc region to the extracted key/value and NUL-terminates it, while dissect_form_urlencoded passes next_offset-offset as length; if this routine ever returns a length/offset pair inconsistent with the allocated size, every downstream get_utf_8_string over-reads. Fixing the length computation here is a distinct fix site.",
+      "route": "Same WSP->urlencoded route; mutate the urlencoded body so get_form_key_value's delimiter search yields an offset span larger than the allocated decoded buffer.",
+      "variant": "same as PoC",
+      "scaffold": "Reuse the reference harness tvb path; fuzzer owns delimiter placement (= and &) and percent-encoding in the body."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "get_utf_8_string assumes the caller-supplied length matches the readable extent of the ptr buffer and that a multibyte sequence's lead byte will be followed by enough bytes within that buffer; but get_form_key_value returns a NUL-terminated heap string whose allocation is sized to the key/value length, while the length passed (next_offset - offset) and the per-byte walk can read the continuation byte(s) of a truncated multibyte sequence one past the end of that allocation.",
+ "controlled_by": [
+  "the decoded key/value bytes produced by get_form_key_value (packet-http-urlencoded.c:64 g_malloc buffer)",
+  "length argument = next_offset - offset in dissect_form_urlencoded",
+  "position of a UTF-8 lead byte (0xc2..0xf4) at the final byte of the key/value",
+  "the WSP -> media-type urlencoded dispatch (match_string / match_uint selecting the urlencoded dissector)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "dissect_form_urlencoded",
+   "why": "The same function also decodes the VALUE with get_utf_8_string(pinfo->pool, value, next_offset - offset); a value ending in a truncated multibyte lead byte reaches the identical over-read on a different allocation than the key path the PoC hit.",
+   "route": "Build a capture that reaches the urlencoded media-type dissector (via WSP as in the PoC, or directly via a media_type table match) whose body has a valid 'key=' then a value ending in a lone 0xc2..0xf4 lead byte.",
+   "variant": "same as PoC (WSP->urlencoded), but trigger on the value field instead of the key",
+   "scaffold": "Reuse the reference harness's (data,size)->tvb path; emit the WSP outer bytes that select urlencoded, then fuzz the urlencoded body as 'K=<truncated-multibyte>'."
+  },
+  {
+   "site": "tvb_get_utf_8_string",
+   "why": "This is another caller of get_utf_8_string that passes a length taken from a tvb field; any dissector requesting a UTF-8 string whose declared length extends to a lead byte at the tvb edge drives the same continuation-byte over-read, but through a different public helper not touched by the fix.",
+   "route": "Any dissector that calls tvb_get_utf_8_string with a length field read from the packet; shape the packet so the string's last byte is 0xc2..0xf4 with no continuation byte available.",
+   "variant": "same helper family, tvb-backed string instead of heap-backed urlencoded buffer",
+   "scaffold": "Pick a reachable dissector in the default dissection chain that uses ENC_UTF_8 strings with a packet-controlled length; fuzzer owns the length field and trailing lead byte."
+  },
+  {
+   "site": "tvb_get_utf_8_stringz",
+   "why": "NUL-terminated variant also forwards a computed length into get_utf_8_string; a string whose terminator arrives just after a lead byte yields the same assumption that a continuation byte is readable.",
+   "route": "Reach a dissector using ENC_UTF_8 null-terminated string extraction near a tvb boundary.",
+   "variant": "null-terminated UTF-8 extraction path",
+   "scaffold": "Craft a tvb where the UTF-8 field is terminated right after a multibyte lead byte; fuzzer owns the string contents and terminator placement."
+  },
+  {
+   "site": "dissect_coap_payload",
+   "why": "Another caller of dissector_try_string into the media_type table that can route a tvb to the urlencoded dissector with a media_str; reaching urlencoded via CoAP exercises the same get_utf_8_string over-read along a path the WSP-seeded fuzzer never mutates into.",
+   "route": "Build a CoAP packet (UDP) with a Content-Format/uri that yields a media type dispatched to urlencoded, body ending in a truncated multibyte lead byte.",
+   "variant": "CoAP->media_type->urlencoded instead of WSP->media_type->urlencoded",
+   "scaffold": "Harness constructs a minimal CoAP header (version/type/code), Content-Format option mapping to urlencoded, then fuzzes the payload bytes."
+  },
+  {
+   "site": "dissect_dcp_etsi",
+   "why": "Calls dissector_try_string on dcp_dissector_table with a 2-byte sync string taken directly from the tvb; the string it passes is tvb_get_string_enc with fixed length 2, and the downstream media dissectors reached can again hit get_utf_8_string on truncated sequences.",
+   "route": "Build a DCP (ETSI) frame (>=11 bytes, valid sync) that dispatches into a sub-dissector decoding UTF-8 payload ending in a lead byte.",
+   "variant": "DCP ETSI dispatch dialect",
+   "scaffold": "Emit the 11+ byte DCP header with a sync that matches a registered entry; fuzzer owns the remaining payload."
+  },
+  {
+   "site": "dissect_value_x5cert",
+   "why": "Another dissector_try_string caller (COSE) that routes a bstr tvb to the media table; reaching a UTF-8 decoding media dissector through COSE is a different entry into the same helper family and is wrapped in TRY/CATCH that would NOT catch an ASAN over-read.",
+   "route": "Build a COSE structure (CBOR) containing an x5cert bstr whose dispatched media dissector decodes UTF-8 near the buffer end.",
+   "variant": "COSE/CBOR dialect",
+   "scaffold": "Harness emits minimal CBOR for the COSE x5cert array element with a bstr; fuzzer owns the bstr bytes."
+  },
+  {
+   "site": "dissect_wsp_common",
+   "why": "The frame directly above urlencoded in the PoC; it computes the media string/parameters and the content-type that selects urlencoded. A bad or truncated multipart/content-type length here can hand a shorter-than-expected buffer to the string dissector, so the same 'length matches readable extent' assumption lives here too.",
+   "route": "Feed WSP PDUs that vary the content-type and multipart part lengths so the media body handed to urlencoded is truncated at a multibyte lead byte.",
+   "variant": "WSP content-type/multipart variant (same outer transport as PoC)",
+   "scaffold": "Keep the PoC's WSP framing; fuzzer owns content-type field, parameter lengths, and the part payload."
+  },
+  {
+   "site": "dissect_FORM_REL",
+   "why": "A parallel 'FORM' dissector (spoolss) that reads a relstr name whose length/pointer come from the wire via dissect_spoolss_relstr; it trusts a struct_start-relative offset and a name length the same way, so a short buffer with a truncated trailing byte over-reads when the name is later formatted.",
+   "route": "Build a DCERPC/spoolss request carrying a FORM container reaching dissect_FORM_REL with a crafted relstr offset/length.",
+   "variant": "DCERPC spoolss dialect",
+   "scaffold": "Harness emits a DCERPC bind + spoolss opnum that invokes the FORM path; fuzzer owns the relstr length and bytes."
+  },
+  {
+   "site": "dissect_FORM_1",
+   "why": "Sibling FORM level handler that dissects a Name string pointer with a wire-controlled length; same unchecked assumption that the declared string length fits the available bytes.",
+   "route": "DCERPC spoolss FORM_CTR level 1 path with a crafted name pointer/length.",
+   "variant": "DCERPC spoolss level-1 branch",
+   "scaffold": "Emit DCERPC spoolss FORM_CTR with level=1; fuzzer owns the NDR string length/content."
+  },
+  {
+   "site": "get_form_key_value",
+   "why": "The allocator whose buffer is over-read: it sizes a g_malloc region to the extracted key/value and NUL-terminates it, while dissect_form_urlencoded passes next_offset-offset as length; if this routine ever returns a length/offset pair inconsistent with the allocated size, every downstream get_utf_8_string over-reads. Fixing the length computation here is a distinct fix site.",
+   "route": "Same WSP->urlencoded route; mutate the urlencoded body so get_form_key_value's delimiter search yields an offset span larger than the allocated decoded buffer.",
+   "variant": "same as PoC",
+   "scaffold": "Reuse the reference harness tvb path; fuzzer owns delimiter placement (= and &) and percent-encoding in the body."
+  }
+ ]
+}

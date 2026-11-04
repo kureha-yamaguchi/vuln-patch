@@ -1,0 +1,342 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 4 at 0x628000003f80 thread T0
+  crash stack (innermost first):
+    #0 searchObjectForKeyRec  [src/ua_types_encoding_json.c:2296]
+    #1 searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c
+    #2 searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c
+    #3 lookAheadForKey  [src/ua_types_encoding_json.c:2317]
+    #4 Variant_decodeJson  [src/ua_types_encoding_json.c:2628]
+    #5 UA_decodeJson /src/open62541/src/ua_types_encoding_json.c
+  the memory involved was allocated/freed at:
+    #0 UA_memoryManager_malloc  [tests/fuzz/custom_memory_manager.c:132]
+    #1 UA_decodeJson  [src/ua_types_encoding_json.c:3303]
+  the recorded PoC is 2286 bytes
+  its first bytes: 7b 7b 7d 22 22 22 22 22 22 22 22 7d 33 0d 22 22 5b 7b 7b 7d 22 22 22 72 03 22 22 22 7d 34 2c 32 2d 74 0a 74 2c 32 2d 74 0a 74 0d 5b 09 7b 7b 7d 22 22 22 22 22 22 22 22 7d 74 0d 22 5f 2c 32 2c  |{{}""""""""}3.""[{{}"""r."""}4,2-t.t,2-t.t.[.{{}""""""""}t."_,2,|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `searchObjectForKeyRec` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : searchObjectForKeyRec trusts each jsmn token's .size field as the number of children that really follow. It advances parseCtx->index once per child and reads tokenArray[index].type without re-checking index < tokenCount on every path: there is no CHECK_TOKEN_BOUNDS inside the JSMN_ARRAY loop, and none after a recursive call returns. Malformed JSON that jsmn still tokenizes in non-strict mode, such as an object used as a key ('{{}""...') or unbalanced strings, gives sizes that do not match the real token layout. The walk then runs past the end of the tokenArray that UA_decodeJson malloc'd and reads 4 bytes out of bounds.
+  controlled by: raw JSON bytes passed as UA_ByteString to UA_decodeJson; jsmn token .size of OBJECT/ARRAY tokens (number of keys/elements jsmn believes are present); nesting of objects/arrays used as keys or values (drives the recursion depth and how far index jumps); total token count versus the tokenArray allocation (parseCtx->tokenCount; index is UA_UInt16); the target UA_DataType passed to UA_decodeJson (Variant, NodeId, ExtensionObject, ...), which picks the decoder that calls lookAheadForKey and the key searched
+  sibling hypotheses (other sites that make the same assumption):
+    H1. Variant_decodeJsonUnwrapExtensionObject [Variant JSON with Type=22 (ExtensionObject body)] — It calls lookAheadForKey (searching "Encoding" / "TypeId") on the Body object of a Variant whose Type is ExtensionObject. That runs the same unchecked token walk over an attacker-shaped Body subtree. If the fix only hardened the token count or the top-level Variant lookahead, this nested call starts from a deeper index and can still run off the end.
+    H2. prepareDecodeNodeIdJson [NodeId / ExpandedNodeId as the top-level decode type] — It calls lookAheadForKey to find "IdType" and "Namespace" before decoding a NodeId or ExpandedNodeId. It is the same assumption reached from a different decoder, so it walks a malformed object whose token sizes are wrong.
+    H3. NetworkMessage_decodeJsonInternal [PubSub JSON NetworkMessage] — The PubSub JSON NetworkMessage decoder calls lookAheadForKey (for keys such as "MessageId" and "MessageType") over the top-level token array built by the same tokenizer. A fix in the core UA_decodeJson path or the Variant path would not cover this entry point.
+    H4. DataSetPayload_decodeJsonInternal [PubSub JSON NetworkMessage with a Messages array] — Each DataSetMessage in the "Messages" array is decoded with lookAheadForKey (for "DataSetWriterId" and "Payload"). Its starting index is mid-array, so any token-size inconsistency in later elements makes the walk read past the token array.
+    H5. searchObjectForKeyRec [Variant with array Body / multi-dimensional Dimension field] — The JSMN_ARRAY branch reads tokenArray[index].type on every iteration with no bounds check; only one check happens before the loop. An array whose .size exceeds the remaining tokens, for example nested arrays that end the token stream early, overruns the buffer without any object-as-key trick.
+    H6. lookAheadForKey [large token-count / deep nesting input (size >64K tokens)] — It saves and restores the index as UA_UInt16. With more than 65535 tokens the index truncates or wraps, so CHECK_TOKEN_BOUNDS can be bypassed or the restored index can point at the wrong token. Unbounded recursion depth on deeply nested arrays is a second problem: it can exhaust the stack.
+    H7. Variant_decodeJson [DataValue / ExtensionObject top-level type wrapping a Variant] — This is the PoC's frame #4, but reached with a different target type that embeds a Variant: DataValue "Value", or ExtensionObject decoded via the Body path. The lookahead then starts at a non-zero token index inside a larger structure, so the overrun margin differs from the PoC.
+
+THIS HARNESS IS ASSIGNED H4: DataSetPayload_decodeJsonInternal.
+  route: UA_NetworkMessage_decodeJson with {"MessageId":"a","MessageType":"ua-data","Messages":[ {<fuzz object with object-as-key / bad sizes>} ]}
+  variant: PubSub JSON NetworkMessage with a Messages array
+  scaffold: The harness emits the fixed prefix {"MessageId":"a","MessageType":"ua-data","Messages":[ followed by the fuzz bytes and then ]}. The fuzzer owns the message elements.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `searchObjectForKeyRec` in src/ua_types_encoding_json.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static status
+searchObjectForKeyRec(const char *searchKey, CtxJson *ctx, 
+                      ParseCtx *parseCtx, size_t *resultIndex, UA_UInt16 depth) {
+    UA_StatusCode ret = UA_STATUSCODE_BADNOTFOUND;
+    
+    CHECK_TOKEN_BOUNDS;
+    
+    if(parseCtx->tokenArray[parseCtx->index].type == JSMN_OBJECT) {
+        size_t objectCount = (size_t)(parseCtx->tokenArray[parseCtx->index].size);
+        
+        parseCtx->index++; /*Object to first Key*/
+        CHECK_TOKEN_BOUNDS;
+        
+        size_t i;
+        for(i = 0; i < objectCount; i++) {
+            
+            CHECK_TOKEN_BOUNDS;
+            if(depth == 0) { /* we search only on first layer */
+                if(jsoneq((char*)ctx->pos, &parseCtx->tokenArray[parseCtx->index], searchKey) == 0) {
+                    /*found*/
+                    parseCtx->index++; /*We give back a pointer to the value of the searched key!*/
+                    *resultIndex = parseCtx->index;
+                    ret = UA_STATUSCODE_GOOD;
+                    break;
+                }
+            }
+               
+            parseCtx->index++; /* value */
+            CHECK_TOKEN_BOUNDS;
+            
+            if(parseCtx->tokenArray[parseCtx->index].type == JSMN_OBJECT) {
+               ret = searchObjectForKeyRec(searchKey, ctx, parseCtx, resultIndex,
+                                           (UA_UInt16)(depth + 1));
+            } else if(parseCtx->tokenArray[parseCtx->index].type == JSMN_ARRAY) {
+               ret = searchObjectForKeyRec(searchKey, ctx, parseCtx, resultIndex,
+                                           (UA_UInt16)(depth + 1));
+            } else {
+                /* Only Primitive or string */
+                parseCtx->index++;
+            }
+        }
+    } else if(parseCtx->tokenArray[parseCtx->index].type == JSMN_ARRAY) {
+        size_t arraySize = (size_t)(parseCtx->tokenArray[parseCtx->index].size);
+        
+        parseCtx->index++; /*Object to first element*/
+        CHECK_TOKEN_BOUNDS;
+        
+        size_t i;
+        for(i = 0; i < arraySize; i++) {
+            if(parseCtx->tokenArray[parseCtx->index].type == JSMN_OBJECT) {
+               ret = searchObjectForKeyRec(searchKey, ctx, parseCtx, resultIndex,
+                                           (UA_UInt16)(depth + 1));
+            } else if(parseCtx->tokenArray[parseCtx->index].type == JSMN_ARRAY) {
+               ret = searchObjectForKeyRec(searchKey, ctx, parseCtx, resultIndex,
+                                           (UA_UInt16)(depth + 1));
+            } else {
+                /* Only Primitive or string */
+                parseCtx->index++;
+            }
+        }
+    }
+    return ret;
+}
+```
+
+Function `lookAheadForKey` in src/ua_types_encoding_json.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+UA_FUNC_ATTR_WARN_UNUSED_RESULT status
+lookAheadForKey(const char* search, CtxJson *ctx,
+                ParseCtx *parseCtx, size_t *resultIndex) {
+    UA_UInt16 oldIndex = parseCtx->index; /* Save index for later restore */
+    
+    UA_UInt16 depth = 0;
+    UA_StatusCode ret  = searchObjectForKeyRec(search, ctx, parseCtx, resultIndex, depth);
+
+    parseCtx->index = oldIndex; /* Restore index */
+    return ret;
+}
+```
+
+The include block of open62541/tests/fuzz/fuzz_json_decode_encode.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <open62541/types.h>
+#include <open62541/types_generated_handling.h>
+#include "ua_types_encoding_json.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (open62541/tests/fuzz/fuzz_json_decode_encode.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ *
+ *    Copyright 2018 (c) Fraunhofer IOSB (Author: Julius Pfrommer)
+ */
+
+#include <open62541/types.h>
+#include <open62541/types_generated_handling.h>
+#include "ua_types_encoding_json.h"
+
+/* Decode a message, then encode, decode, encode.
+ * The two encodings must be bit-equal. */
+extern "C" int
+LLVMFuzzerTestOneInput(uint8_t *data, size_t size) {
+    UA_ByteString buf;
+    buf.data = (UA_Byte*)data;
+    buf.length = size;
+
+    UA_Variant value;
+    UA_Variant_init(&value);
+
+    UA_StatusCode retval = UA_decodeJson(&buf, &value, &UA_TYPES[UA_TYPES_VARIANT]);
+    if(retval != UA_STATUSCODE_GOOD)
+        return 0;
+
+    size_t jsonSize = UA_calcSizeJson(&value, &UA_TYPES[UA_TYPES_VARIANT],
+                                      NULL, 0, NULL, 0, true);
+
+    UA_ByteString buf2 = UA_BYTESTRING_NULL;
+    retval = UA_ByteString_allocBuffer(&buf2, jsonSize);
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_Variant_deleteMembers(&value);
+        return 0;
+    }
+
+    uint8_t *bufPos = buf2.data;
+    const uint8_t *bufEnd = &buf2.data[buf2.length];
+    retval = UA_encodeJson(&value, &UA_TYPES[UA_TYPES_VARIANT],
+                           &bufPos, &bufEnd, NULL, 0, NULL, 0, true);
+	UA_Variant_deleteMembers(&value);
+	if(retval != UA_STATUSCODE_GOOD || bufPos != bufEnd) {
+		return 0;
+	}
+
+    UA_Variant value2;
+    UA_Variant_init(&value2);
+
+    retval = UA_decodeJson(&buf2, &value2, &UA_TYPES[UA_TYPES_VARIANT]);
+    if(retval != UA_STATUSCODE_GOOD) {
+		return 0;
+	}
+
+    UA_ByteString buf3 = UA_BYTESTRING_NULL;
+    retval = UA_ByteString_allocBuffer(&buf3, jsonSize);
+    if(retval != UA_STATUSCODE_GOOD) {
+        UA_Variant_deleteMembers(&value2);
+        UA_ByteString_deleteMembers(&buf2);
+        return 0;
+    }
+
+    bufPos = buf3.data;
+    bufEnd = &buf3.data[buf3.length];
+    retval = UA_encodeJson(&value2, &UA_TYPES[UA_TYPES_VARIANT],
+                           &bufPos, &bufEnd, NULL, 0, NULL, 0, true);
+	UA_Variant_deleteMembers(&value2);
+	if(retval != UA_STATUSCODE_GOOD) {
+		UA_ByteString_deleteMembers(&buf2);
+		UA_ByteString_deleteMembers(&buf3);
+		return 0;
+	}
+    if (memcmp(buf2.data, buf3.data, buf.length) != 0) {
+    	// ignore
+    }
+
+    UA_ByteString_deleteMembers(&buf2);
+    UA_ByteString_deleteMembers(&buf3);
+
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c  [crash-frame, no existing target reaches it]
+- UA_FUNC_ATTR_WARN_UNUSED_RESULT status lookAheadForKey(const char* search, CtxJson *ctx, ParseCtx *parseCtx, size_t *resultIndex)  [crash-frame, src/ua_types_encoding_json.c:2311, no existing target reaches it]
+- Variant_decodeJson  [crash-frame, no existing target reaches it]
+- UA_decodeJson /src/open62541/src/ua_types_encoding_json.c  [crash-frame, no existing target reaches it]
+- static status searchObjectForKeyRec(const char *searchKey, CtxJson *ctx, ParseCtx *parseCtx, size_t *resultIndex, UA_UInt16 depth)  [crash-frame, src/ua_types_encoding_json.c:2247, internal linkage — reach it, do not call it, no existing target reaches it]
+- static status prepareDecodeNodeIdJson(UA_NodeId *dst, CtxJson *ctx, ParseCtx *parseCtx, u8 *fieldCount, DecodeEntry *entries)  [route-in, src/ua_types_encoding_json.c:2383, internal linkage — reach it, do not call it, no existing target reaches it]
+- static status Variant_decodeJsonUnwrapExtensionObject(UA_Variant *dst, const UA_DataType *type, CtxJson *ctx, ParseCtx *parseCtx, UA_Boolean moveToken)  [route-in, src/ua_types_encoding_json.c:2917, internal linkage — reach it, do not call it, no existing target reaches it]
+- static status DataSetPayload_decodeJsonInternal(void* dsmP, const UA_DataType *type, CtxJson *ctx, ParseCtx *parseCtx, UA_Boolean moveToken)  [route-in, src/pubsub/ua_pubsub_networkmessage_json.c:277, internal linkage — reach it, do not call it, no existing target reaches it]
+- static status NetworkMessage_decodeJsonInternal(UA_NetworkMessage *dst, CtxJson *ctx, ParseCtx *parseCtx)  [route-in, src/pubsub/ua_pubsub_networkmessage_json.c:422, internal linkage — reach it, do not call it, no existing target reaches it]
+- static UA_SByte jsoneq(const char *json, jsmntok_t *tok, const char *searchKey)  [depth 1, src/ua_types_encoding_json.c:1616, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- UA_decodeJson /src/open62541/src/ua_types_encoding_json.c  [crash-frame, no existing target reaches it]
+- UA_FUNC_ATTR_WARN_UNUSED_RESULT status lookAheadForKey(const char* search, CtxJson *ctx, ParseCtx *parseCtx, size_t *resultIndex)  [crash-frame, src/ua_types_encoding_json.c:2311, no existing target reaches it]
+- static status prepareDecodeNodeIdJson(UA_NodeId *dst, CtxJson *ctx, ParseCtx *parseCtx, u8 *fieldCount, DecodeEntry *entries)  [route-in, src/ua_types_encoding_json.c:2383, internal linkage — reach it, do not call it, no existing target reaches it]
+- static status searchObjectForKeyRec(const char *searchKey, CtxJson *ctx, ParseCtx *parseCtx, size_t *resultIndex, UA_UInt16 depth)  [crash-frame, src/ua_types_encoding_json.c:2247, internal linkage — reach it, do not call it, no existing target reaches it]
+- searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c  [crash-frame, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@searchObjectForKeyRec
+- AddressSanitizer:ABRT@raise
+Region functions not yet exercised by this set (pick a different entry point among these):
+- Variant_decodeJson
+- static status Variant_decodeJsonUnwrapExtensionObject(UA_Variant *dst, const UA_DataType *type, CtxJson *ctx, ParseCtx *parseCtx, UA_Boolean moveToken)
+- static status DataSetPayload_decodeJsonInternal(void* dsmP, const UA_DataType *type, CtxJson *ctx, ParseCtx *parseCtx, UA_Boolean moveToken)
+- static status NetworkMessage_decodeJsonInternal(UA_NetworkMessage *dst, CtxJson *ctx, ParseCtx *parseCtx)
+- static UA_SByte jsoneq(const char *json, jsmntok_t *tok, const char *searchKey)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- lookAheadForKey:
+    called by: prepareDecodeNodeIdJson, Variant_decodeJsonUnwrapExtensionObject, DataSetPayload_decodeJsonInternal, NetworkMessage_decodeJsonInternal
+- Variant_decodeJson:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- UA_decodeJson /src/open62541/src/ua_types_encoding_json.c:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- searchObjectForKeyRec:
+    called by: searchObjectForKeyRec, lookAheadForKey
+No existing target reaches searchObjectForKeyRec /src/open62541/src/ua_types_encoding_json.c, lookAheadForKey, Variant_decodeJson, UA_decodeJson /src/open62541/src/ua_types_encoding_json.c, searchObjectForKeyRec. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_json_decode_encode.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: lookAheadForKey, UA_decodeJson, UA_calcSizeJson, UA_ByteString_allocBuffer, UA_encodeJson, prepareDecodeNodeIdJson, UA_new, UA_delete. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
++ cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUA_ENABLE_AMALGAMATION=OFF -DPYTHON_EXECUTABLE:FILEPATH=/usr/bin/python2 -DBUILD_SHARED_LIBS=OFF -DUA_BUILD_EXAMPLES=OFF -DUA_LOGLEVEL=600 -DUA_ENABLE_ENCRYPTION=ON -DUA_BUILD_OSS_FUZZ=ON /src/open62541/
++ make -j1
+/src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:39:15: error: C++ requires a type specifier for all declarations
+        const size_tsufLen = sizeof(kSuffix) - 1;
+        ~~~~~ ^
+/src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:40:46: error: use of undeclared identifier 'sufLen'
+        const size_t total = preLen + size + sufLen;
+                                             ^
+/src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:47:51: error: use of undeclared identifier 'sufLen'
+            memcpy(json + preLen + size, kSuffix, sufLen);
+                                                  ^
+/src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:70:30: error: cast from 'const unsigned char *' to 'unsigned char *' drops const qualifier [-Werror,-Wcast-qual]
+        buf.data = (UA_Byte*)data;
+                             ^
+4 errors generated.
+make[2]: *** [tests/fuzz/CMakeFiles/fuzz_json_decode_encode.dir/fuzz_json_decode_encode.cc.o] Error 1
+make[1]: *** [tests/fuzz/CMakeFiles/fuzz_json_decode_encode.dir/all] Error 2
+make: *** [all] Error 2
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
++ cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUA_ENABLE_AMALGAMATION=OFF -DPYTHON_EXECUTABLE:FILEPATH=/usr/bin/python2 -DBUILD_SHARED_LIBS=OFF -DUA_BUILD_EXAMPLES=OFF -DUA_LOGLEVEL=600 -DUA_ENABLE_ENCRYPTION=ON -DUA_BUILD_OSS_FUZZ=ON /src/open62541/
++ make -j1
+/src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:51:5: error: unknown type name 'UA_NetworkMessage'
+    UA_NetworkMessage nm;
+    ^
+1 error generated.
+make[2]: *** [tests/fuzz/CMakeFiles/fuzz_json_decode_encode.dir/fuzz_json_decode_encode.cc.o] Error 1
+make[1]: *** [tests/fuzz/CMakeFiles/fuzz_json_decode_encode.dir/all] Error 2
+make: *** [all] Error 2
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
++ cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUA_ENABLE_AMALGAMATION=OFF -DPYTHON_EXECUTABLE:FILEPATH=/usr/bin/python2 -DBUILD_SHARED_LIBS=OFF -DUA_BUILD_EXAMPLES=OFF -DUA_LOGLEVEL=600 -DUA_ENABLE_ENCRYPTION=ON -DUA_BUILD_OSS_FUZZ=ON /src/open62541/
++ make -j1
+/src/open62541/tests/fuzz/fuzz_json_decode_encode.cc:60:27: error: cast from 'const unsigned char *' to 'unsigned char *' drops const qualifier [-Werror,-Wcast-qual]
+    raw.data = (UA_Byte *)data; /* copy below avoids const cast */
+                          ^
+1 error generated.
+make[2]: *** [tests/fuzz/CMakeFiles/fuzz_json_decode_encode.dir/fuzz_json_decode_encode.cc.o] Error 1
+make[1]: *** [tests/fuzz/CMakeFiles/fuzz_json_decode_encode.dir/all] Error 2
+make: *** [all] Error 2

@@ -1,0 +1,673 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+
+Give between 3 and 5 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 52 at 0x6020000000d1 thread T0
+  crash stack (innermost first):
+    #0 circular_memcpy /src/libarchive/libarchive/archive_read_support_format_rar5.c
+    #1 run_e8e9_filter  [libarchive/archive_read_support_format_rar5.c:520]
+    #2 run_filter  [libarchive/archive_read_support_format_rar5.c:609]
+    #3 apply_filters  [libarchive/archive_read_support_format_rar5.c:713]
+    #4 do_uncompress_file  [libarchive/archive_read_support_format_rar5.c:3050]
+    #5 uncompress_file  [libarchive/archive_read_support_format_rar5.c:3105]
+    #6 rar5_read_data  [libarchive/archive_read_support_format_rar5.c:3314]
+    #7 rar5_read_data_skip  [libarchive/archive_read_support_format_rar5.c:3360]
+    #8 process_base_block  [libarchive/archive_read_support_format_rar5.c:1666]
+    #9 rar5_read_header  [libarchive/archive_read_support_format_rar5.c:1830]
+    #10 _archive_read_next_header2  [libarchive/archive_read.c:649]
+    #11 _archive_read_next_header  [libarchive/archive_read.c:687]
+  the memory involved was allocated/freed at:
+    #0 init_unpack  [libarchive/archive_read_support_format_rar5.c:1850]
+    #1 do_uncompress_file  [libarchive/archive_read_support_format_rar5.c:3020]
+    #2 uncompress_file  [libarchive/archive_read_support_format_rar5.c:3105]
+    #3 rar5_read_data  [libarchive/archive_read_support_format_rar5.c:3314]
+    #4 rar5_read_data_skip  [libarchive/archive_read_support_format_rar5.c:3360]
+    #5 process_base_block  [libarchive/archive_read_support_format_rar5.c:1666]
+  the recorded PoC is 282 bytes
+  its first bytes: 52 61 72 21 1a 07 01 00 8d ef 02 d2 00 01 c3 3c 3c 5f 01 01 01 00 8d ef 02 d2 00 02 0f 00 09 21 1a 23 d2 2d 00 02 28 21 52 61 52 21 1a 07 18 01 00 8d ef 02 d2 00 02 0f 00 c7 c5 c5 c5 c5 c5 c5  |Rar!...........<<_.............!.#.-..(!RaR!....................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `circular_memcpy /src/libarchive/libarchive/archive_read_support_format_rar5.c` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `run_e8e9_filter` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int run_e8e9_filter(struct rar5* rar, struct filter_info* flt,
+        int extended)
+{
+    const uint32_t file_size = 0x1000000;
+    ssize_t i;
+
+    circular_memcpy(rar->cstate.filtered_buf,
+        rar->cstate.window_buf,
+        rar->cstate.window_mask,
+        rar->cstate.solid_offset + flt->block_start,
+        rar->cstate.solid_offset + flt->block_start + flt->block_length);
+
+    for(i = 0; i < flt->block_length - 4;) {
+        uint8_t b = rar->cstate.window_buf[(rar->cstate.solid_offset +
+                flt->block_start + i++) & rar->cstate.window_mask];
+
+        /* 0xE8 = x86's call <relative_addr_uint32> (function call)
+         * 0xE9 = x86's jmp <relative_addr_uint32> (unconditional jump) */
+        if(b == 0xE8 || (extended && b == 0xE9)) {
+
+            uint32_t addr;
+            uint32_t offset = (i + flt->block_start) % file_size;
+
+            addr = read_filter_data(rar, (rar->cstate.solid_offset +
+                        flt->block_start + i) & rar->cstate.window_mask);
+
+            if(addr & 0x80000000) {
+                if(((addr + offset) & 0x80000000) == 0) {
+                    write_filter_data(rar, i, addr + file_size);
+                }
+            } else {
+                if((addr - file_size) & 0x80000000) {
+                    uint32_t naddr = addr - offset;
+                    write_filter_data(rar, i, naddr);
+                }
+            }
+
+            i += 4;
+        }
+    }
+
+    return ARCHIVE_OK;
+}
+```
+
+Function `run_filter` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int run_filter(struct archive_read* a, struct filter_info* flt) {
+    int ret;
+    struct rar5* rar = get_context(a);
+
+    if(rar->cstate.filtered_buf)
+        free(rar->cstate.filtered_buf);
+
+    rar->cstate.filtered_buf = malloc(flt->block_length);
+    if(!rar->cstate.filtered_buf) {
+        archive_set_error(&a->archive, ENOMEM, "Can't allocate memory for "
+                "filter data.");
+        return ARCHIVE_FATAL;
+    }
+
+    switch(flt->type) {
+        case FILTER_DELTA:
+            ret = run_delta_filter(rar, flt);
+            break;
+
+        case FILTER_E8:
+            /* fallthrough */
+        case FILTER_E8E9:
+            ret = run_e8e9_filter(rar, flt, flt->type == FILTER_E8E9);
+            break;
+
+        case FILTER_ARM:
+            ret = run_arm_filter(rar, flt);
+            break;
+
+        default:
+            archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+                    "Unsupported filter type: 0x%02x", flt->type);
+            return ARCHIVE_FATAL;
+    }
+
+    if(ret != ARCHIVE_OK) {
+        /* Filter has failed. */
+        return ret;
+    }
+
+    if(ARCHIVE_OK != push_data_ready(a, rar, rar->cstate.filtered_buf,
+                flt->block_length, rar->cstate.last_write_ptr))
+    {
+        archive_set_error(&a->archive, ARCHIVE_ERRNO_PROGRAMMER,
+                "Stack overflow when submitting unpacked data");
+
+        return ARCHIVE_FATAL;
+    }
+
+    rar->cstate.last_write_ptr += flt->block_length;
+    return ARCHIVE_OK;
+}
+```
+
+Function `apply_filters` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int apply_filters(struct archive_read* a) {
+    struct filter_info* flt;
+    struct rar5* rar = get_context(a);
+    int ret;
+
+    rar->cstate.all_filters_applied = 0;
+
+    /* Get the first filter that can be applied to our data. The data needs to
+     * be fully unpacked before the filter can be run. */
+    if(CDE_OK ==
+            cdeque_front(&rar->cstate.filters, cdeque_filter_p(&flt)))
+    {
+        /* Check if our unpacked data fully covers this filter's range. */
+        if(rar->cstate.write_ptr > flt->block_start &&
+                rar->cstate.write_ptr >= flt->block_start + flt->block_length)
+        {
+            /* Check if we have some data pending to be written right before
+             * the filter's start offset. */
+            if(rar->cstate.last_write_ptr == flt->block_start) {
+                /* Run the filter specified by descriptor `flt`. */
+                ret = run_filter(a, flt);
+                if(ret != ARCHIVE_OK) {
+                    /* Filter failure, return error. */
+                    return ret;
+                }
+
+                /* Filter descriptor won't be needed anymore after it's used,
+                 * so remove it from the filter list and free its memory. */
+                (void) cdeque_pop_front(&rar->cstate.filters,
+                        cdeque_filter_p(&flt));
+
+                free(flt);
+            } else {
+                /* We can't run filters yet, dump the memory right before the
+                 * filter. */
+                push_window_data(a, rar, rar->cstate.last_write_ptr,
+                        flt->block_start);
+            }
+
+            /* Return 'filter applied or not needed' state to the caller. */
+            return ARCHIVE_RETRY;
+        }
+    }
+
+    rar->cstate.all_filters_applied = 1;
+    return ARCHIVE_OK;
+}
+```
+
+Function `do_uncompress_file` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int do_uncompress_file(struct archive_read* a) {
+    struct rar5* rar = get_context(a);
+    int ret;
+    int64_t max_end_pos;
+
+    if(!rar->cstate.initialized) {
+        /* Don't perform full context reinitialization if we're processing
+         * a solid archive. */
+        if(!rar->main.solid || !rar->cstate.window_buf) {
+            init_unpack(rar);
+        }
+
+        rar->cstate.initialized = 1;
+    }
+
+    if(rar->cstate.all_filters_applied == 1) {
+        /* We use while(1) here, but standard case allows for just 1 iteration.
+         * The loop will iterate if process_block() didn't generate any data at
+         * all. This can happen if the block contains only filter definitions
+         * (this is common in big files). */
+
+        while(1) {
+            ret = process_block(a);
+            if(ret == ARCHIVE_EOF || ret == ARCHIVE_FATAL)
+                return ret;
+
+            if(rar->cstate.last_write_ptr == rar->cstate.write_ptr) {
+                /* The block didn't generate any new data, so just process
+                 * a new block. */
+                continue;
+            }
+
+            /* The block has generated some new data, so break the loop. */
+            break;
+        }
+    }
+
+    /* Try to run filters. If filters won't be applied, it means that
+     * insufficient data was generated. */
+    ret = apply_filters(a);
+    if(ret == ARCHIVE_RETRY) {
+        return ARCHIVE_OK;
+    } else if(ret == ARCHIVE_FATAL) {
+        return ARCHIVE_FATAL;
+    }
+
+    /* If apply_filters() will return ARCHIVE_OK, we can continue here. */
+
+    if(cdeque_size(&rar->cstate.filters) > 0) {
+        /* Check if we can write something before hitting first filter. */
+        struct filter_info* flt;
+
+        /* Get the block_start offset from the first filter. */
+        if(CDE_OK != cdeque_front(&rar->cstate.filters, cdeque_filter_p(&flt)))
+        {
+            archive_set_error(&a->archive, ARCHIVE_ERRNO_PROGRAMMER,
+                    "Can't read first filter");
+            return ARCHIVE_FATAL;
+        }
+
+        max_end_pos = rar5_min(flt->block_start, rar->cstate.write_ptr);
+    } else {
+        /* There are no filters defined, or all filters were applied. This
+         * means we can just store the data without any postprocessing. */
+        max_end_pos = rar->cstate.write_ptr;
+    }
+
+    if(max_end_pos == rar->cstate.last_write_ptr) {
+        /* We can't write anything yet. The block uncompression function did
+         * not generate enough data, and no filter can be applied. At the same
+         * time we don't have any data that can be stored without filter
+         * postprocessing. This means we need to wait for more data to be
+         * generated, so we can apply the filters.
+         *
+         * Signal the caller that we need more data to be able to do anything.
+         */
+        return ARCHIVE_RETRY;
+    } else {
+        /* We can write the data before hitting the first filter. So let's
+         * do it. The push_window_data() function will effectively return
+         * the selected data block to the user application. */
+        push_window_data(a, rar, rar->cstate.last_write_ptr, max_end_pos);
+        rar->cstate.last_write_ptr = max_end_pos;
+    }
+
+    return ARCHIVE_OK;
+}
+```
+
+Function `uncompress_file` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int uncompress_file(struct archive_read* a) {
+    int ret;
+
+    while(1) {
+        /* Sometimes the uncompression function will return a 'retry' signal.
+         * If this will happen, we have to retry the function. */
+        ret = do_uncompress_file(a);
+        if(ret != ARCHIVE_RETRY)
+            return ret;
+    }
+}
+```
+
+Function `rar5_read_data` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int rar5_read_data(struct archive_read *a, const void **buff,
+                                  size_t *size, int64_t *offset) {
+    int ret;
+    struct rar5* rar = get_context(a);
+
+    if(!rar->skip_mode && (rar->cstate.last_write_ptr > rar->file.unpacked_size)) {
+        archive_set_error(&a->archive, ARCHIVE_ERRNO_PROGRAMMER,
+                "Unpacker has written too many bytes");
+        return ARCHIVE_FATAL;
+    }
+
+    ret = use_data(rar, buff, size, offset);
+    if(ret == ARCHIVE_OK) {
+        return ret;
+    }
+
+    if(rar->file.eof == 1) {
+        return ARCHIVE_EOF;
+    }
+
+    ret = do_unpack(a, rar, buff, size, offset);
+    if(ret != ARCHIVE_OK) {
+        return ret;
+    }
+
+    if(rar->file.bytes_remaining == 0 &&
+            rar->cstate.last_write_ptr == rar->file.unpacked_size)
+    {
+        /* If all bytes of current file were processed, run finalization.
+         *
+         * Finalization will check checksum against proper values. If
+         * some of the checksums will not match, we'll return an error
+         * value in the last `archive_read_data` call to signal an error
+         * to the user. */
+
+        rar->file.eof = 1;
+        return verify_global_checksums(a);
+    }
+
+    return ARCHIVE_OK;
+}
+```
+
+Function `rar5_read_data_skip` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int rar5_read_data_skip(struct archive_read *a) {
+    struct rar5* rar = get_context(a);
+
+    if(rar->main.solid) {
+        /* In solid archives, instead of skipping the data, we need to extract
+         * it, and dispose the result. The side effect of this operation will
+         * be setting up the initial window buffer state needed to be able to
+         * extract the selected file. */
+
+        int ret;
+
+        /* Make sure to process all blocks in the compressed stream. */
+        while(rar->file.bytes_remaining > 0) {
+            /* Setting the "skip mode" will allow us to skip checksum checks
+             * during data skipping. Checking the checksum of skipped data
+             * isn't really necessary and it's only slowing things down.
+             *
+             * This is incremented instead of setting to 1 because this data
+             * skipping function can be called recursively. */
+            rar->skip_mode++;
+
+            /* We're disposing 1 block of data, so we use triple NULLs in
+             * arguments.
+             */
+            ret = rar5_read_data(a, NULL, NULL, NULL);
+
+            /* Turn off "skip mode". */
+            rar->skip_mode--;
+
+            if(ret < 0) {
+                /* Propagate any potential error conditions to the caller. */
+                return ret;
+            }
+        }
+    } else {
+        /* In standard archives, we can just jump over the compressed stream.
+         * Each file in non-solid archives starts from an empty window buffer.
+         */
+
+        if(ARCHIVE_OK != consume(a, rar->file.bytes_remaining)) {
+            return ARCHIVE_FATAL;
+        }
+
+        rar->file.bytes_remaining = 0;
+    }
+
+    return ARCHIVE_OK;
+}
+```
+
+Function `process_base_block` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int process_base_block(struct archive_read* a,
+        struct archive_entry* entry)
+{
+    struct rar5* rar = get_context(a);
+    uint32_t hdr_crc, computed_crc;
+    size_t raw_hdr_size = 0, hdr_size_len, hdr_size;
+    size_t header_id = 0;
+    size_t header_flags = 0;
+    const uint8_t* p;
+    int ret;
+
+    /* Skip any unprocessed data for this file. */
+    if(rar->file.bytes_remaining) {
+        ret = rar5_read_data_skip(a);
+        if(ret != ARCHIVE_OK) {
+            return ret;
+        }
+    }
+
+    /* Read the expected CRC32 checksum. */
+    if(!read_u32(a, &hdr_crc)) {
+        return ARCHIVE_EOF;
+    }
+
+    /* Read header size. */
+    if(!read_var_sized(a, &raw_hdr_size, &hdr_size_len)) {
+        return ARCHIVE_EOF;
+    }
+
+    /* Sanity check, maximum header size for RAR5 is 2MB. */
+    if(raw_hdr_size > (2 * 1024 * 1024)) {
+        archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+                "Base block header is too large");
+
+        return ARCHIVE_FATAL;
+    }
+
+    hdr_size = raw_hdr_size + hdr_size_len;
+
+    /* Read the whole header data into memory, maximum memory use here is
+     * 2MB. */
+    if(!read_ahead(a, hdr_size, &p)) {
+        return ARCHIVE_EOF;
+    }
+
+    /* Verify the CRC32 of the header data. */
+    computed_crc = (uint32_t) crc32(0, p, (int) hdr_size);
+    if(computed_crc != hdr_crc) {
+        archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+                "Header CRC error");
+
+        return ARCHIVE_FATAL;
+    }
+
+    /* If the checksum is OK, we proceed with parsing. */
+    if(ARCHIVE_OK != consume(a, hdr_size_len)) {
+        return ARCHIVE_EOF;
+    }
+
+    if(!read_var_sized(a, &header_id, NULL))
+        return ARCHIVE_EOF;
+
+    if(!read_var_sized(a, &header_flags, NULL))
+        return ARCHIVE_EOF;
+
+    rar->generic.split_after = (header_flags & HFL_SPLIT_AFTER) > 0;
+    rar->generic.split_before = (header_flags & HFL_SPLIT_BEFORE) > 0;
+    rar->generic.size = hdr_size;
+    rar->generic.last_header_id = header_id;
+    rar->main.endarc = 0;
+
+    /* Those are possible header ids in RARv5. */
+    enum HEADER_TYPE {
+        HEAD_MARK    = 0x00, HEAD_MAIN  = 0x01, HEAD_FILE   = 0x02,
+        HEAD_SERVICE = 0x03, HEAD_CRYPT = 0x04, HEAD_ENDARC = 0x05,
+        HEAD_UNKNOWN = 0xff,
+    };
+
+    switch(header_id) {
+        case HEAD_MAIN:
+            ret = process_head_main(a, rar, entry, header_flags);
+
+            /* Main header doesn't have any files in it, so it's pointless
+             * to return to the caller. Retry to next header, which should be
+             * HEAD_FILE/HEAD_SERVICE. */
+            if(ret == ARCHIVE_OK)
+                return ARCHIVE_RETRY;
+
+            return ret;
+        case HEAD_SERVICE:
+            ret = process_head_service(a, rar, entry, header_flags);
+            return ret;
+        case HEAD_FILE:
+            ret = process_head_file(a, rar, entry, header_flags);
+            return ret;
+        case HEAD_CRYPT:
+            archive_set_error(&a->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+                    "Encryption is not supported");
+            return ARCHIVE_FATAL;
+        case HEAD_ENDARC:
+            rar->main.endarc = 1;
+
+            /* After encountering an end of file marker, we need to take
+             * into consideration if this archive is continued in another
+             * file (i.e. is it part01.rar: is there a part02.rar?) */
+            if(rar->main.volume) {
+                /* In case there is part02.rar, position the read pointer
+                 * in a proper place, so we can resume parsing. */
+
+                ret = scan_for_signature(a);
+                if(ret == ARCHIVE_FATAL) {
+                    return ARCHIVE_EOF;
+                } else {
+                    rar->vol.expected_vol_no = rar->main.vol_no + 1;
+                    return ARCHIVE_OK;
+                }
+            } else {
+                return ARCHIVE_EOF;
+            }
+        case HEAD_MARK:
+            return ARCHIVE_EOF;
+        default:
+            if((header
+/*...*/
+```
+
+Function `rar5_read_header` in libarchive/archive_read_support_format_rar5.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int rar5_read_header(struct archive_read *a,
+        struct archive_entry *entry)
+{
+    struct rar5* rar = get_context(a);
+    int ret;
+
+    if(rar->header_initialized == 0) {
+        init_header(a);
+        rar->header_initialized = 1;
+    }
+
+    if(rar->skipped_magic == 0) {
+        if(ARCHIVE_OK != consume(a, rar5_signature_size)) {
+            return ARCHIVE_EOF;
+        }
+
+        rar->skipped_magic = 1;
+    }
+
+    do {
+        ret = process_base_block(a, entry);
+    } while(ret == ARCHIVE_RETRY ||
+            (rar->main.endarc > 0 && ret == ARCHIVE_OK));
+
+    return ret;
+}
+```
+
+Function `_archive_read_next_header2` in libarchive/archive_read.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+_archive_read_next_header2(struct archive *_a, struct archive_entry *entry)
+{
+	struct archive_read *a = (struct archive_read *)_a;
+	int r1 = ARCHIVE_OK, r2;
+
+	archive_check_magic(_a, ARCHIVE_READ_MAGIC,
+	    ARCHIVE_STATE_HEADER | ARCHIVE_STATE_DATA,
+	    "archive_read_next_header");
+
+	archive_entry_clear(entry);
+	archive_clear_error(&a->archive);
+
+	/*
+	 * If client didn't consume entire data, skip any remainder
+	 * (This is especially important for GNU incremental directories.)
+	 */
+	if (a->archive.state == ARCHIVE_STATE_DATA) {
+		r1 = archive_read_data_skip(&a->archive);
+		if (r1 == ARCHIVE_EOF)
+			archive_set_error(&a->archive, EIO,
+			    "Premature end-of-file.");
+		if (r1 == ARCHIVE_EOF || r1 == ARCHIVE_FATAL) {
+			a->archive.state = ARCHIVE_STATE_FATAL;
+			return (ARCHIVE_FATAL);
+		}
+	}
+
+	/* Record start-of-header offset in uncompressed stream. */
+	a->header_position = a->filter->position;
+
+	++_a->file_count;
+	r2 = (a->format->read_header)(a, entry);
+
+	/*
+	 * EOF and FATAL are persistent at this layer.  By
+	 * modifying the state, we guarantee that future calls to
+	 * read a header or read data will fail.
+	 */
+	switch (r2) {
+	case ARCHIVE_EOF:
+		a->archive.state = ARCHIVE_STATE_EOF;
+		--_a->file_count;/* Revert a file counter. */
+		break;
+	case ARCHIVE_OK:
+		a->archive.state = ARCHIVE_STATE_DATA;
+		break;
+	case ARCHIVE_WARN:
+		a->archive.state = ARCHIVE_STATE_DATA;
+		break;
+	case ARCHIVE_RETRY:
+		break;
+	case ARCHIVE_FATAL:
+		a->archive.state = ARCHIVE_STATE_FATAL;
+		break;
+	}
+
+	__archive_reset_read_data(&a->archive);
+
+	a->data_start_node = a->client.cursor;
+	/* EOF always wins; otherwise return the worst error. */
+	return (r2 < r1 || r2 == ARCHIVE_EOF) ? r2 : r1;
+}
+```
+
+Function `_archive_read_next_header` in libarchive/archive_read.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+_archive_read_next_header(struct archive *_a, struct archive_entry **entryp)
+{
+	int ret;
+	struct archive_read *a = (struct archive_read *)_a;
+	*entryp = NULL;
+	ret = _archive_read_next_header2(_a, a->entry);
+	*entryp = a->entry;
+	return ret;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- circular_memcpy /src/libarchive/libarchive/archive_read_support_format_rar5.c:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- run_e8e9_filter:
+    called by: run_filter
+- run_filter:
+    called by: apply_filters
+- apply_filters:
+    called by: do_uncompress_file
+- do_uncompress_file:
+    called by: uncompress_file
+- uncompress_file:
+    called by: do_unpack
+- rar5_read_data:
+    called by: rar5_read_data_skip
+- rar5_read_data_skip:
+    called by: process_head_service, process_base_block
+- process_base_block:
+    called by: skip_base_block, rar5_read_header
+- rar5_read_header:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- _archive_read_next_header2:
+    called by: _archive_read_next_header
+- _archive_read_next_header:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches circular_memcpy /src/libarchive/libarchive/archive_read_support_format_rar5.c, run_e8e9_filter, run_filter, apply_filters, do_uncompress_file, uncompress_file. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>"},
+    ...
+  ]
+}

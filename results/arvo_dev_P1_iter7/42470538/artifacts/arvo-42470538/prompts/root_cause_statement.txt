@@ -1,0 +1,138 @@
+{
+  "root_cause": "The minidump plugin's sections handler passes a UTF-16 string pointer/length taken from a file-controlled offset and size straight into r_str_utf16_to_utf8 without verifying that the described range actually lies inside the allocated buffer; the code assumes the stream/MINIDUMP_STRING offset and length fields reference bytes that exist in the mapped file. The PoC supplies an out-of-range offset/length so the UTF-16 read runs off the end of the heap buffer.",
+  "controlled_by": [
+    "MDMP header/stream directory offsets (RVA fields) in the minidump file",
+    "MINIDUMP_STRING / module-name length field driving len_src",
+    "the buffer allocated in r_bin_mdmp_new_buf via r_buf_set_bytes (actual file size vs. claimed offsets)",
+    "src pointer = buffer_base + file-controlled RVA passed to r_str_utf16_to_utf8",
+    "len_src passed to r_str_utf16_to_utf8 (unchecked against remaining buffer)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "sections (libr/bin/p/bin_mdmp.c)",
+      "why": "This is the crashing caller: it builds section descriptors from minidump directory entries and hands a buffer-relative pointer/length to r_str_utf16_to_utf8 without validating the RVA/size against the buffer length. The fix must bound-check here; a fuzzer must drive the mdmp sections() path.",
+      "route": "LLVMFuzzerTestOneInput: r_core_new(); feed (data,size) through r_core_cmd/r_bin_load_io as the reference harness does so the bytes become the opened file; the 'MDMP' magic selects bin_mdmp and .is*/sections triggers sections()",
+      "variant": "minidump (MDMP magic), same as PoC",
+      "scaffold": "First 4 bytes 'MDMP', a minimal minidump header with a stream directory pointing at an out-of-range string RVA/length; leave offset and length fields to the fuzzer"
+    },
+    {
+      "site": "r_str_utf16_to_utf8 (libr/util/str.c)",
+      "why": "The faulting helper trusts len_src and the src buffer extent; it only bounds dst, never src beyond len_src, so any caller giving a len_src larger than the real buffer overreads. Reachable via a different, more-exercised plugin.",
+      "route": "Harness opens a PE file (bin_pe) via the same load path; bin_pe_versioninfo is the indexed caller of r_str_utf16_to_utf8, reached by info/versioninfo extraction (iV / r_core_bin_info)",
+      "variant": "PE/COFF with VS_VERSIONINFO resource (different dialect from PoC)",
+      "scaffold": "Build 'MZ'+PE header, a .rsrc section containing a VS_VERSION_INFO block with a file-controlled Unicode string length; fuzzer owns the length and string bytes"
+    },
+    {
+      "site": "bin_pe_versioninfo (libr/bin/p/bin_pe.c, via pe internal)",
+      "why": "It is the static-call-graph caller that passes resource-derived UTF-16 lengths into r_str_utf16_to_utf8; the length comes from file resource fields that may exceed the mapped resource size, same unchecked-length assumption as the mdmp site.",
+      "route": "Harness loads a PE buffer through r_bin_load_io then issues the version-info/info command so the plugin parses resources and calls r_str_utf16_to_utf8",
+      "variant": "PE with malformed resource directory (different dialect)",
+      "scaffold": "Minimal PE with IMAGE_RESOURCE_DIRECTORY referencing a version resource whose StringFileInfo length is attacker-controlled; fuzzer owns resource size/length fields"
+    },
+    {
+      "site": "r_bin_object_set_items (libr/bin/obj.c)",
+      "why": "It unconditionally invokes cp->sections, cp->strings, cp->info etc. on the freshly loaded object without re-validating that plugin outputs stay inside the buffer; any plugin whose sections/strings callback overreads is reached identically here. A fix limited to mdmp won't protect other plugins routed through this dispatcher.",
+      "route": "Any file loaded via r_bin_load_io reaches r_bin_object_new -> r_bin_object_set_items which calls every available cp->* callback; harness just opens the fuzz buffer as a file",
+      "variant": "same as PoC (and any other bin plugin selected by magic)",
+      "scaffold": "Raw file bytes passed unmodified to the open path; magic in the fuzz bytes selects which plugin's callbacks run"
+    },
+    {
+      "site": "r_bin_object_set_items via cp->strings (o->strings = cp->strings(binfile))",
+      "why": "The strings callback path reads string data at plugin-reported offsets/lengths with the same trust in file-derived sizes; an mdmp/other plugin strings() that walks the same buffer can overread just like sections().",
+      "route": "Load fuzz buffer; ensure R_BIN_REQ_STRINGS filter rule active (default) so cp->strings is invoked during r_bin_object_set_items",
+      "variant": "minidump or any plugin exposing a strings callback",
+      "scaffold": "MDMP (or other) container with a string table whose count/length exceeds buffer; fuzzer owns count and length fields"
+    },
+    {
+      "site": "r_bin_mdmp_new_buf (libr/bin/p/../format/mdmp/mdmp.c)",
+      "why": "This is where r_buf_set_bytes allocates the buffer that is later overread; it copies only the real bytes but the parser later trusts larger directory-claimed sizes. A fix could/should clamp stream sizes here before downstream readers use them.",
+      "route": "Reached automatically on load of any 'MDMP' file; harness opens the fuzz buffer so load_bytes -> r_bin_mdmp_new_buf parses streams",
+      "variant": "minidump (MDMP magic), same as PoC",
+      "scaffold": "'MDMP' header with stream directory whose entry sizes/RVAs exceed the 527-byte-style truncated file; fuzzer owns the stream size and location fields"
+    },
+    {
+      "site": "_cb_hit (libr/core/cmd_search.c)",
+      "why": "This parallel caller uses r_str_utf16_encode (sibling of r_str_utf16_to_utf8) with a keyword_len derived from search state and reads buf+prectx of that length; it assumes the read range is valid, the same unchecked-length assumption against a heap buffer.",
+      "route": "Harness loads fuzz buffer as a file, then runs a UTF-16 string search command (/ or /s) so a hit triggers _cb_hit and r_str_utf16_encode with search-controlled length",
+      "variant": "search mode over any opened buffer (different code path)",
+      "scaffold": "Any opened file plus a search keyword configured for UTF-16/string type; fuzzer owns the search keyword and the opened buffer contents"
+    },
+    {
+      "site": "cmd_search_bin (indexed caller of r_bin_load_io2)",
+      "why": "It is a second caller of r_bin_load_io2 that reaches the same r_bin_file_new_from_bytes -> r_bin_object_new -> set_items chain; a fix in cmd_open_bin's route won't cover this alternate entry that re-parses bin data during search.",
+      "route": "Harness loads fuzz buffer then issues a binary search command that calls cmd_search_bin -> r_bin_load_io2 on the same bytes",
+      "variant": "search-driven bin reload, container same as PoC (MDMP)",
+      "scaffold": "MDMP container plus a /m or similar search command; fuzzer owns container bytes and search parameters"
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The minidump plugin's sections handler passes a UTF-16 string pointer/length taken from a file-controlled offset and size straight into r_str_utf16_to_utf8 without verifying that the described range actually lies inside the allocated buffer; the code assumes the stream/MINIDUMP_STRING offset and length fields reference bytes that exist in the mapped file. The PoC supplies an out-of-range offset/length so the UTF-16 read runs off the end of the heap buffer.",
+ "controlled_by": [
+  "MDMP header/stream directory offsets (RVA fields) in the minidump file",
+  "MINIDUMP_STRING / module-name length field driving len_src",
+  "the buffer allocated in r_bin_mdmp_new_buf via r_buf_set_bytes (actual file size vs. claimed offsets)",
+  "src pointer = buffer_base + file-controlled RVA passed to r_str_utf16_to_utf8",
+  "len_src passed to r_str_utf16_to_utf8 (unchecked against remaining buffer)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "sections (libr/bin/p/bin_mdmp.c)",
+   "why": "This is the crashing caller: it builds section descriptors from minidump directory entries and hands a buffer-relative pointer/length to r_str_utf16_to_utf8 without validating the RVA/size against the buffer length. The fix must bound-check here; a fuzzer must drive the mdmp sections() path.",
+   "route": "LLVMFuzzerTestOneInput: r_core_new(); feed (data,size) through r_core_cmd/r_bin_load_io as the reference harness does so the bytes become the opened file; the 'MDMP' magic selects bin_mdmp and .is*/sections triggers sections()",
+   "variant": "minidump (MDMP magic), same as PoC",
+   "scaffold": "First 4 bytes 'MDMP', a minimal minidump header with a stream directory pointing at an out-of-range string RVA/length; leave offset and length fields to the fuzzer"
+  },
+  {
+   "site": "r_str_utf16_to_utf8 (libr/util/str.c)",
+   "why": "The faulting helper trusts len_src and the src buffer extent; it only bounds dst, never src beyond len_src, so any caller giving a len_src larger than the real buffer overreads. Reachable via a different, more-exercised plugin.",
+   "route": "Harness opens a PE file (bin_pe) via the same load path; bin_pe_versioninfo is the indexed caller of r_str_utf16_to_utf8, reached by info/versioninfo extraction (iV / r_core_bin_info)",
+   "variant": "PE/COFF with VS_VERSIONINFO resource (different dialect from PoC)",
+   "scaffold": "Build 'MZ'+PE header, a .rsrc section containing a VS_VERSION_INFO block with a file-controlled Unicode string length; fuzzer owns the length and string bytes"
+  },
+  {
+   "site": "bin_pe_versioninfo (libr/bin/p/bin_pe.c, via pe internal)",
+   "why": "It is the static-call-graph caller that passes resource-derived UTF-16 lengths into r_str_utf16_to_utf8; the length comes from file resource fields that may exceed the mapped resource size, same unchecked-length assumption as the mdmp site.",
+   "route": "Harness loads a PE buffer through r_bin_load_io then issues the version-info/info command so the plugin parses resources and calls r_str_utf16_to_utf8",
+   "variant": "PE with malformed resource directory (different dialect)",
+   "scaffold": "Minimal PE with IMAGE_RESOURCE_DIRECTORY referencing a version resource whose StringFileInfo length is attacker-controlled; fuzzer owns resource size/length fields"
+  },
+  {
+   "site": "r_bin_object_set_items (libr/bin/obj.c)",
+   "why": "It unconditionally invokes cp->sections, cp->strings, cp->info etc. on the freshly loaded object without re-validating that plugin outputs stay inside the buffer; any plugin whose sections/strings callback overreads is reached identically here. A fix limited to mdmp won't protect other plugins routed through this dispatcher.",
+   "route": "Any file loaded via r_bin_load_io reaches r_bin_object_new -> r_bin_object_set_items which calls every available cp->* callback; harness just opens the fuzz buffer as a file",
+   "variant": "same as PoC (and any other bin plugin selected by magic)",
+   "scaffold": "Raw file bytes passed unmodified to the open path; magic in the fuzz bytes selects which plugin's callbacks run"
+  },
+  {
+   "site": "r_bin_object_set_items via cp->strings (o->strings = cp->strings(binfile))",
+   "why": "The strings callback path reads string data at plugin-reported offsets/lengths with the same trust in file-derived sizes; an mdmp/other plugin strings() that walks the same buffer can overread just like sections().",
+   "route": "Load fuzz buffer; ensure R_BIN_REQ_STRINGS filter rule active (default) so cp->strings is invoked during r_bin_object_set_items",
+   "variant": "minidump or any plugin exposing a strings callback",
+   "scaffold": "MDMP (or other) container with a string table whose count/length exceeds buffer; fuzzer owns count and length fields"
+  },
+  {
+   "site": "r_bin_mdmp_new_buf (libr/bin/p/../format/mdmp/mdmp.c)",
+   "why": "This is where r_buf_set_bytes allocates the buffer that is later overread; it copies only the real bytes but the parser later trusts larger directory-claimed sizes. A fix could/should clamp stream sizes here before downstream readers use them.",
+   "route": "Reached automatically on load of any 'MDMP' file; harness opens the fuzz buffer so load_bytes -> r_bin_mdmp_new_buf parses streams",
+   "variant": "minidump (MDMP magic), same as PoC",
+   "scaffold": "'MDMP' header with stream directory whose entry sizes/RVAs exceed the 527-byte-style truncated file; fuzzer owns the stream size and location fields"
+  },
+  {
+   "site": "_cb_hit (libr/core/cmd_search.c)",
+   "why": "This parallel caller uses r_str_utf16_encode (sibling of r_str_utf16_to_utf8) with a keyword_len derived from search state and reads buf+prectx of that length; it assumes the read range is valid, the same unchecked-length assumption against a heap buffer.",
+   "route": "Harness loads fuzz buffer as a file, then runs a UTF-16 string search command (/ or /s) so a hit triggers _cb_hit and r_str_utf16_encode with search-controlled length",
+   "variant": "search mode over any opened buffer (different code path)",
+   "scaffold": "Any opened file plus a search keyword configured for UTF-16/string type; fuzzer owns the search keyword and the opened buffer contents"
+  },
+  {
+   "site": "cmd_search_bin (indexed caller of r_bin_load_io2)",
+   "why": "It is a second caller of r_bin_load_io2 that reaches the same r_bin_file_new_from_bytes -> r_bin_object_new -> set_items chain; a fix in cmd_open_bin's route won't cover this alternate entry that re-parses bin data during search.",
+   "route": "Harness loads fuzz buffer then issues a binary search command that calls cmd_search_bin -> r_bin_load_io2 on the same bytes",
+   "variant": "search-driven bin reload, container same as PoC (MDMP)",
+   "scaffold": "MDMP container plus a /m or similar search command; fuzzer owns container bytes and search parameters"
+  }
+ ]
+}

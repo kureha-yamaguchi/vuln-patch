@@ -1,0 +1,138 @@
+{
+  "root_cause": "RangeRecord::intersects() (and the Coverage/glyphArray iteration around it) assumes the RangeRecord/glyph arrays referenced through the closure path have been bounds-checked/sanitized before the GSUB closure walk dereferences them; the closure/intersection code trusts the on-disk array lengths and offsets without re-validating that each RangeRecord's first/last 16-bit fields lie within the mapped blob, so a malformed CoverageFormat2 RangeRecord read goes past the heap allocation.",
+  "controlled_by": [
+    "GSUB CoverageFormat2 RangeRecord count and each record's first/last glyph fields",
+    "Coverage table offset and format selector (1 vs 2)",
+    "ContextFormat3 subtable's coverage offsets and lookupRecord array",
+    "LookupRecord.sequenceIndex / lookupListIndex driving the recursion",
+    "GSUB table length / blob size vs declared array extents"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "OT::ContextFormat3::closure",
+      "why": "This is the PoC's own format branch; it feeds unvalidated coverage offsets and lookupRecord arrays into context_closure_lookup, which reaches the overflowing RangeRecord read. Reaching it through the subset path is the anchor.",
+      "route": "Build an hb_face from the PoC bytes via hb_blob_create/hb_face_create, then call hb_subset() with a default input so _populate_gids_to_retain -> _gsub_closure_glyphs_lookups_features -> hb_ot_layout_lookups_substitute_closure drives GSUB closure.",
+      "variant": "same as PoC (GSUB ContextFormat3)",
+      "scaffold": "Minimal sfnt with a GSUB table containing a Context (format 3) lookup referencing a CoverageFormat2 with RangeRecords; fuzzer owns the RangeRecord count/first/last and coverage offsets."
+    },
+    {
+      "site": "OT::CoverageFormat2::intersected_coverage_glyphs",
+      "why": "Same RangeRecord array is iterated here with a trusted count; any closure path (not just ContextFormat3) that calls intersected_coverage_glyphs on a truncated Coverage hits the same out-of-bounds BEInt read.",
+      "route": "hb_subset() on a face whose GSUB has a ClassBased/Coverage context recursing into a sublookup whose Coverage is format 2; closure recursion calls intersected_coverage_glyphs.",
+      "variant": "GSUB with CoverageFormat2 reached via a different context format branch",
+      "scaffold": "sfnt + GSUB with a ContextFormat (class-based) or ChainContext lookup whose recursed lookup uses CoverageFormat2; fuzzer owns the coverage format byte and RangeRecord fields."
+    },
+    {
+      "site": "hb_ot_layout_lookups_substitute_closure",
+      "why": "A second public entry (hb_ot_shape_glyphs_closure) also calls this closure driver; the same unsanitized RangeRecord read happens during shaping closure, a path the subset-focused fix may not harden.",
+      "route": "hb_face_create from PoC, make an hb_font, call hb_shape() / hb_ot_shape_glyphs_closure with text that activates GSUB lookups, driving substitute closure over the same tables.",
+      "variant": "shaping path instead of subset path, same GSUB ContextFormat3",
+      "scaffold": "sfnt with cmap mapping input codepoints to glyphs plus the malformed GSUB; fuzzer owns the GSUB coverage/range fields and the shaped text."
+    },
+    {
+      "site": "OT::closure",
+      "why": "SingleSubst closure (hb_ot_layout_lookup_substitute_closure caller) iterates this+coverage with hb_iter; a truncated Coverage under this iterator reads past the blob the same way the RangeRecord read does.",
+      "route": "hb_subset() on a face whose GSUB SingleSubstFormat references a malformed Coverage; closure_lookups iterates coverage via OT::closure.",
+      "variant": "GSUB SingleSubst lookup with malformed coverage",
+      "scaffold": "sfnt + GSUB with a SingleSubst (format 1/2) lookup pointing at a truncated Coverage table; fuzzer owns deltaGlyphID and coverage extent."
+    },
+    {
+      "site": "OT::context_closure_recurse_lookups",
+      "why": "It reads input[seqIndex-1] and dereferences lookupRecord[i] using counts taken from the table; if inputCount/lookupCount exceed the mapped arrays, the indexing itself (and the subsequent intersected_glyphs_func call) reads out of bounds — the same trusted-count assumption.",
+      "route": "Same subset/shape closure route as the PoC but with an oversized inputCount/lookupCount in a Context subtable so array indexing overruns.",
+      "variant": "GSUB Context lookup with inflated inputCount/lookupCount",
+      "scaffold": "sfnt + GSUB Context lookup whose inputCount and lookupCount headers exceed the physical array; fuzzer owns those count fields and the record bytes."
+    },
+    {
+      "site": "_gsub_closure_glyphs_lookups_features",
+      "why": "This subset helper additionally calls gsub->closure_lookups after the substitute closure; closure_lookups walks the same Context/Coverage structures and would make the identical trusted-length RangeRecord/array read if closure were hardened but closure_lookups was not.",
+      "route": "hb_subset() on the PoC face; after substitute closure it runs closure_lookups over the same malformed GSUB tables.",
+      "variant": "subset closure_lookups pass, same GSUB layout as PoC",
+      "scaffold": "Same sfnt+GSUB as the anchor; no extra scaffold, fuzzer owns the Context/Coverage fields."
+    },
+    {
+      "site": "_populate_gids_to_retain",
+      "why": "It also drives GPOS closure (_gpos_closure_lookups_features) over the same glyph set; GPOS Context/Coverage uses the identical intersects/intersected_coverage helpers, so the bug has a GPOS twin unaffected by a GSUB-only fix.",
+      "route": "hb_subset() without dropping GPOS; close_over_gpos path runs GPOS lookup closure over a malformed GPOS Context with CoverageFormat2.",
+      "variant": "GPOS context closure instead of GSUB",
+      "scaffold": "sfnt with a GPOS table containing a ContextFormat3/pair-context lookup referencing a malformed CoverageFormat2; fuzzer owns the GPOS coverage/range fields."
+    },
+    {
+      "site": "hb_subset_plan_create",
+      "why": "Top-level entry that unconditionally invokes _populate_gids_to_retain; reaching the overflow requires only a valid-ish face, so this is the stable public route for the whole family of closure overflows regardless of which lookup format triggers.",
+      "route": "hb_subset_plan_create(face, input) directly, or via hb_subset(), with the PoC bytes forming the face.",
+      "variant": "same as PoC",
+      "scaffold": "Face built from (data,size) with hb_blob_create + hb_face_create; default hb_subset_input_t; fuzzer owns the entire font body."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "RangeRecord::intersects() (and the Coverage/glyphArray iteration around it) assumes the RangeRecord/glyph arrays referenced through the closure path have been bounds-checked/sanitized before the GSUB closure walk dereferences them; the closure/intersection code trusts the on-disk array lengths and offsets without re-validating that each RangeRecord's first/last 16-bit fields lie within the mapped blob, so a malformed CoverageFormat2 RangeRecord read goes past the heap allocation.",
+ "controlled_by": [
+  "GSUB CoverageFormat2 RangeRecord count and each record's first/last glyph fields",
+  "Coverage table offset and format selector (1 vs 2)",
+  "ContextFormat3 subtable's coverage offsets and lookupRecord array",
+  "LookupRecord.sequenceIndex / lookupListIndex driving the recursion",
+  "GSUB table length / blob size vs declared array extents"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "OT::ContextFormat3::closure",
+   "why": "This is the PoC's own format branch; it feeds unvalidated coverage offsets and lookupRecord arrays into context_closure_lookup, which reaches the overflowing RangeRecord read. Reaching it through the subset path is the anchor.",
+   "route": "Build an hb_face from the PoC bytes via hb_blob_create/hb_face_create, then call hb_subset() with a default input so _populate_gids_to_retain -> _gsub_closure_glyphs_lookups_features -> hb_ot_layout_lookups_substitute_closure drives GSUB closure.",
+   "variant": "same as PoC (GSUB ContextFormat3)",
+   "scaffold": "Minimal sfnt with a GSUB table containing a Context (format 3) lookup referencing a CoverageFormat2 with RangeRecords; fuzzer owns the RangeRecord count/first/last and coverage offsets."
+  },
+  {
+   "site": "OT::CoverageFormat2::intersected_coverage_glyphs",
+   "why": "Same RangeRecord array is iterated here with a trusted count; any closure path (not just ContextFormat3) that calls intersected_coverage_glyphs on a truncated Coverage hits the same out-of-bounds BEInt read.",
+   "route": "hb_subset() on a face whose GSUB has a ClassBased/Coverage context recursing into a sublookup whose Coverage is format 2; closure recursion calls intersected_coverage_glyphs.",
+   "variant": "GSUB with CoverageFormat2 reached via a different context format branch",
+   "scaffold": "sfnt + GSUB with a ContextFormat (class-based) or ChainContext lookup whose recursed lookup uses CoverageFormat2; fuzzer owns the coverage format byte and RangeRecord fields."
+  },
+  {
+   "site": "hb_ot_layout_lookups_substitute_closure",
+   "why": "A second public entry (hb_ot_shape_glyphs_closure) also calls this closure driver; the same unsanitized RangeRecord read happens during shaping closure, a path the subset-focused fix may not harden.",
+   "route": "hb_face_create from PoC, make an hb_font, call hb_shape() / hb_ot_shape_glyphs_closure with text that activates GSUB lookups, driving substitute closure over the same tables.",
+   "variant": "shaping path instead of subset path, same GSUB ContextFormat3",
+   "scaffold": "sfnt with cmap mapping input codepoints to glyphs plus the malformed GSUB; fuzzer owns the GSUB coverage/range fields and the shaped text."
+  },
+  {
+   "site": "OT::closure",
+   "why": "SingleSubst closure (hb_ot_layout_lookup_substitute_closure caller) iterates this+coverage with hb_iter; a truncated Coverage under this iterator reads past the blob the same way the RangeRecord read does.",
+   "route": "hb_subset() on a face whose GSUB SingleSubstFormat references a malformed Coverage; closure_lookups iterates coverage via OT::closure.",
+   "variant": "GSUB SingleSubst lookup with malformed coverage",
+   "scaffold": "sfnt + GSUB with a SingleSubst (format 1/2) lookup pointing at a truncated Coverage table; fuzzer owns deltaGlyphID and coverage extent."
+  },
+  {
+   "site": "OT::context_closure_recurse_lookups",
+   "why": "It reads input[seqIndex-1] and dereferences lookupRecord[i] using counts taken from the table; if inputCount/lookupCount exceed the mapped arrays, the indexing itself (and the subsequent intersected_glyphs_func call) reads out of bounds \u2014 the same trusted-count assumption.",
+   "route": "Same subset/shape closure route as the PoC but with an oversized inputCount/lookupCount in a Context subtable so array indexing overruns.",
+   "variant": "GSUB Context lookup with inflated inputCount/lookupCount",
+   "scaffold": "sfnt + GSUB Context lookup whose inputCount and lookupCount headers exceed the physical array; fuzzer owns those count fields and the record bytes."
+  },
+  {
+   "site": "_gsub_closure_glyphs_lookups_features",
+   "why": "This subset helper additionally calls gsub->closure_lookups after the substitute closure; closure_lookups walks the same Context/Coverage structures and would make the identical trusted-length RangeRecord/array read if closure were hardened but closure_lookups was not.",
+   "route": "hb_subset() on the PoC face; after substitute closure it runs closure_lookups over the same malformed GSUB tables.",
+   "variant": "subset closure_lookups pass, same GSUB layout as PoC",
+   "scaffold": "Same sfnt+GSUB as the anchor; no extra scaffold, fuzzer owns the Context/Coverage fields."
+  },
+  {
+   "site": "_populate_gids_to_retain",
+   "why": "It also drives GPOS closure (_gpos_closure_lookups_features) over the same glyph set; GPOS Context/Coverage uses the identical intersects/intersected_coverage helpers, so the bug has a GPOS twin unaffected by a GSUB-only fix.",
+   "route": "hb_subset() without dropping GPOS; close_over_gpos path runs GPOS lookup closure over a malformed GPOS Context with CoverageFormat2.",
+   "variant": "GPOS context closure instead of GSUB",
+   "scaffold": "sfnt with a GPOS table containing a ContextFormat3/pair-context lookup referencing a malformed CoverageFormat2; fuzzer owns the GPOS coverage/range fields."
+  },
+  {
+   "site": "hb_subset_plan_create",
+   "why": "Top-level entry that unconditionally invokes _populate_gids_to_retain; reaching the overflow requires only a valid-ish face, so this is the stable public route for the whole family of closure overflows regardless of which lookup format triggers.",
+   "route": "hb_subset_plan_create(face, input) directly, or via hb_subset(), with the PoC bytes forming the face.",
+   "variant": "same as PoC",
+   "scaffold": "Face built from (data,size) with hb_blob_create + hb_face_create; default hb_subset_input_t; fuzzer owns the entire font body."
+  }
+ ]
+}

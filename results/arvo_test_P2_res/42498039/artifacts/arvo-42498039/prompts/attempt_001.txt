@@ -1,0 +1,785 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that exercises the code region a security fix touched, to discover a SIBLING bug the fix may have missed. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+The security fix under analysis (unified diff):
+```diff
+diff --git a/Userland/Libraries/LibJS/Runtime/ArrayPrototype.cpp b/Userland/Libraries/LibJS/Runtime/ArrayPrototype.cpp
+index 02c2c0c1c3c982..311c1f92484829 100644
+--- a/Userland/Libraries/LibJS/Runtime/ArrayPrototype.cpp
++++ b/Userland/Libraries/LibJS/Runtime/ArrayPrototype.cpp
+@@ -61,6 +61,7 @@ void ArrayPrototype::initialize(GlobalObject& global_object)
+     define_native_function(vm.names.fill, fill, 1, attr);
+     define_native_function(vm.names.values, values, 0, attr);
+     define_native_function(vm.names.flat, flat, 0, attr);
++    define_native_function(vm.names.flatMap, flat_map, 1, attr);
+     define_native_function(vm.names.at, at, 1, attr);
+     define_native_function(vm.names.keys, keys, 0, attr);
+ 
+@@ -1273,29 +1274,48 @@ JS_DEFINE_NATIVE_FUNCTION(ArrayPrototype::keys)
+     return ArrayIterator::create(global_object, this_object, Object::PropertyKind::Key);
+ }
+ 
+-static void recursive_array_flat(VM& vm, GlobalObject& global_object, Array& new_array, Object& array, double depth)
++// 23.1.3.10.1 FlattenIntoArray ( target, source, sourceLen, start, depth [ , mapperFunction [ , thisArg ] ] ), https://tc39.es/ecma262/#sec-flattenintoarray
++static size_t flatten_into_array(VM& vm, GlobalObject& global_object, Array& new_array, Object& array, size_t target_index, double depth, Function* mapper_func = {}, Value this_arg = {})
+ {
++    VERIFY(!mapper_func || (!this_arg.is_empty() && depth == 1));
+     auto array_length = length_of_array_like(global_object, array);
+     if (vm.exception())
+-        return;
++        return {};
+ 
+     for (size_t j = 0; j < array_length; ++j) {
+-        auto value = array.get(j);
++        auto value_exists = array.has_property(j);
+         if (vm.exception())
+-            return;
++            return {};
++
++        if (!value_exists)
++            continue;
++        auto value = array.get(j).value_or(js_undefined());
++        if (vm.exception())
++            return {};
++
++        if (mapper_func) {
++            value = vm.call(*mapper_func, this_arg, value, Value(j), &array);
++            if (vm.exception())
++                return {};
++        }
+ 
+         if (depth > 0 && value.is_array(global_object)) {
+-            recursive_array_flat(vm, global_object, new_array, value.as_array(), depth - 1);
++            target_index = flatten_into_array(vm, global_object, new_array, value.as_array(), target_index, depth - 1);
++            if (vm.exception())
++                return {};
+             continue;
+         }
+         if (vm.exception())
+-            return;
++            return {};
+         if (!value.is_empty()) {
+-            new_array.indexed_properties().append(value);
++            new_array.put(target_index, value);
+             if (vm.exception())
+-                return;
++                return {};
++
++            ++target_index;
+         }
+     }
++    return target_index;
+ }
+ 
+ // 23.1.3.10 Array.prototype.flat ( [ depth ] ), https://tc39.es/ecma262/#sec-array.prototype.flat
+@@ -1318,9 +1338,32 @@ JS_DEFINE_NATIVE_FUNCTION(ArrayPrototype::flat)
+         }
+     }
+ 
+-    recursive_array_flat(vm, global_object, *new_array, *this_object, depth);
++    flatten_into_array(vm, global_object, *new_array, *this_object, 0, depth);
++    if (vm.exception())
++        return {};
++    return new_array;
++}
++
++// 23.1.3.11 Array.prototype.flatMap ( mapperFunction [ , thisArg ] ), https://tc39.es/ecma262/#sec-array.prototype.flatmap
++JS_DEFINE_NATIVE_FUNCTION(ArrayPrototype::flat_map)
++{
++    auto* this_object = vm.this_value(global_object).to_object(global_object);
++    if (!this_object)
++        return {};
++
++    auto* mapper_function = callback_from_args(global_object, "flatMap");
++    if (!mapper_function)
++        return {};
++
++    auto this_argument = vm.argument(1);
++
++    // FIXME: Use ArraySpeciesCreate.
++    auto new_array = Array::create(global_object);
++
++    flatten_into_array(vm, global_object, *new_array, *this_object, 0, 1, mapper_function, this_argument);
+     if (vm.exception())
+         return {};
++
+     return new_array;
+ }
+ 
+diff --git a/Userland/Libraries/LibJS/Runtime/ArrayPrototype.h b/Userland/Libraries/LibJS/Runtime/ArrayPrototype.h
+index 8bcceac0fca6b0..4a01777496dc99 100644
+--- a/Userland/Libraries/LibJS/Runtime/ArrayPrototype.h
++++ b/Userland/Libraries/LibJS/Runtime/ArrayPrototype.h
+@@ -47,6 +47,7 @@ class ArrayPrototype final : public Array {
+     JS_DECLARE_NATIVE_FUNCTION(fill);
+     JS_DECLARE_NATIVE_FUNCTION(values);
+     JS_DECLARE_NATIVE_FUNCTION(flat);
++    JS_DECLARE_NATIVE_FUNCTION(flat_map);
+     JS_DECLARE_NATIVE_FUNCTION(at);
+     JS_DECLARE_NATIVE_FUNCTION(keys);
+ };
+diff --git a/Userland/Libraries/LibJS/Runtime/CommonPropertyNames.h b/Userland/Libraries/LibJS/Runtime/CommonPropertyNames.h
+index 795d0816b91eb0..394b43ca269e13 100644
+--- a/Userland/Libraries/LibJS/Runtime/CommonPropertyNames.h
++++ b/Userland/Libraries/LibJS/Runtime/CommonPropertyNames.h
+@@ -118,6 +118,7 @@ namespace JS {
+     P(fixed)                                 \
+     P(flags)                                 \
+     P(flat)                                  \
++    P(flatMap)                               \
+     P(floor)                                 \
+     P(fontcolor)                             \
+     P(fontsize)                              \
+diff --git a/Userland/Libraries/LibJS/Tests/builtins/Array/Array.prototype.flatMap.js b/Userland/Libraries/LibJS/Tests/builtins/Array/Array.prototype.flatMap.js
+new file mode 100644
+index 00000000000000..bb33d506f07089
+--- /dev/null
++++ b/Userland/Libraries/LibJS/Tests/builtins/Array/Array.prototype.flatMap.js
+@@ -0,0 +1,71 @@
++test("length is 1", () => {
++    expect(Array.prototype.flatMap).toHaveLength(1);
++});
++
++describe("normal behavior", () => {
++    test("basic functionality", () => {
++        function identity(i) {
++            return i;
++        }
++
++        var array1 = [1, 2, [3, 4]];
++        var array2 = [1, 2, [3, 4, [5, 6]]];
++        expect(array1.flatMap(identity)).toEqual([1, 2, 3, 4]);
++       
+...(truncated)
+```
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : use-after-poison
+  access     : WRITE of size 8 at 0x62d00043e250 thread T0
+  crash stack (innermost first):
+    #0 AK::Atomic<unsigned long, (AK::MemoryOrder)5>::fetch_or(unsigned long, AK::MemoryOrder) volatile  [Meta/Lagom/build/../../../AK/Atomic.h:226]
+    #1 AK::RefPtrTraits<AK::StringImpl>::lock(AK::Atomic<unsigned long, (AK::MemoryOrder)5>&)  [Meta/Lagom/build/../../../AK/RefPtr.h:93]
+    #2 AK::RefPtr<AK::StringImpl, AK::RefPtrTraits<AK::StringImpl> >::add_ref_raw() const  [Meta/Lagom/build/../../../AK/RefPtr.h:413]
+    #3 AK::RefPtr<AK::StringImpl, AK::RefPtrTraits<AK::StringImpl> >::RefPtr(AK::RefPtr<AK::StringImpl, AK::RefPtrTraits<AK::StringImpl> > const&)  [Meta/Lagom/build/../../../AK/RefPtr.h:171]
+    #4 AK::String::String(AK::String const&)  [Meta/Lagom/build/../../../AK/String.h:52]
+    #5 JS::abstract_relation(JS::GlobalObject&, bool, JS::Value, JS::Value)  [Userland/Libraries/LibJS/Runtime/Value.cpp:1292]
+    #6 JS::less_than(JS::GlobalObject&, JS::Value, JS::Value)  [Userland/Libraries/LibJS/Runtime/Value.cpp:693]
+    #7 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:602]
+    #8 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:569]
+    #9 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:569]
+    #10 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:569]
+    #11 JS::BinaryExpression::execute(JS::Interpreter&, JS::GlobalObject&) const  [Userland/Libraries/LibJS/AST.cpp:569]
+  the memory involved was allocated/freed at:
+    #0 aligned_alloc  [compiler-rt/lib/asan/asan_malloc_linux.cpp:192]
+    #1 JS::BlockAllocator::allocate_block(char const*)  [Userland/Libraries/LibJS/Heap/BlockAllocator.cpp:58]
+    #2 JS::HeapBlock::create_with_cell_size(JS::Heap&, unsigned long)  [Userland/Libraries/LibJS/Heap/HeapBlock.cpp:29]
+    #3 JS::CellAllocator::allocate_cell(JS::Heap&)  [Userland/Libraries/LibJS/Heap/CellAllocator.cpp:27]
+    #4 JS::Heap::allocate_cell(unsigned long)  [Userland/Libraries/LibJS/Heap/Heap.cpp:67]
+    #5 JS::PrimitiveString* JS::Heap::allocate_without_global_object<JS::PrimitiveString, AK::String>(AK::String&&)  [Meta/Lagom/build/../../../Userland/Libraries/LibJS/Heap/Heap.h:35]
+  the recorded PoC is 226493 bytes
+  its first bytes: 0d 2d 2f 3c 01 25 2f 3c 3c 2f 3c d1 0d 3c 2f 3c 2f 3c 2f 2d 2f 3c 2f 3c 2f 3c 2f 2d 2f 3c 2f 3c 2f 0d 3c 2f 3c 2f 3c 2f 2d 2f 3c 2f 3c 2f 3c 2f 3c 2f 0d 3c 2f 3c 2f 3c 2f 2d 2f 3c 2f 3c 2f 0d  |.-/<.%/<</<..</</</-/</</</-/</</.</</</-/</</</</.</</</-/</</.|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `AK::Atomic<unsigned long,` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `JS_DEFINE_NATIVE_FUNCTION` in Userland/Libraries/LibJS/Runtime/ArrayPrototype.cpp (vulnerable version, the fix sits inside it):
+```cpp
+JS_DEFINE_NATIVE_FUNCTION(ArrayPrototype::at)
+{
+    auto* this_object = vm.this_value(global_object).to_object(global_object);
+    if (!this_object)
+        return {};
+    auto length = length_of_array_like(global_object, *this_object);
+    if (vm.exception())
+        return {};
+    auto relative_index = vm.argument(0).to_integer_or_infinity(global_object);
+    if (vm.exception())
+        return {};
+    if (Value(relative_index).is_infinity())
+        return js_undefined();
+    Checked<size_t> index { 0 };
+    if (relative_index >= 0) {
+        index += relative_index;
+    } else {
+        index += length;
+        index -= -relative_index;
+    }
+    if (index.has_overflow() || index.value() >= length)
+        return js_undefined();
+    return this_object->get(index.value());
+}
+```
+
+Function `ArrayPrototype::initialize` in Userland/Libraries/LibJS/Runtime/ArrayPrototype.cpp (vulnerable version, the fix sits inside it):
+```cpp
+void ArrayPrototype::initialize(GlobalObject& global_object)
+{
+    auto& vm = this->vm();
+    Array::initialize(global_object);
+    u8 attr = Attribute::Writable | Attribute::Configurable;
+
+    define_native_function(vm.names.filter, filter, 1, attr);
+    define_native_function(vm.names.forEach, for_each, 1, attr);
+    define_native_function(vm.names.map, map, 1, attr);
+    define_native_function(vm.names.pop, pop, 0, attr);
+    define_native_function(vm.names.push, push, 1, attr);
+    define_native_function(vm.names.shift, shift, 0, attr);
+    define_native_function(vm.names.toString, to_string, 0, attr);
+    define_native_function(vm.names.toLocaleString, to_locale_string, 0, attr);
+    define_native_function(vm.names.unshift, unshift, 1, attr);
+    define_native_function(vm.names.join, join, 1, attr);
+    define_native_function(vm.names.concat, concat, 1, attr);
+    define_native_function(vm.names.slice, slice, 2, attr);
+    define_native_function(vm.names.indexOf, index_of, 1, attr);
+    define_native_function(vm.names.reduce, reduce, 1, attr);
+    define_native_function(vm.names.reduceRight, reduce_right, 1, attr);
+    define_native_function(vm.names.reverse, reverse, 0, attr);
+    define_native_function(vm.names.sort, sort, 1, attr);
+    define_native_function(vm.names.lastIndexOf, last_index_of, 1, attr);
+    define_native_function(vm.names.includes, includes, 1, attr);
+    define_native_function(vm.names.find, find, 1, attr);
+    define_native_function(vm.names.findIndex, find_index, 1, attr);
+    define_native_function(vm.names.some, some, 1, attr);
+    define_native_function(vm.names.every, every, 1, attr);
+    define_native_function(vm.names.splice, splice, 2, attr);
+    define_native_function(vm.names.fill, fill, 1, attr);
+    define_native_function(vm.names.values, values, 0, attr);
+    define_native_function(vm.names.flat, flat, 0, attr);
+    define_native_function(vm.names.at, at, 1, attr);
+    define_native_function(vm.names.keys, keys, 0, attr);
+
+    // Use define_property here instead of define_native_function so that
+    // Object.is(Array.prototype[Symbol.iterator], Array.prototype.values)
+    // evaluates to true
+    // 23.1.3.33 Array.prototype [ @@iterator ] ( ), https://tc39.es/ecma262/#sec-array.prototype-@@iterator
+    define_property(vm.well_known_symbol_iterator(), get(vm.names.values), attr);
+}
+```
+
+Function `AK::Atomic::fetch_or` in AK/Atomic.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+    ALWAYS_INLINE T fetch_or(T val, MemoryOrder order = DefaultMemoryOrder) volatile noexcept
+    {
+        return __atomic_fetch_or(&m_value, val, order);
+    }
+```
+
+Function `AK::lock` in AK/RefPtr.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+    ALWAYS_INLINE static FlatPtr lock(Atomic<FlatPtr>& atomic_var)
+    {
+        // This sets the lock bit atomically, preventing further modifications.
+        // This is important when e.g. copying a RefPtr where the source
+        // might be released and freed too quickly. This allows us
+        // to temporarily lock the pointer so we can add a reference, then
+        // unlock it
+        FlatPtr bits;
+        for (;;) {
+            bits = atomic_var.fetch_or(1, AK::MemoryOrder::memory_order_acq_rel);
+            if (!(bits & 1))
+                break;
+#ifdef KERNEL
+            Kernel::Processor::wait_check();
+#endif
+        }
+        VERIFY(!(bits & 1));
+        return bits;
+    }
+```
+
+Function `AK::RefPtr::add_ref_raw` in AK/RefPtr.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+    [[nodiscard]] ALWAYS_INLINE FlatPtr add_ref_raw() const
+    {
+#ifdef KERNEL
+        // We don't want to be pre-empted while we have the lock bit set
+        Kernel::ScopedCritical critical;
+#endif
+        // This prevents a race condition between thread A and B:
+        // 1. Thread A copies RefPtr, e.g. through assignment or copy constructor,
+        //    gets the pointer from source, but is pre-empted before adding
+        //    another reference
+        // 2. Thread B calls clear, leak_ref, or release_nonnull on source, and
+        //    then drops the last reference, causing the object to be deleted
+        // 3. Thread A finishes step #1 by attempting to add a reference to
+        //    the object that was already deleted in step #2
+        FlatPtr bits = PtrTraits::lock(m_bits);
+        if (T* ptr = PtrTraits::as_ptr(bits))
+            ptr->ref();
+        PtrTraits::unlock(m_bits, bits);
+        return bits;
+    }
+```
+
+Function `AK::RefPtr::RefPtr` in AK/RefPtr.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+    RefPtr() = default;
+```
+
+Function `AK::String::String` in AK/String.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+String::String(const FlyString& string)
+    : m_impl(string.impl())
+{
+}
+```
+
+Function `JS::abstract_relation` in Userland/Libraries/LibJS/Runtime/Value.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+TriState abstract_relation(GlobalObject& global_object, bool left_first, Value lhs, Value rhs)
+{
+    Value x_primitive;
+    Value y_primitive;
+
+    if (left_first) {
+        x_primitive = lhs.to_primitive(global_object, Value::PreferredType::Number);
+        if (global_object.vm().exception())
+            return {};
+        y_primitive = rhs.to_primitive(global_object, Value::PreferredType::Number);
+        if (global_object.vm().exception())
+            return {};
+    } else {
+        y_primitive = lhs.to_primitive(global_object, Value::PreferredType::Number);
+        if (global_object.vm().exception())
+            return {};
+        x_primitive = rhs.to_primitive(global_object, Value::PreferredType::Number);
+        if (global_object.vm().exception())
+            return {};
+    }
+
+    if (x_primitive.is_string() && y_primitive.is_string()) {
+        auto x_string = x_primitive.as_string().string();
+        auto y_string = y_primitive.as_string().string();
+
+        Utf8View x_code_points { x_string };
+        Utf8View y_code_points { y_string };
+
+        if (x_code_points.starts_with(y_code_points))
+            return TriState::False;
+        if (y_code_points.starts_with(x_code_points))
+            return TriState::True;
+
+        for (auto k = x_code_points.begin(), l = y_code_points.begin();
+             k != x_code_points.end() && l != y_code_points.end();
+             ++k, ++l) {
+            if (*k != *l) {
+                if (*k < *l) {
+                    return TriState::True;
+                } else {
+                    return TriState::False;
+                }
+            }
+        }
+        VERIFY_NOT_REACHED();
+    }
+
+    if (x_primitive.is_bigint() && y_primitive.is_string()) {
+        auto& y_string = y_primitive.as_string().string();
+        if (!is_valid_bigint_value(y_string))
+            return TriState::Unknown;
+        if (x_primitive.as_bigint().big_integer() < Crypto::SignedBigInteger::from_base10(y_string))
+            return TriState::True;
+        else
+            return TriState::False;
+    }
+
+    if (x_primitive.is_string() && y_primitive.is_bigint()) {
+        auto& x_string = x_primitive.as_string().string();
+        if (!is_valid_bigint_value(x_string))
+            return TriState::Unknown;
+        if (Crypto::SignedBigInteger::from_base10(x_string) < y_primitive.as_bigint().big_integer())
+            return TriState::True;
+        else
+            return TriState::False;
+    }
+
+    auto x_numeric = x_primitive.to_numeric(global_object);
+    if (global_object.vm().exception())
+        return {};
+    auto y_numeric = y_primitive.to_numeric(global_object);
+    if (global_object.vm().exception())
+        return {};
+
+    if (x_numeric.is_nan() || y_numeric.is_nan())
+        return TriState::Unknown;
+
+    if (x_numeric.is_positive_infinity() || y_numeric.is_negative_infinity())
+        return TriState::False;
+
+    if (x_numeric.is_negative_infinity() || y_numeric.is_positive_infinity())
+        return TriState::True;
+
+    if (x_numeric.is_number() && y_numeric.is_number()) {
+        if (x_numeric.as_double() < y_numeric.as_double())
+            return TriState::True;
+        else
+            return TriState::False;
+    }
+
+    if (x_numeric.is_bigint() && y_numeric.is_bigint()) {
+        if (x_numeric.as_bigint().big_integer() < y_numeric.as_bigint().big_integer())
+            return TriState::True;
+        else
+            return TriState::False;
+    }
+
+    VERIFY((x_numeric.is_number() && y_numeric.is_bigint()) || (x_numeric.is_bigint() && y_numeric.is_number()));
+
+    bool x_lower_than_y;
+    if (x_numeric.is_number()) {
+        x_lower_than_y = x_numeric.is_integer()
+            ? Crypto::SignedBigInteger { x_numeric.to_i32(global_object) } < y_numeric.as_bigint().big_integer()
+            : (Crypto::SignedBigInteger { x_numeric.to_i32(global_object) } < y_numeric.as_bigint().big_integer() || Crypto::SignedBigInteger { x_numeric.to_i32(global_object) + 1 } < y_numeric.as_bigint().big_integer());
+   
+/*...*/
+```
+
+Function `JS::less_than` in Userland/Libraries/LibJS/Runtime/Value.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value less_than(GlobalObject& global_object, Value lhs, Value rhs)
+{
+    TriState relation = abstract_relation(global_object, true, lhs, rhs);
+    if (relation == TriState::Unknown)
+        return Value(false);
+    return Value(relation == TriState::True);
+}
+```
+
+Function `JS::BinaryExpression::execute` in Userland/Libraries/LibJS/AST.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value BinaryExpression::execute(Interpreter& interpreter, GlobalObject& global_object) const
+{
+    InterpreterNodeScope node_scope { interpreter, *this };
+
+    auto lhs_result = m_lhs->execute(interpreter, global_object);
+    if (interpreter.exception())
+        return {};
+    auto rhs_result = m_rhs->execute(interpreter, global_object);
+    if (interpreter.exception())
+        return {};
+
+    switch (m_op) {
+    case BinaryOp::Addition:
+        return add(global_object, lhs_result, rhs_result);
+    case BinaryOp::Subtraction:
+        return sub(global_object, lhs_result, rhs_result);
+    case BinaryOp::Multiplication:
+        return mul(global_object, lhs_result, rhs_result);
+    case BinaryOp::Division:
+        return div(global_object, lhs_result, rhs_result);
+    case BinaryOp::Modulo:
+        return mod(global_object, lhs_result, rhs_result);
+    case BinaryOp::Exponentiation:
+        return exp(global_object, lhs_result, rhs_result);
+    case BinaryOp::TypedEquals:
+        return Value(strict_eq(lhs_result, rhs_result));
+    case BinaryOp::TypedInequals:
+        return Value(!strict_eq(lhs_result, rhs_result));
+    case BinaryOp::AbstractEquals:
+        return Value(abstract_eq(global_object, lhs_result, rhs_result));
+    case BinaryOp::AbstractInequals:
+        return Value(!abstract_eq(global_object, lhs_result, rhs_result));
+    case BinaryOp::GreaterThan:
+        return greater_than(global_object, lhs_result, rhs_result);
+    case BinaryOp::GreaterThanEquals:
+        return greater_than_equals(global_object, lhs_result, rhs_result);
+    case BinaryOp::LessThan:
+        return less_than(global_object, lhs_result, rhs_result);
+    case BinaryOp::LessThanEquals:
+        return less_than_equals(global_object, lhs_result, rhs_result);
+    case BinaryOp::BitwiseAnd:
+        return bitwise_and(global_object, lhs_result, rhs_result);
+    case BinaryOp::BitwiseOr:
+        return bitwise_or(global_object, lhs_result, rhs_result);
+    case BinaryOp::BitwiseXor:
+        return bitwise_xor(global_object, lhs_result, rhs_result);
+    case BinaryOp::LeftShift:
+        return left_shift(global_object, lhs_result, rhs_result);
+    case BinaryOp::RightShift:
+        return right_shift(global_object, lhs_result, rhs_result);
+    case BinaryOp::UnsignedRightShift:
+        return unsigned_right_shift(global_object, lhs_result, rhs_result);
+    case BinaryOp::In:
+        return in(global_object, lhs_result, rhs_result);
+    case BinaryOp::InstanceOf:
+        return instance_of(global_object, lhs_result, rhs_result);
+    }
+
+    VERIFY_NOT_REACHED();
+}
+```
+
+Function `JS::SequenceExpression::execute` in Userland/Libraries/LibJS/AST.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value SequenceExpression::execute(Interpreter& interpreter, GlobalObject& global_object) const
+{
+    InterpreterNodeScope node_scope { interpreter, *this };
+
+    Value last_value;
+    for (auto& expression : m_expressions) {
+        last_value = expression.execute(interpreter, global_object);
+        if (interpreter.exception())
+            return {};
+    }
+    return last_value;
+}
+```
+
+Function `JS::ExpressionStatement::execute` in Userland/Libraries/LibJS/AST.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value ExpressionStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const
+{
+    InterpreterNodeScope node_scope { interpreter, *this };
+    return m_expression->execute(interpreter, global_object);
+}
+```
+
+Function `JS::Interpreter::execute_statement` in Userland/Libraries/LibJS/Interpreter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value Interpreter::execute_statement(GlobalObject& global_object, const Statement& statement, ScopeType scope_type)
+{
+    if (!is<ScopeNode>(statement))
+        return statement.execute(*this, global_object);
+
+    auto& block = static_cast<const ScopeNode&>(statement);
+    enter_scope(block, scope_type, global_object);
+
+    Value last_value;
+    for (auto& node : block.children()) {
+        auto value = node.execute(*this, global_object);
+        if (!value.is_empty())
+            last_value = value;
+        if (vm().should_unwind()) {
+            if (!block.label().is_null() && vm().should_unwind_until(ScopeType::Breakable, block.label()))
+                vm().stop_unwind();
+            break;
+        }
+    }
+
+    if (scope_type == ScopeType::Function) {
+        bool did_return = vm().unwind_until() == ScopeType::Function;
+        if (!did_return)
+            last_value = js_undefined();
+    }
+
+    if (vm().unwind_until() == scope_type)
+        vm().stop_unwind();
+
+    exit_scope(block);
+
+    return last_value;
+}
+```
+
+Function `JS::Program::execute` in Userland/Libraries/LibJS/AST.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Value Program::execute(Interpreter& interpreter, GlobalObject& global_object) const
+{
+    InterpreterNodeScope node_scope { interpreter, *this };
+    return interpreter.execute_statement(global_object, *this, ScopeType::Block);
+}
+```
+
+Function `JS::Interpreter::run` in Userland/Libraries/LibJS/Interpreter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void Interpreter::run(GlobalObject& global_object, const Program& program)
+{
+    auto& vm = this->vm();
+    VERIFY(!vm.exception());
+
+    VM::InterpreterExecutionScope scope(*this);
+
+    vm.set_last_value(Badge<Interpreter> {}, {});
+
+    CallFrame global_call_frame;
+    global_call_frame.current_node = &program;
+    global_call_frame.this_value = &global_object;
+    static FlyString global_execution_context_name = "(global execution context)";
+    global_call_frame.function_name = global_execution_context_name;
+    global_call_frame.scope = &global_object;
+    VERIFY(!vm.exception());
+    global_call_frame.is_strict_mode = program.is_strict_mode();
+    vm.push_call_frame(global_call_frame, global_object);
+    VERIFY(!vm.exception());
+    auto value = program.execute(*this, global_object);
+    vm.set_last_value(Badge<Interpreter> {}, value.value_or(js_undefined()));
+
+    vm.pop_call_frame();
+
+    // At this point we may have already run any queued promise jobs via on_call_stack_emptied,
+    // in which case this is a no-op.
+    vm.run_queued_promise_jobs();
+
+    vm.finish_execution_generation();
+}
+```
+
+Public headers touched by the fix (include what you need):
+  #include "ArrayPrototype.h"
+  #include "CommonPropertyNames.h"
+
+The include block of serenity/Meta/Lagom/Fuzzers/FuzzJs.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <AK/StringView.h>
+#include <LibJS/Interpreter.h>
+#include <LibJS/Lexer.h>
+#include <LibJS/Parser.h>
+#include <LibJS/Runtime/GlobalObject.h>
+#include <stddef.h>
+#include <stdint.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (serenity/Meta/Lagom/Fuzzers/FuzzJs.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/*
+ * Copyright (c) 2020, the SerenityOS developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/StringView.h>
+#include <LibJS/Interpreter.h>
+#include <LibJS/Lexer.h>
+#include <LibJS/Parser.h>
+#include <LibJS/Runtime/GlobalObject.h>
+#include <stddef.h>
+#include <stdint.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
+{
+    auto js = StringView(static_cast<const unsigned char*>(data), size);
+    auto lexer = JS::Lexer(js);
+    auto parser = JS::Parser(lexer);
+    auto program = parser.parse_program();
+    if (!parser.has_errors()) {
+        auto vm = JS::VM::create();
+        auto interpreter = JS::Interpreter::create<JS::GlobalObject>(*vm);
+        interpreter->run(interpreter->global_object(), *program);
+    }
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- AK::String::String — String::String(const FlyString& string) : m_impl(string.impl())  [crash-frame, AK/String.cpp:384]
+- AK::Atomic::fetch_or — ALWAYS_INLINE T fetch_or(T val, MemoryOrder order = DefaultMemoryOrder) volatile noexcept  [crash-frame, AK/Atomic.h:224, no existing target reaches it]
+- AK::RefPtr::add_ref_raw — [[nodiscard]] ALWAYS_INLINE FlatPtr add_ref_raw() const  [crash-frame, AK/RefPtr.h:399, no existing target reaches it]
+- AK::RefPtr::RefPtr — RefPtr() = default;  [crash-frame, AK/RefPtr.h:127, no existing target reaches it]
+- JS::abstract_relation — TriState abstract_relation(GlobalObject& global_object, bool left_first, Value lhs, Value rhs)  [crash-frame, Userland/Libraries/LibJS/Runtime/Value.cpp:1270, no existing target reaches it]
+- JS::less_than — Value less_than(GlobalObject& global_object, Value lhs, Value rhs)  [crash-frame, Userland/Libraries/LibJS/Runtime/Value.cpp:691, no existing target reaches it]
+- JS::BinaryExpression::execute — Value BinaryExpression::execute(Interpreter& interpreter, GlobalObject& global_object) const  [crash-frame, Userland/Libraries/LibJS/AST.cpp:565, no existing target reaches it]
+- JS::SequenceExpression::execute — Value SequenceExpression::execute(Interpreter& interpreter, GlobalObject& global_object) const  [crash-frame, Userland/Libraries/LibJS/AST.cpp:2221, no existing target reaches it]
+- JS::ExpressionStatement::execute — Value ExpressionStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const  [crash-frame, Userland/Libraries/LibJS/AST.cpp:106, no existing target reaches it]
+- JS::Interpreter::execute_statement — Value Interpreter::execute_statement(GlobalObject& global_object, const Statement& statement, ScopeType scope_type)  [crash-frame, Userland/Libraries/LibJS/Interpreter.cpp:160, no existing target reaches it]
+- JS::Program::execute — Value Program::execute(Interpreter& interpreter, GlobalObject& global_object) const  [crash-frame, Userland/Libraries/LibJS/AST.cpp:88, no existing target reaches it]
+- JS::Interpreter::run — void Interpreter::run(GlobalObject& global_object, const Program& program)  [crash-frame, Userland/Libraries/LibJS/Interpreter.cpp:39, no existing target reaches it]
+- AK::lock — ALWAYS_INLINE static FlatPtr lock(Atomic<FlatPtr>& atomic_var)  [crash-frame, AK/RefPtr.h:84, internal linkage — reach it, do not call it, no existing target reaches it]
+- JS_DEFINE_NATIVE_FUNCTION(ReplObject::save_to_file)  [touched, Userland/Utilities/js.cpp:662, no existing target reaches it]
+- ArrayPrototype::initialize  [touched, no existing target reaches it]
+- AK::demangle — inline String demangle(const StringView& name)  [route-in, AK/Demangle.h:18]
+- ALWAYS_INLINE T operator|=(T val) volatile noexcept  [route-in, AK/Atomic.h:219, no existing target reaches it]
+- void do_while_locked(F f) const  [route-in, AK/NonnullRefPtr.h:242, no existing target reaches it]
+- AK::WeakLink::revoke — void revoke()  [route-in, AK/Weakable.h:71, no existing target reaches it]
+- Kernel::Processor::idle_begin — void idle_begin()  [route-in, Kernel/Arch/x86/CPU.h:709, no existing target reaches it]
+- ALWAYS_INLINE RefPtr& operator=(const RefPtr& other)  [route-in, AK/RefPtr.h:249, no existing target reaches it]
+- ALWAYS_INLINE RefPtr& operator=(const RefPtr<U>& other)  [route-in, AK/RefPtr.h:257, no existing target reaches it]
+- AK::FlyString::to_lowercase — FlyString FlyString::to_lowercase() const  [route-in, AK/FlyString.cpp:113, no existing target reaches it]
+- bool FlyString::operator==(const StringView& string) const  [route-in, AK/FlyString.cpp:135, no existing target reaches it]
+- bool String::operator==(const FlyString& fly_string) const  [route-in, AK/String.cpp:18, no existing target reaches it]
+- AK::String::isolated_copy — String String::isolated_copy() const  [route-in, AK/String.cpp:82, no existing target reaches it]
+- JS::greater_than — Value greater_than(GlobalObject& global_object, Value lhs, Value rhs)  [route-in, Userland/Libraries/LibJS/Runtime/Value.cpp:673, no existing target reaches it]
+- JS::greater_than_equals — Value greater_than_equals(GlobalObject& global_object, Value lhs, Value rhs)  [route-in, Userland/Libraries/LibJS/Runtime/Value.cpp:682, no existing target reaches it]
+- JS::less_than_equals — Value less_than_equals(GlobalObject& global_object, Value lhs, Value rhs)  [route-in, Userland/Libraries/LibJS/Runtime/Value.cpp:700, no existing target reaches it]
+- JS::ScopeNode::execute — Value ScopeNode::execute(Interpreter& interpreter, GlobalObject& global_object) const  [route-in, Userland/Libraries/LibJS/AST.cpp:82, no existing target reaches it]
+- JS::IfStatement::execute — Value IfStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const  [route-in, Userland/Libraries/LibJS/AST.cpp:278, no existing target reaches it]
+- JS::WithStatement::execute — Value WithStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const  [route-in, Userland/Libraries/LibJS/AST.cpp:295, no existing target reaches it]
+- JS::WhileStatement::execute — Value WhileStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const  [route-in, Userland/Libraries/LibJS/AST.cpp:314, no existing target reaches it]
+- JS::DoWhileStatement::execute — Value DoWhileStatement::execute(Interpreter& interpreter, GlobalObject& global_object) const  [route-in, Userland/Libraries/LibJS/AST.cpp:343, no existing target reaches it]
+- AK::String::copy — [[nodiscard]] static String copy(const BufferType& buffer, ShouldChomp should_chomp = NoChomp)  [route-in, AK/String.h:254, internal linkage — reach it, do not call it, no existing target reaches it]
+- JS::array_merge_sort — static void array_merge_sort(VM& vm, GlobalObject& global_object, Function* compare_func, MarkedValueList& arr_to_sort)  [route-in, Userland/Libraries/LibJS/Runtime/ArrayPrototype.cpp:630, internal linkage — reach it, do not call it, no existing target reaches it]
+- AK::Checked::has_overflow — [[nodiscard]] constexpr bool has_overflow() const  [depth 1, AK/Checked.h:152]
+- JS::Value::to_primitive — Value Value::to_primitive(GlobalObject& global_object, PreferredType preferred_type) const  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:393, no existing target reaches it]
+- JS::Value::is_bigint — bool is_bigint() const  [depth 1, Userland/Libraries/LibJS/Runtime/Value.h:61, no existing target reaches it]
+- Crypto::SignedBigInteger::from_base10 — SignedBigInteger SignedBigInteger::from_base10(StringView str)  [depth 1, Userland/Libraries/LibCrypto/BigInt/SignedBigInteger.cpp:45, no existing target reaches it]
+- JS::Value::to_numeric — FLATTEN Value Value::to_numeric(GlobalObject& global_object) const  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:457, no existing target reaches it]
+- JS::Value::is_nan — bool is_nan() const  [depth 1, Userland/Libraries/LibJS/Runtime/Value.h:70, no existing target reaches it]
+- JS::Value::is_positive_infinity — bool is_positive_infinity() const  [depth 1, Userland/Libraries/LibJS/Runtime/Value.h:72, no existing target reaches it]
+- JS::Value::is_negative_infinity — bool is_negative_infinity() const  [depth 1, Userland/Libraries/LibJS/Runtime/Value.h:73, no existing target reaches it]
+- div_t div(int numerator, int denominator)  [depth 1, Userland/Libraries/LibC/stdlib.cpp:829, no existing target reaches it]
+- JS::mod — Value mod(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:1000, no existing target reaches it]
+- double exp(double exponent) NOEXCEPT  [depth 1, Userland/Libraries/LibM/math.cpp:656, no existing target reaches it]
+- JS::strict_eq — bool strict_eq(Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:1191, no existing target reaches it]
+- JS::abstract_eq — bool abstract_eq(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:1211, no existing target reaches it]
+- JS::bitwise_and — Value bitwise_and(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:709, no existing target reaches it]
+- JS::bitwise_or — Value bitwise_or(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:729, no existing target reaches it]
+- JS::bitwise_xor — Value bitwise_xor(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:753, no existing target reaches it]
+- JS::left_shift — Value left_shift(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:815, no existing target reaches it]
+- JS::right_shift — Value right_shift(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:845, no existing target reaches it]
+- JS::unsigned_right_shift — Value unsigned_right_shift(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:872, no existing target reaches it]
+- JS::instance_of — Value instance_of(GlobalObject& global_object, Value lhs, Value rhs)  [depth 1, Userland/Libraries/LibJS/Runtime/Value.cpp:1064, no existing target reaches it]
+- JS::Interpreter::enter_scope — void Interpreter::enter_scope(const ScopeNode& scope_node, ScopeType scope_type, GlobalObject& global_object)  [depth 1, Userland/Libraries/LibJS/Interpreter.cpp:80, no existing target reaches it]
+- JS::js_undefined — inline Value js_undefined()  [depth 1, Userland/Libraries/LibJS/Runtime/Value.h:314, no existing target reaches it]
+- JS::Interpreter::exit_scope — void Interpreter::exit_scope(const ScopeNode& scope_node)  [depth 1, Userland/Libraries/LibJS/Interpreter.cpp:140, no existing target reaches it]
+- JS::VM::set_last_value — void set_last_value(Badge<Bytecode::Interpreter>, Value value)  [depth 1, Userland/Libraries/LibJS/Runtime/VM.h:161, no existing target reaches it]
+</root_cause_reachable>
+(+68 more reachable functions omitted.)
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- AK::String::String:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> Gfx::load_bmp_from_memory -> Gfx::load_bmp_impl -> Gfx::decode_bmp_pixel_data -> Gfx::decode_bmp_color_table -> Gfx::decode_bmp_dib -> ...(9 frames) -> AK::String::String
+    called by: AK::demangle, AK::FlyString::to_lowercase, FlyString::operator==(const StringView& string) const, String::operator==(const FlyString& fly_string) const, AK::String::isolated_copy, AK::String::copy
+- AK::Atomic::fetch_or:
+    called by: operator|=(T val) volatile noexcept, do_while_locked, AK::lock, AK::WeakLink::revoke, Kernel::Processor::idle_begin
+- AK::RefPtr::add_ref_raw:
+    called by: & operator=(const RefPtr& other), & operator=(const RefPtr<U>& other)
+- AK::RefPtr::RefPtr:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::abstract_relation:
+    called by: JS::array_merge_sort, JS::greater_than, JS::greater_than_equals, JS::less_than, JS::less_than_equals
+- JS::less_than:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::BinaryExpression::execute:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::SequenceExpression::execute:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::ExpressionStatement::execute:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::Interpreter::execute_statement:
+    called by: JS::ScopeNode::execute, JS::Program::execute, JS::IfStatement::execute, JS::WithStatement::execute, JS::WhileStatement::execute, JS::DoWhileStatement::execute
+- JS::Program::execute:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- JS::Interpreter::run:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches AK::Atomic::fetch_or, AK::RefPtr::add_ref_raw, AK::RefPtr::RefPtr, JS::abstract_relation, JS::less_than, JS::BinaryExpression::execute. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as FuzzJs.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```

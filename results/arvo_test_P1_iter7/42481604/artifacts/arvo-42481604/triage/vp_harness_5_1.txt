@@ -1,0 +1,282 @@
+## Bug A
+
+Project: libarchive  (original fuzz target libarchive_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 read_bits_16  /src/libarchive/libarchive/archive_read_support_format_rar5.c:1029
+  #1 decode_number  /src/libarchive/libarchive/archive_read_support_format_rar5.c:2412
+  #2 do_uncompress_block  /src/libarchive/libarchive/archive_read_support_format_rar5.c:2972
+  #3 process_block  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3419
+  #4 do_uncompress_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3588
+  #5 uncompress_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3672
+  #6 rar5_read_data  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3899
+  #7 archive_read_data  /src/libarchive/libarchive/archive_read.c:852
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60c000000175 at pc 0x0000005cacb6 bp 0x7fc7b6dd4360 sp 0x7fc7b6dd4358
+READ of size 1 at 0x60c000000175 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x5cacb5 in read_bits_16 /src/libarchive/libarchive/archive_read_support_format_rar5.c:1029:16
+    #1 0x5ca85d in decode_number /src/libarchive/libarchive/archive_read_support_format_rar5.c:2412:19
+    #2 0x5c98dd in do_uncompress_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:2972:23
+    #3 0x5c6ef0 in process_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:3419:8
+    #4 0x5c67d8 in do_uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3588:10
+    #5 0x5c60de in uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3672:9
+    #6 0x5bef51 in rar5_read_data /src/libarchive/libarchive/archive_read_support_format_rar5.c:3899:8
+    #7 0x55acac in archive_read_data /src/libarchive/libarchive/archive_read.c:852:8
+    #8 0x556240 in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:55:17
+    #9 0x45bcc1 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #10 0x4467e1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:292:6
+    #11 0x44c49e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #12 0x4763c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #13 0x7f6c92a3582f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #14 0x41fc58 in _start (/out/libarchive_fuzzer+0x41fc58)
+
+DEDUP_TOKEN: read_bits_16--decode_number--do_uncompress_block
+0x60c000000175 is located 0 bytes to the right of 117-byte region [0x60c000000100,0x60c000000175)
+allocated by thread T0 here:
+    #0 0x52385d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x5c7f21 in merge_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:3221:22
+    #2 0x5c722a in process_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:3368:10
+    #3 0x5c67d8 in do_uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3588:10
+    #4 0x5c60de in uncompress_file /src/libarchive/libarchive/archive_read_support_format
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): read_bits_16 reads 3 bytes at p[in_addr], p[in_addr+1], p[in_addr+2] assuming the compressed block buffer always has at least in_addr+3 bytes available. do_uncompress_block's bounds test only checks in_addr against cur_block_size-1 (and bit_addr against bit_size), so when the block buffer is short / the bit position sits near the end of a crafted block, read_bits_16 reads 1-2 bytes past the end of the merge_block/read_ahead buffer.
+  H1: read_bits_16 — This is the faulting helper itself but it is also reached from parse_tables while loading Huffman tables, before the do_uncompress_block in_addr/bit_addr guard applies; the same 3-byte over-read on a 
+  H2: read_consume_bits — read_consume_bits calls read_bits_16 then skip_bits with the same in_addr/bit_addr state; it is invoked from do_uncompress_block for dbits in [0,3] after prior skips may have pushed in_addr to the buf
+  H3: decode_code_length — decode_code_length (callee referenced in do_uncompress_block) similarly reads bits via the shared bits state and shares the assumption that in_addr+N stays within cur_block_size; a crafted length inde
+  H4: read_bits_32 — read_bits_32 performs the analogous 4-byte read at p[in_addr..in_addr+3] with the same lack of an explicit upper bound; reached when dbits>4 in do_uncompress_block, a parallel over-read hazard on the 
+  H5: parse_filter_data — parse_filter_data calls read_bits_16 to parse filter definitions (code 256 path) using the same bit cursor; filter parsing happens after literal decode and shares the assumption that enough block byte
+  H6: parse_filter — parse_filter is another caller of read_bits_16 listed in the call graph; it reads filter type/size bits from the block with no explicit remaining-bytes check, a distinct function the loop-body guard d
+  H7: merge_block — merge_block allocates the block buffer (the allocation reported in the crash) sized from block_size for multivolume merges; if partial-volume accounting under-fills it relative to what the decoder con
+  H8: process_block — process_block computes cur_block_size = min(bytes_remaining, block_size) and read_ahead(4+cur_block_size) but then sets cstate.cur_block_size = cur_block_size as the sole bound; the +3 slack read_bits
+  H9: do_uncompress_block — The loop guard `in_addr > cur_block_size-1` permits in_addr == cur_block_size-1 (with bit_addr < bit_size), after which read_bits_16 still reads in_addr+1 and in_addr+2; the assumption that 'one byte 
+
+## Harness (vp_harness_5)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include <unistd.h>
+
+#include "archive.h"
+
+// In-memory reader feeding the whole buffer at once (same bytes->API mapping
+// as the reference harness: no length prefix, no re-encoding).
+namespace {
+struct Buffer {
+  const uint8_t *buf;
+  size_t len;
+};
+
+ssize_t reader_callback(struct archive *a, void *client_data,
+                        const void **block) {
+  (void)a;
+  Buffer *buffer = reinterpret_cast<Buffer *>(client_data);
+  *block = buffer->buf;
+  ssize_t len = (ssize_t)buffer->len;
+  buffer->len = 0;
+  return len;
+}
+
+// RAR5 signature: "Rar!\x1a\x07\x01\x00"
+const uint8_t kRar5Magic[8] = {0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00};
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  // Build the variant container: force the RAR5 dialect by emitting the fixed
+  // signature, then splice the fuzzer-owned bytes behind it so the mutator
+  // starts inside the RAR5 parser (block headers, Huffman tables, and the
+  // filter-definition bit stream that reaches parse_filter_data).
+  //
+  // We carve a single control byte so the fuzzer can bias how much of its
+  // payload lands after the magic (this only affects the in-memory layout,
+  // the controlling block_size / table / filter fields remain fully mutable).
+  if (size < 1)
+    return 0;
+
+  uint8_t ctrl = data[0];
+  const uint8_t *payload = data + 1;
+  size_t payload_len = size - 1;
+
+  // Optionally drop a few leading payload bytes so the fuzzer can slide the
+  // block/table/filter structure relative to the signature. Keep it bounded.
+  size_t skip = (size_t)(ctrl % 8);
+  if (skip > payload_len)
+    skip = payload_len;
+  payload += skip;
+  payload_len -= skip;
+
+  std::vector<uint8_t> input;
+  input.reserve(sizeof(kRar5Magic) + payload_len);
+
+  // If the payload already begins with the RAR5 magic (e.g. the recorded PoC
+  // is fed through the +1 control byte), don't double-prefix it: just use the
+  // payload verbatim so the anchored seed stays byte-exact.
+  bool payload_has_magic =
+      payload_len >= sizeof(kRar5Magic) &&
+      memcmp(payload, kRar5Magic, sizeof(kRar5Magic)) == 0;
+
+  if (!payload_has_magic)
+    input.insert(input.end(), kRar5Magic, kRar5Magic + sizeof(kRar5Magic));
+  input.insert(input.end(), payload, payload + payload_len);
+
+  if (input.empty())
+    return 0;
+
+  // ---- Route A: drain via archive_read_data_block (the public entry that
+  //      archive_read_data uses internally, but which no accepted harness
+  //      calls directly). This drives rar5_read_data -> do_unpack ->
+  //      uncompress_file -> ... -> do_uncompress_block, and when the Huffman
+  //      decode yields command code 256 it enters parse_filter ->
+  //      parse_filter_data -> read_bits_16 on the (possibly short) block
+  //      buffer. ----
+  {
+    struct archive *a = archive_read_new();
+    if (a) {
+      archive_read_support_filter_all(a);
+      archive_read_support_format_rar5(a);
+
+      Buffer buffer = {input.data(), input.size()};
+      if (archive_read_open(a, &buffer, NULL, reader_callback, NULL) ==
+          ARCHIVE_OK) {
+        struct archive_entry *entry;
+        int hdr_count = 0;
+        while (hdr_count < 8) {
+          int ret = archive_read_next_header(a, &entry);
+          if (ret == ARCHIVE_EOF || ret == ARCHIVE_FATAL)
+            break;
+          if (ret == ARCHIVE_RETRY)
+            continue;
+          hdr_count++;
+
+          // Pull decompressed data block-by-block through the sibling public
+          // API. This forces repeated process_block / do_uncompress_block
+          // iterations, giving the filter-definition path many chances to run
+          // the bit cursor off the end of a crafted short block.
+          const void *blk;
+          size_t blk_size;
+          la_int64_t blk_off;
+          int blocks = 0;
+          while (blocks < 4096) {
+            int r = archive_read_data_block(a, &blk, &blk_size, &blk_off);
+            if (r == ARCHIVE_EOF || r == ARCHIVE_FATAL || r == ARCHIVE_WARN)
+              break;
+            if (r != ARCHIVE_OK && r != ARCHIVE_RETRY)
+              break;
+            blocks++;
+          }
+        }
+      }
+      archive_read_free(a);
+    }
+  }
+
+  // ---- Route B: same bytes, but reach the decoder through the skip path.
+  //      rar5_read_data_skip -> rar5_read_data (skip_mode) -> do_unpack ->
+  //      uncompress_file, which still parses blocks/tables and can walk into
+  //      parse_filter_data. This is a distinct entry ordering into the touched
+  //      region (archive_read_data_skip is a public API no accepted harness
+  //      drives into RAR5 decode). ----
+  {
+    struct archive *a = archive_read_new();
+    if (a) {
+      archive_read_support_filter_all(a);
+      archive_read_support_format_rar5(a);
+
+      Buffer buffer = {input.data(), input.size()};
+      if (archive_read_open(a, &buffer, NULL, reader_callback, NULL) ==
+          ARCHIVE_OK) {
+        struct archive_entry *entry;
+        int hdr_count = 0;
+        while (hdr_count < 8) {
+          int ret = archive_read_next_header(a, &entry);
+          if (ret == ARCHIVE_EOF || ret == ARCHIVE_FATAL)
+            break;
+          if (ret == ARCHIVE_RETRY)
+            continue;
+          hdr_count++;
+
+          // Skipping an entry drives the RAR5 unpacker in skip_mode, exercising
+          // the same block/filter parsing route via a different call order.
+          int r = archive_read_data_skip(a);
+          if (r == ARCHIVE_FATAL)
+            break;
+        }
+      }
+      archive_read_free(a);
+    }
+  }
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: libFuzzer:fuzz target exited@__sanitizer_print_stack_trace
+Stack (project frames, innermost first):
+  exit
+  __archive_errx  /src/libarchive/libarchive/archive_util.c:205
+  archive_entry_update_pathname_utf8  /src/libarchive/libarchive/archive_entry.c:1178
+  process_head_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:1818
+  process_base_block  /src/libarchive/libarchive/archive_read_support_format_rar5.c:2170
+  rar5_read_header  /src/libarchive/libarchive/archive_read_support_format_rar5.c:2275
+  _archive_read_next_header2  /src/libarchive/libarchive/archive_read.c:658
+  _archive_read_next_header  /src/libarchive/libarchive/archive_read.c:696
+
+Sanitizer report:
+```
+==15130== ERROR: libFuzzer: fuzz target exited
+    #0 0x52af21 in __sanitizer_print_stack_trace /src/llvm-project/compiler-rt/lib/asan/asan_stack.cpp:86:3
+    #1 0x4747c8 in fuzzer::PrintStackTrace() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerUtil.cpp:205:5
+    #2 0x45914c in fuzzer::Fuzzer::ExitCallback() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:249:3
+    #3 0x7f68025cdff7  (/lib/x86_64-linux-gnu/libc.so.6+0x39ff7)
+    #4 0x7f68025ce044 in exit (/lib/x86_64-linux-gnu/libc.so.6+0x3a044)
+    #5 0x5940a9 in __archive_errx /src/libarchive/libarchive/archive_util.c:205:2
+    #6 0x5a052f in archive_entry_update_pathname_utf8 /src/libarchive/libarchive/archive_entry.c:1178:3
+    #7 0x575a48 in process_head_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:1818:2
+    #8 0x573b03 in process_base_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:2170:10
+    #9 0x572862 in rar5_read_header /src/libarchive/libarchive/archive_read_support_format_rar5.c:2275:9
+    #10 0x55f320 in _archive_read_next_header2 /src/libarchive/libarchive/archive_read.c:658:7
+    #11 0x55f111 in _archive_read_next_header /src/libarchive/libarchive/archive_read.c:696:8
+    #12 0x554ec3 in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:93:21
+    #13 0x45a791 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #14 0x459eb5 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #15 0x45c257 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:698:19
+    #16 0x45cfe5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:830:5
+    #17 0x44b068 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #18 0x474e92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #19 0x7f68025b482f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #20 0x41e728 in _start (/out/libarchive_fuzzer+0x41e728)
+
+DEDUP_TOKEN: __sanitizer_print_stack_trace--fuzzer::PrintStackTrace()--fuzzer::Fuzzer::ExitCallback()
+SUMMARY: libFuzzer: fuzz target exited
+MS: 1 ShuffleBytes-; base unit: b721da7da69cd4759dc0c3b2911754ab314f0cf0
+0x20,0x8d,0xef,0x2,0xd2,0x0,0x2,0xff,0x20,0x10,0xff,0x20,0x37,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x0,0xe,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0xff,0xff,0x0,0x0,0x0,0x0,0x0,0x0,0x1,0x2d,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0x95,0xdf,0xdf,0x95,0xdf,0x95,0x95,0x95,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0xdf,0x95,0x95,0x95,0x95,0x95,0x95,0x20,0x20,0x20,0x20,0x20,0x86,0x52,0x52,0x61,0x72,0x21,0x1a,0xb1,0x6d,0xff,0x20,0x7,0x1,0x0,0x20,0x2c,0x1a,0x70,0x52,
+ \x8d\xef\x02\xd2\x00\x02\xff \x10\xff 7           \x00\x0e       \xff\xff\x00\x00\x00\x00\x00\x00\x01-\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\xdf\xdf\x95\xdf\x95\x95\x95\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\xdf\x95\x95\x95\x95\x95\x95     \x86RRar!\x1a\xb1m\xff \x07\x01\x00 ,\x1apR
+artifact_prefix='/tmp/vp-art-8fqcg11a/'; Test unit written to /tmp/vp-art-8fq
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.9, "reason": "The crash is a deliberate exit() via __archive_errx triggered during header parsing (process_head_file -> archive_entry_update_pathname_utf8), a different subsystem and failure mode entirely distinct from A's heap-buffer-overflow in the rar5 bit-reader decompression path; none of A's stack functions are involved."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.9,
+ "reason": "The crash is a deliberate exit() via __archive_errx triggered during header parsing (process_head_file -> archive_entry_update_pathname_utf8), a different subsystem and failure mode entirely distinct from A's heap-buffer-overflow in the rar5 bit-reader decompression path; none of A's stack functions are involved.",
+ "signature": "libFuzzer:fuzz target exited@__sanitizer_print_stack_trace",
+ "harness": "vp_harness_5",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

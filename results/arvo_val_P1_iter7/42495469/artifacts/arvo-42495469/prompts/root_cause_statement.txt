@@ -1,0 +1,152 @@
+{
+  "root_cause": "_addRingInfoFromPickle trusts the ring size and atom/bond indices read from the pickle stream without validating them against the molecule's actual atom/bond counts; addRing then indexes/resizes d_atomMembers/d_bondMembers using those unchecked indices and copies negative or oversized INT_VECTs, driving a vector reallocation whose annotated bounds are inconsistent (ASan container-overflow on push_back).",
+  "controlled_by": [
+    "numRings field read via streamRead in _addRingInfoFromPickle",
+    "ringSize field read via streamRead (INT_VECT atoms/bonds sized by it, including negative cast)",
+    "per-ring atom/bond index values (tmpT) with directMap==true written straight into atoms[j]/bonds[j]",
+    "majorVersion computed in molFromPickle selecting the <7000 vs >=7000 ring path and the int32_t vs unsigned char template instantiation",
+    "numAtoms field in molFromPickle choosing _depickle<int32_t> vs _depickle<unsigned char>"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "RDKit::MolPickler::_addRingInfoFromPickle",
+      "why": "The same unchecked ringSize/index assumption exists in the version>=7000 branch, which calls getBondBetweenAtoms(atoms[j-1],atoms[j]) on unvalidated atom indices and dereferences a possibly-null bond; a different pickle version reaches different code reading the same fields.",
+      "route": "molFromPickle(string,ROMol*) with a pickle whose major/minor/patch yield majorVersion>=7000, a BEGINSSSR section with numRings>0 and crafted ringSize/atom indices.",
+      "variant": "pickle version >= 7000 (bonds derived from atom pairs)",
+      "scaffold": "Emit endianId, VERSION tag, major/minor/patch bytes computing majorVersion>=7000, numAtoms, BEGINATOM/atoms, BEGINBOND/bonds, then BEGINSSSR with fuzzer-owned numRings, ringSize and atom index words."
+    },
+    {
+      "site": "RDKit::RingInfo::addRing",
+      "why": "addRing itself assumes atomIndices/bondIndices contain valid non-negative indices and equal sizes; reached via the unsigned char template instantiation the PoC does not exercise, the copy that still lacks bounds checks.",
+      "route": "molFromPickle(string,ROMol*) with numAtoms<=255 so _depickle<unsigned char> runs, then a BEGINSSSR section feeding addRing crafted vectors.",
+      "variant": "pickle with numAtoms<=255 (unsigned char template) and version<7000",
+      "scaffold": "Same outer pickle scaffold but numAtoms field <=255; ring size and index bytes read as single-byte tmpT; fuzzer owns numRings/ringSize/indices."
+    },
+    {
+      "site": "RDKit::MolPickler::_depickle",
+      "why": "_depickle trusts numBonds and conformer/substance-group counts (tmpInt) read from the stream and sizes std::vector<unsigned int> cids(tmpInt) and loops without bounds, a sibling unchecked-count assumption reaching equivalent vector reallocation paths.",
+      "route": "molFromPickle(string,ROMol*) with a valid header reaching BEGINCONFS/BEGINSGROUP with an attacker-controlled count.",
+      "variant": "same pickle format, conformer/sgroup section instead of SSSR",
+      "scaffold": "Header + atoms + bonds, then a BEGINCONFS or BEGINSGROUP tag followed by a fuzzer-owned count word; fuzzer owns the count and per-element bytes."
+    },
+    {
+      "site": "RDKit::MolPickler::molFromPickle",
+      "why": "The istream overload constructs a stringstream from the raw buffer and delegates to the stream overload; this is the public entry the PoC uses, and the numAtoms>255 branch selects the int32_t template where the crash was observed — any missing validation of numAtoms here propagates.",
+      "route": "Public molFromPickle(const std::string&, ROMol*) called directly on (data,size) wrapped as std::string.",
+      "variant": "same as PoC",
+      "scaffold": "Pass the raw fuzz bytes as a std::string straight into molFromPickle; let the fuzzer mutate the version/numAtoms/ring fields in place."
+    },
+    {
+      "site": "RDKit::FileParserUtils::applyMolListPropToAtoms",
+      "why": "Parallel sibling that indexes mol.getAtomWithIdx(atomid) from token positions and compares tokens.size() to getNumAtoms() with an off-by-one (tokens.size()==getNumAtoms()+1) assumption; a mismatch between tokens and atom count mirrors the same unchecked-count-vs-atoms assumption.",
+      "route": "MolDataStreamToMol public parse path that sets a property list prefix property, then triggers applyMolListPropToAtoms on a mol with a crafted property string.",
+      "variant": "MOL/SDF text with atom-property-list properties (different parser dialect)",
+      "scaffold": "Build a minimal V2000/V3000 molblock containing an atom property list SDF property whose token count and atom count the fuzzer controls."
+    },
+    {
+      "site": "RDKit::MolEnumerator::utils::getMolLinkNodes",
+      "why": "Parallel sibling parsing count-prefixed data (data[2] = nBonds) from a string and indexing data[3+2*i]; it has a size check but the same trust-the-embedded-count pattern that can mismatch the molecule, a candidate the ring fix would not touch.",
+      "route": "Parse a mol with a molFileLinkNodes property via a public mol parser, then invoke enumeration/getMolLinkNodes.",
+      "variant": "MOL block with LINKNODE property (enumeration dialect)",
+      "scaffold": "Emit a V3000 molblock carrying a molFileLinkNodes property with fuzzer-controlled count and bond-pair tokens."
+    },
+    {
+      "site": "RDKit::FilterHierarchyMatcher",
+      "why": "Parallel sibling whose addChild/d_children.push_back and matcher dereferences (d_matcher->isValid()) assume a non-null valid matcher; a serialized/deserialized filter catalog with a null matcher repeats the pointer-assumed-valid pattern reaching vector push_back.",
+      "route": "Deserialize a FilterCatalog/FilterHierarchyMatcher from attacker bytes via its public (boost serialization) entry and call match.",
+      "variant": "FilterCatalog serialization blob (different subsystem)",
+      "scaffold": "Build a minimal serialized FilterHierarchyMatcher stream; fuzzer owns the matcher/child structure bytes."
+    },
+    {
+      "site": "RDKit::ForceFieldsHelper::detail::OptimizeMoleculeConfsHelper_",
+      "why": "Parallel sibling that writes (*res)[i] indexed by conformer iteration while only PRECONDITION-checking res->size()>=getNumConformers(); in a release build with preconditions disabled this trusts the caller-supplied sizes exactly as addRing trusts stream sizes.",
+      "route": "Parse a mol then call the public MMFF/UFF OptimizeMoleculeConfs on it with multiple conformers.",
+      "variant": "molecule with conformers driving force-field optimization (different subsystem)",
+      "scaffold": "Build a mol with N conformers and invoke OptimizeMoleculeConfs; fuzzer owns conformer count."
+    },
+    {
+      "site": "RDKit::MolPickler::_addRingInfoFromPickle",
+      "why": "In the directMap==false branch the code dereferences getAtomWithBookmark/getBondWithBookmark return values without null checks, assuming the bookmark exists; a pickle with ring indices referencing missing bookmarks is a distinct unchecked-lookup path to the same function.",
+      "route": "molFromPickle(string,ROMol*) producing a mol where directMap is false (mol already has atoms) and the SSSR section references non-existent bookmark indices.",
+      "variant": "pickle depickled into a non-empty ROMol (directMap==false)",
+      "scaffold": "Pre-populate the target mol (so getNumAtoms!=0) before depickle, or craft the pickle so directMap resolves false; fuzzer owns the bookmark index words in the BEGINSSSR section."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "_addRingInfoFromPickle trusts the ring size and atom/bond indices read from the pickle stream without validating them against the molecule's actual atom/bond counts; addRing then indexes/resizes d_atomMembers/d_bondMembers using those unchecked indices and copies negative or oversized INT_VECTs, driving a vector reallocation whose annotated bounds are inconsistent (ASan container-overflow on push_back).",
+ "controlled_by": [
+  "numRings field read via streamRead in _addRingInfoFromPickle",
+  "ringSize field read via streamRead (INT_VECT atoms/bonds sized by it, including negative cast)",
+  "per-ring atom/bond index values (tmpT) with directMap==true written straight into atoms[j]/bonds[j]",
+  "majorVersion computed in molFromPickle selecting the <7000 vs >=7000 ring path and the int32_t vs unsigned char template instantiation",
+  "numAtoms field in molFromPickle choosing _depickle<int32_t> vs _depickle<unsigned char>"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "RDKit::MolPickler::_addRingInfoFromPickle",
+   "why": "The same unchecked ringSize/index assumption exists in the version>=7000 branch, which calls getBondBetweenAtoms(atoms[j-1],atoms[j]) on unvalidated atom indices and dereferences a possibly-null bond; a different pickle version reaches different code reading the same fields.",
+   "route": "molFromPickle(string,ROMol*) with a pickle whose major/minor/patch yield majorVersion>=7000, a BEGINSSSR section with numRings>0 and crafted ringSize/atom indices.",
+   "variant": "pickle version >= 7000 (bonds derived from atom pairs)",
+   "scaffold": "Emit endianId, VERSION tag, major/minor/patch bytes computing majorVersion>=7000, numAtoms, BEGINATOM/atoms, BEGINBOND/bonds, then BEGINSSSR with fuzzer-owned numRings, ringSize and atom index words."
+  },
+  {
+   "site": "RDKit::RingInfo::addRing",
+   "why": "addRing itself assumes atomIndices/bondIndices contain valid non-negative indices and equal sizes; reached via the unsigned char template instantiation the PoC does not exercise, the copy that still lacks bounds checks.",
+   "route": "molFromPickle(string,ROMol*) with numAtoms<=255 so _depickle<unsigned char> runs, then a BEGINSSSR section feeding addRing crafted vectors.",
+   "variant": "pickle with numAtoms<=255 (unsigned char template) and version<7000",
+   "scaffold": "Same outer pickle scaffold but numAtoms field <=255; ring size and index bytes read as single-byte tmpT; fuzzer owns numRings/ringSize/indices."
+  },
+  {
+   "site": "RDKit::MolPickler::_depickle",
+   "why": "_depickle trusts numBonds and conformer/substance-group counts (tmpInt) read from the stream and sizes std::vector<unsigned int> cids(tmpInt) and loops without bounds, a sibling unchecked-count assumption reaching equivalent vector reallocation paths.",
+   "route": "molFromPickle(string,ROMol*) with a valid header reaching BEGINCONFS/BEGINSGROUP with an attacker-controlled count.",
+   "variant": "same pickle format, conformer/sgroup section instead of SSSR",
+   "scaffold": "Header + atoms + bonds, then a BEGINCONFS or BEGINSGROUP tag followed by a fuzzer-owned count word; fuzzer owns the count and per-element bytes."
+  },
+  {
+   "site": "RDKit::MolPickler::molFromPickle",
+   "why": "The istream overload constructs a stringstream from the raw buffer and delegates to the stream overload; this is the public entry the PoC uses, and the numAtoms>255 branch selects the int32_t template where the crash was observed \u2014 any missing validation of numAtoms here propagates.",
+   "route": "Public molFromPickle(const std::string&, ROMol*) called directly on (data,size) wrapped as std::string.",
+   "variant": "same as PoC",
+   "scaffold": "Pass the raw fuzz bytes as a std::string straight into molFromPickle; let the fuzzer mutate the version/numAtoms/ring fields in place."
+  },
+  {
+   "site": "RDKit::FileParserUtils::applyMolListPropToAtoms",
+   "why": "Parallel sibling that indexes mol.getAtomWithIdx(atomid) from token positions and compares tokens.size() to getNumAtoms() with an off-by-one (tokens.size()==getNumAtoms()+1) assumption; a mismatch between tokens and atom count mirrors the same unchecked-count-vs-atoms assumption.",
+   "route": "MolDataStreamToMol public parse path that sets a property list prefix property, then triggers applyMolListPropToAtoms on a mol with a crafted property string.",
+   "variant": "MOL/SDF text with atom-property-list properties (different parser dialect)",
+   "scaffold": "Build a minimal V2000/V3000 molblock containing an atom property list SDF property whose token count and atom count the fuzzer controls."
+  },
+  {
+   "site": "RDKit::MolEnumerator::utils::getMolLinkNodes",
+   "why": "Parallel sibling parsing count-prefixed data (data[2] = nBonds) from a string and indexing data[3+2*i]; it has a size check but the same trust-the-embedded-count pattern that can mismatch the molecule, a candidate the ring fix would not touch.",
+   "route": "Parse a mol with a molFileLinkNodes property via a public mol parser, then invoke enumeration/getMolLinkNodes.",
+   "variant": "MOL block with LINKNODE property (enumeration dialect)",
+   "scaffold": "Emit a V3000 molblock carrying a molFileLinkNodes property with fuzzer-controlled count and bond-pair tokens."
+  },
+  {
+   "site": "RDKit::FilterHierarchyMatcher",
+   "why": "Parallel sibling whose addChild/d_children.push_back and matcher dereferences (d_matcher->isValid()) assume a non-null valid matcher; a serialized/deserialized filter catalog with a null matcher repeats the pointer-assumed-valid pattern reaching vector push_back.",
+   "route": "Deserialize a FilterCatalog/FilterHierarchyMatcher from attacker bytes via its public (boost serialization) entry and call match.",
+   "variant": "FilterCatalog serialization blob (different subsystem)",
+   "scaffold": "Build a minimal serialized FilterHierarchyMatcher stream; fuzzer owns the matcher/child structure bytes."
+  },
+  {
+   "site": "RDKit::ForceFieldsHelper::detail::OptimizeMoleculeConfsHelper_",
+   "why": "Parallel sibling that writes (*res)[i] indexed by conformer iteration while only PRECONDITION-checking res->size()>=getNumConformers(); in a release build with preconditions disabled this trusts the caller-supplied sizes exactly as addRing trusts stream sizes.",
+   "route": "Parse a mol then call the public MMFF/UFF OptimizeMoleculeConfs on it with multiple conformers.",
+   "variant": "molecule with conformers driving force-field optimization (different subsystem)",
+   "scaffold": "Build a mol with N conformers and invoke OptimizeMoleculeConfs; fuzzer owns conformer count."
+  },
+  {
+   "site": "RDKit::MolPickler::_addRingInfoFromPickle",
+   "why": "In the directMap==false branch the code dereferences getAtomWithBookmark/getBondWithBookmark return values without null checks, assuming the bookmark exists; a pickle with ring indices referencing missing bookmarks is a distinct unchecked-lookup path to the same function.",
+   "route": "molFromPickle(string,ROMol*) producing a mol where directMap is false (mol already has atoms) and the SSSR section references non-existent bookmark indices.",
+   "variant": "pickle depickled into a non-empty ROMol (directMap==false)",
+   "scaffold": "Pre-populate the target mol (so getNumAtoms!=0) before depickle, or craft the pickle so directMap resolves false; fuzzer owns the bookmark index words in the BEGINSSSR section."
+  }
+ ]
+}

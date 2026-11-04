@@ -1,0 +1,193 @@
+## Bug A
+
+Project: libredwg  (original fuzz target llvmfuzz)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 memcpy  /usr/include/x86_64-linux-gnu/bits/string_fortified.h:34
+  #1 decode_preR13_entities  /src/libredwg/src/decode.c:6898
+  #2 decode_preR13  /src/libredwg/src/decode_r11.c:728
+  #3 dwg_decode  /src/libredwg/src/decode.c:218
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x615000000770 at pc 0x00000052e421 bp 0x7ff782034ed0 sp 0x7ff7820346a0
+READ of size 8406 at 0x615000000770 thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x52e420 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x7d01b0 in memcpy /usr/include/x86_64-linux-gnu/bits/string_fortified.h:34:10
+    #2 0x7d01b0 in decode_preR13_entities /src/libredwg/src/decode.c:6898:31
+    #3 0x11a3440 in decode_preR13 /src/libredwg/src/decode_r11.c:728:12
+    #4 0x58f183 in dwg_decode /src/libredwg/src/decode.c:218:17
+    #5 0x56c74a in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:95:11
+    #6 0x43df03 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #7 0x429662 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #8 0x42ef0c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #9 0x458442 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7fc7a02d4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+    #11 0x41f82d in _start (/out/llvmfuzz+0x41f82d)
+
+DEDUP_TOKEN: __asan_memcpy--memcpy--decode_preR13_entities
+0x615000000770 is located 0 bytes to the right of 496-byte region [0x615000000580,0x615000000770)
+allocated by thread T0 here:
+    #0 0x52f096 in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x4ada97 in operator new(unsigned long) cxa_noexception.cpp
+    #2 0x429662 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #3 0x42ef0c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #4 0x458442 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7fc7a02d4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+
+DEDUP_TOKEN: __interceptor_malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): decode_preR13_entities trusts the entities section bounds (entities_start/entities_end and the derived size) read from the file header without validating them against the actual dat buffer size; a read of `size` bytes via bit_read_TF/memcpy can run past the end of the input buffer when size exceeds the remaining data.
+  H1: decode_preR13_entities — Reached again for the BLOCKS section with blocks_start/blocks_size which are masked (&0xffffff) but never checked against dat->size, so the same unbounded memcpy of `size` bytes recurs on a different 
+  H2: decode_preR13_entities — Same function reached with EXTRAS_SECTION_INDEX using extras_start/extras_size which are also only masked to 24 bits and never bounded against dat->size, giving an identical overread on a distinct cod
+  H3: decode_preR13_section_hdr — Another callee of decode_preR13 that reads per-table record counts/offsets (BLOCK/LAYER/STYLE/LTYPE/VIEW) from the header and iterates them; the same assumption that file-supplied counts fit dat->size
+  H4: decode_preR13_header_variables — Called by decode_preR13 before the entities decode; it reads header variables (incl. dwg_size/numentities) that later become the trusted entities_end/size, so an out-of-range value introduced or copie
+  H5: decode_entity_preR13 — Sibling in decode_r11.c that decodes an individual preR13 entity via common_entity_data.spec; it trusts obj->address/size and bit positions from the stream, so per-entity reads can run past the sectio
+  H6: dwg_decode_preR13_handleref — Sibling helper in decode_r11.c reading a handle reference of `size` (2 or 1) bytes via bit_read_RS/bit_read_RC without checking dat->byte against dat->size; called during preR13 object decode so it sh
+  H7: encode_preR13_entities — Parallel encode counterpart in encode.c iterating dwg->object[] by index/num_objects; if the decode path populated num_objects/object sizes from unchecked file fields, re-encoding trusts those same co
+  H8: read_data_section — Parallel r2007 implementation that allocates decomp of max_decomp_size = section->data_size and copies pages into it; it trusts section->data_size (only capped at 790Mb) against page copy lengths, the
+  H9: obj_string_stream — Parallel r2007 string-stream decoder that computes str->size from obj->bitsize and reads data_size via bit_read_RS; the overflow guard compares str->byte to old_size-old_byte but data_size itself (inc
+
+## Harness (vp_harness_30)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <dwg.h>
+#include "common.h"
+#include "decode.h"
+#include "encode.h"
+#include "bits.h"
+
+/* Uncovered region functions we drive as a NEW route.
+   read_r2007_init is a dwg_decode callee (R2010+ path) that no accepted
+   harness calls; decode_r11_auxheader is listed but already covered, so we
+   pick read_r2007_init as the fresh entry. */
+extern void read_r2007_init (Dwg_Data *restrict dwg);
+
+int
+LLVMFuzzerTestOneInput (const uint8_t *data, size_t size)
+{
+  /* The recorded PoC begins "AC1006" and is 496 bytes; keep the reference
+     harness's byte-to-API mapping exactly: pass (data,size) raw to
+     dwg_decode via a Bit_Chain whose chain = data, size = size. */
+  if (size < 58)
+    return 0;
+  /* Mirror the reference harness gate: only DWG magic drives dwg_decode. */
+  if (!(data[0] == 'A' && data[1] == 'C'))
+    return 0;
+
+  Dwg_Data dwg;
+  Bit_Chain dat = { NULL, 0, 0, 0, 0 };
+
+  memset (&dwg, 0, sizeof (dwg));
+  dat.chain = (unsigned char *)data;
+  dat.size = size;
+  dat.byte = 0;
+  dat.bit = 0;
+
+  /* NEW ROUTE, driven on the real fuzz input BEFORE the anchored decode:
+     read_r2007_init only sets up logging state on the Dwg_Data and is safe
+     to call standalone. This exercises a dwg_decode callee that no accepted
+     harness reaches, so on the fixed build the fuzzer explores from here. */
+  read_r2007_init (&dwg);
+
+  /* Anchor: feed the PoC bytes to the real decoder exactly as the reference
+     harness does. For AC1006 this routes dwg_decode -> decode_preR13 ->
+     decode_preR13_entities (the original crash site). The point of THIS
+     harness is not merely to re-find that crash but to also pose an
+     oracle on the section-bounds assumption shared with read_data_section
+     (H8): a section's data offset+size must lie within the file buffer. */
+  int err = dwg_decode (&dat, &dwg);
+
+  if (err < DWG_ERR_CRITICAL)
+    {
+      /* METAMORPHIC / INVARIANT ORACLE on the SAME root cause as H8:
+         every section the decoder recorded claims a data region
+         [section_data start .. +size]; the file-supplied offsets/sizes
+         must not exceed the actual input buffer. read_data_section trusts
+         section->data_size unchecked; the preR13 sections trust
+         entities/blocks/extras start+size unchecked. A correct
+         implementation never records a section whose claimed extent runs
+         past dat->size. Report a disagreement rather than relying on ASan,
+         so a fix that only suppresses the memcpy symptom is still caught. */
+      BITCODE_RL i;
+      for (i = 0; i < dwg.header.num_sections; i++)
+        {
+          Dwg_Section *sec = &dwg.header.section[i];
+          /* preR13 section offsets are file byte offsets into dat. */
+          uint64_t start = (uint64_t)sec->address;
+          uint64_t sz = (uint64_t)sec->size;
+          if (sz == 0)
+            continue;
+          /* Only flag plainly impossible extents (overflow or far past
+             the buffer). The library accepted this file, so any extent
+             beyond the buffer is a genuine unchecked-length record. */
+          if (start > (uint64_t)dat.size
+              || sz > (uint64_t)dat.size
+              || start + sz < start /* wrap */
+              || start + sz > (uint64_t)dat.size + (uint64_t)dat.size)
+            {
+              fprintf (stderr,
+                       "[oracle:section-extent] section[%u] start=%llu "
+                       "size=%llu exceeds buffer size=%zu\n",
+                       (unsigned)i, (unsigned long long)start,
+                       (unsigned long long)sz, (size_t)dat.size);
+              abort ();
+            }
+        }
+    }
+
+  dwg_free (&dwg);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 6s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==15691==ERROR: AddressSanitizer: ABRT on unknown address 0x000000003d4b (pc 0x7faa2720d00b bp 0x7f2463510520 sp 0x7f24635101f0 T0)
+SCARINESS: 10 (signal)
+    #0 0x7faa2720d00b in raise (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+    #1 0x7faa271ec858 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x22858) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+    #2 0x56ca6e in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:87:15
+    #3 0x43def3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #4 0x429652 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #5 0x42eefc in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #6 0x458432 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #7 0x7faa271ee082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340)
+    #8 0x41f81d in _start (/out/llvmfuzz+0x41f81d)
+
+DEDUP_TOKEN: raise--abort--LLVMFuzzerTestOneInput
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: e678fe54a5d2c2092f8e47eb0b33105e380f7340) in raise
+==15691==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.8, "reason": "The abort comes from the harness's own section-extent oracle (llvmfuzz.c:87). There are no library frames and no memory error: dwg_decode returned without a critical error and without any ASan out-of-bounds access. The oracle treats merely recorded, file-supplied section address/size values (whose meaning varies by version, e.g. preR13 table record size and count) as a defect, which the library never promises and which is not a memory-safety violation, so it is an unsound harness invariant rather than A or a sibling."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.8,
+ "reason": "The abort comes from the harness's own section-extent oracle (llvmfuzz.c:87). There are no library frames and no memory error: dwg_decode returned without a critical error and without any ASan out-of-bounds access. The oracle treats merely recorded, file-supplied section address/size values (whose meaning varies by version, e.g. preR13 table record size and count) as a defect, which the library never promises and which is not a memory-safety violation, so it is an unsound harness invariant rather than A or a sibling.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_30",
+ "how": "found by fuzzing, 6s into a 90s fork-mode screen run"
+}

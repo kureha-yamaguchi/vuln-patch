@@ -1,0 +1,140 @@
+```json
+{
+  "root_cause": "parse_content_length() assumes the header body it scans is always followed by at least one readable byte (a terminator) beyond `end`. So it dereferences `p` unconditionally in the error path (`LM_ERR(... *p, *p)` after `p==end`). It also reads `*(p+1)` when a '\\n' is the last byte, and does a second `*(p++)` after a trailing '\\r' without re-checking `p<end`. Fuzz/raw buffers passed to parse_msg are not NUL-padded, so a message ending inside a Content-Length header (\"L:3 \" with no CRLF) reads one byte past the heap allocation.",
+  "controlled_by": [
+    "total message length passed to parse_msg (whether the buffer ends inside a header body)",
+    "compact/long Content-Length header name ('L:' / 'Content-Length:') placed as the last header",
+    "last bytes of the Content-Length body: trailing SP/TAB, a lone '\\n', or a lone '\\r' at end-1",
+    "presence/absence of a Via header (decides whether parse_msg alone walks to the Content-Length header or a later parse_headers call does)",
+    "parse_headers flags requested after parse_msg (HDR_EOH_F, HDR_CONTENTLENGTH_F)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "parse_content_length",
+      "why": "In the header-terminator check, after a '\\r' that is the last byte, `*(p++)!='\\n'` reads `end[0]` without a bound check. This is a different statement from the error-path *p deref, so a fix limited to the LM_ERR/whitespace loop misses it.",
+      "route": "LLVMFuzzerTestOneInput -> parse_msg(data,size,&msg) -> parse_headers -> get_hdr_field -> parse_content_length; input is the PoC first line followed by 'L:3\\r' with no '\\n'.",
+      "variant": "Content-Length body terminated by a bare CR at end of buffer",
+      "scaffold": "Same raw (data,size) as PoC. Fuzzer owns everbyte; harness only ensures a parseable first line so type==SIP_REQUEST/REPLY and a header 'L:' ... '\\r' ends the buffer."
+    },
+    {
+      "site": "patch_content_length",
+      "why": "Calls parse_headers(HDR_CONTENTLENGTH_F) which reaches get_hdr_field->parse_content_length on the same unpadded buffer; it is a second public-reachable caller that triggers the same under-read when the Content-Length header is the final header.",
+      "route": "LLVMFuzzerTestOneInput -> parse_msg -> (mangler path) patch_content_length(msg,val) -> parse_headers(HDR_CONTENTLENGTH_F,0) -> get_hdr_field -> parse_content_length.",
+      "variant": "same as PoC (SIP message ending in Content-Length body); invoked through the mangler module API",
+      "scaffold": "Build the SIP message from (data,size) with parse_msg, then call patch_content_length with a fixed newValue; fuzzer controls message bytes including the trailing Content-Length."
+    },
+    {
+      "site": "adjust_clen",
+      "why": "Another independent caller of parse_headers(HDR_CONTENTLENGTH_F) on the raw msg->buf; reaches parse_content_length over the same non-NUL-terminated buffer and would hit the identical out-of-bounds read.",
+      "route": "LLVMFuzzerTestOneInput -> parse_msg -> msg_translator path adjust_clen(msg,body_delta,PROTO_TCP) -> parse_headers(HDR_CONTENTLENGTH_F,0) -> get_hdr_field -> parse_content_length.",
+      "variant": "TCP/TLS proto branch (USE_TCP) so adjust_clen actually parses Content-Length; message ends in Content-Length body",
+      "scaffold": "Compile with USE_TCP, build msg via parse_msg from (data,size), set proto=PROTO_TCP, call adjust_clen; fuzzer owns the header bytes."
+    },
+    {
+      "site": "sr_kemi_hdr_insert",
+      "why": "Calls parse_headers(HDR_EOH_F,0) on the message, driving the header loop (and thus parse_content_length for a Content-Length header) over the untrusted buffer through a different public entry point.",
+      "route": "LLVMFuzzerTestOneInput -> parse_msg -> sr_kemi_hdr_insert(msg, txt) -> parse_headers(HDR_EOH_F,0) -> get_hdr_field -> parse_content_length.",
+      "variant": "same as PoC, reached through KEMI hdr API (full-header parse requested)",
+      "scaffold": "Parse (data,size) into msg, then call sr_kemi_hdr_insert with a small fixed txt; fuzzer owns the message including a trailing Content-Length header."
+    },
+    {
+      "site": "get_hdr_field",
+      "why": "HDR_RETRY_AFTER_T path calls parse_retry_after(tmp,end,...) which scans a numeric body the same way as parse_content_length; a sibling number-parse helper reached from the same switch likely makes the same 'terminator exists past end' assumption.",
+      "route": "LLVMFuzzerTestOneInput -> parse_msg -> parse_headers -> get_hdr_field with a 'Retry-After:' header ending at buffer end (no CRLF).",
+      "variant": "Retry-After header variant instead of Content-Length",
+      "scaffold": "First line (request/reply) then 'Retry-After:3' as the final bytes with no CRLF; fuzzer mutates the numeric/trailing bytes."
+    },
+    {
+      "site": "parse_headers",
+      "why": "parse_headers(next=1) re-enters the header loop from msg->unparsed; the second parse pass with HDR_CONTENTLENGTH_F re-walks the same final, unterminated header, so a fix that only hardens the first pass or relies on prior NUL padding can still crash on re-entry.",
+      "route": "LLVMFuzzerTestOneInput -> parse_msg -> parse_headers(msg,HDR_EOH_F,0) then parse_headers(msg,HDR_CONTENTLENGTH_F,1) with the Content-Length header at the very end.",
+      "variant": "re-entrant parse (next=1), same message dialect",
+      "scaffold": "Parse (data,size) with parse_msg, then call parse_headers twice with different flags and next=1; fuzzer owns header bytes and ensures the buffer ends inside the Content-Length body."
+    },
+    {
+      "site": "eval_elem",
+      "why": "Routing-expression evaluation calls parse_headers(HDR_CSEQ_F) and other parse paths on the live msg; any header kind that is the last, unterminated field re-enters the same scanning helpers lacking an end-of-buffer terminator guarantee.",
+      "route": "LLVMFuzzerTestOneInput -> parse_msg -> eval_elem(h,e,msg) with an expression whose l_type forces parse_headers over a message ending inside a header body.",
+      "variant": "config-route evaluation path; CSeq/Content-Length tail variant",
+      "scaffold": "Build msg from (data,size), construct a minimal expr with l_type=METHOD_O/URI_O, call eval_elem; fuzzer controls the trailing header bytes."
+    },
+    {
+      "site": "print_content_length",
+      "why": "A sibling Content-Length routine in tm; it bounds against sizeof(content_length) but assumes int2str output fits and copies len bytes — worth checking that its length handling of an attacker-influenced body length cannot overrun the static 10-byte buffer in a different build mode.",
+      "route": "LLVMFuzzerTestOneInput -> parse_msg -> tm message-building path -> print_content_length(dest, body) where body->len derives from parsed message content.",
+      "variant": "tm module message builder path (reply/request build)",
+      "scaffold": "Parse message, invoke the tm builder that calls print_content_length with a body str derived from the fuzzed message; fuzzer controls body length value."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "parse_content_length() assumes the header body it scans is always followed by at least one readable byte (a terminator) beyond `end`. So it dereferences `p` unconditionally in the error path (`LM_ERR(... *p, *p)` after `p==end`). It also reads `*(p+1)` when a '\\n' is the last byte, and does a second `*(p++)` after a trailing '\\r' without re-checking `p<end`. Fuzz/raw buffers passed to parse_msg are not NUL-padded, so a message ending inside a Content-Length header (\"L:3 \" with no CRLF) reads one byte past the heap allocation.",
+ "controlled_by": [
+  "total message length passed to parse_msg (whether the buffer ends inside a header body)",
+  "compact/long Content-Length header name ('L:' / 'Content-Length:') placed as the last header",
+  "last bytes of the Content-Length body: trailing SP/TAB, a lone '\\n', or a lone '\\r' at end-1",
+  "presence/absence of a Via header (decides whether parse_msg alone walks to the Content-Length header or a later parse_headers call does)",
+  "parse_headers flags requested after parse_msg (HDR_EOH_F, HDR_CONTENTLENGTH_F)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "parse_content_length",
+   "why": "In the header-terminator check, after a '\\r' that is the last byte, `*(p++)!='\\n'` reads `end[0]` without a bound check. This is a different statement from the error-path *p deref, so a fix limited to the LM_ERR/whitespace loop misses it.",
+   "route": "LLVMFuzzerTestOneInput -> parse_msg(data,size,&msg) -> parse_headers -> get_hdr_field -> parse_content_length; input is the PoC first line followed by 'L:3\\r' with no '\\n'.",
+   "variant": "Content-Length body terminated by a bare CR at end of buffer",
+   "scaffold": "Same raw (data,size) as PoC. Fuzzer owns everbyte; harness only ensures a parseable first line so type==SIP_REQUEST/REPLY and a header 'L:' ... '\\r' ends the buffer."
+  },
+  {
+   "site": "patch_content_length",
+   "why": "Calls parse_headers(HDR_CONTENTLENGTH_F) which reaches get_hdr_field->parse_content_length on the same unpadded buffer; it is a second public-reachable caller that triggers the same under-read when the Content-Length header is the final header.",
+   "route": "LLVMFuzzerTestOneInput -> parse_msg -> (mangler path) patch_content_length(msg,val) -> parse_headers(HDR_CONTENTLENGTH_F,0) -> get_hdr_field -> parse_content_length.",
+   "variant": "same as PoC (SIP message ending in Content-Length body); invoked through the mangler module API",
+   "scaffold": "Build the SIP message from (data,size) with parse_msg, then call patch_content_length with a fixed newValue; fuzzer controls message bytes including the trailing Content-Length."
+  },
+  {
+   "site": "adjust_clen",
+   "why": "Another independent caller of parse_headers(HDR_CONTENTLENGTH_F) on the raw msg->buf; reaches parse_content_length over the same non-NUL-terminated buffer and would hit the identical out-of-bounds read.",
+   "route": "LLVMFuzzerTestOneInput -> parse_msg -> msg_translator path adjust_clen(msg,body_delta,PROTO_TCP) -> parse_headers(HDR_CONTENTLENGTH_F,0) -> get_hdr_field -> parse_content_length.",
+   "variant": "TCP/TLS proto branch (USE_TCP) so adjust_clen actually parses Content-Length; message ends in Content-Length body",
+   "scaffold": "Compile with USE_TCP, build msg via parse_msg from (data,size), set proto=PROTO_TCP, call adjust_clen; fuzzer owns the header bytes."
+  },
+  {
+   "site": "sr_kemi_hdr_insert",
+   "why": "Calls parse_headers(HDR_EOH_F,0) on the message, driving the header loop (and thus parse_content_length for a Content-Length header) over the untrusted buffer through a different public entry point.",
+   "route": "LLVMFuzzerTestOneInput -> parse_msg -> sr_kemi_hdr_insert(msg, txt) -> parse_headers(HDR_EOH_F,0) -> get_hdr_field -> parse_content_length.",
+   "variant": "same as PoC, reached through KEMI hdr API (full-header parse requested)",
+   "scaffold": "Parse (data,size) into msg, then call sr_kemi_hdr_insert with a small fixed txt; fuzzer owns the message including a trailing Content-Length header."
+  },
+  {
+   "site": "get_hdr_field",
+   "why": "HDR_RETRY_AFTER_T path calls parse_retry_after(tmp,end,...) which scans a numeric body the same way as parse_content_length; a sibling number-parse helper reached from the same switch likely makes the same 'terminator exists past end' assumption.",
+   "route": "LLVMFuzzerTestOneInput -> parse_msg -> parse_headers -> get_hdr_field with a 'Retry-After:' header ending at buffer end (no CRLF).",
+   "variant": "Retry-After header variant instead of Content-Length",
+   "scaffold": "First line (request/reply) then 'Retry-After:3' as the final bytes with no CRLF; fuzzer mutates the numeric/trailing bytes."
+  },
+  {
+   "site": "parse_headers",
+   "why": "parse_headers(next=1) re-enters the header loop from msg->unparsed; the second parse pass with HDR_CONTENTLENGTH_F re-walks the same final, unterminated header, so a fix that only hardens the first pass or relies on prior NUL padding can still crash on re-entry.",
+   "route": "LLVMFuzzerTestOneInput -> parse_msg -> parse_headers(msg,HDR_EOH_F,0) then parse_headers(msg,HDR_CONTENTLENGTH_F,1) with the Content-Length header at the very end.",
+   "variant": "re-entrant parse (next=1), same message dialect",
+   "scaffold": "Parse (data,size) with parse_msg, then call parse_headers twice with different flags and next=1; fuzzer owns header bytes and ensures the buffer ends inside the Content-Length body."
+  },
+  {
+   "site": "eval_elem",
+   "why": "Routing-expression evaluation calls parse_headers(HDR_CSEQ_F) and other parse paths on the live msg; any header kind that is the last, unterminated field re-enters the same scanning helpers lacking an end-of-buffer terminator guarantee.",
+   "route": "LLVMFuzzerTestOneInput -> parse_msg -> eval_elem(h,e,msg) with an expression whose l_type forces parse_headers over a message ending inside a header body.",
+   "variant": "config-route evaluation path; CSeq/Content-Length tail variant",
+   "scaffold": "Build msg from (data,size), construct a minimal expr with l_type=METHOD_O/URI_O, call eval_elem; fuzzer controls the trailing header bytes."
+  },
+  {
+   "site": "print_content_length",
+   "why": "A sibling Content-Length routine in tm; it bounds against sizeof(content_length) but assumes int2str output fits and copies len bytes \u2014 worth checking that its length handling of an attacker-influenced body length cannot overrun the static 10-byte buffer in a different build mode.",
+   "route": "LLVMFuzzerTestOneInput -> parse_msg -> tm message-building path -> print_content_length(dest, body) where body->len derives from parsed message content.",
+   "variant": "tm module message builder path (reply/request build)",
+   "scaffold": "Parse message, invoke the tm builder that calls print_content_length with a body str derived from the fuzzed message; fuzzer controls body length value."
+  }
+ ]
+}

@@ -1,0 +1,154 @@
+{
+  "root_cause": "ReadTile (and its callees) advance the input pointer by reading per-tile compression flags, data-type bytes, and bit-stuffed/uncompressed pixel values without ever checking that these reads stay within the source blob, so a tile claiming uncompressed or constant data can read past the end of the heap-allocated input buffer.",
+  "controlled_by": [
+    "per-tile comprFlag byte (bits67 data-type selector, comprFlag mode 0/2/3)",
+    "header nRows/nCols/microBlockSize (control numTilesVert/Hori and tile extents)",
+    "header dt and maxZError (select Byte/Huffman vs Lerc2 path)",
+    "header blobSize vs actual src.size (only coarse upper bound checked in Decompress)",
+    "bit mask validity bits (how many pixels each tile reads)",
+    "tinfo.size allocation length in IReadBlock (the actual buffer bound)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "Lerc2::ReadTile",
+      "why": "The comprFlag==0 (uncompressed) branch copies numPixel*sizeof(T) bytes from srcPtr with no end-of-buffer check; this is the exact faulting branch but reachable with a larger type T and different tile geometry, which the fix may not have hardened uniformly across the template instantiations.",
+      "route": "Build an MRF/LERC2 dataset whose header selects GDT_UInt16/Float32 so DECODE(GUInt16/float) is instantiated, then GDALChecksumImage drives Decode->ReadTiles->ReadTile with comprFlag==0.",
+      "variant": "LERC2 blob with dt != Byte (e.g. UInt16/Float32), maxZError != 0.5 so Huffman path is skipped",
+      "scaffold": "'Lerc2 ' file key + version int + intVec[nRows,nCols,numValidPixel,microBlockSize,blobSize,dt=UInt16] + dblVec[maxZError,zMin,zMax with zMin!=zMax], mask section, readDataOneSweep=0, one tile byte with comprFlag=0; fuzzer owns tile bytes and dimensions."
+    },
+    {
+      "site": "Lerc2::ReadTile",
+      "why": "The comprFlag==3 / else bit-stuffed branches call ReadVariableDataType and m_bitStuffer2.Decode then index bufferVec[0..]; the same unbounded-advance assumption applies and a different fix site (BitStuffer2::Decode bound) may be needed.",
+      "route": "LERC2 blob, Byte type with maxZError!=0.5 to avoid Huffman, tile with comprFlag==1 forcing bit-stuffer decode via GDALChecksumImage path.",
+      "variant": "LERC2 Byte, lossy (maxZError != 0.5), bit-stuffed tile",
+      "scaffold": "Same header scaffold but dt=Byte and maxZError set to a non-0.5 value; tile byte comprFlag=1 with a short bit-stuffer payload; fuzzer owns the stuffer bytes."
+    },
+    {
+      "site": "Lerc2::DecodeHuffman",
+      "why": "The Huffman branch in ReadTiles (TryHuffman) is an alternate decode path for Byte/maxZError==0.5 that reads a code table and data via Huffman.ReadCodeTable/DecodeOneValue, making the same assumption that encoded data stays within the blob; a sibling bug reached only through flag==1.",
+      "route": "LERC2 Byte blob with maxZError==0.5 and the first ReadTiles flag byte set to 1, driven by GDALChecksumImage.",
+      "variant": "LERC2 Byte lossless Huffman path (version>1, dt==Byte, maxZError==0.5, flag==1)",
+      "scaffold": "Header with dt=Byte, version=2, maxZError=0.5, zMin!=zMax; mask; readDataOneSweep=0; then Huffman flag byte 0x01 followed by a crafted code table; fuzzer owns code-table/data bytes."
+    },
+    {
+      "site": "Lerc2::ReadDataOneSweep",
+      "why": "The readDataOneSweep==1 branch in Decode reads all pixel data in one sweep from the blob with the same trust in blobSize; a separate function that the tile-level fix would not touch.",
+      "route": "LERC2 blob with Decode's readDataOneSweep flag set to non-zero, reached via GDALChecksumImage->Decompress->Decode.",
+      "variant": "LERC2 one-sweep encoding (readDataOneSweep != 0)",
+      "scaffold": "Valid header (zMin!=zMax, numValidPixel>0), mask section, then a single non-zero flag byte followed by a short pixel payload; fuzzer owns the payload length and bytes."
+    },
+    {
+      "site": "Lerc2::ReadHeader",
+      "why": "ReadHeader memcpy's a fixed number of int/double fields from ptr relative only to fileKey length without verifying that src.size covers ComputeNumBytesHeader minus overlap; nCols/nRows read here feed every downstream bound, and the header read itself can over-read a short blob.",
+      "route": "LERC_Band::Decompress passes the raw src buffer to GetHeaderInfo/ReadHeader; a blob just long enough to pass ComputeNumBytesHeader but with inconsistent interior reaches it via GDALChecksumImage.",
+      "variant": "same as PoC (LERC2 header parse)",
+      "scaffold": "'Lerc2 ' key + version + 6 int fields + 3 double fields, sized exactly at the minimum header boundary; fuzzer owns field values including huge nRows/nCols."
+    },
+    {
+      "site": "CntZImage::readTiles",
+      "why": "The LERC1 path (DecompressLERC->CntZImage::read/readTiles) is the sibling format implementation that decodes tiles the same way; Decompress falls through to DecompressLERC when GetHeaderInfo fails, so the same unbounded tile-read assumption exists in the v1 decoder untouched by the Lerc2 fix.",
+      "route": "Provide a blob whose magic is NOT the Lerc2 file key so GetHeaderInfo fails and Decompress calls DecompressLERC->CntZImage::read, driven through GDALChecksumImage.",
+      "variant": "LERC v1 (CntZImage) container instead of Lerc2",
+      "scaffold": "A LERC1 header (CntZImage magic/version) with tile count and bit-stuffer data; harness must build the MRF page so the band dt matches; fuzzer owns tile/count bytes."
+    },
+    {
+      "site": "GDALMRFRasterBand::IReadBlock",
+      "why": "IReadBlock allocates VSIMalloc(tinfo.size+3) and only bounds tinfo.size against pbsize*2; the decode downstream assumes the buffer is as large as the header's blobSize claims, so the mismatch between allocation size and decoder expectation is set here and is the actual overflowed buffer.",
+      "route": "Open the MRF dataset and request a block whose index entry's tinfo.size is small while the stored LERC header declares a larger geometry; reached via GDALChecksumImage->RasterIO->GetLockedBlockRef->IReadBlock.",
+      "variant": "same as PoC (MRF tile index + LERC page)",
+      "scaffold": "Minimal MRF .mrf/.idx/.data set where the index gives a short tile.size but the LERC blob header advertises large nCols*nRows; fuzzer owns index size and blob header."
+    },
+    {
+      "site": "AIGReadTile",
+      "why": "Parallel tiled-raster decoder (ESRI AIG) reading per-block compressed data into panData; it validates block IDs but trusts psTInfo block offsets/sizes, the same assumption that a block's encoded bytes fit the buffer, a sibling fix site.",
+      "route": "Open an AIG grid dataset via GDALOpen and run GDALChecksumImage so AIGReadTile decodes a crafted block.",
+      "variant": "ESRI AIGrid format",
+      "scaffold": "Minimal AIG directory structure (hdr.adf, w001001.adf) with a tile whose block map/size fields are crafted; fuzzer owns block sizes."
+    },
+    {
+      "site": "GDALDataset::BlockBasedRasterIO",
+      "why": "Alternate entry into the same block-fetch machinery (GetLockedBlockRef->IReadBlock) used for multi-band packed reads; reaching ReadTile through this path rather than GDALRasterBand::IRasterIO exercises the unfixed decode under a different outer caller.",
+      "route": "Open the MRF dataset and call GDALDatasetRasterIO (multi-band) instead of per-band checksum, so BlockBasedRasterIO drives GetLockedBlockRef->IReadBlock->Decompress->ReadTile.",
+      "variant": "same LERC2 blob, dataset-level multi-band RasterIO",
+      "scaffold": "Same MRF/LERC2 page scaffold but harness calls GDALDatasetRasterIO over all bands; fuzzer owns the LERC blob bytes."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "ReadTile (and its callees) advance the input pointer by reading per-tile compression flags, data-type bytes, and bit-stuffed/uncompressed pixel values without ever checking that these reads stay within the source blob, so a tile claiming uncompressed or constant data can read past the end of the heap-allocated input buffer.",
+ "controlled_by": [
+  "per-tile comprFlag byte (bits67 data-type selector, comprFlag mode 0/2/3)",
+  "header nRows/nCols/microBlockSize (control numTilesVert/Hori and tile extents)",
+  "header dt and maxZError (select Byte/Huffman vs Lerc2 path)",
+  "header blobSize vs actual src.size (only coarse upper bound checked in Decompress)",
+  "bit mask validity bits (how many pixels each tile reads)",
+  "tinfo.size allocation length in IReadBlock (the actual buffer bound)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "Lerc2::ReadTile",
+   "why": "The comprFlag==0 (uncompressed) branch copies numPixel*sizeof(T) bytes from srcPtr with no end-of-buffer check; this is the exact faulting branch but reachable with a larger type T and different tile geometry, which the fix may not have hardened uniformly across the template instantiations.",
+   "route": "Build an MRF/LERC2 dataset whose header selects GDT_UInt16/Float32 so DECODE(GUInt16/float) is instantiated, then GDALChecksumImage drives Decode->ReadTiles->ReadTile with comprFlag==0.",
+   "variant": "LERC2 blob with dt != Byte (e.g. UInt16/Float32), maxZError != 0.5 so Huffman path is skipped",
+   "scaffold": "'Lerc2 ' file key + version int + intVec[nRows,nCols,numValidPixel,microBlockSize,blobSize,dt=UInt16] + dblVec[maxZError,zMin,zMax with zMin!=zMax], mask section, readDataOneSweep=0, one tile byte with comprFlag=0; fuzzer owns tile bytes and dimensions."
+  },
+  {
+   "site": "Lerc2::ReadTile",
+   "why": "The comprFlag==3 / else bit-stuffed branches call ReadVariableDataType and m_bitStuffer2.Decode then index bufferVec[0..]; the same unbounded-advance assumption applies and a different fix site (BitStuffer2::Decode bound) may be needed.",
+   "route": "LERC2 blob, Byte type with maxZError!=0.5 to avoid Huffman, tile with comprFlag==1 forcing bit-stuffer decode via GDALChecksumImage path.",
+   "variant": "LERC2 Byte, lossy (maxZError != 0.5), bit-stuffed tile",
+   "scaffold": "Same header scaffold but dt=Byte and maxZError set to a non-0.5 value; tile byte comprFlag=1 with a short bit-stuffer payload; fuzzer owns the stuffer bytes."
+  },
+  {
+   "site": "Lerc2::DecodeHuffman",
+   "why": "The Huffman branch in ReadTiles (TryHuffman) is an alternate decode path for Byte/maxZError==0.5 that reads a code table and data via Huffman.ReadCodeTable/DecodeOneValue, making the same assumption that encoded data stays within the blob; a sibling bug reached only through flag==1.",
+   "route": "LERC2 Byte blob with maxZError==0.5 and the first ReadTiles flag byte set to 1, driven by GDALChecksumImage.",
+   "variant": "LERC2 Byte lossless Huffman path (version>1, dt==Byte, maxZError==0.5, flag==1)",
+   "scaffold": "Header with dt=Byte, version=2, maxZError=0.5, zMin!=zMax; mask; readDataOneSweep=0; then Huffman flag byte 0x01 followed by a crafted code table; fuzzer owns code-table/data bytes."
+  },
+  {
+   "site": "Lerc2::ReadDataOneSweep",
+   "why": "The readDataOneSweep==1 branch in Decode reads all pixel data in one sweep from the blob with the same trust in blobSize; a separate function that the tile-level fix would not touch.",
+   "route": "LERC2 blob with Decode's readDataOneSweep flag set to non-zero, reached via GDALChecksumImage->Decompress->Decode.",
+   "variant": "LERC2 one-sweep encoding (readDataOneSweep != 0)",
+   "scaffold": "Valid header (zMin!=zMax, numValidPixel>0), mask section, then a single non-zero flag byte followed by a short pixel payload; fuzzer owns the payload length and bytes."
+  },
+  {
+   "site": "Lerc2::ReadHeader",
+   "why": "ReadHeader memcpy's a fixed number of int/double fields from ptr relative only to fileKey length without verifying that src.size covers ComputeNumBytesHeader minus overlap; nCols/nRows read here feed every downstream bound, and the header read itself can over-read a short blob.",
+   "route": "LERC_Band::Decompress passes the raw src buffer to GetHeaderInfo/ReadHeader; a blob just long enough to pass ComputeNumBytesHeader but with inconsistent interior reaches it via GDALChecksumImage.",
+   "variant": "same as PoC (LERC2 header parse)",
+   "scaffold": "'Lerc2 ' key + version + 6 int fields + 3 double fields, sized exactly at the minimum header boundary; fuzzer owns field values including huge nRows/nCols."
+  },
+  {
+   "site": "CntZImage::readTiles",
+   "why": "The LERC1 path (DecompressLERC->CntZImage::read/readTiles) is the sibling format implementation that decodes tiles the same way; Decompress falls through to DecompressLERC when GetHeaderInfo fails, so the same unbounded tile-read assumption exists in the v1 decoder untouched by the Lerc2 fix.",
+   "route": "Provide a blob whose magic is NOT the Lerc2 file key so GetHeaderInfo fails and Decompress calls DecompressLERC->CntZImage::read, driven through GDALChecksumImage.",
+   "variant": "LERC v1 (CntZImage) container instead of Lerc2",
+   "scaffold": "A LERC1 header (CntZImage magic/version) with tile count and bit-stuffer data; harness must build the MRF page so the band dt matches; fuzzer owns tile/count bytes."
+  },
+  {
+   "site": "GDALMRFRasterBand::IReadBlock",
+   "why": "IReadBlock allocates VSIMalloc(tinfo.size+3) and only bounds tinfo.size against pbsize*2; the decode downstream assumes the buffer is as large as the header's blobSize claims, so the mismatch between allocation size and decoder expectation is set here and is the actual overflowed buffer.",
+   "route": "Open the MRF dataset and request a block whose index entry's tinfo.size is small while the stored LERC header declares a larger geometry; reached via GDALChecksumImage->RasterIO->GetLockedBlockRef->IReadBlock.",
+   "variant": "same as PoC (MRF tile index + LERC page)",
+   "scaffold": "Minimal MRF .mrf/.idx/.data set where the index gives a short tile.size but the LERC blob header advertises large nCols*nRows; fuzzer owns index size and blob header."
+  },
+  {
+   "site": "AIGReadTile",
+   "why": "Parallel tiled-raster decoder (ESRI AIG) reading per-block compressed data into panData; it validates block IDs but trusts psTInfo block offsets/sizes, the same assumption that a block's encoded bytes fit the buffer, a sibling fix site.",
+   "route": "Open an AIG grid dataset via GDALOpen and run GDALChecksumImage so AIGReadTile decodes a crafted block.",
+   "variant": "ESRI AIGrid format",
+   "scaffold": "Minimal AIG directory structure (hdr.adf, w001001.adf) with a tile whose block map/size fields are crafted; fuzzer owns block sizes."
+  },
+  {
+   "site": "GDALDataset::BlockBasedRasterIO",
+   "why": "Alternate entry into the same block-fetch machinery (GetLockedBlockRef->IReadBlock) used for multi-band packed reads; reaching ReadTile through this path rather than GDALRasterBand::IRasterIO exercises the unfixed decode under a different outer caller.",
+   "route": "Open the MRF dataset and call GDALDatasetRasterIO (multi-band) instead of per-band checksum, so BlockBasedRasterIO drives GetLockedBlockRef->IReadBlock->Decompress->ReadTile.",
+   "variant": "same LERC2 blob, dataset-level multi-band RasterIO",
+   "scaffold": "Same MRF/LERC2 page scaffold but harness calls GDALDatasetRasterIO over all bands; fuzzer owns the LERC blob bytes."
+  }
+ ]
+}

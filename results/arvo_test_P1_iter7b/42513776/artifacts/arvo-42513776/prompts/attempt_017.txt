@@ -1,0 +1,590 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x60300000083c thread T0
+  crash stack (innermost first):
+    #0 SkipSpacesAndLineEnd  [code/AssetLib/MD5/MD5Parser.h:436]
+    #1 SkipSpacesAndLineEnd  [code/AssetLib/MD5/MD5Parser.h:453]
+    #2 Assimp::MD5::MD5Parser::ParseHeader()  [code/AssetLib/MD5/MD5Parser.cpp:130]
+    #3 Assimp::MD5::MD5Parser::MD5Parser(char*, unsigned int)  [code/AssetLib/MD5/MD5Parser.cpp:74]
+    #4 Assimp::MD5Importer::LoadMD5MeshFile()  [code/AssetLib/MD5/MD5Loader.cpp:355]
+    #5 Assimp::MD5Importer::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*)  [code/AssetLib/MD5/MD5Loader.cpp:158]
+    #6 Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*)  [code/Common/BaseImporter.cpp:111]
+    #7 Assimp::Importer::ReadFile(char const*, unsigned int)  [code/Common/Importer.cpp:675]
+    #8 Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*)  [code/Common/Importer.cpp:512]
+  the memory involved was allocated/freed at:
+    #0 Assimp::MD5Importer::LoadFileIntoMemory(Assimp::IOStream*)  [code/AssetLib/MD5/MD5Loader.cpp:195]
+    #1 Assimp::MD5Importer::LoadMD5MeshFile()  [code/AssetLib/MD5/MD5Loader.cpp:352]
+    #2 Assimp::MD5Importer::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*)  [code/AssetLib/MD5/MD5Loader.cpp:158]
+    #3 Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*)  [code/Common/BaseImporter.cpp:111]
+    #4 Assimp::Importer::ReadFile(char const*, unsigned int)  [code/Common/Importer.cpp:675]
+    #5 Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*)  [code/Common/Importer.cpp:512]
+  the recorded PoC is 27 bytes
+  its first bytes: 4d 44 35 56 65 72 73 69 6f 6e 20 31 30 54 93 ff 4d 75 10 31 3a 4f 4c 59 4c 73 49  |MD5Version 10T..Mu.1:OLYLsI|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `SkipSpacesAndLineEnd` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : The MD5 parser assumes the in-memory buffer is NUL-terminated and/or that line-end/space scanning stops within bounds; SkipSpacesAndLineEnd (and the manual `while (!IsLineEnd(*buffer++))` loop in ParseHeader) walks past the end of the heap buffer when the file ends mid-token without a terminating newline, because no bound against fileSize/bufferEnd is enforced.
+  controlled by: raw file bytes passed to ReadFileFromMemory (pBuffer/pLength); presence/absence of a trailing newline after the MD5Version line; fileSize passed to MD5Parser constructor (derived from LoadFileIntoMemory); the pHint extension string that routes to the MD5 importer
+  sibling hypotheses (other sites that make the same assumption):
+    H1. MD5Parser::ParseHeader [same as PoC (md5mesh)] — The faulting SkipSpacesAndLineEnd is reached from here; the preceding manual loop `while (!IsLineEnd(*buffer++))` also lacks any bufferEnd check and reads past the buffer when the version line has no trailing line end — a second unbounded scan at the same call frame but a different fix site inside the function.
+    H2. MD5Importer::LoadMD5AnimFile [md5anim dialect (same MD5 header grammar)] — The anim loader constructs the same MD5Parser over a raw buffer and calls ParseHeader, hitting the identical unbounded SkipSpacesAndLineEnd; the non-md5camera default path in InternReadFile calls LoadMD5AnimFile too, so the same bug is reachable through a different loader entry.
+    H3. MD5Importer::LoadMD5CameraFile [md5camera dialect] — The camera loader also builds an MD5Parser and runs ParseHeader on an unterminated raw buffer, reaching the same overrun; this is a distinct InternReadFile branch (extension=='md5camera') that the MD5 fix may not have hardened.
+    H4. MD5Parser::MD5Parser [same as PoC (md5mesh) but longer, valid-header prefix] — The constructor stores buffer/fileSize but never establishes a bufferEnd sentinel used by the Skip* helpers; every section parse after ParseHeader (ParseSection loop) uses the same unbounded scanning primitives, so a file that passes the header but ends mid-section overruns in the section loop reached from the same constructor.
+    H5. SkipSpacesAndLineEnd [same as PoC] — The helper itself is the recursive/self-calling (436 and 453 in the stack) unbounded scanner; any caller that reaches it with buffer at end-of-data overruns. A harness that reaches it via a crafted section terminator exercises a different call path (SkipLine/SkipSpaces chain) than the header path.
+    H6. AcSkipToNextToken [AC3D (.ac) text dialect] — Parallel sibling in the AC3D loader: it calls SkipSpaces on a raw buffer only logging (not stopping) on EOF, so parsing continues past end-of-data — the same 'scan trusts a terminator that may be absent' assumption, unfixed in a different file.
+    H7. Discreet3DSImporter::ReadChunk [3DS binary dialect] — Parallel sibling in the 3DS loader: it trusts a file-supplied Size field and computes `Size - sizeof(Chunk)` which underflows for small Size, and the remaining-size comparison can be bypassed — the same 'length field from file trusted without lower-bound check' assumption in a different format.
+    H8. Discreet3DSImporter::ParseObjectChunk [3DS binary dialect] — Parallel sibling: the CHUNK_OBJBLOCK/CHUNK_BIT_MAP cases scan `while (stream->GetI1()) ++cnt;` over a stream assuming a NUL terminator exists before end-of-data, the same unbounded string scan as the MD5 header loop, reached in a different format.
+
+THIS HARNESS IS ASSIGNED H7: Discreet3DSImporter::ReadChunk.
+  route: ReadFileFromMemory(data,size,0,'3ds') -> 3DS InternReadFile -> ReadChunk with a tiny chunk Size.
+  variant: 3DS binary dialect
+  scaffold: A .3ds primary chunk header (Flag 0x4D4D) with a Size field < sizeof(Chunk); fuzzer owns the Size and subsequent bytes; harness hint '3ds'.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `MD5Parser::ParseHeader` in code/AssetLib/MD5/MD5Parser.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void MD5Parser::ParseHeader() {
+    // parse and validate the file version
+    SkipSpaces();
+    if (!TokenMatch(buffer, "MD5Version", 10)) {
+        ReportError("Invalid MD5 file: MD5Version tag has not been found");
+    }
+    SkipSpaces();
+    unsigned int iVer = ::strtoul10(buffer, (const char **)&buffer);
+    if (10 != iVer) {
+        ReportError("MD5 version tag is unknown (10 is expected)");
+    }
+    SkipLine();
+
+    // print the command line options to the console
+    // FIX: can break the log length limit, so we need to be careful
+    char *sz = buffer;
+    while (!IsLineEnd(*buffer++))
+        ;
+    ASSIMP_LOG_INFO(std::string(sz, std::min((uintptr_t)MAX_LOG_MESSAGE_LENGTH, (uintptr_t)(buffer - sz))));
+    SkipSpacesAndLineEnd();
+}
+```
+
+Function `MD5Parser::MD5Parser` in code/AssetLib/MD5/MD5Parser.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MD5Parser::MD5Parser(char *_buffer, unsigned int _fileSize) {
+    ai_assert(nullptr != _buffer);
+    ai_assert(0 != _fileSize);
+
+    buffer = _buffer;
+    fileSize = _fileSize;
+    lineNumber = 0;
+
+    ASSIMP_LOG_DEBUG("MD5Parser begin");
+
+    // parse the file header
+    ParseHeader();
+
+    // and read all sections until we're finished
+    bool running = true;
+    while (running) {
+        mSections.push_back(Section());
+        Section &sec = mSections.back();
+        if (!ParseSection(sec)) {
+            break;
+        }
+    }
+
+    if (!DefaultLogger::isNullLogger()) {
+        char szBuffer[128]; // should be sufficiently large
+        ::ai_snprintf(szBuffer, 128, "MD5Parser end. Parsed %i sections", (int)mSections.size());
+        ASSIMP_LOG_DEBUG(szBuffer);
+    }
+}
+```
+
+Function `MD5Importer::LoadMD5MeshFile` in code/AssetLib/MD5/MD5Loader.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void MD5Importer::LoadMD5MeshFile() {
+    std::string filename = mFile + "md5mesh";
+    std::unique_ptr<IOStream> file(mIOHandler->Open(filename, "rb"));
+
+    // Check whether we can read from the file
+    if (file.get() == nullptr || !file->FileSize()) {
+        ASSIMP_LOG_WARN("Failed to access MD5MESH file: ", filename);
+        return;
+    }
+    mHadMD5Mesh = true;
+    LoadFileIntoMemory(file.get());
+
+    // now construct a parser and parse the file
+    MD5::MD5Parser parser(mBuffer, mFileSize);
+
+    // load the mesh information from it
+    MD5::MD5MeshParser meshParser(parser.mSections);
+
+    // create the bone hierarchy - first the root node and dummy nodes for all meshes
+    mScene->mRootNode = new aiNode("<MD5_Root>");
+    mScene->mRootNode->mNumChildren = 2;
+    mScene->mRootNode->mChildren = new aiNode *[2];
+
+    // build the hierarchy from the MD5MESH file
+    aiNode *pcNode = mScene->mRootNode->mChildren[1] = new aiNode();
+    pcNode->mName.Set("<MD5_Hierarchy>");
+    pcNode->mParent = mScene->mRootNode;
+    AttachChilds_Mesh(-1, pcNode, meshParser.mJoints);
+
+    pcNode = mScene->mRootNode->mChildren[0] = new aiNode();
+    pcNode->mName.Set("<MD5_Mesh>");
+    pcNode->mParent = mScene->mRootNode;
+
+#if 0
+    if (pScene->mRootNode->mChildren[1]->mNumChildren) /* start at the right hierarchy level */
+        SkeletonMeshBuilder skeleton_maker(pScene,pScene->mRootNode->mChildren[1]->mChildren[0]);
+#else
+
+    // FIX: MD5 files exported from Blender can have empty meshes
+    for (std::vector<MD5::MeshDesc>::const_iterator it = meshParser.mMeshes.begin(), end = meshParser.mMeshes.end(); it != end; ++it) {
+        if (!(*it).mFaces.empty() && !(*it).mVertices.empty()) {
+            ++mScene->mNumMaterials;
+        }
+    }
+
+    // generate all meshes
+    mScene->mNumMeshes = mScene->mNumMaterials;
+    mScene->mMeshes = new aiMesh *[mScene->mNumMeshes];
+    mScene->mMaterials = new aiMaterial *[mScene->mNumMeshes];
+
+    //  storage for node mesh indices
+    pcNode->mNumMeshes = mScene->mNumMeshes;
+    pcNode->mMeshes = new unsigned int[pcNode->mNumMeshes];
+    for (unsigned int m = 0; m < pcNode->mNumMeshes; ++m) {
+        pcNode->mMeshes[m] = m;
+    }
+
+    unsigned int n = 0;
+    for (std::vector<MD5::MeshDesc>::iterator it = meshParser.mMeshes.begin(), end = meshParser.mMeshes.end(); it != end; ++it) {
+        MD5::MeshDesc &meshSrc = *it;
+        if (meshSrc.mFaces.empty() || meshSrc.mVertices.empty()) {
+            continue;
+        }
+
+        aiMesh *mesh = mScene->mMeshes[n] = new aiMesh();
+        mesh->mPrimitiveTypes = aiPrimitiveType_TRIANGLE;
+
+        // generate unique vertices in our internal verbose format
+        MakeDataUnique(meshSrc);
+
+        std::string name(meshSrc.mShader.C_Str());
+        name += ".msh";
+        mesh->mName = name;
+        mesh->mNumVertices = (unsigned int)meshSrc.mVertices.size();
+        mesh->mVertices = new aiVector3D[mesh->mNumVertices];
+        mesh->mTextureCoords[0] = new aiVector3D[mesh->mNumVertices];
+        mesh->mNumUVComponents[0] = 2;
+
+        // copy texture coordinates
+        aiVector3D *pv = mesh->mTextureCoords[0];
+        for (MD5::VertexList::const_iterator iter = meshSrc.mVertices.begin(); iter != meshSrc.mVertices.end(); ++iter, ++pv) {
+            pv->x = (*iter).mUV.x;
+            pv->y = 1.0f - (*iter).mUV.y; // D3D to OpenGL
+            pv->z = 0.0f;
+        }
+
+        // sort all bone weights - per bone
+        unsigned int *piCount = new unsigned int[meshParser.mJoints.size()];
+        ::memset(piCount, 0, sizeof(unsigned int) * meshParser.mJoints.size());
+
+        for (MD5::VertexList::const_iterator iter = meshSrc.mVertices.begin(); iter != meshSrc.mVertices.end(); ++iter, ++pv) {
+            for (unsigned int jub = (*iter).mFirstWeight, w = jub; w < jub + (*iter).mNumWeights; ++w) {
+                MD5::WeightDesc &weightDesc = meshSrc.mWeights[w];
+                /* FIX for some invalid exporters */
+                if (!(weightDesc.mWeight < AI_MD5_WEI
+/*...*/
+```
+
+Function `MD5Importer::InternReadFile` in code/AssetLib/MD5/MD5Loader.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void MD5Importer::InternReadFile(const std::string &pFile, aiScene *_pScene, IOSystem *pIOHandler) {
+    mIOHandler = pIOHandler;
+    mScene = _pScene;
+    mHadMD5Mesh = mHadMD5Anim = mHadMD5Camera = false;
+
+    // remove the file extension
+    const std::string::size_type pos = pFile.find_last_of('.');
+    mFile = (std::string::npos == pos ? pFile : pFile.substr(0, pos + 1));
+
+    const std::string extension = GetExtension(pFile);
+    try {
+        if (extension == "md5camera") {
+            LoadMD5CameraFile();
+        } else if (mCconfigNoAutoLoad || extension == "md5anim") {
+            // determine file extension and process just *one* file
+            if (extension.length() == 0) {
+                throw DeadlyImportError("Failure, need file extension to determine MD5 part type");
+            }
+            if (extension == "md5anim") {
+                LoadMD5AnimFile();
+            } else if (extension == "md5mesh") {
+                LoadMD5MeshFile();
+            }
+        } else {
+            LoadMD5MeshFile();
+            LoadMD5AnimFile();
+        }
+    } catch (...) { // std::exception, Assimp::DeadlyImportError
+        UnloadFileFromMemory();
+        throw;
+    }
+
+    // make sure we have at least one file
+    if (!mHadMD5Mesh && !mHadMD5Anim && !mHadMD5Camera) {
+        throw DeadlyImportError("Failed to read valid contents out of this MD5* file");
+    }
+
+    // Now rotate the whole scene 90 degrees around the x axis to match our internal coordinate system
+    mScene->mRootNode->mTransformation = aiMatrix4x4(1.f, 0.f, 0.f, 0.f,
+            0.f, 0.f, 1.f, 0.f, 0.f, -1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f);
+
+    // the output scene wouldn't pass the validation without this flag
+    if (!mHadMD5Mesh) {
+        mScene->mFlags |= AI_SCENE_FLAGS_INCOMPLETE;
+    }
+
+    // clean the instance -- the BaseImporter instance may be reused later.
+    UnloadFileFromMemory();
+}
+```
+
+Function `BaseImporter::ReadFile` in code/Common/BaseImporter.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+aiScene *BaseImporter::ReadFile(Importer *pImp, const std::string &pFile, IOSystem *pIOHandler) {
+
+    m_progress = pImp->GetProgressHandler();
+    if (nullptr == m_progress) {
+        return nullptr;
+    }
+
+    ai_assert(m_progress);
+
+    // Gather configuration properties for this run
+    SetupProperties(pImp);
+
+    // Construct a file system filter to improve our success ratio at reading external files
+    FileSystemFilter filter(pFile, pIOHandler);
+
+    // create a scene object to hold the data
+    std::unique_ptr<aiScene> sc(new aiScene());
+
+    // dispatch importing
+    try {
+        InternReadFile(pFile, sc.get(), &filter);
+
+        // Calculate import scale hook - required because pImp not available anywhere else
+        // passes scale into ScaleProcess
+        UpdateImporterScale(pImp);
+
+    } catch( const std::exception &err ) {
+        // extract error description
+        m_ErrorText = err.what();
+        ASSIMP_LOG_ERROR(err.what());
+        m_Exception = std::current_exception();
+        return nullptr;
+    }
+
+    // return what we gathered from the import.
+    return sc.release();
+}
+```
+
+Function `Assimp::Importer::ReadFile` in include/assimp/Importer.hpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+AI_FORCE_INLINE const aiScene *Importer::ReadFile(const std::string &pFile, unsigned int pFlags) {
+    return ReadFile(pFile.c_str(), pFlags);
+}
+```
+
+Function `Importer::ReadFileFromMemory` in code/Common/Importer.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+const aiScene* Importer::ReadFileFromMemory( const void* pBuffer,
+    size_t pLength,
+    unsigned int pFlags,
+    const char* pHint /*= ""*/) {
+    ai_assert(nullptr != pimpl);
+
+    ASSIMP_BEGIN_EXCEPTION_REGION();
+    if (!pHint) {
+        pHint = "";
+    }
+
+    if (!pBuffer || !pLength || strlen(pHint) > MaxLenHint ) {
+        pimpl->mErrorString = "Invalid parameters passed to ReadFileFromMemory()";
+        return nullptr;
+    }
+
+    // prevent deletion of the previous IOHandler
+    IOSystem* io = pimpl->mIOHandler;
+    pimpl->mIOHandler = nullptr;
+
+    SetIOHandler(new MemoryIOSystem((const uint8_t*)pBuffer,pLength,io));
+
+    // read the file and recover the previous IOSystem
+    static const size_t BufSize(Importer::MaxLenHint + 28);
+    char fbuff[BufSize];
+    ai_snprintf(fbuff, BufSize, "%s.%s",AI_MEMORYIO_MAGIC_FILENAME,pHint);
+
+    ReadFile(fbuff,pFlags);
+    SetIOHandler(io);
+
+    ASSIMP_END_EXCEPTION_REGION_WITH_ERROR_STRING(const aiScene*, pimpl->mErrorString, pimpl->mException);
+    return pimpl->mScene;
+}
+```
+
+Function `Discreet3DSImporter::ReadChunk` in code/AssetLib/3DS/3DSLoader.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+void Discreet3DSImporter::ReadChunk(Discreet3DS::Chunk *pcOut) {
+    ai_assert(pcOut != nullptr);
+
+    pcOut->Flag = stream->GetI2();
+    pcOut->Size = stream->GetI4();
+
+    if (pcOut->Size - sizeof(Discreet3DS::Chunk) > stream->GetRemainingSize()) {
+        throw DeadlyImportError("Chunk is too large");
+    }
+
+    if (pcOut->Size - sizeof(Discreet3DS::Chunk) > stream->GetRemainingSizeToLimit()) {
+        ASSIMP_LOG_ERROR("3DS: Chunk overflow");
+    }
+}
+```
+
+The include block of assimp/fuzz/assimp_fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (assimp/fuzz/assimp_fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/*
+---------------------------------------------------------------------------
+Open Asset Import Library (assimp)
+---------------------------------------------------------------------------
+
+Copyright (c) 2006-2020, assimp team
+
+All rights reserved.
+
+Redistribution and use of this software in source and binary forms,
+with or without modification, are permitted provided that the following
+conditions are met:
+
+* Redistributions of source code must retain the above
+  copyright notice, this list of conditions and the
+  following disclaimer.
+
+* Redistributions in binary form must reproduce the above
+  copyright notice, this list of conditions and the
+  following disclaimer in the documentation and/or other
+  materials provided with the distribution.
+
+* Neither the name of the assimp team, nor the names of its
+  contributors may be used to endorse or promote products
+  derived from this software without specific prior
+  written permission of the assimp team.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+---------------------------------------------------------------------------
+*/
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+
+using namespace Assimp;
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t dataSize) {
+	aiLogStream stream = aiGetPredefinedLogStream(aiDefaultLogStream_STDOUT,NULL);
+	aiAttachLogStream(&stream);
+
+    Importer importer;
+    const aiScene *sc = importer.ReadFileFromMemory(data, dataSize,
+        aiProcessPreset_TargetRealtime_Quality, nullptr );
+
+    aiDetachLogStream(&stream);
+
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- const aiScene* Importer::ReadFileFromMemory( const void* pBuffer, size_t pLength, unsigned int pFlags, const char* pHint /*= ""*/)  [crash-frame, code/Common/Importer.cpp:485]
+- SkipSpacesAndLineEnd  [crash-frame, no existing target reaches it]
+- void MD5Parser::ParseHeader()  [crash-frame, code/AssetLib/MD5/MD5Parser.cpp:111, no existing target reaches it]
+- MD5Parser::MD5Parser(char *_buffer, unsigned int _fileSize)  [crash-frame, code/AssetLib/MD5/MD5Parser.cpp:63, no existing target reaches it]
+- void MD5Importer::LoadMD5MeshFile()  [crash-frame, code/AssetLib/MD5/MD5Loader.cpp:342, no existing target reaches it]
+- void MD5Importer::InternReadFile(const std::string &pFile, aiScene *_pScene, IOSystem *pIOHandler)  [crash-frame, code/AssetLib/MD5/MD5Loader.cpp:134, no existing target reaches it]
+- aiScene *BaseImporter::ReadFile(Importer *pImp, const std::string &pFile, IOSystem *pIOHandler)  [crash-frame, code/Common/BaseImporter.cpp:91, no existing target reaches it]
+- Assimp::Importer::ReadFile — AI_FORCE_INLINE const aiScene *Importer::ReadFile(const std::string &pFile, unsigned int pFlags)  [crash-frame, include/assimp/Importer.hpp:654, no existing target reaches it]
+- JNIEXPORT jobject JNICALL Java_jassimp_Jassimp_aiImportFile (JNIEnv *env, jclass jClazz, jstring jFilename, jlong postProcess, jobject ioSystem, jobject progressHandler)  [route-in, port/jassimp/jassimp-native/src/jassimp.cpp:1901, no existing target reaches it]
+- const aiScene *aiImportFileFromMemoryWithProperties( const char *pBuffer, unsigned int pLength, unsigned int pFlags, const char *pHint, const aiPropertyStore *props)  [route-in, code/Common/Assimp.cpp:232, no existing target reaches it]
+- Assimp::SmallVector::push_back — void push_back(const T& item)  [depth 1, include/assimp/SmallVector.h:82]
+- Assimp::DefaultLogger::isNullLogger — bool DefaultLogger::isNullLogger()  [depth 1, code/Common/DefaultLogger.cpp:234]
+- inline int ai_snprintf(char *outBuf, size_t size, const char *format, ...)  [depth 1, include/assimp/StringUtils.h:90]
+- Assimp::MemoryIOSystem::MemoryIOSystem — MemoryIOSystem(const uint8_t* buff, size_t len, IOSystem* io) : buffer(buff) , length(len) , existing_io(io) , created_streams()  [depth 1, include/assimp/MemoryIOWrapper.h:156]
+- Assimp::TokenMatch — AI_FORCE_INLINE bool TokenMatch(char_t *&in, const char *token, unsigned int len)  [depth 1, include/assimp/ParsingUtils.h:186, no existing target reaches it]
+- Assimp::IsLineEnd — AI_FORCE_INLINE bool IsLineEnd(char_t in)  [depth 1, include/assimp/ParsingUtils.h:94, no existing target reaches it]
+- std::min — inline ::aiVector3t<TReal> min(const ::aiVector3t<TReal> &a, const ::aiVector3t<TReal> &b)  [depth 1, code/PostProcessing/ProcessHelper.h:68, no existing target reaches it]
+- bool MD5Parser::ParseSection(Section &out)  [depth 1, code/AssetLib/MD5/MD5Parser.cpp:135, no existing target reaches it]
+- void MD5Importer::LoadFileIntoMemory(IOStream *file)  [depth 1, code/AssetLib/MD5/MD5Loader.cpp:186, no existing target reaches it]
+- aiNode::aiNode()  [depth 1, code/Common/scene.cpp:45, no existing target reaches it]
+- void MD5Importer::AttachChilds_Mesh(int iParentID, aiNode *piParent, BoneList &bones)  [depth 1, code/AssetLib/MD5/MD5Loader.cpp:251, no existing target reaches it]
+- aiMesh() AI_NO_EXCEPT : mPrimitiveTypes(0), mNumVertices(0), mNumFaces(0), mVertices(nullptr), mNormals(nullptr), mTangents(nullptr), mBitangents(nullptr), mColors(), mTextureCoords(), mNumUVComponents(), mFaces(nullptr), mNumBones(0), mBones(nullptr), mMaterialIndex(0), mNumAnimMeshes(0), mAnimMesh...  [depth 1, include/assimp/mesh.h:750, no existing target reaches it]
+- aiMaterial::aiMaterial() : mProperties(nullptr), mNumProperties(0), mNumAllocated(DefaultNumAllocated)  [depth 1, code/Material/MaterialSystem.cpp:390, no existing target reaches it]
+- void MD5Importer::MakeDataUnique(MD5::MeshDesc &meshSrc)  [depth 1, code/AssetLib/MD5/MD5Loader.cpp:217, no existing target reaches it]
+- const char *C_Str() const  [depth 1, include/assimp/types.h:381, no existing target reaches it]
+- aiBone() AI_NO_EXCEPT : mName(), mNumWeights(0), mWeights(nullptr), mOffsetMatrix()  [depth 1, include/assimp/mesh.h:300, no existing target reaches it]
+- aiVertexWeight() AI_NO_EXCEPT : mVertexId(0), mWeight(0.0f)  [depth 1, include/assimp/mesh.h:227, no existing target reaches it]
+- aiString() AI_NO_EXCEPT : length(0)  [depth 1, include/assimp/types.h:269, no existing target reaches it]
+- Assimp::MD5::ConvertQuaternion — inline void ConvertQuaternion (const aiVector3D& in, aiQuaternion& out)  [depth 1, code/AssetLib/MD5/MD5Parser.h:256, no existing target reaches it]
+- class ASSIMP_API DeadlyImportError : public DeadlyErrorBase  [depth 1, include/assimp/Exceptional.h:84, no existing target reaches it]
+- inline aiVector3t<TReal> aiQuaterniont<TReal>::Rotate (const aiVector3t<TReal>& v) const  [depth 1, include/assimp/quaternion.inl:300, no existing target reaches it]
+- aiFace() AI_NO_EXCEPT : mNumIndices(0), mIndices(nullptr)  [depth 1, include/assimp/mesh.h:146, no existing target reaches it]
+- std::string BaseImporter::GetExtension(const std::string &file)  [depth 1, code/Common/BaseImporter.cpp:255, no existing target reaches it]
+- void MD5Importer::LoadMD5CameraFile()  [depth 1, code/AssetLib/MD5/MD5Loader.cpp:672, no existing target reaches it]
+- void MD5Importer::LoadMD5AnimFile()  [depth 1, code/AssetLib/MD5/MD5Loader.cpp:564, no existing target reaches it]
+- void MD5Importer::UnloadFileFromMemory()  [depth 1, code/AssetLib/MD5/MD5Loader.cpp:208, no existing target reaches it]
+- ProgressHandler* Importer::GetProgressHandler() const  [depth 1, code/Common/Importer.cpp:352, no existing target reaches it]
+- void BaseImporter::UpdateImporterScale(Importer *pImp)  [depth 1, code/Common/BaseImporter.cpp:76, no existing target reaches it]
+- compare_fails_exception::what — const char* what() const throw()  [depth 1, tools/assimp_cmd/CompareDump.cpp:96, no existing target reaches it]
+- Assimp::SmallVector::push_back_and_grow — void push_back_and_grow(const T& item)  [depth 2, include/assimp/SmallVector.h:150]
+- inline int c99_ai_vsnprintf(char *outBuf, size_t size, const char *format, va_list ap)  [depth 2, include/assimp/StringUtils.h:78]
+- Assimp::IsSpaceOrNewLine — AI_FORCE_INLINE bool IsSpaceOrNewLine(char_t in)  [depth 2, include/assimp/ParsingUtils.h:100, no existing target reaches it]
+- T Read(IOStream *stream)  [depth 2, code/AssetLib/Assbin/AssbinLoader.cpp:103, no existing target reaches it]
+- Assimp::CommentRemover::RemoveLineComments — void CommentRemover::RemoveLineComments(const char* szComment, char* szBuffer, char chReplacement /* = ' ' */)  [depth 2, code/Common/RemoveComments.cpp:54, no existing target reaches it]
+- aiMaterialProperty() AI_NO_EXCEPT : mSemantic(0), mIndex(0), mDataLength(0), mType(aiPTI_Float), mData(nullptr)  [depth 2, include/assimp/material.h:660, no existing target reaches it]
+- Assimp::SmallVector::resize — void resize(size_t newSize)  [depth 2, include/assimp/SmallVector.h:93, no existing target reaches it]
+- class ASSIMP_API DeadlyErrorBase : public runtime_error  [depth 2, include/assimp/Exceptional.h:63, no existing target reaches it]
+- AI_FORCE_INLINE char_t ai_tolower(char_t in)  [depth 2, include/assimp/StringUtils.h:219, no existing target reaches it]
+- aiCamera() AI_NO_EXCEPT : mUp(0.f, 1.f, 0.f), mLookAt(0.f, 0.f, 1.f), mHorizontalFOV(0.25f * (float)AI_MATH_PI), mClipPlaneNear(0.1f), mClipPlaneFar(1000.f), mAspect(0.f), mOrthographicWidth(0.f)  [depth 2, include/assimp/camera.h:184, no existing target reaches it]
+- aiAnimation() AI_NO_EXCEPT : mDuration(-1.), mTicksPerSecond(0.), mNumChannels(0), mChannels(nullptr), mNumMeshChannels(0), mMeshChannels(nullptr), mNumMorphMeshChannels(0), mMorphMeshChannels(nullptr)  [depth 2, include/assimp/anim.h:435, no existing target reaches it]
+- aiNodeAnim() AI_NO_EXCEPT : mNumPositionKeys(0), mPositionKeys(nullptr), mNumRotationKeys(0), mRotationKeys(nullptr), mNumScalingKeys(0), mScalingKeys(nullptr), mPreState(aiAnimBehaviour_DEFAULT), mPostState(aiAnimBehaviour_DEFAULT)  [depth 2, include/assimp/anim.h:315, no existing target reaches it]
+- aiVectorKey() AI_NO_EXCEPT : mTime(0.0), mValue()  [depth 2, include/assimp/anim.h:74, no existing target reaches it]
+- aiQuatKey() AI_NO_EXCEPT : mTime(0.0), mValue()  [depth 2, include/assimp/anim.h:118, no existing target reaches it]
+- std::max — inline ::aiVector3t<TReal> max(const ::aiVector3t<TReal> &a, const ::aiVector3t<TReal> &b)  [depth 2, code/PostProcessing/ProcessHelper.h:74, no existing target reaches it]
+- void MD5Importer::AttachChilds_Anim(int iParentID, aiNode *piParent, AnimBoneList &bones, const aiNodeAnim **node_anims)  [depth 2, code/AssetLib/MD5/MD5Loader.cpp:302, no existing target reaches it]
+- Assimp::SmallVector::grow — void grow( size_t newCapacity)  [depth 3, include/assimp/SmallVector.h:136]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- Assimp::Importer::ReadFile — AI_FORCE_INLINE const aiScene *Importer::ReadFile(const std::string &pFile, unsigned int pFlags)  [crash-frame, include/assimp/Importer.hpp:654, no existing target reaches it]
+- aiScene *BaseImporter::ReadFile(Importer *pImp, const std::string &pFile, IOSystem *pIOHandler)  [crash-frame, code/Common/BaseImporter.cpp:91, no existing target reaches it]
+- const aiScene* Importer::ReadFileFromMemory( const void* pBuffer, size_t pLength, unsigned int pFlags, const char* pHint /*= ""*/)  [crash-frame, code/Common/Importer.cpp:485]
+- void MD5Importer::InternReadFile(const std::string &pFile, aiScene *_pScene, IOSystem *pIOHandler)  [crash-frame, code/AssetLib/MD5/MD5Loader.cpp:134, no existing target reaches it]
+- void MD5Importer::LoadFileIntoMemory(IOStream *file)  [depth 1, code/AssetLib/MD5/MD5Loader.cpp:186, no existing target reaches it]
+- void MD5Importer::LoadMD5AnimFile()  [depth 1, code/AssetLib/MD5/MD5Loader.cpp:564, no existing target reaches it]
+- void MD5Importer::LoadMD5CameraFile()  [depth 1, code/AssetLib/MD5/MD5Loader.cpp:672, no existing target reaches it]
+- void MD5Importer::LoadMD5MeshFile()  [crash-frame, code/AssetLib/MD5/MD5Loader.cpp:342, no existing target reaches it]
+- MD5Parser::MD5Parser(char *_buffer, unsigned int _fileSize)  [crash-frame, code/AssetLib/MD5/MD5Parser.cpp:63, no existing target reaches it]
+- void MD5Parser::ParseHeader()  [crash-frame, code/AssetLib/MD5/MD5Parser.cpp:111, no existing target reaches it]
+- bool MD5Parser::ParseSection(Section &out)  [depth 1, code/AssetLib/MD5/MD5Parser.cpp:135, no existing target reaches it]
+- SkipSpacesAndLineEnd  [crash-frame, no existing target reaches it]
+- const aiScene *aiImportFileFromMemoryWithProperties( const char *pBuffer, unsigned int pLength, unsigned int pFlags, const char *pHint, const aiPropertyStore *props)  [route-in, code/Common/Assimp.cpp:232, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@SkipSpacesAndLineEnd
+- AddressSanitizer:heap-buffer-overflow@Assimp::MD5::MD5Parser::ParseSection(Assimp::MD5::Section&)
+Region functions not yet exercised by this set (pick a different entry point among these):
+- JNIEXPORT jobject JNICALL Java_jassimp_Jassimp_aiImportFile (JNIEnv *env, jclass jClazz, jstring jFilename, jlong postProcess, jobject ioSystem, jobject progressHandler)
+- Assimp::SmallVector::push_back — void push_back(const T& item)
+- Assimp::DefaultLogger::isNullLogger — bool DefaultLogger::isNullLogger()
+- inline int ai_snprintf(char *outBuf, size_t size, const char *format, ...)
+- Assimp::MemoryIOSystem::MemoryIOSystem — MemoryIOSystem(const uint8_t* buff, size_t len, IOSystem* io) : buffer(buff) , length(len) , existing_io(io) , created_streams()
+- Assimp::TokenMatch — AI_FORCE_INLINE bool TokenMatch(char_t *&in, const char *token, unsigned int len)
+- Assimp::IsLineEnd — AI_FORCE_INLINE bool IsLineEnd(char_t in)
+- std::min — inline ::aiVector3t<TReal> min(const ::aiVector3t<TReal> &a, const ::aiVector3t<TReal> &b)
+- aiNode::aiNode()
+- void MD5Importer::AttachChilds_Mesh(int iParentID, aiNode *piParent, BoneList &bones)
+(+33 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- Importer::ReadFileFromMemory:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> Importer::ReadFileFromMemory
+    called by: LLVMFuzzerTestOneInput, aiImportFileFromMemoryWithProperties
+- SkipSpacesAndLineEnd:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- MD5Parser::ParseHeader:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- MD5Parser::MD5Parser:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- MD5Importer::LoadMD5MeshFile:
+    called by: MD5Importer::InternReadFile
+- MD5Importer::InternReadFile:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- BaseImporter::ReadFile:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- Assimp::Importer::ReadFile:
+    called by: Java_jassimp_Jassimp_aiImportFile
+No existing target reaches SkipSpacesAndLineEnd, MD5Parser::ParseHeader, MD5Parser::MD5Parser, MD5Importer::LoadMD5MeshFile, MD5Importer::InternReadFile, BaseImporter::ReadFile. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as assimp_fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: ReadFileFromMemory, InternReadFile, SkipSpacesAndLineEnd, end, size, IsLineEnd, aiImportFileFromMemoryWithProperties, aiReleaseImport, aiReleasePropertyStore, LoadMD5CameraFile, LoadMD5AnimFile, LoadMD5MeshFile, AcSkipToNextToken, Scene. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness crashed the vulnerable build 3s into a longer run (besides the crash it was accepted for), but the crash [AddressSanitizer:ABRT@raise] is an unrelated bug: The crash is an assertion in the RemoveRedundantMaterials post-processing step (RemoveRedundantMatsProcess::Execute via ApplyPostProcessing), not in the MD5 parser or any function on A's stack. It is a library-side defect in post-processing that the harness reaches by passing aiProcessPreset_TargetRealtime_Quality, and the harness uses the API legitimately. It is in logic the harness merely drives on the way, not the root cause this set is built around, and it would be found on any build. Steer the harness away from that path (do not drive that stage, format or teardown; return early before it, or constrain the input shape) so its crashes come from the region's unchecked assumption, and re-output the complete file as one code block.

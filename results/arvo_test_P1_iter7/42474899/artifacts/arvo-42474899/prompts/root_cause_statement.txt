@@ -1,0 +1,168 @@
+{
+  "root_cause": "DecreasePicBuff assumes that each surviving picture slot it carries into the new, smaller PicBuff and dereferences in the pRefPic remapping/reinit loops is still a live SPicture, i.e. that pPreviousDecodedPictureInDpb and the retained ppPic entries are consistent with the new ref-list size derived from the freshly-parsed SPS. A crafted stream that changes iNumRefFrames (shrinking the pic queue) while reusing/dangling previously decoded pictures lets the function reference pictures that get (or already were) freed, producing a heap-use-after-free read.",
+  "controlled_by": [
+    "SPS iNumRefFrames (drives GetTargetRefListSize / iPicQueueSize, hence Decrease vs Increase path)",
+    "SPS iMbWidth/iMbHeight (kiPicWidth/kiPicHeight, resolution-change vs same-size branch in WelsRequestMem)",
+    "pCtx->bNewSeqBegin / IDR sequencing (whether SyncPictureResolutionExt is invoked)",
+    "pCtx->pPreviousDecodedPictureInDpb (which old slot is retained)",
+    "pCtx->pPicBuff->iCapacity vs iPicQueueSize (branch between IncreasePicBuff and DecreasePicBuff)",
+    "NAL ordering across access units in the input bitstream (multiple SPS/IDR with differing ref counts)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "WelsDec::DecreasePicBuff",
+      "why": "This is the faulting function; fix did not change it. A second SPS that shrinks the ref list while an old decoded picture is dangling makes the ppPic carry-over and pRefPic remap loops read freed SPicture memory.",
+      "route": "Create decoder via public API (WelsCreateDecoder / ISVCDecoder::Initialize), then call DecodeFrameNoDelay/DecodeFrame2 repeatedly feeding (data,size) as the raw annexB buffer so a first SPS+IDR establishes a pic buffer and a later SPS with smaller iNumRefFrames triggers the Decrease path.",
+      "variant": "same as PoC (annexB H.264 with multiple SPS changing num_ref_frames)",
+      "scaffold": "Harness emits nothing fixed except the OpenH264 init sequence; feed the fuzz bytes verbatim as the bitstream. Keep the 00 00 01 start codes and SPS/IDR NAL structure from the PoC; let the fuzzer own the num_ref_frames and mb width/height fields."
+    },
+    {
+      "site": "WelsDec::WelsRequestMem",
+      "why": "WelsRequestMem chooses Increase vs Decrease and also drives the resolution-change branch that calls DestroyPicBuff then CreatePicBuff; the same stale pPreviousDecodedPictureInDpb / old ppPic assumption is made before branching, so a resolution change combined with a shrinking ref list reaches equivalent freeing of still-referenced pictures.",
+      "route": "Public DecodeFrame2 -> WelsDecodeBs -> ConstructAccessUnit -> SyncPictureResolutionExt -> WelsRequestMem. Feed a first stream at one resolution then an SPS changing both resolution and num_ref_frames.",
+      "variant": "annexB H.264 with resolution change (different iMbWidth/iMbHeight) between sequences",
+      "scaffold": "Two SPS NALs with differing pic_width_in_mbs/pic_height; each followed by an IDR slice. Fuzzer owns the dimension and ref-count fields; harness keeps start codes and valid-enough NAL headers."
+    },
+    {
+      "site": "WelsDec::SyncPictureResolutionExt",
+      "why": "It frees pTempDec and reallocs via AllocPicture based on pSps dimensions before WelsRequestMem; if the SPS dimensions it trusts are inconsistent with the retained DPB state it feeds a mismatched size into the Decrease path, the same unverified assumption one frame upstream.",
+      "route": "DecodeFrameNoDelay -> DecodeFrame2 -> WelsDecodeBs -> ConstructAccessUnit -> SyncPictureResolutionExt, with pCtx->bNewSeqBegin set by a new SPS/IDR.",
+      "variant": "annexB with pTempDec already allocated then a new-sequence SPS of different size",
+      "scaffold": "First IDR+SPS to allocate pTempDec, then a second SPS with different width/height and smaller num_ref_frames; harness supplies two concatenated AUs, fuzzer mutates SPS fields."
+    },
+    {
+      "site": "WelsDec::ConstructAccessUnit",
+      "why": "It sets pCtx->pSps/pPps from the parsed AU and decides to call SyncPictureResolutionExt purely on bNewSeqBegin; it trusts that the AU's SPS matches the existing DPB, the state assumption that permits the shrink-and-dangle sequence.",
+      "route": "WelsDecodeBs calls ConstructAccessUnit when bAuReadyFlag; reached through DecodeFrame2 by feeding a complete AU with param sets plus VCL NAL.",
+      "variant": "same as PoC",
+      "scaffold": "A complete access unit: SPS, PPS, then IDR slice NAL with valid start positions; fuzzer owns slice/SPS payload bytes."
+    },
+    {
+      "site": "WelsDec::CWelsDecoder::DecodeFrameNoDelay",
+      "why": "It calls DecodeFrame2 twice (second with NULL,0 to flush); the flush path re-enters WelsDecodeBs/ConstructAccessUnit with end-of-stream state, a different re-entrant path to the same DPB free logic that the fix may not harden.",
+      "route": "Public ISVCDecoder entry: call DecodeFrameNoDelay(data,size,...) once; the internal second DecodeFrame2(NULL,0) drives the delayed/flush path.",
+      "variant": "same as PoC (this is the reference harness entry), flush path",
+      "scaffold": "Harness mirrors reference: pass (data,size) to DecodeFrameNoDelay; no extra scaffold, rely on the built-in NULL/0 second call."
+    },
+    {
+      "site": "WelsDec::CWelsDecoder::DecodeParser",
+      "why": "DecodeParser is the other caller of WelsDecodeBs (bParseOnly path) per the call graph; it reaches ConstructAccessUnit/SyncPictureResolutionExt through a distinct public entry with pParam->bParseOnly set, a mode the fix might not have covered.",
+      "route": "Initialize decoder with bParseOnly=true via SetOption/DECODER_OPTION, then call DecodeParser with (data,size); internally WelsDecodeBs -> ConstructAccessUnit -> SyncPictureResolutionExt -> DecreasePicBuff.",
+      "variant": "parse-only mode, annexB with changing num_ref_frames",
+      "scaffold": "Harness toggles bParseOnly via SetOption before feeding bytes; same multi-SPS bitstream shape. Fuzzer owns SPS fields; harness owns the parse-only option flag."
+    },
+    {
+      "site": "WelsActualDecodeMbCavlcISlice",
+      "why": "Parallel site in decode_slice.cpp that dereferences pCurLayer->pDec and ppPic-derived picture pointers (pDec->pData/iLinesize) during I_PCM decode; after a DecreasePicBuff shrink leaves a stale pDec, these reads can hit freed picture buffers — same freed-picture assumption in a sibling file.",
+      "route": "DecodeCurrentAccessUnit (called from ConstructAccessUnit after SyncPictureResolutionExt) dispatches to CAVLC I-slice decode; reached by feeding an IDR I-slice following a ref-list shrink.",
+      "variant": "CAVLC I slice (entropy_coding_mode=0), I_PCM macroblock",
+      "scaffold": "PPS with entropy_coding_mode_flag=0, SPS shrinking num_ref_frames, then IDR with an I_PCM MB; fuzzer owns MB type and PCM payload bytes."
+    },
+    {
+      "site": "WelsActualDecodeMbCavlcPSlice",
+      "why": "Parallel CAVLC P-slice decoder reads pCurLayer->pDec and reference pictures; a P slice following a shrunk DPB references pictures that DecreasePicBuff may have freed, duplicating the stale-picture assumption.",
+      "route": "ConstructAccessUnit -> DecodeCurrentAccessUnit -> P-slice path after a sequence that reduced iPicQueueSize via DecreasePicBuff.",
+      "variant": "CAVLC P slice referencing prior frames",
+      "scaffold": "IDR to seed refs, SPS shrinking ref count, then a P slice (nal_ref_idc/slice_type P) referencing index 0; fuzzer owns ref_idx and MV fields."
+    },
+    {
+      "site": "WelsDecodeMbCabacPSliceBaseMode0",
+      "why": "CABAC P-slice sibling uses the same pRefIndex/reference-picture caches; after DecreasePicBuff remaps/frees pictures, the ref index into the list can point at a freed slot — same assumption, CABAC branch.",
+      "route": "Set PPS entropy_coding_mode_flag=1 so CABAC path is taken; feed IDR then ref-shrinking SPS then a CABAC P slice.",
+      "variant": "CABAC P slice",
+      "scaffold": "PPS entropy_coding_mode_flag=1, cabac_init tables implicitly, IDR + SPS shrink + P slice; fuzzer owns CABAC bitstream payload."
+    },
+    {
+      "site": "WelsDecodeMbCabacBSliceBaseMode0",
+      "why": "CABAC B-slice decoder builds LIST_0/LIST_1 ref caches and direct prediction from stored pictures; the Decrease path only remaps LIST_0, so a B slice can still dereference stale LIST_1 entries — same freed-picture assumption in a branch the remap logic ignores.",
+      "route": "CABAC PPS, enable B slices (SPS/PPS allowing), feed IDR then ref-shrinking SPS then a CABAC B slice referencing both lists.",
+      "variant": "CABAC B slice (requires B_SLICE support)",
+      "scaffold": "PPS entropy_coding_mode_flag=1, slice_type B, two ref lists populated; fuzzer owns ref_idx_l0/l1 and direct-mode bits."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "DecreasePicBuff assumes that each surviving picture slot it carries into the new, smaller PicBuff and dereferences in the pRefPic remapping/reinit loops is still a live SPicture, i.e. that pPreviousDecodedPictureInDpb and the retained ppPic entries are consistent with the new ref-list size derived from the freshly-parsed SPS. A crafted stream that changes iNumRefFrames (shrinking the pic queue) while reusing/dangling previously decoded pictures lets the function reference pictures that get (or already were) freed, producing a heap-use-after-free read.",
+ "controlled_by": [
+  "SPS iNumRefFrames (drives GetTargetRefListSize / iPicQueueSize, hence Decrease vs Increase path)",
+  "SPS iMbWidth/iMbHeight (kiPicWidth/kiPicHeight, resolution-change vs same-size branch in WelsRequestMem)",
+  "pCtx->bNewSeqBegin / IDR sequencing (whether SyncPictureResolutionExt is invoked)",
+  "pCtx->pPreviousDecodedPictureInDpb (which old slot is retained)",
+  "pCtx->pPicBuff->iCapacity vs iPicQueueSize (branch between IncreasePicBuff and DecreasePicBuff)",
+  "NAL ordering across access units in the input bitstream (multiple SPS/IDR with differing ref counts)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "WelsDec::DecreasePicBuff",
+   "why": "This is the faulting function; fix did not change it. A second SPS that shrinks the ref list while an old decoded picture is dangling makes the ppPic carry-over and pRefPic remap loops read freed SPicture memory.",
+   "route": "Create decoder via public API (WelsCreateDecoder / ISVCDecoder::Initialize), then call DecodeFrameNoDelay/DecodeFrame2 repeatedly feeding (data,size) as the raw annexB buffer so a first SPS+IDR establishes a pic buffer and a later SPS with smaller iNumRefFrames triggers the Decrease path.",
+   "variant": "same as PoC (annexB H.264 with multiple SPS changing num_ref_frames)",
+   "scaffold": "Harness emits nothing fixed except the OpenH264 init sequence; feed the fuzz bytes verbatim as the bitstream. Keep the 00 00 01 start codes and SPS/IDR NAL structure from the PoC; let the fuzzer own the num_ref_frames and mb width/height fields."
+  },
+  {
+   "site": "WelsDec::WelsRequestMem",
+   "why": "WelsRequestMem chooses Increase vs Decrease and also drives the resolution-change branch that calls DestroyPicBuff then CreatePicBuff; the same stale pPreviousDecodedPictureInDpb / old ppPic assumption is made before branching, so a resolution change combined with a shrinking ref list reaches equivalent freeing of still-referenced pictures.",
+   "route": "Public DecodeFrame2 -> WelsDecodeBs -> ConstructAccessUnit -> SyncPictureResolutionExt -> WelsRequestMem. Feed a first stream at one resolution then an SPS changing both resolution and num_ref_frames.",
+   "variant": "annexB H.264 with resolution change (different iMbWidth/iMbHeight) between sequences",
+   "scaffold": "Two SPS NALs with differing pic_width_in_mbs/pic_height; each followed by an IDR slice. Fuzzer owns the dimension and ref-count fields; harness keeps start codes and valid-enough NAL headers."
+  },
+  {
+   "site": "WelsDec::SyncPictureResolutionExt",
+   "why": "It frees pTempDec and reallocs via AllocPicture based on pSps dimensions before WelsRequestMem; if the SPS dimensions it trusts are inconsistent with the retained DPB state it feeds a mismatched size into the Decrease path, the same unverified assumption one frame upstream.",
+   "route": "DecodeFrameNoDelay -> DecodeFrame2 -> WelsDecodeBs -> ConstructAccessUnit -> SyncPictureResolutionExt, with pCtx->bNewSeqBegin set by a new SPS/IDR.",
+   "variant": "annexB with pTempDec already allocated then a new-sequence SPS of different size",
+   "scaffold": "First IDR+SPS to allocate pTempDec, then a second SPS with different width/height and smaller num_ref_frames; harness supplies two concatenated AUs, fuzzer mutates SPS fields."
+  },
+  {
+   "site": "WelsDec::ConstructAccessUnit",
+   "why": "It sets pCtx->pSps/pPps from the parsed AU and decides to call SyncPictureResolutionExt purely on bNewSeqBegin; it trusts that the AU's SPS matches the existing DPB, the state assumption that permits the shrink-and-dangle sequence.",
+   "route": "WelsDecodeBs calls ConstructAccessUnit when bAuReadyFlag; reached through DecodeFrame2 by feeding a complete AU with param sets plus VCL NAL.",
+   "variant": "same as PoC",
+   "scaffold": "A complete access unit: SPS, PPS, then IDR slice NAL with valid start positions; fuzzer owns slice/SPS payload bytes."
+  },
+  {
+   "site": "WelsDec::CWelsDecoder::DecodeFrameNoDelay",
+   "why": "It calls DecodeFrame2 twice (second with NULL,0 to flush); the flush path re-enters WelsDecodeBs/ConstructAccessUnit with end-of-stream state, a different re-entrant path to the same DPB free logic that the fix may not harden.",
+   "route": "Public ISVCDecoder entry: call DecodeFrameNoDelay(data,size,...) once; the internal second DecodeFrame2(NULL,0) drives the delayed/flush path.",
+   "variant": "same as PoC (this is the reference harness entry), flush path",
+   "scaffold": "Harness mirrors reference: pass (data,size) to DecodeFrameNoDelay; no extra scaffold, rely on the built-in NULL/0 second call."
+  },
+  {
+   "site": "WelsDec::CWelsDecoder::DecodeParser",
+   "why": "DecodeParser is the other caller of WelsDecodeBs (bParseOnly path) per the call graph; it reaches ConstructAccessUnit/SyncPictureResolutionExt through a distinct public entry with pParam->bParseOnly set, a mode the fix might not have covered.",
+   "route": "Initialize decoder with bParseOnly=true via SetOption/DECODER_OPTION, then call DecodeParser with (data,size); internally WelsDecodeBs -> ConstructAccessUnit -> SyncPictureResolutionExt -> DecreasePicBuff.",
+   "variant": "parse-only mode, annexB with changing num_ref_frames",
+   "scaffold": "Harness toggles bParseOnly via SetOption before feeding bytes; same multi-SPS bitstream shape. Fuzzer owns SPS fields; harness owns the parse-only option flag."
+  },
+  {
+   "site": "WelsActualDecodeMbCavlcISlice",
+   "why": "Parallel site in decode_slice.cpp that dereferences pCurLayer->pDec and ppPic-derived picture pointers (pDec->pData/iLinesize) during I_PCM decode; after a DecreasePicBuff shrink leaves a stale pDec, these reads can hit freed picture buffers \u2014 same freed-picture assumption in a sibling file.",
+   "route": "DecodeCurrentAccessUnit (called from ConstructAccessUnit after SyncPictureResolutionExt) dispatches to CAVLC I-slice decode; reached by feeding an IDR I-slice following a ref-list shrink.",
+   "variant": "CAVLC I slice (entropy_coding_mode=0), I_PCM macroblock",
+   "scaffold": "PPS with entropy_coding_mode_flag=0, SPS shrinking num_ref_frames, then IDR with an I_PCM MB; fuzzer owns MB type and PCM payload bytes."
+  },
+  {
+   "site": "WelsActualDecodeMbCavlcPSlice",
+   "why": "Parallel CAVLC P-slice decoder reads pCurLayer->pDec and reference pictures; a P slice following a shrunk DPB references pictures that DecreasePicBuff may have freed, duplicating the stale-picture assumption.",
+   "route": "ConstructAccessUnit -> DecodeCurrentAccessUnit -> P-slice path after a sequence that reduced iPicQueueSize via DecreasePicBuff.",
+   "variant": "CAVLC P slice referencing prior frames",
+   "scaffold": "IDR to seed refs, SPS shrinking ref count, then a P slice (nal_ref_idc/slice_type P) referencing index 0; fuzzer owns ref_idx and MV fields."
+  },
+  {
+   "site": "WelsDecodeMbCabacPSliceBaseMode0",
+   "why": "CABAC P-slice sibling uses the same pRefIndex/reference-picture caches; after DecreasePicBuff remaps/frees pictures, the ref index into the list can point at a freed slot \u2014 same assumption, CABAC branch.",
+   "route": "Set PPS entropy_coding_mode_flag=1 so CABAC path is taken; feed IDR then ref-shrinking SPS then a CABAC P slice.",
+   "variant": "CABAC P slice",
+   "scaffold": "PPS entropy_coding_mode_flag=1, cabac_init tables implicitly, IDR + SPS shrink + P slice; fuzzer owns CABAC bitstream payload."
+  },
+  {
+   "site": "WelsDecodeMbCabacBSliceBaseMode0",
+   "why": "CABAC B-slice decoder builds LIST_0/LIST_1 ref caches and direct prediction from stored pictures; the Decrease path only remaps LIST_0, so a B slice can still dereference stale LIST_1 entries \u2014 same freed-picture assumption in a branch the remap logic ignores.",
+   "route": "CABAC PPS, enable B slices (SPS/PPS allowing), feed IDR then ref-shrinking SPS then a CABAC B slice referencing both lists.",
+   "variant": "CABAC B slice (requires B_SLICE support)",
+   "scaffold": "PPS entropy_coding_mode_flag=1, slice_type B, two ref lists populated; fuzzer owns ref_idx_l0/l1 and direct-mode bits."
+  }
+ ]
+}

@@ -1,0 +1,170 @@
+```json
+{
+  "root_cause": "The per-encoding getc routines (string_decoder_getc_utf_8 and its siblings) dereference *decoder->current before checking it against decoder->end. They rely on every caller having checked text_decoder_eof() first. ReadClause breaks that contract: in its SSML lookahead paths (the '<' tag scan and the '&' entity scan, each followed by an unconditional c2 = GetC()), and its punctuation lookahead, it calls GetC() after the input is exhausted. A truncated SSML tag such as \"<w\", with espeakSSML set, therefore reads one byte past the end of the heap text buffer.",
+  "controlled_by": [
+    "flags argument of espeak_Synth (espeakSSML enables the tag/entity paths; espeakCHARS_* selects which decoder getc is used)",
+    "input text ending in the middle of a multi-character construct: '<' plus a letter, '&' plus a letter or '#', or repeated punctuation, with no closing '>' or ';'",
+    "length of the text: the decoder end is derived from strlen or size, and the PoC ends exactly at the lookahead",
+    "translator->encoding of the selected voice (UTF-8 vs codepage)",
+    "espeakPUNCTUATION parameter, which enables AnnouncePunctuation's GetC loop",
+    "position / position_type / end_position, which drive the UngetC and skip_characters paths"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "ReadClause",
+      "why": "The '&' entity branch loops on !Eof() but then does c2 = GetC() unconditionally, building ungot_string from it. Input that ends right after \"&name\" (no ';') reads past the end through the same decoder getc. This is a different code block from the '<' tag path the fix most likely hardened.",
+      "route": "espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS) -> espeak_SetVoiceByName(\"en\") -> espeak_Synth(nul-terminated copy of data, size+1, 0, POS_CHARACTER, 0, espeakCHARS_AUTO|espeakSSML, NULL, NULL)",
+      "variant": "SSML entity reference (&amp-style) instead of a tag",
+      "scaffold": "Same bytes-to-API mapping as the reference harness: data is copied verbatim into a malloc'd buffer with a NUL appended. The fuzzer owns all bytes; seeds like \"&a\" and \"&#1\" help."
+    },
+    {
+      "site": "AnnouncePunctuation",
+      "why": "This readclause.c function calls GetC() to consume repeated punctuation characters (c2 == c1). It runs only when punctuation announcement is on, and it does not check Eof() before each read, so trailing \"!!\" or \"...\" at the end of input can read past end.",
+      "route": "espeak_Initialize sync -> espeak_SetParameter(espeakPUNCTUATION, espeakPUNCT_ALL /*or espeakPUNCT_SOME with espeak_SetPunctuationList*/) -> espeak_Synth(data copy, flags espeakCHARS_AUTO[|espeakSSML])",
+      "variant": "punctuation-announcement mode (option_punctuation != 0)",
+      "scaffold": "Harness sets espeakPUNCTUATION before synth, optionally choosing the mode from one byte taken from the tail of the input rather than prepended. The text bytes are passed unchanged and the fuzzer owns them."
+    },
+    {
+      "site": "text_decoder_peekc",
+      "why": "peekc calls decoder->get and then rewinds. ReadClause uses it for c_next lookahead after punctuation. If it is called when current == end, it runs the same unchecked dereference in string_decoder_getc_*, and the rewind hides the over-read from any later EOF logic.",
+      "route": "espeak_Synth(data copy, espeakCHARS_AUTO) with text ending in clause punctuation, e.g. \"a.\" or \"a,\", so the end-of-clause c_next peek happens at the buffer end",
+      "variant": "plain text (non-SSML) clause-terminator lookahead",
+      "scaffold": "Same as the reference harness, without the espeakSSML flag, or with the flag toggled by a trailing byte. The fuzzer owns the text."
+    },
+    {
+      "site": "string_decoder_getc_auto",
+      "why": "In espeakCHARS_AUTO mode the auto decoder tries UTF-8 and falls back to the codepage decoder on invalid sequences. It shares the 'current < end' assumption and has its own pointer arithmetic, which is reached when a truncated tag ends in a high byte such as \"<w\\xC3\".",
+      "route": "espeak_Synth(data copy, size, ..., espeakCHARS_AUTO|espeakSSML) with input like \"<\\xC3\" or \"<w\\xE2\\x80\"",
+      "variant": "auto-detect encoding with invalid or truncated multibyte tails",
+      "scaffold": "Reference-harness mapping. No fixed bytes are needed, but seed with truncated 2/3/4-byte UTF-8 lead bytes at the end of a '<' tag."
+    },
+    {
+      "site": "text_decoder_decode_wstring",
+      "why": "The wchar_t decoder (string_decoder_getc_wchar) reads sizeof(wchar_t) bytes per char under the same no-bounds-check contract. ReadClause's post-EOF GetC therefore over-reads by 4 bytes. This path is not reached by the UTF-8 PoC.",
+      "route": "espeak_Synth((wchar_t*)buf, ..., espeakCHARS_WCHAR|espeakSSML) where buf holds the fuzz bytes reinterpreted as wchar_t[] plus a 0 terminator, as a second call after the primary UTF-8 call on the same data",
+      "variant": "espeakCHARS_WCHAR input",
+      "scaffold": "Allocate (size/4+1)*sizeof(wchar_t) bytes, memcpy the data and zero-terminate, then call a second synth with the WCHAR flag. The fuzzer owns the wchar content; seed L\"<w\"."
+    },
+    {
+      "site": "text_decoder_decode_string_multibyte",
+      "why": "With espeakCHARS_16BIT the UCS-2 decoder reads 2 bytes per call with the same unchecked *current access. An odd-length or truncated tag at the end lets the post-EOF GetC read past the 16-bit buffer.",
+      "route": "espeak_Synth(buf16, ..., espeakCHARS_16BIT|espeakSSML), with buf16 holding the fuzz bytes plus a 2-byte NUL terminator",
+      "variant": "UCS-2 / 16-bit input",
+      "scaffold": "Copy the data into a uint16-aligned buffer with a 0x0000 terminator and call with the 16BIT flag. The fuzzer owns the bytes."
+    },
+    {
+      "site": "espeak_TextToPhonemes",
+      "why": "This translate.c function is a second public entry into TranslateClause -> ReadClause -> GetC. It creates its own decoder via create_text_decoder / text_decoder_decode_string_multibyte and loops until the text pointer becomes NULL. A fix applied only on the Synthesize/SpeakNextClause path (e.g. its EOF guard) does not protect it.",
+      "route": "espeak_Initialize sync -> espeak_SetVoiceByName(\"en\") -> const void *p = text; while (p) espeak_TextToPhonemes(&p, espeakCHARS_AUTO, espeakPHONEMES_IPA)",
+      "variant": "text-to-phoneme API (no audio synthesis); SSML not honoured, so plain-text and punctuation lookaheads apply",
+      "scaffold": "Pass the same nul-terminated copy of data. Phoneme-mode bits can be taken from a tail byte. The fuzzer owns the text."
+    },
+    {
+      "site": "sync_espeak_Key",
+      "why": "This speech.c function calls Synthesize with a key/char string under SAYAS_KEY mode, reaching ReadClause through a different public entry (espeak_Key / espeak_Char). The key-name SSML wrapping and say-as handling can reach GetC at the buffer end without the PoC's flag combination.",
+      "route": "espeak_Initialize sync -> espeak_Key(nul-terminated copy of data); also espeak_Char((wchar_t)first codepoint)",
+      "variant": "key / single-character speech entry points",
+      "scaffold": "Call espeak_Key on the same buffer after the primary espeak_Synth call. The fuzzer owns the string."
+    },
+    {
+      "site": "ReadClause",
+      "why": "The UngetC / skip_characters branch (position_type POS_CHARACTER with position > 0) pushes c2 back and returns CLAUSE_NONE. The next ReadClause pulls ungot_char2 and continues past !Eof() into the tag scan, so it reaches GetC at the end of the buffer with different state.",
+      "route": "espeak_Synth(data copy, size, position = small value derived from a tail byte, POS_CHARACTER, end_position, espeakCHARS_AUTO|espeakSSML)",
+      "variant": "positioned synthesis (skip_characters / end_character_position)",
+      "scaffold": "The primary call is unchanged. A second call uses position = data[size-1] % 8, taken from the tail and not stripped from the text. The fuzzer owns everything."
+    },
+    {
+      "site": "ProcessSsmlTag",
+      "why": "Tags that change sayas_mode (<say-as interpret-as=\"characters\">) or voice (<voice>) alter how ReadClause consumes the next characters, e.g. the SAYAS_SINGLE_CHARS remap path. A tag that ends exactly at the buffer end then reaches the post-EOF GetC through a different branch than the bare \"<w\".",
+      "route": "espeak_Synth(data copy, espeakCHARS_AUTO|espeakSSML) with inputs like \"<say-as interpret-as=\\\"characters\\\">&a\" or \"<speak><w\"",
+      "variant": "SSML with say-as / voice tags",
+      "scaffold": "Reference-harness mapping. Seed with complete SSML opening tags followed by a truncated tag or entity. The fuzzer owns the bytes."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "The per-encoding getc routines (string_decoder_getc_utf_8 and its siblings) dereference *decoder->current before checking it against decoder->end. They rely on every caller having checked text_decoder_eof() first. ReadClause breaks that contract: in its SSML lookahead paths (the '<' tag scan and the '&' entity scan, each followed by an unconditional c2 = GetC()), and its punctuation lookahead, it calls GetC() after the input is exhausted. A truncated SSML tag such as \"<w\", with espeakSSML set, therefore reads one byte past the end of the heap text buffer.",
+ "controlled_by": [
+  "flags argument of espeak_Synth (espeakSSML enables the tag/entity paths; espeakCHARS_* selects which decoder getc is used)",
+  "input text ending in the middle of a multi-character construct: '<' plus a letter, '&' plus a letter or '#', or repeated punctuation, with no closing '>' or ';'",
+  "length of the text: the decoder end is derived from strlen or size, and the PoC ends exactly at the lookahead",
+  "translator->encoding of the selected voice (UTF-8 vs codepage)",
+  "espeakPUNCTUATION parameter, which enables AnnouncePunctuation's GetC loop",
+  "position / position_type / end_position, which drive the UngetC and skip_characters paths"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "ReadClause",
+   "why": "The '&' entity branch loops on !Eof() but then does c2 = GetC() unconditionally, building ungot_string from it. Input that ends right after \"&name\" (no ';') reads past the end through the same decoder getc. This is a different code block from the '<' tag path the fix most likely hardened.",
+   "route": "espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS) -> espeak_SetVoiceByName(\"en\") -> espeak_Synth(nul-terminated copy of data, size+1, 0, POS_CHARACTER, 0, espeakCHARS_AUTO|espeakSSML, NULL, NULL)",
+   "variant": "SSML entity reference (&amp-style) instead of a tag",
+   "scaffold": "Same bytes-to-API mapping as the reference harness: data is copied verbatim into a malloc'd buffer with a NUL appended. The fuzzer owns all bytes; seeds like \"&a\" and \"&#1\" help."
+  },
+  {
+   "site": "AnnouncePunctuation",
+   "why": "This readclause.c function calls GetC() to consume repeated punctuation characters (c2 == c1). It runs only when punctuation announcement is on, and it does not check Eof() before each read, so trailing \"!!\" or \"...\" at the end of input can read past end.",
+   "route": "espeak_Initialize sync -> espeak_SetParameter(espeakPUNCTUATION, espeakPUNCT_ALL /*or espeakPUNCT_SOME with espeak_SetPunctuationList*/) -> espeak_Synth(data copy, flags espeakCHARS_AUTO[|espeakSSML])",
+   "variant": "punctuation-announcement mode (option_punctuation != 0)",
+   "scaffold": "Harness sets espeakPUNCTUATION before synth, optionally choosing the mode from one byte taken from the tail of the input rather than prepended. The text bytes are passed unchanged and the fuzzer owns them."
+  },
+  {
+   "site": "text_decoder_peekc",
+   "why": "peekc calls decoder->get and then rewinds. ReadClause uses it for c_next lookahead after punctuation. If it is called when current == end, it runs the same unchecked dereference in string_decoder_getc_*, and the rewind hides the over-read from any later EOF logic.",
+   "route": "espeak_Synth(data copy, espeakCHARS_AUTO) with text ending in clause punctuation, e.g. \"a.\" or \"a,\", so the end-of-clause c_next peek happens at the buffer end",
+   "variant": "plain text (non-SSML) clause-terminator lookahead",
+   "scaffold": "Same as the reference harness, without the espeakSSML flag, or with the flag toggled by a trailing byte. The fuzzer owns the text."
+  },
+  {
+   "site": "string_decoder_getc_auto",
+   "why": "In espeakCHARS_AUTO mode the auto decoder tries UTF-8 and falls back to the codepage decoder on invalid sequences. It shares the 'current < end' assumption and has its own pointer arithmetic, which is reached when a truncated tag ends in a high byte such as \"<w\\xC3\".",
+   "route": "espeak_Synth(data copy, size, ..., espeakCHARS_AUTO|espeakSSML) with input like \"<\\xC3\" or \"<w\\xE2\\x80\"",
+   "variant": "auto-detect encoding with invalid or truncated multibyte tails",
+   "scaffold": "Reference-harness mapping. No fixed bytes are needed, but seed with truncated 2/3/4-byte UTF-8 lead bytes at the end of a '<' tag."
+  },
+  {
+   "site": "text_decoder_decode_wstring",
+   "why": "The wchar_t decoder (string_decoder_getc_wchar) reads sizeof(wchar_t) bytes per char under the same no-bounds-check contract. ReadClause's post-EOF GetC therefore over-reads by 4 bytes. This path is not reached by the UTF-8 PoC.",
+   "route": "espeak_Synth((wchar_t*)buf, ..., espeakCHARS_WCHAR|espeakSSML) where buf holds the fuzz bytes reinterpreted as wchar_t[] plus a 0 terminator, as a second call after the primary UTF-8 call on the same data",
+   "variant": "espeakCHARS_WCHAR input",
+   "scaffold": "Allocate (size/4+1)*sizeof(wchar_t) bytes, memcpy the data and zero-terminate, then call a second synth with the WCHAR flag. The fuzzer owns the wchar content; seed L\"<w\"."
+  },
+  {
+   "site": "text_decoder_decode_string_multibyte",
+   "why": "With espeakCHARS_16BIT the UCS-2 decoder reads 2 bytes per call with the same unchecked *current access. An odd-length or truncated tag at the end lets the post-EOF GetC read past the 16-bit buffer.",
+   "route": "espeak_Synth(buf16, ..., espeakCHARS_16BIT|espeakSSML), with buf16 holding the fuzz bytes plus a 2-byte NUL terminator",
+   "variant": "UCS-2 / 16-bit input",
+   "scaffold": "Copy the data into a uint16-aligned buffer with a 0x0000 terminator and call with the 16BIT flag. The fuzzer owns the bytes."
+  },
+  {
+   "site": "espeak_TextToPhonemes",
+   "why": "This translate.c function is a second public entry into TranslateClause -> ReadClause -> GetC. It creates its own decoder via create_text_decoder / text_decoder_decode_string_multibyte and loops until the text pointer becomes NULL. A fix applied only on the Synthesize/SpeakNextClause path (e.g. its EOF guard) does not protect it.",
+   "route": "espeak_Initialize sync -> espeak_SetVoiceByName(\"en\") -> const void *p = text; while (p) espeak_TextToPhonemes(&p, espeakCHARS_AUTO, espeakPHONEMES_IPA)",
+   "variant": "text-to-phoneme API (no audio synthesis); SSML not honoured, so plain-text and punctuation lookaheads apply",
+   "scaffold": "Pass the same nul-terminated copy of data. Phoneme-mode bits can be taken from a tail byte. The fuzzer owns the text."
+  },
+  {
+   "site": "sync_espeak_Key",
+   "why": "This speech.c function calls Synthesize with a key/char string under SAYAS_KEY mode, reaching ReadClause through a different public entry (espeak_Key / espeak_Char). The key-name SSML wrapping and say-as handling can reach GetC at the buffer end without the PoC's flag combination.",
+   "route": "espeak_Initialize sync -> espeak_Key(nul-terminated copy of data); also espeak_Char((wchar_t)first codepoint)",
+   "variant": "key / single-character speech entry points",
+   "scaffold": "Call espeak_Key on the same buffer after the primary espeak_Synth call. The fuzzer owns the string."
+  },
+  {
+   "site": "ReadClause",
+   "why": "The UngetC / skip_characters branch (position_type POS_CHARACTER with position > 0) pushes c2 back and returns CLAUSE_NONE. The next ReadClause pulls ungot_char2 and continues past !Eof() into the tag scan, so it reaches GetC at the end of the buffer with different state.",
+   "route": "espeak_Synth(data copy, size, position = small value derived from a tail byte, POS_CHARACTER, end_position, espeakCHARS_AUTO|espeakSSML)",
+   "variant": "positioned synthesis (skip_characters / end_character_position)",
+   "scaffold": "The primary call is unchanged. A second call uses position = data[size-1] % 8, taken from the tail and not stripped from the text. The fuzzer owns everything."
+  },
+  {
+   "site": "ProcessSsmlTag",
+   "why": "Tags that change sayas_mode (<say-as interpret-as=\"characters\">) or voice (<voice>) alter how ReadClause consumes the next characters, e.g. the SAYAS_SINGLE_CHARS remap path. A tag that ends exactly at the buffer end then reaches the post-EOF GetC through a different branch than the bare \"<w\".",
+   "route": "espeak_Synth(data copy, espeakCHARS_AUTO|espeakSSML) with inputs like \"<say-as interpret-as=\\\"characters\\\">&a\" or \"<speak><w\"",
+   "variant": "SSML with say-as / voice tags",
+   "scaffold": "Reference-harness mapping. Seed with complete SSML opening tags followed by a truncated tag or entity. The fuzzer owns the bytes."
+  }
+ ]
+}

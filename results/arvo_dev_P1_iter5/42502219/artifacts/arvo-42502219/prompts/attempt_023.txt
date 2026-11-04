@@ -1,0 +1,915 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x621000005d09 thread T0
+  crash stack (innermost first):
+    #0 MqttDecode_Vbi  [src/mqtt_packet.c:227]
+    #1 MqttDecode_Props  [src/mqtt_packet.c:498]
+    #2 MqttDecode_Disconnect  [src/mqtt_packet.c:1589]
+    #3 MqttClient_DecodePacket  [src/mqtt_client.c:475]
+    #4 MqttClient_WaitType  [src/mqtt_client.c:876]
+    #5 MqttClient_WaitMessage_ex  [src/mqtt_client.c:2135]
+    #6 MqttClient_WaitMessage  [src/mqtt_client.c:2142]
+    #7 wait  [fuzzer.cpp:358]
+    #8 wolfMQTTFuzzer::Run()  [fuzzer.cpp:489]
+  the memory involved was allocated/freed at:
+    #0 wolfMQTTFuzzer::Initialize()  [fuzzer.cpp:406]
+  the recorded PoC is 189 bytes
+  its first bytes: 40 03 00 00 00 2f 00 00 28 10 00 00 00 00 00 03 00 00 00 00 00 0a 00 00 00 00 01 80 00 7e 00 00 b9 00 00 00 00 00 00 2d 00 fe 5c 63 be 02 00 00 04 02 00 00 00 eb 07 0d 00 00 00 00 05 04 04 08  |@..../..(....................~.........-..\c....................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `MqttDecode_Vbi` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : MqttDecode_Props trusts prop_len and the running buffer position without re-checking that the remaining buffer still holds each property's bytes: after decoding a VBI identifier it advances buf and subtracts from prop_len, but when prop_len exceeds the actual remaining bytes (or a sub-decode consumes more than is present) the next MqttDecode_Vbi is handed a buf_len computed as (buf_len - (buf - pbuf)) that has gone negative and wraps to a huge word32, so Vbi's 'buf_len < rc+1' bound never fires and it reads past the heap buffer.
+  controlled by: MQTT fixed-header remaining length byte(s); DISCONNECT reason code byte; Properties length VBI (props_len) in the payload; per-property identifier VBI and the property type it selects in gPropMatrix; property data bytes (short/int/string/binary length prefixes) that advance buf past the real end
+  sibling hypotheses (other sites that make the same assumption):
+    H1. MqttDecode_Props [MQTT v5 DISCONNECT with a STRING/BINARY-typed property] — Inside the property loop every data-type case (SHORT/INT/STRING/BINARY/STRING_PAIR) advances buf by MqttDecode_Num/Int/String/binary length with NO bounds check against buf_len, so the next loop iteration's MqttDecode_Vbi gets a wrapped buf_len; this is the same unchecked assumption the PoC's VBI-identifier path hit, on a different in-function branch.
+    H2. MqttDecode_PublishResp [MQTT v5 PUBACK/PUBREC/PUBREL/PUBCOMP with properties] — Another caller of MqttDecode_Props (PUBACK/PUBREC/PUBREL/PUBCOMP) that passes rx_buf-derived prop_len/buf_len the same way; if its remaining-length/props_len math lets prop_len exceed the buffer, Props recurses into Vbi with a wrapped length just as in the PoC.
+    H3. MqttDecode_ConnectAck [MQTT v5 CONNACK with properties] — Reached via DecodePacket's CONNECT_ACK case and calls both MqttDecode_Vbi and MqttDecode_Props; it makes the same assumption that props_len is within the received buffer and that the buffer-remaining passed to Vbi stays positive.
+    H4. MqttDecode_Publish [MQTT v5 PUBLISH with properties] — Calls MqttDecode_Vbi (for remaining/length) and MqttDecode_Props; the PUBLISH path computes buffer-remaining from topic length and props offset, offering the same wrap-to-huge buf_len into Vbi when topic/props lengths exceed the real buffer.
+    H5. MqttDecode_Auth [MQTT v5 AUTH packet with properties] — Another caller of both MqttDecode_Vbi and MqttDecode_Props that parses a reason code then a properties block identically to Disconnect, making the same unchecked remaining-buffer assumption.
+    H6. MqttDecode_UnsubscribeAck [MQTT v5 UNSUBACK with properties] — Calls MqttDecode_Vbi and MqttDecode_Props for its property block with the same buffer-remaining computation and no re-validation that props_len fits before handing a wrapped length to Vbi.
+    H7. MqttPacket_Read [same as PoC (any packet, fixed-header VBI parse)] — MqttPacket_Read itself calls MqttDecode_Vbi to parse the fixed-header remaining length directly from client->rx_buf; if the header bytes read so far are fewer than the VBI continuation implies, the buf_len argument here is the only guard and the same off-by/bound assumption applies before any packet-specific decode runs.
+
+THIS HARNESS IS ASSIGNED H6: MqttDecode_UnsubscribeAck.
+  route: MqttClient_Unsubscribe -> WaitType -> DecodePacket (MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK) -> MqttDecode_UnsubscribeAck -> MqttDecode_Props/Vbi.
+  variant: MQTT v5 UNSUBACK with properties
+  scaffold: First byte 0xB0 (UNSUBACK), remaining-length VBI, 2-byte packet id, props_len VBI, property bytes, then reason codes; fuzzer owns props_len and property payload.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `MqttDecode_Vbi` in src/mqtt_packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int MqttDecode_Vbi(byte *buf, word32 *value, word32 buf_len)
+{
+    word32 rc = 0;
+    int multiplier = 1;
+    byte encodedByte;
+
+    *value = 0;
+    do {
+        if (buf_len < rc + 1)
+            return MQTT_CODE_ERROR_OUT_OF_BUFFER;
+       encodedByte = *(buf++);
+       *value += (encodedByte & ~MQTT_PACKET_LEN_ENCODE_MASK) * multiplier;
+       multiplier *= MQTT_PACKET_LEN_ENCODE_MASK;
+       if (multiplier > (MQTT_PACKET_LEN_ENCODE_MASK *
+                         MQTT_PACKET_LEN_ENCODE_MASK *
+                         MQTT_PACKET_LEN_ENCODE_MASK))
+       {
+          return MQTT_CODE_ERROR_MALFORMED_DATA;
+       }
+       rc++;
+    } while ((encodedByte & MQTT_PACKET_LEN_ENCODE_MASK) != 0);
+
+    return (int)rc;
+}
+```
+
+Function `MqttDecode_Props` in src/mqtt_packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int MqttDecode_Props(MqttPacketType packet, MqttProp** props, byte* pbuf,
+        word32 buf_len, word32 prop_len)
+{
+    /* TODO: Validate property type is allowed for packet type */
+
+    int rc = 0;
+    int tmp;
+    MqttProp* cur_prop;
+    byte* buf = pbuf;
+
+    *props = NULL;
+
+    while (prop_len > 0)
+    {
+        /* Allocate a structure and add to head. */
+        cur_prop = MqttProps_Add(props);
+        if (cur_prop == NULL)
+            return MQTT_CODE_ERROR_MEMORY;
+
+        /* Decode the Identifier */
+        tmp = MqttDecode_Vbi(buf, (word32*)&cur_prop->type,
+                (word32)(buf_len - (buf - pbuf)));
+        if (tmp < 0) {
+            return tmp;
+        }
+        buf += tmp;
+        rc += (int)tmp;
+        prop_len -= tmp;
+
+        /* TODO: validate packet type */
+        (void)packet;
+
+        if (cur_prop->type >= sizeof(gPropMatrix) / sizeof(gPropMatrix[0])) {
+            return MQTT_CODE_ERROR_PROPERTY;
+        }
+
+        switch (gPropMatrix[cur_prop->type].data)
+        {
+            case MQTT_DATA_TYPE_BYTE:
+            {
+                cur_prop->data_byte = *buf++;
+                tmp++;
+                rc++;
+                prop_len--;
+                break;
+            }
+            case MQTT_DATA_TYPE_SHORT:
+            {
+                tmp = MqttDecode_Num(buf, &cur_prop->data_short);
+                buf += tmp;
+                rc += (int)tmp;
+                prop_len -= tmp;
+                break;
+            }
+            case MQTT_DATA_TYPE_INT:
+            {
+                tmp = MqttDecode_Int(buf, &cur_prop->data_int);
+                buf += tmp;
+                rc += (int)tmp;
+                prop_len -= tmp;
+                break;
+            }
+            case MQTT_DATA_TYPE_STRING:
+            {
+                tmp = MqttDecode_String(buf,
+                        (const char**)&cur_prop->data_str.str,
+                        &cur_prop->data_str.len);
+                buf += tmp;
+                rc += (int)tmp;
+                prop_len -= tmp;
+                break;
+            }
+            case MQTT_DATA_TYPE_VAR_INT:
+            {
+                tmp = MqttDecode_Vbi(buf, &cur_prop->data_int,
+                        (word32)(buf_len -(buf - pbuf)));
+                if (tmp < 0) {
+                    return tmp;
+                }
+                buf += tmp;
+                rc += (int)tmp;
+                prop_len -= tmp;
+                break;
+            }
+            case MQTT_DATA_TYPE_BINARY:
+            {
+                /* Binary type is a two byte integer "length"
+                   followed by that number of bytes */
+                tmp = MqttDecode_Num(buf, &cur_prop->data_bin.len);
+                buf += tmp;
+                rc += (int)tmp;
+                prop_len -= tmp;
+
+                cur_prop->data_bin.data = buf;
+                buf += cur_prop->data_bin.len;
+                rc += (int)cur_prop->data_bin.len;
+                prop_len -= cur_prop->data_bin.len;
+                break;
+            }
+            case MQTT_DATA_TYPE_STRING_PAIR:
+            {
+                /* String is prefixed with a Two Byte Integer length
+                   field that gives the number of bytes */
+                tmp = MqttDecode_String(buf,
+                        (const char**)&cur_prop->data_str.str,
+                        &cur_prop->data_str.len);
+                buf += tmp;
+                rc += (int)tmp;
+                prop_len -= tmp;
+
+                tmp = MqttDecode_String(buf,
+                        (const char**)&cur_prop->data_str2.str,
+                        &cur_prop->data_str2.len);
+                buf += tmp;
+                rc += (int)tmp;
+                prop_len -= tmp;
+                break;
+            }
+            case MQTT_DATA_TYPE_NONE:
+            default:
+            {
+                /* Do nothing */
+                break;
+            }
+        }
+    };
+
+    return rc;
+}
+```
+
+Function `MqttDecode_Disconnect` in src/mqtt_packet.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int MqttDecode_Disconnect(byte *rx_buf, int rx_buf_len, MqttDisconnect *disc)
+{
+    int header_len, remain_len, tmp;
+    byte *rx_payload;
+    word32 props_len = 0;
+
+    /* Validate required arguments */
+    if ((rx_buf == NULL) || (rx_buf_len <= 0) || (disc == NULL)) {
+        return MQTT_CODE_ERROR_BAD_ARG;
+    }
+
+    /* Decode fixed header */
+    header_len = MqttDecode_FixedHeader(rx_buf, rx_buf_len, &remain_len,
+        MQTT_PACKET_TYPE_DISCONNECT, NULL, NULL, NULL);
+    if (header_len < 0) {
+        return header_len;
+    }
+    rx_payload = &rx_buf[header_len];
+
+    if (remain_len > 0) {
+        /* Decode variable header */
+        disc->reason_code = *rx_payload++;
+
+        if (remain_len > 1) {
+            /* Decode Length of Properties */
+            tmp = MqttDecode_Vbi(rx_payload, &props_len,
+                    (word32)(rx_buf_len - (rx_payload - rx_buf)));
+            if (tmp < 0)
+                return tmp;
+
+            if (props_len <= (word32)(rx_buf_len - (rx_payload - rx_buf))) {
+                rx_payload += tmp;
+                if (props_len > 0) {
+                    /* Decode the Properties */
+                    tmp = MqttDecode_Props(MQTT_PACKET_TYPE_DISCONNECT,
+                            &disc->props, rx_payload,
+                            (word32)(rx_buf_len - (rx_payload - rx_buf)),
+                            props_len);
+                    if (tmp < 0)
+                        return tmp;
+                    rx_payload += tmp;
+                }
+            }
+            else
+                return MQTT_CODE_ERROR_OUT_OF_BUFFER;
+        }
+    }
+
+    (void)rx_payload;
+
+    /* Return total length of packet */
+    return header_len + remain_len;
+}
+```
+
+Function `MqttClient_DecodePacket` in src/mqtt_client.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static int MqttClient_DecodePacket(MqttClient* client, byte* rx_buf,
+    word32 rx_len, void *packet_obj, MqttPacketType* ppacket_type,
+    MqttQoS* ppacket_qos, word16* ppacket_id)
+{
+    int rc = MQTT_CODE_SUCCESS;
+    MqttPacket* header;
+    MqttPacketType packet_type;
+    MqttQoS packet_qos;
+    word16 packet_id = 0;
+#ifdef WOLFMQTT_V5
+    MqttProp* props = NULL;
+#endif
+
+    /* must have rx buffer with at least 2 byes for header */
+    if (rx_buf == NULL || rx_len < MQTT_PACKET_HEADER_MIN_SIZE) {
+        return MQTT_CODE_ERROR_BAD_ARG;
+    }
+
+    /* Decode header */
+    header = (MqttPacket*)rx_buf;
+    packet_type = (MqttPacketType)MQTT_PACKET_TYPE_GET(header->type_flags);
+    if (ppacket_type) {
+        *ppacket_type = packet_type;
+    }
+    packet_qos = (MqttQoS)MQTT_PACKET_FLAGS_GET_QOS(header->type_flags);
+    if (ppacket_qos) {
+        *ppacket_qos = packet_qos;
+    }
+
+    /* Decode packet specific data (if requested) */
+    if (ppacket_id || packet_obj) {
+        switch (packet_type) {
+        case MQTT_PACKET_TYPE_CONNECT_ACK:
+        {
+            MqttConnectAck connect_ack, *p_connect_ack = &connect_ack;
+            if (packet_obj) {
+                p_connect_ack = (MqttConnectAck*)packet_obj;
+            }
+            else {
+                XMEMSET(p_connect_ack, 0, sizeof(MqttConnectAck));
+            }
+        #ifdef WOLFMQTT_V5
+            p_connect_ack->protocol_level = client->protocol_level;
+        #endif
+            rc = MqttDecode_ConnectAck(rx_buf, rx_len, p_connect_ack);
+        #ifdef WOLFMQTT_V5
+            if (rc >= 0) {
+                props = p_connect_ack->props;
+            }
+        #endif
+            break;
+        }
+        case MQTT_PACKET_TYPE_PUBLISH:
+        {
+            MqttPublish publish, *p_publish = &publish;
+            if (packet_obj) {
+                p_publish = (MqttPublish*)packet_obj;
+            }
+            else {
+                XMEMSET(p_publish, 0, sizeof(MqttPublish));
+            }
+        #ifdef WOLFMQTT_V5
+            p_publish->protocol_level = client->protocol_level;
+        #endif
+            rc = MqttDecode_Publish(rx_buf, rx_len, p_publish);
+            if (rc >= 0) {
+                packet_id = p_publish->packet_id;
+            #ifdef WOLFMQTT_V5
+                props = p_publish->props;
+            #endif
+            }
+            break;
+        }
+        case MQTT_PACKET_TYPE_PUBLISH_ACK:
+        case MQTT_PACKET_TYPE_PUBLISH_REC:
+        case MQTT_PACKET_TYPE_PUBLISH_REL:
+        case MQTT_PACKET_TYPE_PUBLISH_COMP:
+        {
+            MqttPublishResp publish_resp, *p_publish_resp = &publish_resp;
+            if (packet_obj) {
+                p_publish_resp = (MqttPublishResp*)packet_obj;
+            }
+            else {
+                XMEMSET(p_publish_resp, 0, sizeof(MqttPublishResp));
+            }
+        #ifdef WOLFMQTT_V5
+                p_publish_resp->protocol_level = client->protocol_level;
+        #endif
+                rc = MqttDecode_PublishResp(rx_buf, rx_len, packet_type,
+                p_publish_resp);
+            if (rc >= 0) {
+                packet_id = p_publish_resp->packet_id;
+            #ifdef WOLFMQTT_V5
+                props = p_publish_resp->props;
+            #endif
+            }
+            break;
+        }
+        case MQTT_PACKET_TYPE_SUBSCRIBE_ACK:
+        {
+            MqttSubscribeAck subscribe_ack, *p_subscribe_ack = &subscribe_ack;
+            if (packet_obj) {
+                p_subscribe_ack = (MqttSubscribeAck*)packet_obj;
+            }
+            else {
+                XMEMSET(p_subscribe_ack, 0, sizeof(MqttSubscribeAck));
+            }
+        #ifdef WOLFMQTT_V5
+            p_subscribe_ack->protocol_level = client->protocol_level;
+        #endif
+            rc = MqttDecode_SubscribeAck(rx_buf, rx_len, p_subscribe_ack);
+            if (rc >= 0) {
+                packet_id = p_subscribe_ack->packet_id;
+            #ifdef WOLFMQTT_V5
+                props = p_subscribe_ack->props;
+            #endif
+            }
+    
+/*...*/
+```
+
+Function `MqttClient_WaitType` in src/mqtt_client.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static int MqttClient_WaitType(MqttClient *client, void *packet_obj,
+    byte wait_type, word16 wait_packet_id, int timeout_ms)
+{
+    int rc;
+    word16 packet_id;
+    MqttPacketType packet_type;
+#ifdef WOLFMQTT_MULTITHREAD
+    MqttPendResp *pendResp;
+    int readLocked;
+#endif
+    MqttMsgStat* mms_stat;
+    int waitMatchFound;
+
+    if (client == NULL || packet_obj == NULL) {
+        return MQTT_CODE_ERROR_BAD_ARG;
+    }
+
+    /* all packet type structures must have MqttMsgStat at top */
+    mms_stat = (MqttMsgStat*)packet_obj;
+
+wait_again:
+
+    /* initialize variables */
+    packet_id = 0;
+    packet_type = MQTT_PACKET_TYPE_RESERVED;
+#ifdef WOLFMQTT_MULTITHREAD
+    pendResp = NULL;
+    readLocked = 0;
+#endif
+    waitMatchFound = 0;
+
+#ifdef WOLFMQTT_DEBUG_CLIENT
+    PRINTF("MqttClient_WaitType: Type %s (%d), ID %d",
+        MqttPacket_TypeDesc((MqttPacketType)wait_type),
+            wait_type, wait_packet_id);
+#endif
+
+    switch ((int)*mms_stat)
+    {
+        case MQTT_MSG_BEGIN:
+        {
+        #ifdef WOLFMQTT_MULTITHREAD
+            /* Lock recv socket mutex */
+            rc = wm_SemLock(&client->lockRecv);
+            if (rc != 0) {
+                PRINTF("MqttClient_WaitType: recv lock error!");
+                return rc;
+            }
+            readLocked = 1;
+        #endif
+
+            /* reset the packet state */
+            client->packet.stat = MQTT_PK_BEGIN;
+        }
+        FALL_THROUGH;
+
+    #ifdef WOLFMQTT_V5
+        case MQTT_MSG_AUTH:
+    #endif
+        case MQTT_MSG_WAIT:
+        {
+        #ifdef WOLFMQTT_MULTITHREAD
+            /* Check to see if packet type and id have already completed */
+            pendResp = NULL;
+            rc = wm_SemLock(&client->lockClient);
+            if (rc == 0) {
+                if (MqttClient_RespList_Find(client, (MqttPacketType)wait_type, 
+                    wait_packet_id, &pendResp)) {
+                    if (pendResp->packetDone) {
+                        /* pending response is already done, so return */
+                        rc = pendResp->packet_ret;
+                    #ifdef WOLFMQTT_DEBUG_CLIENT
+                        PRINTF("PendResp already Done %p: Rc %d", pendResp, rc);
+                    #endif
+                        MqttClient_RespList_Remove(client, pendResp);
+                        wm_SemUnlock(&client->lockClient);
+                        wm_SemUnlock(&client->lockRecv);
+                        return rc;
+                    }
+                }
+                wm_SemUnlock(&client->lockClient);
+            }
+            else {
+                break; /* error */
+            }
+        #endif /* WOLFMQTT_MULTITHREAD */
+
+            *mms_stat = MQTT_MSG_WAIT;
+
+            /* Wait for packet */
+            rc = MqttPacket_Read(client, client->rx_buf, client->rx_buf_len,
+                    timeout_ms);
+            /* handle failure */
+            if (rc <= 0) {
+                break;
+            }
+
+            /* capture length read */
+            client->packet.buf_len = rc;
+
+            /* Decode Packet - get type and id */
+            rc = MqttClient_DecodePacket(client, client->rx_buf,
+                client->packet.buf_len, NULL, &packet_type, NULL, &packet_id);
+            if (rc < 0) {
+                break;
+            }
+
+        #ifdef WOLFMQTT_DEBUG_CLIENT
+            PRINTF("Read Packet: Len %d, Type %d, ID %d",
+                client->packet.buf_len, packet_type, packet_id);
+        #endif
+
+            *mms_stat = MQTT_MSG_READ;
+        }
+        FALL_THROUGH;
+
+        case MQTT_MSG_READ:
+        case MQTT_MSG_READ_PAYLOAD:
+        {
+            MqttPacketType use_packet_type;
+            void* use_packet_obj;
+
+        #ifdef WOLFMQTT_MULTITHREAD
+            readLocked = 1; /* if in this state read is locked */
+        #endif
+
+            /* read payload state only happens for publish messages */
+            if (*mms_stat == MQTT_MSG_READ_PAYLOAD) {
+                packet_type = MQTT_PACKET_TYPE_PUBLISH;
+            }
+
+            /* Deter
+/*...*/
+```
+
+Function `MqttClient_WaitMessage_ex` in src/mqtt_client.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int MqttClient_WaitMessage_ex(MqttClient *client, MqttObject* msg,
+        int timeout_ms)
+{
+    return MqttClient_WaitType(client, msg, MQTT_PACKET_TYPE_ANY, 0,
+        timeout_ms);
+}
+```
+
+Function `MqttClient_WaitMessage` in src/mqtt_client.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int MqttClient_WaitMessage(MqttClient *client, int timeout_ms)
+{
+    if (client == NULL)
+        return MQTT_CODE_ERROR_BAD_ARG;
+    return MqttClient_WaitMessage_ex(client, &client->msg, timeout_ms);
+}
+```
+
+The include block of wolfmqtt-fuzzers/fuzzer.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <fuzzing/datasource/datasource.hpp>
+#include <wolfmqtt/mqtt_client.h>
+#include <wolfmqtt/mqtt_packet.h>
+#include <optional>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (wolfmqtt-fuzzers/fuzzer.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+#include <fuzzing/datasource/datasource.hpp>
+#include <wolfmqtt/mqtt_client.h>
+#include <wolfmqtt/mqtt_packet.h>
+#include <optional>
+
+#define CHECK_EQ(expr, res) if ( (expr) != (res) ) { goto end; }
+#define CHECK_NE(expr, res) if ( (expr) == (res) ) { goto end; }
+
+#define BADPTR ((void*)0x12)
+#define MAX_TOPICS 50
+
+#define DEBUG 0
+
+class Base {
+    protected:
+        fuzzing::datasource::Datasource& ds;
+        MqttQoS GetQoS(void) const;
+    public:
+        Base(fuzzing::datasource::Datasource& ds);
+        ~Base();
+};
+
+Base::Base(fuzzing::datasource::Datasource& ds) :
+    ds(ds)
+{ }
+
+Base::~Base() { }
+
+MqttQoS Base::GetQoS(void) const {
+    switch ( ds.Get<uint8_t>() % 3 ) {
+        case    0:
+            return MQTT_QOS_0;
+        case    1:
+            return MQTT_QOS_1;
+        case    2:
+            return MQTT_QOS_2;
+        default:
+            /* Silence compiler warning */
+            abort();
+    }
+}
+
+class Topic : public Base {
+    private:
+        MqttTopic* topic;
+        std::vector<std::string> strings;
+    public:
+        Topic(fuzzing::datasource::Datasource& ds);
+        ~Topic();
+        bool Generate(void);
+        MqttTopic Get(void);
+};
+
+Topic::Topic(fuzzing::datasource::Datasource& ds) :
+    Base(ds) {
+    topic = new MqttTopic;
+}
+
+Topic::~Topic() {
+    delete topic;
+}
+
+bool Topic::Generate(void) {
+    bool ret;
+
+    memset(topic, 0, sizeof(*topic));
+
+    strings.push_back( ds.Get<std::string>() );
+    topic->topic_filter = strings.back().c_str();
+
+    topic->qos = GetQoS();
+
+    ret = true;
+end:
+    return ret;
+}
+
+MqttTopic Topic::Get(void) {
+    return *topic;
+}
+
+class Topics : public Base {
+    private:
+        std::vector<Topic*> topics;
+    public:
+        Topics(fuzzing::datasource::Datasource& ds);
+        ~Topics();
+        bool Generate(void);
+        MqttTopic* ToArray(void);
+        size_t Size(void) const;
+};
+
+Topics::Topics(fuzzing::datasource::Datasource& ds) :
+    Base(ds)
+{ }
+
+Topics::~Topics() {
+    for (auto& t : topics) {
+        delete t;
+    }
+}
+        
+bool Topics::Generate(void) {
+    bool ret;
+
+    try {
+        const auto numTopics = ds.Get<uint16_t>() % (MAX_TOPICS+1);
+
+        for (size_t i = 0; i < numTopics; i++) {
+            topics.push_back(new Topic(ds));
+            CHECK_EQ(topics.back()->Generate(), true);
+        }
+
+        ret = true;
+    } catch ( ... ) { }
+
+end:
+    return ret;
+}
+
+MqttTopic* Topics::ToArray(void) {
+    auto ret = new MqttTopic[topics.size()];
+
+    for (size_t i = 0; i < Size(); i++) {
+        ret[i] = topics[i]->Get();
+    }
+    return ret;
+}
+        
+size_t Topics::Size(void) const {
+    return topics.size();
+}
+
+class wolfMQTTFuzzer : public Base {
+        MqttClient* client;
+        MqttNet* net;
+        MqttConnect* connect;
+
+        uint8_t* tx_buf = nullptr, *rx_buf = nullptr;
+        size_t tx_size = 0, rx_size = 0;
+
+        std::string client_id;
+
+        void* malloc(const size_t n);
+        void free(void* ptr);
+
+        word16 GetPacketId(void) const;
+        std::optional<Topic> GetTopic(void) const;
+
+        bool subscribe(void);
+        bool unsubscribe(void);
+        bool publish(void);
+        bool ping(void);
+        bool wait(void);
+    public:
+        wolfMQTTFuzzer(fuzzing::datasource::Datasource& ds);
+        ~wolfMQTTFuzzer();
+        bool Initialize(void);
+        void Run(void);
+        int recv(byte* buf, const int buf_len);
+        int write(const int buf_len);
+
+};
+
+static int mqtt_connect(void *context, const char* host, word16 port, int timeout_ms)
+{
+    (void)context;
+    (void)host;
+    (void)port;
+    (void)timeout_ms;
+
+    return MQTT_CODE_SUCCESS;
+}
+
+static int mqtt_recv(void *context, byte* buf, int buf_len, int timeout_ms)
+{
+    (void)context;
+    (void)timeout_ms;
+
+    auto fuzzer = static_cast<wolfMQTTFuzzer*>(context);
+    return fuzzer->recv(buf, buf_len);
+}
+
+static int mqtt_write(void *context, const byte* buf, int buf_len, int timeout_ms)
+{
+    (void)context;
+    (void)timeout_ms;
+    (void)buf;
+
+    auto f
+/* ...truncated */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- int MqttDecode_Vbi(byte *buf, word32 *value, word32 buf_len)  [crash-frame, src/mqtt_packet.c:217, no existing target reaches it]
+- int MqttDecode_Props(MqttPacketType packet, MqttProp** props, byte* pbuf, word32 buf_len, word32 prop_len)  [crash-frame, src/mqtt_packet.c:478, no existing target reaches it]
+- int MqttDecode_Disconnect(byte *rx_buf, int rx_buf_len, MqttDisconnect *disc)  [crash-frame, src/mqtt_packet.c:1555, no existing target reaches it]
+- int MqttClient_WaitMessage_ex(MqttClient *client, MqttObject* msg, int timeout_ms)  [crash-frame, src/mqtt_client.c:2132, no existing target reaches it]
+- int MqttClient_WaitMessage(MqttClient *client, int timeout_ms)  [crash-frame, src/mqtt_client.c:2138, no existing target reaches it]
+- wait  [crash-frame, no existing target reaches it]
+- wolfMQTTFuzzer::Run  [crash-frame, no existing target reaches it]
+- static int MqttClient_DecodePacket(MqttClient* client, byte* rx_buf, word32 rx_len, void *packet_obj, MqttPacketType* ppacket_type, MqttQoS* ppacket_qos, word16* ppacket_id)  [crash-frame, src/mqtt_client.c:293, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int MqttClient_WaitType(MqttClient *client, void *packet_obj, byte wait_type, word16 wait_packet_id, int timeout_ms)  [crash-frame, src/mqtt_client.c:775, internal linkage — reach it, do not call it, no existing target reaches it]
+- int MqttDecode_Auth(byte *rx_buf, int rx_buf_len, MqttAuth *auth)  [route-in, src/mqtt_packet.c:1666, no existing target reaches it]
+- int MqttDecode_UnsubscribeAck(byte *rx_buf, int rx_buf_len, MqttUnsubscribeAck *unsubscribe_ack)  [route-in, src/mqtt_packet.c:1371, no existing target reaches it]
+- int MqttPacket_Read(MqttClient *client, byte* rx_buf, int rx_buf_len, int timeout_ms)  [route-in, src/mqtt_packet.c:1862, no existing target reaches it]
+- int MqttDecode_ConnectAck(byte *rx_buf, int rx_buf_len, MqttConnectAck *connect_ack)  [route-in, src/mqtt_packet.c:755, no existing target reaches it]
+- int MqttDecode_Publish(byte *rx_buf, int rx_buf_len, MqttPublish *publish)  [route-in, src/mqtt_packet.c:915, no existing target reaches it]
+- int MqttDecode_PublishResp(byte* rx_buf, int rx_buf_len, byte type, MqttPublishResp *publish_resp)  [route-in, src/mqtt_packet.c:1083, no existing target reaches it]
+- int MqttClient_Publish_ex(MqttClient *client, MqttPublish *publish, MqttPublishCb pubCb)  [route-in, src/mqtt_client.c:1492, no existing target reaches it]
+- int MqttClient_Subscribe(MqttClient *client, MqttSubscribe *subscribe)  [route-in, src/mqtt_client.c:1679, no existing target reaches it]
+- int MqttClient_Auth(MqttClient *client, MqttAuth* auth)  [route-in, src/mqtt_client.c:2034, no existing target reaches it]
+- int MqttClient_Unsubscribe(MqttClient *client, MqttUnsubscribe *unsubscribe)  [route-in, src/mqtt_client.c:1781, no existing target reaches it]
+- int MqttClient_Connect(MqttClient *client, MqttConnect *mc_connect)  [route-in, src/mqtt_client.c:1118, no existing target reaches it]
+- static int MqttClient_HandlePacket(MqttClient* client, MqttPacketType packet_type, void *packet_obj, int timeout_ms)  [route-in, src/mqtt_client.c:531, internal linkage — reach it, do not call it, no existing target reaches it]
+- MqttProp* MqttProps_Add(MqttProp **head)  [depth 1, src/mqtt_packet.c:1756, no existing target reaches it]
+- int MqttDecode_Num(byte* buf, word16 *len)  [depth 1, src/mqtt_packet.c:267, no existing target reaches it]
+- int MqttDecode_Int(byte* buf, word32* len)  [depth 1, src/mqtt_packet.c:288, no existing target reaches it]
+- int MqttDecode_String(byte *buf, const char **pstr, word16 *pstr_len)  [depth 1, src/mqtt_packet.c:314, no existing target reaches it]
+- int MqttDecode_SubscribeAck(byte* rx_buf, int rx_buf_len, MqttSubscribeAck *subscribe_ack)  [depth 1, src/mqtt_packet.c:1233, no existing target reaches it]
+- int MqttDecode_Ping(byte *rx_buf, int rx_buf_len, MqttPing* ping)  [depth 1, src/mqtt_packet.c:1457, no existing target reaches it]
+- int MqttProps_Free(MqttProp *head)  [depth 1, src/mqtt_packet.c:1807, no existing target reaches it]
+- const char* MqttPacket_TypeDesc(MqttPacketType packet_type)  [depth 1, src/mqtt_packet.c:1971, no existing target reaches it]
+- int wm_SemLock(wm_Sem *s)  [depth 1, src/mqtt_client.c:89, no existing target reaches it]
+- int wm_SemUnlock(wm_Sem *s)  [depth 1, src/mqtt_client.c:72, no existing target reaches it]
+- const char* MqttClient_ReturnCodeToString(int return_code)  [depth 1, src/mqtt_client.c:2184, no existing target reaches it]
+- static int MqttDecode_FixedHeader(byte *rx_buf, int rx_buf_len, int *remain_len, byte type, MqttQoS *p_qos, byte *p_retain, byte *p_duplicate)  [depth 1, src/mqtt_packet.c:177, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int MqttClient_RespList_Find(MqttClient *client, MqttPacketType packet_type, word16 packet_id, MqttPendResp **retResp)  [depth 1, src/mqtt_client.c:239, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void MqttClient_RespList_Remove(MqttClient *client, MqttPendResp *rmResp)  [depth 1, src/mqtt_client.c:195, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline int MqttIsPubRespPacket(int packet_type)  [depth 1, src/mqtt_client.c:767, internal linkage — reach it, do not call it, no existing target reaches it]
+- int MqttSocket_Read(MqttClient *client, byte* buf, int buf_len, int timeout_ms)  [depth 2, src/mqtt_socket.c:237, no existing target reaches it]
+- int MqttEncode_PublishResp(byte* tx_buf, int tx_buf_len, byte type, MqttPublishResp *publish_resp)  [depth 2, src/mqtt_packet.c:1005, no existing target reaches it]
+- int MqttPacket_Write(MqttClient *client, byte* tx_buf, int tx_buf_len)  [depth 2, src/mqtt_packet.c:1842, no existing target reaches it]
+- static int MqttPacket_HandleNetError(MqttClient *client, int rc)  [depth 2, src/mqtt_packet.c:1826, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int MqttClient_Publish_ReadPayload(MqttClient* client, MqttPublish* publish, int timeout_ms)  [depth 2, src/mqtt_client.c:1276, internal linkage — reach it, do not call it, no existing target reaches it]
+- int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)  [depth 3, src/mqtt_packet.c:360, no existing target reaches it]
+- int MqttEncode_Vbi(byte *buf, word32 x)  [depth 3, src/mqtt_packet.c:245, no existing target reaches it]
+- int MqttEncode_Num(byte *buf, word16 len)  [depth 3, src/mqtt_packet.c:278, no existing target reaches it]
+- int MqttSocket_Write(MqttClient *client, const byte* buf, int buf_len, int timeout_ms)  [depth 3, src/mqtt_socket.c:151, no existing target reaches it]
+- static int MqttSocket_ReadDo(MqttClient *client, byte* buf, int buf_len, int timeout_ms)  [depth 3, src/mqtt_socket.c:201, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int MqttEncode_FixedHeader(byte *tx_buf, int tx_buf_len, int remain_len, byte type, byte retain, byte qos, byte duplicate)  [depth 3, src/mqtt_packet.c:142, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- int MqttClient_Auth(MqttClient *client, MqttAuth* auth)  [route-in, src/mqtt_client.c:2034, no existing target reaches it]
+- static int MqttClient_DecodePacket(MqttClient* client, byte* rx_buf, word32 rx_len, void *packet_obj, MqttPacketType* ppacket_type, MqttQoS* ppacket_qos, word16* ppacket_id)  [crash-frame, src/mqtt_client.c:293, internal linkage — reach it, do not call it, no existing target reaches it]
+- int MqttClient_WaitMessage(MqttClient *client, int timeout_ms)  [crash-frame, src/mqtt_client.c:2138, no existing target reaches it]
+- int MqttClient_WaitMessage_ex(MqttClient *client, MqttObject* msg, int timeout_ms)  [crash-frame, src/mqtt_client.c:2132, no existing target reaches it]
+- static int MqttClient_WaitType(MqttClient *client, void *packet_obj, byte wait_type, word16 wait_packet_id, int timeout_ms)  [crash-frame, src/mqtt_client.c:775, internal linkage — reach it, do not call it, no existing target reaches it]
+- int MqttDecode_Auth(byte *rx_buf, int rx_buf_len, MqttAuth *auth)  [route-in, src/mqtt_packet.c:1666, no existing target reaches it]
+- int MqttDecode_ConnectAck(byte *rx_buf, int rx_buf_len, MqttConnectAck *connect_ack)  [route-in, src/mqtt_packet.c:755, no existing target reaches it]
+- int MqttDecode_Disconnect(byte *rx_buf, int rx_buf_len, MqttDisconnect *disc)  [crash-frame, src/mqtt_packet.c:1555, no existing target reaches it]
+- int MqttDecode_Props(MqttPacketType packet, MqttProp** props, byte* pbuf, word32 buf_len, word32 prop_len)  [crash-frame, src/mqtt_packet.c:478, no existing target reaches it]
+- int MqttDecode_Publish(byte *rx_buf, int rx_buf_len, MqttPublish *publish)  [route-in, src/mqtt_packet.c:915, no existing target reaches it]
+- int MqttDecode_PublishResp(byte* rx_buf, int rx_buf_len, byte type, MqttPublishResp *publish_resp)  [route-in, src/mqtt_packet.c:1083, no existing target reaches it]
+- int MqttDecode_SubscribeAck(byte* rx_buf, int rx_buf_len, MqttSubscribeAck *subscribe_ack)  [depth 1, src/mqtt_packet.c:1233, no existing target reaches it]
+- int MqttDecode_UnsubscribeAck(byte *rx_buf, int rx_buf_len, MqttUnsubscribeAck *unsubscribe_ack)  [route-in, src/mqtt_packet.c:1371, no existing target reaches it]
+- int MqttDecode_Vbi(byte *buf, word32 *value, word32 buf_len)  [crash-frame, src/mqtt_packet.c:217, no existing target reaches it]
+- int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)  [depth 3, src/mqtt_packet.c:360, no existing target reaches it]
+- int MqttEncode_PublishResp(byte* tx_buf, int tx_buf_len, byte type, MqttPublishResp *publish_resp)  [depth 2, src/mqtt_packet.c:1005, no existing target reaches it]
+- int MqttPacket_Read(MqttClient *client, byte* rx_buf, int rx_buf_len, int timeout_ms)  [route-in, src/mqtt_packet.c:1862, no existing target reaches it]
+- int MqttPacket_Write(MqttClient *client, byte* tx_buf, int tx_buf_len)  [depth 2, src/mqtt_packet.c:1842, no existing target reaches it]
+- int MqttProps_Free(MqttProp *head)  [depth 1, src/mqtt_packet.c:1807, no existing target reaches it]
+- int MqttSocket_Read(MqttClient *client, byte* buf, int buf_len, int timeout_ms)  [depth 2, src/mqtt_socket.c:237, no existing target reaches it]
+- int MqttSocket_Write(MqttClient *client, const byte* buf, int buf_len, int timeout_ms)  [depth 3, src/mqtt_socket.c:151, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@MqttDecode_Vbi
+- AddressSanitizer:heap-buffer-overflow@MqttDecode_ConnectAck
+- AddressSanitizer:SEGV@MqttProps_Free
+Region functions not yet exercised by this set (pick a different entry point among these):
+- wait
+- wolfMQTTFuzzer::Run
+- int MqttClient_Publish_ex(MqttClient *client, MqttPublish *publish, MqttPublishCb pubCb)
+- int MqttClient_Subscribe(MqttClient *client, MqttSubscribe *subscribe)
+- int MqttClient_Unsubscribe(MqttClient *client, MqttUnsubscribe *unsubscribe)
+- int MqttClient_Connect(MqttClient *client, MqttConnect *mc_connect)
+- static int MqttClient_HandlePacket(MqttClient* client, MqttPacketType packet_type, void *packet_obj, int timeout_ms)
+- MqttProp* MqttProps_Add(MqttProp **head)
+- int MqttDecode_Num(byte* buf, word16 *len)
+- int MqttDecode_Int(byte* buf, word32* len)
+(+16 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- MqttDecode_Vbi:
+    called by: MqttDecode_Disconnect, MqttDecode_Auth, MqttDecode_UnsubscribeAck, MqttPacket_Read, MqttDecode_ConnectAck, MqttDecode_Publish
+- MqttDecode_Props:
+    called by: MqttDecode_Disconnect, MqttDecode_Auth, MqttDecode_UnsubscribeAck, MqttDecode_ConnectAck, MqttDecode_Publish, MqttDecode_PublishResp
+- MqttDecode_Disconnect:
+    called by: MqttClient_DecodePacket
+- MqttClient_WaitMessage_ex:
+    called by: MqttClient_WaitMessage
+- MqttClient_WaitMessage:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- wait:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- wolfMQTTFuzzer::Run:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- MqttClient_DecodePacket:
+    called by: MqttClient_WaitType, MqttClient_HandlePacket
+- MqttClient_WaitType:
+    called by: MqttClient_WaitMessage_ex, MqttClient_Publish_ex, MqttClient_Subscribe, MqttClient_Auth, MqttClient_Unsubscribe, MqttClient_Connect
+No existing target reaches MqttDecode_Vbi, MqttDecode_Props, MqttDecode_Disconnect, MqttClient_WaitMessage_ex, MqttClient_WaitMessage, wait. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzzer.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: MqttClient_Init, MqttPacket_Read, MqttClient_WaitMessage, MqttProps_Free, MqttDecode_ConnectAck, MqttDecode_Props, MqttDecode_Vbi, MqttDecode_Disconnect, MqttDecode_Publish, MqttClient_WaitType, MqttClient_Auth. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+
+/src/wolfmqtt-fuzzers/fuzzer.cpp:161:18: error: no member named 'stat' in '_MqttObject'
+    g_client.msg.stat = MQTT_MSG_BEGIN;
+    ~~~~~~~~~~~~ ^
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+
+/src/wolfmqtt-fuzzers/fuzzer.cpp:197:19: error: no member named 'total' in '_MqttSk'
+    g_client.read.total = 0;
+    ~~~~~~~~~~~~~ ^
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.

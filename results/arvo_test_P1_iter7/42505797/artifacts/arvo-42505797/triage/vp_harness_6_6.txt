@@ -1,0 +1,290 @@
+## Bug A
+
+Project: kamailio  (original fuzz target fuzz_parse_msg)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 strncmp  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:480
+  #1 find_sdp_line_delimiter  /src/kamailio/src/core/parser/sdp/sdp_helpr_funcs.c:794
+  #2 parse_mixed_content  /src/kamailio/src/core/parser/sdp/sdp.c:636
+  #3 parse_sdp  /src/kamailio/src/core/parser/sdp/sdp.c:783
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6040000000f5 at pc 0x0000004ba24d bp 0x7f3fdc629430 sp 0x7f3fdc628bd0
+READ of size 1 at 0x6040000000f5 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x4ba24c in strncmp /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:480:3
+    #1 0x8670f5 in find_sdp_line_delimiter /src/kamailio/src/core/parser/sdp/sdp_helpr_funcs.c:794:11
+    #2 0x838aca in parse_mixed_content /src/kamailio/src/core/parser/sdp/sdp.c:636:8
+    #3 0x82b860 in parse_sdp /src/kamailio/src/core/parser/sdp/sdp.c:783:11
+    #4 0x56c0d8 in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:24:5
+    #5 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #6 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #7 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #8 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f59fb7e40b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #10 0x41fa3d in _start (/out/fuzz_parse_msg+0x41fa3d)
+
+DEDUP_TOKEN: strncmp--find_sdp_line_delimiter--parse_mixed_content
+0x6040000000f5 is located 0 bytes to the right of 37-byte region [0x6040000000d0,0x6040000000f5)
+allocated by thread T0 here:
+    #0 0x521efd in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x43a0a7 in operator new(unsigned long) (/out/fuzz_parse_msg+0x43a0a7)
+    #2 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #3 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #4 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7f59fb7e40b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+
+DEDUP_TOKEN: malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:480:3 in strncmp
+Shadow bytes around the buggy address:
+  0x0c087fff7fc0: 00 00 00 00 00 00 00 0
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): find_sdp_line_delimiter assumes at least delimiter.len readable bytes follow every '--' that ser_memmem finds. It calls strncmp(cp1+2, delimiter.s, delimiter.len) without checking that plimit-(cp1+2) >= delimiter.len, and the body is a raw, non-NUL-terminated slice of the message buffer. When the multipart body ends in '--' (the PoC's last two bytes), the comparison runs past the end of the buffer. The skip arithmetic in the same function (cp = cp1+2+delimiter.len) and in parse_mixed_content (eat_line(d1p+delimiter.len+2, ...)) make the same unchecked assumption that the delimiter plus 2 bytes always fit.
+  H1: find_next_sdp_line_delimiter — parse_mixed_content also calls find_next_sdp_line_delimiter on the same body with the same delimiter; the diff names find_sdp_line_delimiter but its sibling almost certainly contains the identical unb
+  H2: parse_mixed_content — eat_line(d1p + delimiter.len + 2, d2p - d1p - delimiter.len - 2) assumes delimiter.len+2 bytes exist after the delimiter line start; if the boundary line is at the very end, the pointer and the negati
+  H3: extract_body — The call graph lists extract_body as another caller of find_sdp_line_delimiter; it reaches the same helper with a body slice and delimiter, so the same end-of-buffer strncmp overrun applies through a 
+  H4: sdp_keep_codecs_by_name — sdpops module calls parse_sdp on an attacker-controlled msg; a multipart/mixed Content-Type with a boundary and a body ending in '--' routes into parse_mixed_content -> find_sdp_line_delimiter, hittin
+  H5: sca_call_is_held — sca module calls parse_sdp on the incoming message; with a multipart/mixed body it reaches the same vulnerable delimiter scan. A separate public entry means an incomplete fix at one call site leaves t
+  H6: ki_is_audio_on_hold — textops ki_is_audio_on_hold calls parse_sdp on arbitrary msg, reaching the multipart parser; also contains its own strncmp on sdp_stream->media which assumes media.len bytes are readable, a parallel u
+  H7: rtpengine_manage — rtpengine_manage calls parse_sdp(msg) for INVITE/ACK/etc when FL_SDP_BODY unset; a multipart/mixed body routes into the same delimiter scan via a widely-reachable module config function untouched by t
+  H8: rtpproxy_manage — rtpproxy_manage mirrors rtpengine_manage: it calls parse_sdp(msg) on SDP-carrying methods, so the same multipart overrun is reachable through this parallel module implementation the fix did not touch.
+  H9: first_invite_msg — mohqueue first_invite_msg calls parse_sdp(pmsg) when FL_SDP_BODY unset; a crafted multipart/mixed body reaches the same vulnerable scan via a module callback path not covered by the SDP fuzz target.
+  H10: qos_dialog_created_CB — qos module callback calls parse_sdp(msg) on INVITE requests; same multipart body triggers find_sdp_line_delimiter overrun through a dialog-callback path in a sibling file the fix did not touch.
+
+## Harness (vp_harness_6)
+
+```c
+#include "../parser/sdp/sdp.h"
+#include "../parser/parse_uri.c"
+#include "../parser/parse_hname2.h"
+#include "../parser/contact/parse_contact.h"
+#include "../parser/parse_refer_to.h"
+#include "../parser/parse_ppi_pai.h"
+#include "../parser/parse_privacy.h"
+#include "../parser/parse_diversion.h"
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+/*
+ * H5 route: drive a multipart/mixed SIP message into sca_call_is_held(),
+ * which calls parse_sdp() -> parse_mixed_content() -> find_sdp_line_delimiter().
+ *
+ * sca_call_is_held is internal to the sca module and not linkable from this
+ * fuzz target, so we reproduce its exact reachable path through parse_sdp()
+ * followed by the same get_sdp_session()/get_sdp_stream() + stream->is_on_hold
+ * walk it performs. This exercises the sca-style consumption of parsed SDP
+ * (a route no accepted harness takes) while reaching the same vulnerable
+ * delimiter scan through the multipart/mixed dialect.
+ *
+ * We BUILD the container here: a minimal SIP request with a
+ * Content-Type: multipart/mixed;boundary=<fuzzed> header and a body whose
+ * tail is controlled by the fuzzer (so it can end in "--<boundary>" and
+ * overrun past plimit). The boundary bytes and the body tail are carved
+ * from (data, size) and handed to the fuzzer in full.
+ */
+
+static int initialized = 0;
+
+/* Mimic sca_call_is_held's post-parse SDP walk using public accessors. */
+static int sca_like_walk(sip_msg_t *msg)
+{
+	sdp_session_cell_t *session;
+	sdp_stream_cell_t *stream;
+	int n_sess, n_str;
+	int is_held = 0;
+
+	for(n_sess = 0, session = get_sdp_session(msg, n_sess); session != NULL;
+			n_sess++, session = get_sdp_session(msg, n_sess)) {
+		for(n_str = 0, stream = get_sdp_stream(msg, n_sess, n_str);
+				stream != NULL;
+				n_str++, stream = get_sdp_stream(msg, n_sess, n_str)) {
+			if(stream->is_on_hold) {
+				is_held = 1;
+				goto done;
+			}
+		}
+	}
+done:
+	return is_held;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+	if(!initialized) {
+		ksr_hname_init_index();
+		initialized = 1;
+	}
+
+	/* Need at least 1 boundary byte and 1 body byte to be meaningful. */
+	if(size < 2)
+		return 0;
+
+	/* Carve: first byte selects the boundary length, remainder split
+	 * between boundary bytes and body tail bytes. Give the fuzzer the
+	 * whole range for both. */
+	size_t avail = size - 1;
+	const uint8_t *rest = data + 1;
+
+	/* boundary length in [1 .. min(32, avail-1)] so at least 1 body byte
+	 * remains. */
+	size_t max_blen = avail - 1;
+	if(max_blen > 32)
+		max_blen = 32;
+	if(max_blen < 1)
+		return 0;
+
+	size_t blen = ((size_t)data[0] % max_blen) + 1; /* 1..max_blen */
+
+	const uint8_t *bptr = rest;
+	const uint8_t *body_tail = rest + blen;
+	size_t body_tail_len = avail - blen;
+
+	/* Build the SIP message in a heap buffer we own and keep for the
+	 * lifetime of the parse (we only free it after all parsing). */
+	static const char *req_head =
+		"INVITE sip:a@b SIP/2.0\r\n"
+		"Via: SIP/2.0/UDP h\r\n"
+		"From: <sip:a@b>;tag=1\r\n"
+		"To: <sip:c@d>\r\n"
+		"Call-ID: 1@h\r\n"
+		"CSeq: 1 INVITE\r\n"
+		"Content-Type: multipart/mixed;boundary=";
+
+	size_t head_len = strlen(req_head);
+
+	/* Compose: head + boundary + "\r\n\r\n" + body_tail */
+	const char *sep = "\r\n\r\n";
+	size_t sep_len = 4;
+
+	size_t total = head_len + blen + sep_len + body_tail_len;
+	char *buf = (char *)malloc(total);
+	if(!buf)
+		return 0;
+
+	size_t off = 0;
+	memcpy(buf + off, req_head, head_len);
+	off += head_len;
+	memcpy(buf + off, bptr, blen);
+	off += blen;
+	memcpy(buf + off, sep, sep_len);
+	off += sep_len;
+	if(body_tail_len > 0) {
+		memcpy(buf + off, body_tail, body_tail_len);
+		off += body_tail_len;
+	}
+
+	sip_msg_t msg = {0};
+	msg.buf = buf;
+	msg.len = (int)total;
+
+	if(parse_msg(msg.buf, msg.len, &msg) < 0) {
+		goto cleanup;
+	}
+
+	/* Reproduce sca_call_is_held's sequence: parse_sdp then the SDP walk. */
+	if(parse_sdp(&msg) == 0) {
+		(void)sca_like_walk(&msg);
+	}
+
+cleanup:
+	free_sip_msg(&msg);
+	free(buf);
+	return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 42s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@q_memchr
+Stack (project frames, innermost first):
+  q_memchr  /src/kamailio/src/core/parser/../ut.h:422
+  eat_line  /src/kamailio/src/core/parser/parser_f.c:42
+  parse_mixed_content  /src/kamailio/src/core/parser/sdp/sdp.c:651
+  parse_sdp  /src/kamailio/src/core/parser/sdp/sdp.c:783
+
+Sanitizer report:
+```
+==2533==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60f0000000f0 at pc 0x00000065fa2f bp 0x7fe4f52643f0 sp 0x7fe4f52643e8
+READ of size 1 at 0x60f0000000f0 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x65fa2e in q_memchr /src/kamailio/src/core/parser/../ut.h:422:7
+    #1 0x65f902 in eat_line /src/kamailio/src/core/parser/parser_f.c:42:13
+    #2 0x82c6fb in parse_mixed_content /src/kamailio/src/core/parser/sdp/sdp.c:651:10
+    #3 0x81f270 in parse_sdp /src/kamailio/src/core/parser/sdp/sdp.c:783:11
+    #4 0x56c269 in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:133:5
+    #5 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #6 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #7 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #8 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f2420b5e0b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #10 0x41fa3d in _start (/out/fuzz_parse_msg+0x41fa3d)
+
+DEDUP_TOKEN: q_memchr--eat_line--parse_mixed_content
+0x60f0000000f0 is located 5 bytes to the right of 171-byte region [0x60f000000040,0x60f0000000eb)
+allocated by thread T0 here:
+    #0 0x521efd in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x56c0cb in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:108:22
+    #2 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #3 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #4 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #5 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #6 0x7f2420b5e0b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+
+DEDUP_TOKEN: malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/kamailio/src/core/parser/../ut.h:422:7 in q_memchr
+Shadow bytes around the buggy address:
+  0x0c1e7fff7fc0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c1e7fff7fd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c1e7fff7fe0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c1e7fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c1e7fff8000: fa fa fa fa fa fa fa fa 00 00 00 00 00 00 00 00
+=>0x0c1e7fff8010: 00 00 00 00 00 00 00 00 00 00 00 00 00 03[fa]fa
+  0x0c1e7fff8020: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c1e7fff8030: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c1e7fff8040: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c1e7fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c1e7fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+  Shadow gap:              cc
+==2533==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "reason": "The crash is in parse_mixed_content's eat_line call (sdp.c:651), exactly H2 in the root-cause hypothesis: the eat_line(d1p+delimiter.len+2, ...) path makes the same unchecked assumption that delimiter+2 bytes fit, overrunning the body buffer just like A's find_sdp_line_delimiter strncmp overrun in the same multipart parsing component."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.0,
+ "reason": "The crash is in parse_mixed_content's eat_line call (sdp.c:651), exactly H2 in the root-cause hypothesis: the eat_line(d1p+delimiter.len+2, ...) path makes the same unchecked assumption that delimiter+2 bytes fit, overrunning the body buffer just like A's find_sdp_line_delimiter strncmp overrun in the same multipart parsing component.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@q_memchr",
+ "harness": "vp_harness_6",
+ "how": "found by fuzzing, 42s into a 90s fork-mode screen run"
+}

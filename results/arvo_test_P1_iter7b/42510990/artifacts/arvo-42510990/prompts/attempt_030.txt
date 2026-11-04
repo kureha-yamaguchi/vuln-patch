@@ -1,0 +1,1251 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : SEGV
+  crash stack (innermost first):
+    #0 Load  [third_party/highway/hwy/ops/x86_128-inl.h:1659]
+    #1 jxl::N_SSE4::WriteToU8Stage::ProcessRow(std::__1::vector<std::__1::vector<float*, std::__1::allocator<float*> >, std::__1::allocator<std::__1::vector<float*, std::__1::allocator<float*> > > > const&, std::__1::vector<std::__1::vector<float*, std::__1::allocator<float*> >, std::__1::allocator<std::__1::vector<float*, std::__1::allocator<float*> > > > const&, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long) const  [lib/jxl/render_pipeline/stage_write.cc:118]
+    #2 jxl::LowMemoryRenderPipeline::RenderRect(unsigned long, std::__1::vector<jxl::Plane<float>, std::__1::allocator<jxl::Plane<float> > >&, jxl::RectT<unsigned long>, jxl::RectT<unsigned long>)  [lib/jxl/render_pipeline/low_memory_render_pipeline.cc:680]
+    #3 jxl::LowMemoryRenderPipeline::ProcessBuffers(unsigned long, unsigned long)  [lib/jxl/render_pipeline/low_memory_render_pipeline.cc:786]
+    #4 operator()  [lib/jxl/dec_modular.cc:648]
+    #5 jxl::ThreadPool::RunCallState<jxl::ModularFrameDecoder::FinalizeDecoding(jxl::PassesDecoderState*, jxl::ThreadPool*, jxl::ImageBundle*, bool)::$_4, jxl::ModularFrameDecoder::FinalizeDecoding(jxl::PassesDecoderState*, jxl::ThreadPool*, jxl::ImageBundle*, bool)::$_5>::CallDataFunc(void*, unsigned int, unsigned long)  [lib/jxl/base/data_parallel.h:81]
+    #6 jxl::ThreadPool::SequentialRunnerStatic(void*, void*, int (*)(void*, unsigned long), void (*)(void*, unsigned int, unsigned long), unsigned int, unsigned int)  [lib/jxl/base/data_parallel.cc:18]
+    #7 Run<(lambda at /src/libjxl/lib/jxl/dec_modular.cc:648:3), (lambda at /src/libjxl/lib/jxl/dec_modular.cc:648:3)>  [lib/jxl/base/data_parallel.h:50]
+    #8 RunOnPool<(lambda at /src/libjxl/lib/jxl/dec_modular.cc:648:3), (lambda at /src/libjxl/lib/jxl/dec_modular.cc:648:3)>  [lib/jxl/base/data_parallel.h:106]
+    #9 jxl::ModularFrameDecoder::FinalizeDecoding(jxl::PassesDecoderState*, jxl::ThreadPool*, jxl::ImageBundle*, bool)  [lib/jxl/dec_modular.cc:648]
+    #10 jxl::FrameDecoder::Flush()  [lib/jxl/dec_frame.cc:889]
+    #11 jxl::FrameDecoder::FinalizeFrame()  [lib/jxl/dec_frame.cc:983]
+  the recorded PoC is 118 bytes
+  its first bytes: ff 0a 00 10 00 01 88 22 09 00 80 00 07 01 00 84 01 4b 18 8b 15 30 e3 04 84 55 55 55 55 55 55 65 55 55 55 21 66 74 79 70 78 0a 00 55 55 65 55 55 55 55 55 55 55 7e 3b 23 ff ba ff 75 55 55 55 55  |.......".........K...0...UUUUUUeUUU!ftypx..UUeUUUUUUU~;#...uUUUU|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `Load` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : WriteToU8Stage::ProcessRow assumes the input row pointers obtained via GetInputRow point into buffers at least RoundUpTo(xsize, Lanes) floats wide and that the row count/stride derived from the frame dimensions are consistent with the allocated render-pipeline buffers. With a malformed/degenerate frame geometry (upsampled sizes, group dims, channel shifts, frame origin) the computed rect/xsize and the base pointers do not match the actually allocated ImageF storage, so the SIMD Load reads out of bounds.
+  controlled by: frame_header xsize/ysize and upsampling (frame_dimensions_.xsize_upsampled/ysize_upsampled); frame_dimensions_.group_dim, xsize_groups/ysize_groups, num_groups; channel_shifts_ / base_color_shift_ derived from modular transforms; frame_origin_ / custom_size_or_origin and blending flags; number of modular channels / input_data.size() and GetChannelMode results; image dimensions vs max_pixels gate in djxl_fuzzer
+  sibling hypotheses (other sites that make the same assumption):
+    H1. jxl::ModularFrameDecoder::FinalizeDecoding [same as PoC (modular frame, full decode)] — This is the direct caller that feeds the modular image into the render pipeline via GetInputBuffers/ModularImageToDecodedRect; it trusts that the modular image dimensions (gi.w/gi.h) and group rects line up with the pipeline buffers, the same consistency assumption the crash violates. Reaching it through the normal (non-partial, non-Flush) finalize path is a different code path than the early-Flush PoC.
+    H2. jxl::FrameDecoder::Flush [progressive/partial modular frame, streaming flush] — Flush is the entry that triggers the force-draw of missing AC groups through ProcessACGroup and then FinalizeDecoding; the early-flush (progressive, incomplete) path that the PoC exercises makes the same frame-geometry consistency assumption but via a different code path (decoded_passes_per_ac_group_ incomplete).
+    H3. jxl::JxlDecoderProcessCodestream [preview frame (is_preview=true) modular decode] — This is the other caller of FinalizeFrame (besides DecodeFrame) and drives preview-frame decoding through DecodeFrame with the same render pipeline; a preview frame with inconsistent geometry reaches an equivalent RenderRect/ProcessRow path the fix may not have hardened.
+    H4. jxl::LowMemoryRenderPipeline::ProcessBuffers [VarDCT frame (frame_header.encoding==kVarDCT)] — ProcessBuffers computes group_rect/data_max_color_channel_rect from gx/gy, frame_origin and group_dim and passes them to RenderRect; the subtraction/Translate arithmetic can produce rects inconsistent with allocated storage. A VarDCT-encoded frame reaches this with use_group_ids=true, a different buffer-indexing branch than the modular PoC.
+    H5. jxl::LowMemoryRenderPipeline::RenderRect [modular frame with upsampling / extra channels] — RenderRect itself computes group_rect x1-x0/y1-y0 with DivCeil and shifts; an unsigned underflow (x1<x0) yields a huge xsize passed as ProcessRow's xsize, directly driving the out-of-bounds Load. Reaching it with extra render stages (e.g. upsampling / tone-mapping) is a different stage configuration than the PoC.
+    H6. jxl::HWY_NAMESPACE::SuppressXByY [butteraugli distance computation, not JXL decode] — Parallel SIMD loop in butteraugli that does Load(d, row_x + x) stepping by Lanes(d) over xsize without rounding xsize up to a lane multiple nor unpoisoning tail; it makes the same 'row buffer is lane-width padded' assumption and would over-read on an xsize not a multiple of the vector width. An incomplete fix to the vectorized-tail handling could leave this uncovered.
+    H7. jxl::ConvolutionWithTranspose [butteraugli convolution path, small images] — Convolution reads row_in[0..len-1] with border1/border2 derived from in.xsize() and offset; when xsize<=offset the border math (border2 clamp) and middle-loop pointer row_in = in.Row(y)+border1-offset can under/over-read, the same unchecked-geometry assumption on buffer width.
+    H8. jxl::UndoOrientation [decoded image with EXIF/metadata orientation != identity] — Another RunOnPool consumer that indexes image.Row(y) and out.Row(x)[y] using xsize/ysize taken from image dims; if orientation handling is reached with inconsistent out allocation vs orientation (transpose/rotate) it over-indexes. Same trusting-of-dimensions assumption, reachable via a different decode option (keep_orientation off).
+
+THIS HARNESS IS ASSIGNED H4: jxl::LowMemoryRenderPipeline::ProcessBuffers.
+  route: djxl_fuzzer full decode of a VarDCT frame so PrepareForThreads(use_group_ids=kVarDCT) and ProcessBuffers run per group.
+  variant: VarDCT frame (frame_header.encoding==kVarDCT)
+  scaffold: ff 0a signature + VarDCT frame header (DC/AC groups) fixed; fuzzer owns group dims, origin, xsize/ysize. Pass bytes verbatim via JxlDecoderSetInput.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `jxl::HWY_NAMESPACE::WriteToU8Stage::ProcessRow` in lib/jxl/render_pipeline/stage_write.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+  void ProcessRow(const RowInfo& input_rows, const RowInfo& output_rows,
+                  size_t xextra, size_t xsize, size_t xpos, size_t ypos,
+                  size_t thread_id) const final {
+    if (ypos >= height_) return;
+    JXL_DASSERT(xextra == 0);
+    size_t bytes = rgba_ ? 4 : 3;
+    const float* JXL_RESTRICT row_in_r = GetInputRow(input_rows, 0, 0);
+    const float* JXL_RESTRICT row_in_g = GetInputRow(input_rows, 1, 0);
+    const float* JXL_RESTRICT row_in_b = GetInputRow(input_rows, 2, 0);
+    const float* JXL_RESTRICT row_in_a =
+        has_alpha_ ? GetInputRow(input_rows, alpha_c_, 0) : nullptr;
+    size_t base_ptr = ypos * stride_ + bytes * (xpos - xextra);
+    using D = HWY_CAPPED(float, 4);
+    const D d;
+    D::Rebind<uint32_t> du;
+    auto zero = Zero(d);
+    auto one = Set(d, 1.0f);
+    auto mul = Set(d, 255.0f);
+
+    ssize_t x1 = RoundUpTo(xsize, Lanes(d));
+
+    msan::UnpoisonMemory(row_in_r + xsize, sizeof(float) * (x1 - xsize));
+    msan::UnpoisonMemory(row_in_g + xsize, sizeof(float) * (x1 - xsize));
+    msan::UnpoisonMemory(row_in_b + xsize, sizeof(float) * (x1 - xsize));
+    if (row_in_a) {
+      msan::UnpoisonMemory(row_in_a + xsize, sizeof(float) * (x1 - xsize));
+    }
+
+    for (ssize_t x = 0; x < x1; x += Lanes(d)) {
+      auto rf = Clamp(zero, Load(d, row_in_r + x), one) * mul;
+      auto gf = Clamp(zero, Load(d, row_in_g + x), one) * mul;
+      auto bf = Clamp(zero, Load(d, row_in_b + x), one) * mul;
+      auto af = row_in_a ? Clamp(zero, Load(d, row_in_a + x), one) * mul
+                         : Set(d, 255.0f);
+      auto r8 = U8FromU32(BitCast(du, NearestInt(rf)));
+      auto g8 = U8FromU32(BitCast(du, NearestInt(gf)));
+      auto b8 = U8FromU32(BitCast(du, NearestInt(bf)));
+      auto a8 = U8FromU32(BitCast(du, NearestInt(af)));
+      size_t n = xsize - x;
+      if (JXL_LIKELY(n >= Lanes(d))) {
+        StoreRGBA(D::Rebind<uint8_t>(), r8, g8, b8, a8, rgba_, Lanes(d), n,
+                  rgb_ + base_ptr + bytes * x);
+      } else {
+        StoreRGBA(D::Rebind<uint8_t>(), r8, g8, b8, a8, rgba_, n, n,
+                  rgb_ + base_ptr + bytes * x);
+      }
+    }
+  }
+```
+
+Function `jxl::LowMemoryRenderPipeline::RenderRect` in lib/jxl/render_pipeline/low_memory_render_pipeline.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void LowMemoryRenderPipeline::RenderRect(size_t thread_id,
+                                         std::vector<ImageF>& input_data,
+                                         Rect data_max_color_channel_rect,
+                                         Rect image_max_color_channel_rect) {
+  // For each stage, the rect corresponding to the image area currently being
+  // processed.
+  std::vector<Rect> group_rect;
+  group_rect.resize(stages_.size());
+  for (size_t i = 0; i < stages_.size(); i++) {
+    size_t x0 = (image_max_color_channel_rect.x0() << base_color_shift_) >>
+                channel_shifts_[i][anyc_[i]].first;
+    size_t x1 = DivCeil(std::min(frame_dimensions_.xsize_upsampled,
+                                 (image_max_color_channel_rect.x0() +
+                                  image_max_color_channel_rect.xsize())
+                                     << base_color_shift_),
+                        1 << channel_shifts_[i][anyc_[i]].first);
+    size_t y0 = (image_max_color_channel_rect.y0() << base_color_shift_) >>
+                channel_shifts_[i][anyc_[i]].second;
+    size_t y1 = DivCeil(std::min(frame_dimensions_.ysize_upsampled,
+                                 (image_max_color_channel_rect.y0() +
+                                  image_max_color_channel_rect.ysize())
+                                     << base_color_shift_),
+                        1 << channel_shifts_[i][anyc_[i]].second);
+    group_rect[i] = Rect(x0, y0, x1 - x0, y1 - y0);
+  }
+
+  struct RowInfo {
+    float* base_ptr;
+    int ymod_minus_1;
+    size_t stride;
+  };
+
+  std::vector<std::vector<RowInfo>> rows(
+      stages_.size() + 1, std::vector<RowInfo>(input_data.size()));
+
+  for (size_t i = 0; i < stages_.size(); i++) {
+    for (size_t c = 0; c < input_data.size(); c++) {
+      if (stages_[i]->GetChannelMode(c) == RenderPipelineChannelMode::kInOut) {
+        rows[i + 1][c].ymod_minus_1 = stage_data_[thread_id][c][i].ysize() - 1;
+        rows[i + 1][c].base_ptr = stage_data_[thread_id][c][i].Row(0);
+        rows[i + 1][c].stride = stage_data_[thread_id][c][i].PixelsPerRow();
+      }
+    }
+  }
+
+  for (size_t c = 0; c < input_data.size(); c++) {
+    int xoff = int(data_max_color_channel_rect.x0()) -
+               int(LowMemoryRenderPipeline::group_data_x_border_);
+    xoff = xoff * (1 << base_color_shift_) >> channel_shifts_[0][c].first;
+    xoff += LowMemoryRenderPipeline::group_data_x_border_;
+    int yoff = int(data_max_color_channel_rect.y0()) -
+               int(LowMemoryRenderPipeline::group_data_y_border_);
+    yoff = yoff * (1 << base_color_shift_) >> channel_shifts_[0][c].second;
+    yoff += LowMemoryRenderPipeline::group_data_y_border_;
+    rows[0][c].base_ptr =
+        input_data[c].Row(yoff) + xoff - kRenderPipelineXOffset;
+    rows[0][c].stride = input_data[c].PixelsPerRow();
+    rows[0][c].ymod_minus_1 = -1;
+  }
+
+  auto get_row_buffer = [&](int stage, int y, size_t c) {
+    const RowInfo& info = rows[stage + 1][c];
+    return info.base_ptr + ssize_t(info.stride) * (y & info.ymod_minus_1);
+  };
+
+  std::vector<RenderPipelineStage::RowInfo> input_rows(first_trailing_stage_ +
+                                                       1);
+  for (size_t i = 0; i < first_trailing_stage_; i++) {
+    input_rows[i].resize(input_data.size());
+  }
+  input_rows[first_trailing_stage_].resize(input_data.size(),
+                                           std::vector<float*>(1));
+
+  // Maximum possible shift is 3.
+  RenderPipelineStage::RowInfo output_rows(input_data.size(),
+                                           std::vector<float*>(8));
+
+  // We pretend that every stage has a vertical shift of 0, i.e. it is as tall
+  // as the final image.
+  // We call each such row a "virtual" row, because it may or may not correspond
+  // to an actual row of the current processing stage; actual processing happens
+  // when vy % (1<<vshift) == 0.
+
+  int num_extra_rows = *std::max_element(virtual_ypadding_for_output_.begin(),
+                                        
+/*...*/
+```
+
+Function `jxl::LowMemoryRenderPipeline::ProcessBuffers` in lib/jxl/render_pipeline/low_memory_render_pipeline.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void LowMemoryRenderPipeline::ProcessBuffers(size_t group_id,
+                                             size_t thread_id) {
+  std::vector<ImageF>& input_data =
+      group_data_[use_group_ids_ ? group_id : thread_id];
+
+  // Copy the group borders to the border storage.
+  for (size_t c = 0; c < input_data.size(); c++) {
+    SaveBorders(group_id, c, input_data[c]);
+  }
+
+  size_t gy = group_id / frame_dimensions_.xsize_groups;
+  size_t gx = group_id % frame_dimensions_.xsize_groups;
+
+  if (first_image_dim_stage_ != stages_.size()) {
+    size_t group_dim = frame_dimensions_.group_dim << base_color_shift_;
+    RectT<ssize_t> group_rect(gx * group_dim, gy * group_dim, group_dim,
+                              group_dim);
+    RectT<ssize_t> image_rect(0, 0, frame_dimensions_.xsize_upsampled,
+                              frame_dimensions_.ysize_upsampled);
+    RectT<ssize_t> full_image_rect(0, 0, full_image_xsize_, full_image_ysize_);
+    group_rect = group_rect.Translate(frame_origin_.x0, frame_origin_.y0);
+    image_rect = image_rect.Translate(frame_origin_.x0, frame_origin_.y0);
+    group_rect =
+        group_rect.Intersection(image_rect).Intersection(full_image_rect);
+    size_t x0 = group_rect.x0();
+    size_t y0 = group_rect.y0();
+    size_t x1 = group_rect.x1();
+    size_t y1 = group_rect.y1();
+
+    // Do not render padding if group is empty; if group is empty x0, y0 might
+    // have arbitrary values (from frame_origin).
+    if (group_rect.xsize() > 0 && group_rect.ysize() > 0) {
+      if (gx == 0 && gy == 0) {
+        RenderPadding(thread_id, Rect(0, 0, x0, y0));
+      }
+      if (gy == 0) {
+        RenderPadding(thread_id, Rect(x0, 0, x1 - x0, y0));
+      }
+      if (gx == 0) {
+        RenderPadding(thread_id, Rect(0, y0, x0, y1 - y0));
+      }
+      if (gx == 0 && gy + 1 == frame_dimensions_.ysize_groups) {
+        RenderPadding(thread_id, Rect(0, y1, x0, full_image_ysize_ - y1));
+      }
+      if (gy + 1 == frame_dimensions_.ysize_groups) {
+        RenderPadding(thread_id, Rect(x0, y1, x1 - x0, full_image_ysize_ - y1));
+      }
+      if (gy == 0 && gx + 1 == frame_dimensions_.xsize_groups) {
+        RenderPadding(thread_id, Rect(x1, 0, full_image_xsize_ - x1, y0));
+      }
+      if (gx + 1 == frame_dimensions_.xsize_groups) {
+        RenderPadding(thread_id, Rect(x1, y0, full_image_xsize_ - x1, y1 - y0));
+      }
+      if (gy + 1 == frame_dimensions_.ysize_groups &&
+          gx + 1 == frame_dimensions_.xsize_groups) {
+        RenderPadding(thread_id, Rect(x1, y1, full_image_xsize_ - x1,
+                                      full_image_ysize_ - y1));
+      }
+    }
+  }
+
+  Rect ready_rects[GroupBorderAssigner::kMaxToFinalize];
+  size_t num_ready_rects = 0;
+  group_border_assigner_.GroupDone(group_id, group_border_.first,
+                                   group_border_.second, ready_rects,
+                                   &num_ready_rects);
+  for (size_t i = 0; i < num_ready_rects; i++) {
+    const Rect& image_max_color_channel_rect = ready_rects[i];
+    for (size_t c = 0; c < input_data.size(); c++) {
+      LoadBorders(group_id, c, image_max_color_channel_rect, &input_data[c]);
+    }
+    Rect data_max_color_channel_rect(
+        group_data_x_border_ + image_max_color_channel_rect.x0() -
+            gx * frame_dimensions_.group_dim,
+        group_data_y_border_ + image_max_color_channel_rect.y0() -
+            gy * frame_dimensions_.group_dim,
+        image_max_color_channel_rect.xsize(),
+        image_max_color_channel_rect.ysize());
+    RenderRect(thread_id, input_data, data_max_color_channel_rect,
+               image_max_color_channel_rect);
+  }
+}
+```
+
+Function `jxl::ModularFrameDecoder::FinalizeDecoding` in lib/jxl/dec_modular.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Status ModularFrameDecoder::FinalizeDecoding(PassesDecoderState* dec_state,
+                                             jxl::ThreadPool* pool,
+                                             ImageBundle* output,
+                                             bool inplace) {
+  if (!use_full_image) return true;
+  Image gi = (inplace ? std::move(full_image) : full_image.clone());
+  size_t xsize = gi.w;
+  size_t ysize = gi.h;
+
+  // Don't use threads if total image size is smaller than a group
+  if (xsize * ysize < frame_dim.group_dim * frame_dim.group_dim) pool = nullptr;
+
+  // Undo the global transforms
+  gi.undo_transforms(global_header.wp_header, pool);
+  for (auto t : global_transform) {
+    JXL_RETURN_IF_ERROR(t.Inverse(gi, global_header.wp_header));
+  }
+  if (gi.error) return JXL_FAILURE("Undoing transforms failed");
+
+  std::atomic<bool> has_error{false};
+  JXL_RETURN_IF_ERROR(RunOnPool(
+      pool, 0, dec_state->shared->frame_dim.num_groups,
+      [&](size_t num_threads) {
+        return dec_state->render_pipeline->PrepareForThreads(
+            num_threads,
+            /*use_group_ids=*/dec_state->shared->frame_header.encoding ==
+                FrameEncoding::kVarDCT);
+      },
+      [&](const uint32_t group, size_t thread_id) {
+        RenderPipelineInput input =
+            dec_state->render_pipeline->GetInputBuffers(group, thread_id);
+        if (!ModularImageToDecodedRect(gi, dec_state, nullptr, input,
+                                       dec_state->shared->GroupRect(group))) {
+          has_error = true;
+          return;
+        }
+        input.Done();
+      },
+      "ModularToRect"));
+  if (has_error) {
+    return JXL_FAILURE("Error producing input to render pipeline");
+  }
+  return true;
+}
+```
+
+Function `jxl::ThreadPool::SequentialRunnerStatic` in lib/jxl/base/data_parallel.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+JxlParallelRetCode ThreadPool::SequentialRunnerStatic(
+    void* runner_opaque, void* jpegxl_opaque, JxlParallelRunInit init,
+    JxlParallelRunFunction func, uint32_t start_range, uint32_t end_range) {
+  JxlParallelRetCode init_ret = (*init)(jpegxl_opaque, 1);
+  if (init_ret != 0) return init_ret;
+
+  for (uint32_t i = start_range; i < end_range; i++) {
+    (*func)(jpegxl_opaque, i, 0);
+  }
+  return 0;
+}
+```
+
+Function `jxl::ThreadPool::Run` in lib/jxl/base/data_parallel.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+  Status Run(uint32_t begin, uint32_t end, const InitFunc& init_func,
+             const DataFunc& data_func, const char* caller = "") {
+    JXL_ASSERT(begin <= end);
+    if (begin == end) return true;
+    RunCallState<InitFunc, DataFunc> call_state(init_func, data_func);
+    // The runner_ uses the C convention and returns 0 in case of error, so we
+    // convert it to a Status.
+    return (*runner_)(runner_opaque_, static_cast<void*>(&call_state),
+                      &call_state.CallInitFunc, &call_state.CallDataFunc, begin,
+                      end) == 0;
+  }
+```
+
+Function `jxl::RunOnPool` in lib/jxl/base/data_parallel.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Status RunOnPool(ThreadPool* pool, const uint32_t begin, const uint32_t end,
+                 const InitFunc& init_func, const DataFunc& data_func,
+                 const char* caller) {
+  if (pool == nullptr) {
+    ThreadPool default_pool(nullptr, nullptr);
+    return default_pool.Run(begin, end, init_func, data_func, caller);
+  } else {
+    return pool->Run(begin, end, init_func, data_func, caller);
+  }
+}
+```
+
+Function `jxl::FrameDecoder::Flush` in lib/jxl/dec_frame.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Status FrameDecoder::Flush() {
+  bool has_blending = frame_header_.blending_info.mode != BlendMode::kReplace ||
+                      frame_header_.custom_size_or_origin;
+  for (const auto& blending_info_ec :
+       frame_header_.extra_channel_blending_info) {
+    if (blending_info_ec.mode != BlendMode::kReplace) has_blending = true;
+  }
+  // No early Flush() if blending is enabled.
+  if (has_blending && !is_finalized_) {
+    return false;
+  }
+  // No early Flush() - nothing to do - if the frame is a kSkipProgressive
+  // frame.
+  if (frame_header_.frame_type == FrameType::kSkipProgressive &&
+      !is_finalized_) {
+    return true;
+  }
+  if (decoded_->IsJPEG()) {
+    // Nothing to do.
+    return true;
+  }
+  JXL_RETURN_IF_ERROR(AllocateOutput());
+
+  uint32_t completely_decoded_ac_pass = *std::min_element(
+      decoded_passes_per_ac_group_.begin(), decoded_passes_per_ac_group_.end());
+  if (completely_decoded_ac_pass < frame_header_.passes.num_passes) {
+    // We don't have all AC yet: force a draw of all the missing areas.
+    // Mark all sections as not complete.
+    for (size_t i = 0; i < decoded_passes_per_ac_group_.size(); i++) {
+      if (decoded_passes_per_ac_group_[i] == frame_header_.passes.num_passes)
+        continue;
+      dec_state_->render_pipeline->ClearDone(i);
+    }
+    std::atomic<bool> has_error{false};
+    JXL_RETURN_IF_ERROR(RunOnPool(
+        pool_, 0, decoded_passes_per_ac_group_.size(),
+        [this](const size_t num_threads) {
+          return PrepareStorage(num_threads,
+                                decoded_passes_per_ac_group_.size());
+        },
+        [this, &has_error](const uint32_t g, size_t thread) {
+          if (decoded_passes_per_ac_group_[g] ==
+              frame_header_.passes.num_passes) {
+            // This group was drawn already, nothing to do.
+            return;
+          }
+          BitReader* JXL_RESTRICT readers[kMaxNumPasses] = {};
+          bool ok = ProcessACGroup(
+              g, readers, /*num_passes=*/0, GetStorageLocation(thread, g),
+              /*force_draw=*/true, /*dc_only=*/!decoded_ac_global_);
+          if (!ok) has_error = true;
+        },
+        "ForceDrawGroup"));
+    if (has_error) {
+      return JXL_FAILURE("Drawing groups failed");
+    }
+  }
+
+  // undo global modular transforms and copy int pixel buffers to float ones
+  JXL_RETURN_IF_ERROR(modular_frame_decoder_.FinalizeDecoding(
+      dec_state_, pool_, decoded_, is_finalized_));
+
+  num_renders_++;
+  return true;
+}
+```
+
+Function `jxl::FrameDecoder::FinalizeFrame` in lib/jxl/dec_frame.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Status FrameDecoder::FinalizeFrame() {
+  if (is_finalized_) {
+    return JXL_FAILURE("FinalizeFrame called multiple times");
+  }
+  is_finalized_ = true;
+  if (decoded_->IsJPEG()) {
+    // Nothing to do.
+    return true;
+  }
+  if (!finalized_dc_) {
+    // We don't have all of DC: EPF might not behave correctly (and is not
+    // particularly useful anyway on upsampling results), so we disable it.
+    dec_state_->shared_storage.frame_header.loop_filter.epf_iters = 0;
+  }
+  if (!HasEverything() && !allow_partial_frames_) {
+    return JXL_FAILURE(
+        "FinalizeFrame called before the frame was fully decoded");
+  }
+
+  if (!finalized_dc_) {
+    JXL_ASSERT(allow_partial_frames_);
+    JXL_RETURN_IF_ERROR(AllocateOutput());
+  }
+
+  JXL_RETURN_IF_ERROR(Flush());
+
+  if (frame_header_.CanBeReferenced()) {
+    auto& info = dec_state_->shared_storage
+                     .reference_frames[frame_header_.save_as_reference];
+    info.storage = std::move(dec_state_->frame_storage_for_referencing);
+    info.ib_is_in_xyb = frame_header_.save_before_color_transform;
+    info.frame = &info.storage;
+  }
+  return true;
+}
+```
+
+Function `jxl::JxlDecoderProcessCodestream` in lib/jxl/decode.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+JxlDecoderStatus JxlDecoderProcessCodestream(JxlDecoder* dec, const uint8_t* in,
+                                             size_t size) {
+  // If no parallel runner is set, use the default
+  // TODO(lode): move this initialization to an appropriate location once the
+  // runner is used to decode pixels.
+  if (!dec->thread_pool) {
+    dec->thread_pool.reset(new jxl::ThreadPool(nullptr, nullptr));
+  }
+
+  // No matter what events are wanted, the basic info is always required.
+  if (!dec->got_basic_info) {
+    JxlDecoderStatus status = JxlDecoderReadBasicInfo(dec, in, size);
+    if (status != JXL_DEC_SUCCESS) return status;
+  }
+
+  if (dec->events_wanted & JXL_DEC_BASIC_INFO) {
+    dec->events_wanted &= ~JXL_DEC_BASIC_INFO;
+    return JXL_DEC_BASIC_INFO;
+  }
+
+  if (!dec->got_all_headers) {
+    JxlDecoderStatus status = JxlDecoderReadAllHeaders(dec, in, size);
+    if (status != JXL_DEC_SUCCESS) return status;
+  }
+
+  if (dec->events_wanted & JXL_DEC_EXTENSIONS) {
+    dec->events_wanted &= ~JXL_DEC_EXTENSIONS;
+    if (dec->metadata.m.extensions != 0) {
+      return JXL_DEC_EXTENSIONS;
+    }
+  }
+
+  if (dec->events_wanted & JXL_DEC_COLOR_ENCODING) {
+    dec->events_wanted &= ~JXL_DEC_COLOR_ENCODING;
+    return JXL_DEC_COLOR_ENCODING;
+  }
+
+  dec->post_headers = true;
+
+  // Decode to pixels, only if required for the events the user wants.
+  if (!dec->got_preview_image) {
+    // Parse the preview, or at least its TOC to be able to skip the frame, if
+    // any frame or image decoding is desired.
+    bool parse_preview =
+        (dec->events_wanted &
+         (JXL_DEC_PREVIEW_IMAGE | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE));
+
+    if (!dec->metadata.m.have_preview) {
+      // There is no preview, mark this as done and go to next step
+      dec->got_preview_image = true;
+    } else if (!parse_preview) {
+      // No preview parsing needed, mark this step as done
+      dec->got_preview_image = true;
+    } else {
+      // Want to decode the preview, not just skip the frame
+      bool want_preview = (dec->events_wanted & JXL_DEC_PREVIEW_IMAGE);
+      size_t frame_size;
+      size_t pos = dec->frame_start;
+      dec->frame_header.reset(new FrameHeader(&dec->metadata));
+      JxlDecoderStatus status = ParseFrameHeader(
+          dec, dec->frame_header.get(), in, size, pos, true, &frame_size,
+          /*saved_as=*/nullptr);
+      if (status != JXL_DEC_SUCCESS) return status;
+      if (OutOfBounds(pos, frame_size, size)) {
+        return JXL_DEC_NEED_MORE_INPUT;
+      }
+
+      if (want_preview && !dec->preview_out_buffer_set) {
+        return JXL_DEC_NEED_PREVIEW_OUT_BUFFER;
+      }
+
+      jxl::Span<const uint8_t> compressed(in + dec->frame_start,
+                                          size - dec->frame_start);
+      auto reader = GetBitReader(compressed);
+      jxl::DecompressParams dparams;
+      dparams.render_spotcolors = dec->render_spotcolors;
+      dparams.coalescing = true;
+      jxl::ImageBundle ib(&dec->metadata.m);
+      PassesDecoderState preview_dec_state;
+      JXL_API_RETURN_IF_ERROR(preview_dec_state.output_encoding_info.Set(
+          dec->metadata,
+          ColorEncoding::LinearSRGB(dec->metadata.m.color_encoding.IsGray())));
+      if (!DecodeFrame(dparams, &preview_dec_state, dec->thread_pool.get(),
+                       reader.get(), &ib, dec->metadata,
+                       /*constraints=*/nullptr,
+                       /*is_preview=*/true)) {
+        return JXL_API_ERROR("decoding preview failed");
+      }
+
+      // Set frame_start to the first non-preview frame.
+      dec->frame_start += DivCeil(reader->TotalBitsConsumed(), kBitsPerByte);
+      dec->got_preview_image = true;
+
+      if (want_preview) {
+        if (dec->preview_out_buffer) {
+          JxlDecoderStatus status = ConvertImageInternal(
+              dec, ib, dec->preview_out_format, /*want_extra_channel=*/false,
+              /*extra_channel_index=*/0, dec->preview_out_buffer,
+              dec->preview_out_size,
+              /*out_callback=*/{});
+          i
+/*...*/
+```
+
+Function `HandleBoxes` in lib/jxl/decode.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static JxlDecoderStatus HandleBoxes(JxlDecoder* dec) {
+  // Box handling loop
+  for (;;) {
+    if (dec->box_stage != BoxStage::kHeader) {
+      if ((dec->events_wanted & JXL_DEC_BOX) &&
+          dec->box_out_buffer_set_current_box) {
+        uint8_t* next_out = dec->box_out_buffer + dec->box_out_buffer_pos;
+        size_t avail_out = dec->box_out_buffer_size - dec->box_out_buffer_pos;
+
+        JxlDecoderStatus box_result = dec->box_content_decoder.Process(
+            dec->next_in, dec->avail_in,
+            dec->file_pos - dec->box_contents_begin, &next_out, &avail_out);
+        size_t produced =
+            next_out - (dec->box_out_buffer + dec->box_out_buffer_pos);
+        dec->box_out_buffer_pos += produced;
+
+        // Don't return JXL_DEC_NEED_MORE_INPUT: the box stages below, instead,
+        // handle the input progression, and the above only outputs the part of
+        // the box seen so far.
+        if (box_result != JXL_DEC_SUCCESS &&
+            box_result != JXL_DEC_NEED_MORE_INPUT) {
+          return box_result;
+        }
+      }
+
+      if (dec->store_exif == 1 || dec->store_xmp == 1) {
+        std::vector<uint8_t>& metadata =
+            (dec->store_exif == 1) ? dec->exif_metadata : dec->xmp_metadata;
+        for (;;) {
+          if (metadata.empty()) metadata.resize(64);
+          uint8_t* orig_next_out = metadata.data() + dec->recon_out_buffer_pos;
+          uint8_t* next_out = orig_next_out;
+          size_t avail_out = metadata.size() - dec->recon_out_buffer_pos;
+          JxlDecoderStatus box_result = dec->metadata_decoder.Process(
+              dec->next_in, dec->avail_in,
+              dec->file_pos - dec->box_contents_begin, &next_out, &avail_out);
+          size_t produced = next_out - orig_next_out;
+          dec->recon_out_buffer_pos += produced;
+          if (box_result == JXL_DEC_BOX_NEED_MORE_OUTPUT) {
+            metadata.resize(metadata.size() * 2);
+          } else if (box_result == JXL_DEC_NEED_MORE_INPUT) {
+            break;  // box stage handling below will handle this instead
+          } else if (box_result == JXL_DEC_SUCCESS) {
+            size_t needed_size = (dec->store_exif == 1) ? dec->recon_exif_size
+                                                        : dec->recon_xmp_size;
+            if (dec->box_contents_unbounded &&
+                dec->recon_out_buffer_pos < needed_size) {
+              // Unbounded box, but we know the expected size due to the jbrd
+              // box's data. Treat this as the JXL_DEC_NEED_MORE_INPUT case.
+              break;
+            } else {
+              metadata.resize(dec->recon_out_buffer_pos);
+              if (dec->store_exif == 1) dec->store_exif = 2;
+              if (dec->store_xmp == 1) dec->store_xmp = 2;
+              break;
+            }
+          } else {
+            // error
+            return box_result;
+          }
+        }
+      }
+    }
+
+    if (dec->recon_output_jpeg == JpegReconStage::kSettingMetadata &&
+        !dec->JbrdNeedMoreBoxes()) {
+      jxl::jpeg::JPEGData* jpeg_data = dec->ib->jpeg_data.get();
+      if (dec->recon_exif_size) {
+        JxlDecoderStatus status = jxl::JxlToJpegDecoder::SetExif(
+            dec->exif_metadata.data(), dec->exif_metadata.size(), jpeg_data);
+        if (status != JXL_DEC_SUCCESS) return status;
+      }
+      if (dec->recon_xmp_size) {
+        JxlDecoderStatus status = jxl::JxlToJpegDecoder::SetXmp(
+            dec->xmp_metadata.data(), dec->xmp_metadata.size(), jpeg_data);
+        if (status != JXL_DEC_SUCCESS) return status;
+      }
+      dec->recon_output_jpeg = JpegReconStage::kOutputting;
+    }
+
+    if (dec->recon_output_jpeg == JpegReconStage::kOutputting &&
+        !dec->JbrdNeedMoreBoxes()) {
+      JxlDecoderStatus status =
+          dec->jpeg_decoder.WriteOutput(*dec->ib->jpeg_data);
+      if (status != JXL_DEC_SUCCESS) return status;
+      dec->recon_output_jpeg = JpegReconStage::kFinished;
+      dec->ib.reset();
+      if (dec->events_wanted & JXL_DEC_FULL_IMAGE) {
+        // Return 
+/*...*/
+```
+
+Function `JxlDecoderProcessInput` in lib/jxl/decode.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+JxlDecoderStatus JxlDecoderProcessInput(JxlDecoder* dec) {
+  if (dec->stage == DecoderStage::kInited) {
+    dec->stage = DecoderStage::kStarted;
+  }
+  if (dec->stage == DecoderStage::kError) {
+    return JXL_API_ERROR(
+        "Cannot keep using decoder after it encountered an error, use "
+        "JxlDecoderReset to reset it");
+  }
+
+  if (!dec->got_signature) {
+    JxlSignature sig = JxlSignatureCheck(dec->next_in, dec->avail_in);
+    if (sig == JXL_SIG_INVALID) return JXL_API_ERROR("invalid signature");
+    if (sig == JXL_SIG_NOT_ENOUGH_BYTES) {
+      if (dec->input_closed) {
+        return JXL_API_ERROR("file too small for signature");
+      }
+      return JXL_DEC_NEED_MORE_INPUT;
+    }
+
+    dec->got_signature = true;
+
+    if (sig == JXL_SIG_CONTAINER) {
+      dec->have_container = 1;
+    } else {
+      dec->last_codestream_seen = true;
+    }
+  }
+
+  JxlDecoderStatus status = HandleBoxes(dec);
+
+  if (status == JXL_DEC_NEED_MORE_INPUT && dec->input_closed) {
+    return JXL_API_ERROR("missing input");
+  }
+
+  // Even if the box handling returns success, certain types of
+  // data may be missing.
+  if (status == JXL_DEC_SUCCESS) {
+    if (dec->CanUseMoreCodestreamInput()) {
+      if (!dec->last_codestream_seen) {
+        // In case of jxlp boxes, this means no jxlp box marked as final was
+        // seen yet. Perhaps there is an empty jxlp box after this, this is not
+        // an error but will require more input.
+        return JXL_DEC_NEED_MORE_INPUT;
+      }
+      return JXL_API_ERROR("codestream never finished");
+    }
+
+    if (dec->JbrdNeedMoreBoxes()) {
+      return JXL_API_ERROR("missing metadata boxes for jpeg reconstruction");
+    }
+  }
+
+  return status;
+}
+```
+
+Function `DecodeJpegXl` in tools/djxl_fuzzer.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+bool DecodeJpegXl(const uint8_t* jxl, size_t size, size_t max_pixels,
+                  const FuzzSpec& spec, std::vector<uint8_t>* pixels,
+                  std::vector<uint8_t>* jpeg, size_t* xsize, size_t* ysize,
+                  std::vector<uint8_t>* icc_profile) {
+  // Multi-threaded parallel runner. Limit to max 2 threads since the fuzzer
+  // itself is already multithreaded.
+  size_t num_threads =
+      std::min<size_t>(2, JxlThreadParallelRunnerDefaultNumWorkerThreads());
+  auto runner = JxlThreadParallelRunnerMake(nullptr, num_threads);
+
+  std::mt19937 mt(spec.random_seed);
+  std::exponential_distribution<> dis_streaming(kStreamingTargetNumberOfChunks);
+
+  auto dec = JxlDecoderMake(nullptr);
+  if (JXL_DEC_SUCCESS !=
+      JxlDecoderSubscribeEvents(
+          dec.get(), JXL_DEC_BASIC_INFO | JXL_DEC_EXTENSIONS |
+                         JXL_DEC_COLOR_ENCODING | JXL_DEC_PREVIEW_IMAGE |
+                         JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE |
+                         JXL_DEC_JPEG_RECONSTRUCTION | JXL_DEC_BOX)) {
+    return false;
+  }
+  if (JXL_DEC_SUCCESS != JxlDecoderSetParallelRunner(dec.get(),
+                                                     JxlThreadParallelRunner,
+                                                     runner.get())) {
+    return false;
+  }
+  if (JXL_DEC_SUCCESS !=
+      JxlDecoderSetKeepOrientation(dec.get(), spec.keep_orientation)) {
+    abort();
+  }
+  if (JXL_DEC_SUCCESS != JxlDecoderSetCoalescing(dec.get(), spec.coalescing)) {
+    abort();
+  }
+  JxlBasicInfo info;
+  uint32_t channels = (spec.get_grayscale ? 1 : 3) + (spec.get_alpha ? 1 : 0);
+  JxlPixelFormat format = {channels, spec.output_type, spec.output_endianness,
+                           spec.output_align};
+
+  if (!spec.use_streaming) {
+    // Set all input at once
+    JxlDecoderSetInput(dec.get(), jxl, size);
+    JxlDecoderCloseInput(dec.get());
+  }
+
+  bool seen_basic_info = false;
+  bool seen_extensions = false;
+  bool seen_color_encoding = false;
+  bool seen_preview = false;
+  bool seen_need_image_out = false;
+  bool seen_full_image = false;
+  bool seen_frame = false;
+  uint32_t num_frames = 0;
+  bool seen_jpeg_reconstruction = false;
+  bool seen_jpeg_need_more_output = false;
+  // If streaming and seen around half the input, test flushing
+  bool tested_flush = false;
+
+  // Size made available for the streaming input, emulating a subset of the
+  // full input size.
+  size_t streaming_size = 0;
+  size_t leftover = size;
+  size_t preview_xsize = 0;
+  size_t preview_ysize = 0;
+  bool want_preview = false;
+  std::vector<uint8_t> preview_pixels;
+
+  std::vector<uint8_t> extra_channel_pixels;
+
+  // Callback function used when decoding with use_callback.
+  struct DecodeCallbackData {
+    JxlBasicInfo info;
+    size_t xsize = 0;
+    size_t ysize = 0;
+    std::mutex called_rows_mutex;
+    // For each row stores the segments of the row being called. For each row
+    // the sum of all the int values in the map up to [i] (inclusive) tell how
+    // many times a callback included the pixel i of that row.
+    std::vector<std::map<uint32_t, int>> called_rows;
+
+    // Use the pixel values.
+    uint32_t value = 0;
+  };
+  DecodeCallbackData decode_callback_data;
+  auto decode_callback = +[](void* opaque, size_t x, size_t y,
+                             size_t num_pixels, const void* pixels) {
+    DecodeCallbackData* data = static_cast<DecodeCallbackData*>(opaque);
+    if (num_pixels > data->xsize) abort();
+    if (x + num_pixels > data->xsize) abort();
+    if (y >= data->ysize) abort();
+    if (num_pixels && !pixels) abort();
+    // Keep track of the segments being called by the callback.
+    {
+      const std::lock_guard<std::mutex> lock(data->called_rows_mutex);
+      data->called_rows[y][x]++;
+      data->called_rows[y][x + num_pixels]--;
+      data->value += *static_cast<const uint8_t*>(pixels);
+    }
+  };
+
+  JxlExtraChannelInfo extra_channel_info;
+
+  std::vector<uint8_t> box_buffer;
+
+  if (spec.decode_boxes &&
+      JXL_DEC_SUCCESS != JxlDeco
+/*...*/
+```
+
+Function `TestOneInput` in tools/djxl_fuzzer.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int TestOneInput(const uint8_t* data, size_t size) {
+  if (size < 4) return 0;
+  uint32_t flags = 0;
+  size_t used_flag_bits = 0;
+  memcpy(&flags, data + size - 4, 4);
+  size -= 4;
+
+  const auto getFlag = [&flags, &used_flag_bits](size_t max_value) {
+    size_t limit = 1;
+    while (limit <= max_value) {
+      limit <<= 1;
+      used_flag_bits++;
+      if (used_flag_bits > 32) abort();
+    }
+    uint32_t result = flags % limit;
+    flags /= limit;
+    return result % (max_value + 1);
+  };
+
+  FuzzSpec spec;
+  // Allows some different possible variations in the chunk sizes of the
+  // streaming case
+  spec.random_seed = flags ^ size;
+  spec.get_alpha = !!getFlag(1);
+  spec.get_grayscale = !!getFlag(1);
+  spec.use_streaming = !!getFlag(1);
+  spec.jpeg_to_pixels = !!getFlag(1);
+  spec.use_callback = !!getFlag(1);
+  spec.keep_orientation = !!getFlag(1);
+  spec.coalescing = !!getFlag(1);
+  spec.output_type = static_cast<JxlDataType>(getFlag(JXL_TYPE_FLOAT16));
+  spec.output_endianness = static_cast<JxlEndianness>(getFlag(JXL_BIG_ENDIAN));
+  spec.output_align = getFlag(16);
+  spec.decode_boxes = !!getFlag(1);
+
+  std::vector<uint8_t> pixels;
+  std::vector<uint8_t> jpeg;
+  std::vector<uint8_t> icc;
+  size_t xsize, ysize;
+  size_t max_pixels = 1 << 21;
+
+  const auto targets = hwy::SupportedAndGeneratedTargets();
+  hwy::SetSupportedTargetsForTest(targets[getFlag(targets.size() - 1)]);
+  DecodeJpegXl(data, size, max_pixels, spec, &pixels, &jpeg, &xsize, &ysize,
+               &icc);
+  hwy::SetSupportedTargetsForTest(0);
+
+  return 0;
+}
+```
+
+The include block of libjxl/tools/djxl_fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <map>
+#include <mutex>
+#include <random>
+#include <vector>
+#include "hwy/targets.h"
+#include "jxl/decode.h"
+#include "jxl/decode_cxx.h"
+#include "jxl/thread_parallel_runner.h"
+#include "jxl/thread_parallel_runner_cxx.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (libjxl/tools/djxl_fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+// Copyright (c) the JPEG XL Project Authors. All rights reserved.
+//
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+#include <map>
+#include <mutex>
+#include <random>
+#include <vector>
+
+#include "hwy/targets.h"
+#include "jxl/decode.h"
+#include "jxl/decode_cxx.h"
+#include "jxl/thread_parallel_runner.h"
+#include "jxl/thread_parallel_runner_cxx.h"
+
+namespace {
+
+// Externally visible value to ensure pixels are used in the fuzzer.
+int external_code = 0;
+
+constexpr const size_t kStreamingTargetNumberOfChunks = 128;
+
+// Options for the fuzzing
+struct FuzzSpec {
+  JxlDataType output_type;
+  JxlEndianness output_endianness;
+  size_t output_align;
+  bool get_alpha;
+  bool get_grayscale;
+  bool use_streaming;
+  bool jpeg_to_pixels;  // decode to pixels even if it is JPEG-reconstructible
+  // Whether to use the callback mechanism for the output image or not.
+  bool use_callback;
+  bool keep_orientation;
+  bool decode_boxes;
+  bool coalescing;
+  // Used for random variation of chunk sizes, extra channels, ... to get
+  uint32_t random_seed;
+};
+
+template <typename It>
+void Consume(const It& begin, const It& end) {
+  for (auto it = begin; it < end; ++it) {
+    if (*it == 0) {
+      external_code ^= ~0;
+    } else {
+      external_code ^= *it;
+    }
+  }
+}
+
+template <typename T>
+void Consume(const T& entry) {
+  const uint8_t* begin = reinterpret_cast<const uint8_t*>(&entry);
+  Consume(begin, begin + sizeof(T));
+}
+
+// use_streaming: if true, decodes the data in small chunks, if false, decodes
+// it in one shot.
+bool DecodeJpegXl(const uint8_t* jxl, size_t size, size_t max_pixels,
+                  const FuzzSpec& spec, std::vector<uint8_t>* pixels,
+                  std::vector<uint8_t>* jpeg, size_t* xsize, size_t* ysize,
+                  std::vector<uint8_t>* icc_profile) {
+  // Multi-threaded parallel runner. Limit to max 2 threads since the fuzzer
+  // itself is already multithreaded.
+  size_t num_threads =
+      std::min<size_t>(2, JxlThreadParallelRunnerDefaultNumWorkerThreads());
+  auto runner = JxlThreadParallelRunnerMake(nullptr, num_threads);
+
+  std::mt19937 mt(spec.random_seed);
+  std::exponential_distribution<> dis_streaming(kStreamingTargetNumberOfChunks);
+
+  auto dec = JxlDecoderMake(nullptr);
+  if (JXL_DEC_SUCCESS !=
+      JxlDecoderSubscribeEvents(
+          dec.get(), JXL_DEC_BASIC_INFO | JXL_DEC_EXTENSIONS |
+                         JXL_DEC_COLOR_ENCODING | JXL_DEC_PREVIEW_IMAGE |
+                         JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE |
+                         JXL_DEC_JPEG_RECONSTRUCTION | JXL_DEC_BOX)) {
+    return false;
+  }
+  if (JXL_DEC_SUCCESS != JxlDecoderSetParallelRunner(dec.get(),
+                                                     JxlThreadParallelRunner,
+                                                     runner.get())) {
+    return false;
+  }
+  if (JXL_DEC_SUCCESS !=
+      JxlDecoderSetKeepOrientation(dec.get(), spec.keep_orientation)) {
+    abort();
+  }
+  if (JXL_DEC_SUCCESS != JxlDecoderSetCoalescing(dec.get(), spec.coalescing)) {
+    abort();
+  }
+  JxlBasicInfo info;
+  uint32_t channels = (spec.get_grayscale ? 1 : 3) + (spec.get_alpha ? 1 : 0);
+  JxlPixelFormat format = {channels, spec.output_type, spec.output_endianness,
+                           spec.output_align};
+
+  if (!spec.use_streaming) {
+    // Set all input at once
+    JxlDecoderSetInput(dec.get(), jxl, size);
+    JxlDecoderCloseInput(dec.get());
+  }
+
+  bool seen_basic_info = false;
+  bool seen_extensions = false;
+  bool seen_color_encoding = false;
+  bool seen_preview = false;
+  bool seen_need_image_out = false;
+  bool seen_full_image = false;
+  bool seen_frame = false;
+  uint32_t num_frames = 0;
+  bool seen_jpeg_reconstruction = false;
+  bool seen_jpeg_need_more_output = false;
+  // If streaming and seen around half the input, test flushing
+  bool tested_flush = fal
+/* ...truncated */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- Load  [crash-frame, no existing target reaches it]
+- jxl::HWY_NAMESPACE::WriteToU8Stage::ProcessRow — void ProcessRow(const RowInfo& input_rows, const RowInfo& output_rows, size_t xextra, size_t xsize, size_t xpos, size_t ypos, size_t thread_id) const final  [crash-frame, lib/jxl/render_pipeline/stage_write.cc:89, no existing target reaches it]
+- jxl::LowMemoryRenderPipeline::RenderRect — void LowMemoryRenderPipeline::RenderRect(size_t thread_id, std::vector<ImageF>& input_data, Rect data_max_color_channel_rect, Rect image_max_color_channel_rect)  [crash-frame, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:483, no existing target reaches it]
+- jxl::LowMemoryRenderPipeline::ProcessBuffers — void LowMemoryRenderPipeline::ProcessBuffers(size_t group_id, size_t thread_id)  [crash-frame, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:708, no existing target reaches it]
+- jxl::ModularFrameDecoder::FinalizeDecoding — Status ModularFrameDecoder::FinalizeDecoding(PassesDecoderState* dec_state, jxl::ThreadPool* pool, ImageBundle* output, bool inplace)  [crash-frame, lib/jxl/dec_modular.cc:628, no existing target reaches it]
+- jxl::ThreadPool::SequentialRunnerStatic — JxlParallelRetCode ThreadPool::SequentialRunnerStatic( void* runner_opaque, void* jpegxl_opaque, JxlParallelRunInit init, JxlParallelRunFunction func, uint32_t start_range, uint32_t end_range)  [crash-frame, lib/jxl/base/data_parallel.cc:11, no existing target reaches it]
+- jxl::ThreadPool::Run — Status Run(uint32_t begin, uint32_t end, const InitFunc& init_func, const DataFunc& data_func, const char* caller = "")  [crash-frame, lib/jxl/base/data_parallel.h:43, no existing target reaches it]
+- jxl::RunOnPool — Status RunOnPool(ThreadPool* pool, const uint32_t begin, const uint32_t end, const InitFunc& init_func, const DataFunc& data_func, const char* caller)  [crash-frame, lib/jxl/base/data_parallel.h:101, no existing target reaches it]
+- jxl::FrameDecoder::Flush — Status FrameDecoder::Flush()  [crash-frame, lib/jxl/dec_frame.cc:830, no existing target reaches it]
+- jxl::FrameDecoder::FinalizeFrame — Status FrameDecoder::FinalizeFrame()  [crash-frame, lib/jxl/dec_frame.cc:959, no existing target reaches it]
+- jxl::JxlDecoderProcessCodestream — JxlDecoderStatus JxlDecoderProcessCodestream(JxlDecoder* dec, const uint8_t* in, size_t size)  [crash-frame, lib/jxl/decode.cc:1166, no existing target reaches it]
+- JxlDecoderStatus JxlDecoderProcessInput(JxlDecoder* dec)  [crash-frame, lib/jxl/decode.cc:2119, no existing target reaches it]
+- static JxlDecoderStatus HandleBoxes(JxlDecoder* dec)  [crash-frame, lib/jxl/decode.cc:1711, internal linkage — reach it, do not call it, no existing target reaches it]
+- jxl::HlgOOTF — Status HlgOOTF(ImageBundle* ib, const float gamma, ThreadPool* pool)  [route-in, lib/extras/hlg.cc:19, no existing target reaches it]
+- jxl::HWY_NAMESPACE::ToneMapFrame — Status ToneMapFrame(const std::pair<float, float> display_nits, ImageBundle* const ib, ThreadPool* const pool)  [route-in, lib/extras/tone_mapping.cc:20, no existing target reaches it]
+- jxl::HWY_NAMESPACE::GamutMapFrame — Status GamutMapFrame(ImageBundle* const ib, float preserve_saturation, ThreadPool* const pool)  [route-in, lib/extras/tone_mapping.cc:121, no existing target reaches it]
+- jxl::HWY_NAMESPACE::AdaptiveDCSmoothing — void AdaptiveDCSmoothing(const float* dc_factors, Image3F* dc, ThreadPool* pool)  [route-in, lib/jxl/compressed_dc.cc:131, no existing target reaches it]
+- jxl::SlowSymmetric3 — void SlowSymmetric3(const ImageF& in, const Rect& rect, const WeightsSymmetric3& weights, ThreadPool* pool, ImageF* JXL_RESTRICT out)  [route-in, lib/jxl/convolve.cc:1146, no existing target reaches it]
+- jxl::DecodeFrame — Status DecodeFrame(const DecompressParams& dparams, PassesDecoderState* dec_state, ThreadPool* JXL_RESTRICT pool, BitReader* JXL_RESTRICT reader, ImageBundle* decoded, const CodecMetadata& metadata, const SizeConstraints* constraints, bool is_preview)  [route-in, lib/jxl/dec_frame.cc:109, no existing target reaches it]
+- int DecompressJxlReconstructJPEG(const std::vector<uint8_t>& compressed, std::vector<uint8_t>& jpeg_bytes, JxlDecoderPtr dec, JxlThreadParallelRunnerPtr runner)  [route-in, tools/djxl_ng_main.cc:159, no existing target reaches it]
+- int DecompressJxlToPackedPixelFile(const std::vector<uint8_t>& compressed, jxl::extras::PackedPixelFile& ppf, JxlPixelFormat& format, JxlDecoderPtr dec, JxlThreadParallelRunnerPtr runner)  [route-in, tools/djxl_ng_main.cc:239, no existing target reaches it]
+- int PrintBasicInfo(FILE* file, int verbose)  [route-in, tools/jxlinfo.c:16, no existing target reaches it]
+- jxl::DecodeWithAPI — std::vector<uint8_t> DecodeWithAPI(JxlDecoder* dec, Span<const uint8_t> compressed, const JxlPixelFormat& format, bool use_callback, bool set_buffer_early, bool use_resizable_runner, PaddedBytes* icc = nullptr)  [route-in, lib/jxl/decode_test.cc:354, no existing target reaches it]
+- void TestPartialStream(bool reconstructible_jpeg)  [route-in, lib/jxl/decode_test.cc:1687, no existing target reaches it]
+- Separable5::ConvolveRow — static JXL_INLINE void ConvolveRow(const float* const JXL_RESTRICT row_m, const size_t xsize, const int64_t stride, const WrapRow& wrap_row, const WeightsSeparable5& weights, float* const JXL_RESTRICT row_out)  [route-in, lib/jxl/convolve.cc:347, internal linkage — reach it, do not call it, no existing target reaches it]
+- jxl::HWY_NAMESPACE::StoreRGBA — void StoreRGBA(D d, V r, V g, V b, V a, bool alpha, size_t n, size_t extra, uint8_t* buf)  [depth 1, lib/jxl/render_pipeline/stage_write.cc:23, no existing target reaches it]
+- jxl::PaddedBytes::resize — void resize(size_t size)  [depth 1, lib/jxl/base/padded_bytes.h:90, no existing target reaches it]
+- jxl::ApplyXMirroring — JXL_INLINE void ApplyXMirroring(float* row, ssize_t borderx, ssize_t group_x0, ssize_t group_xsize, ssize_t image_xsize)  [depth 1, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:449, no existing target reaches it]
+- jxl::RectT::x0 — T x0() const  [depth 1, lib/jxl/image.h:296, no existing target reaches it]
+- void ProcessRow(const int16_t* row, const int16_t* row_left, const int16_t* row_top, const int16_t* row_topleft, size_t xs)  [depth 1, experimental/fast_lossless/fast_lossless.cc:819, no existing target reaches it]
+- jxl::RectT::y0 — T y0() const  [depth 1, lib/jxl/image.h:297, no existing target reaches it]
+- jxl::LowMemoryRenderPipeline::SaveBorders — void LowMemoryRenderPipeline::SaveBorders(size_t group_id, size_t c, const ImageF& in)  [depth 1, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:36, no existing target reaches it]
+- jxl::RectT::Translate — JXL_MUST_USE_RESULT RectT Translate(int64_t x_offset, int64_t y_offset) const  [depth 1, lib/jxl/image.h:249, no existing target reaches it]
+- jxl::RectT::Intersection — JXL_MUST_USE_RESULT RectT Intersection(const RectT& other) const  [depth 1, lib/jxl/image.h:243, no existing target reaches it]
+- jxl::LowMemoryRenderPipeline::RenderPadding — void LowMemoryRenderPipeline::RenderPadding(size_t thread_id, Rect rect)  [depth 1, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:687, no existing target reaches it]
+- jxl::GroupBorderAssigner::GroupDone — void GroupBorderAssigner::GroupDone(size_t group_id, size_t padx, size_t pady, Rect* rects_to_finalize, size_t* num_to_finalize)  [depth 1, lib/jxl/dec_group_border.cc:61, no existing target reaches it]
+- jxl::LowMemoryRenderPipeline::LoadBorders — void LowMemoryRenderPipeline::LoadBorders(size_t group_id, size_t c, const Rect& r, ImageF* out)  [depth 1, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:80, no existing target reaches it]
+- jxl::Image::clone — Image Image::clone()  [depth 1, lib/jxl/modular/modular_image.cc:48, no existing target reaches it]
+- jxl::Image::undo_transforms — void Image::undo_transforms(const weighted::Header &wp_header, jxl::ThreadPool *pool)  [depth 1, lib/jxl/modular/modular_image.cc:14, no existing target reaches it]
+- jxl::Transform::Inverse — Status Transform::Inverse(Image &input, const weighted::Header &wp_header, ThreadPool *pool)  [depth 1, lib/jxl/modular/transform/transform.cc:23, no existing target reaches it]
+- jxl::RenderPipeline::GetInputBuffers — RenderPipelineInput RenderPipeline::GetInputBuffers(size_t group_id, size_t thread_id)  [depth 1, lib/jxl/render_pipeline/render_pipeline.cc:95, no existing target reaches it]
+- jxl::ModularFrameDecoder::ModularImageToDecodedRect — Status ModularFrameDecoder::ModularImageToDecodedRect( Image& gi, PassesDecoderState* dec_state, jxl::ThreadPool* pool, RenderPipelineInput& render_pipeline_input, Rect modular_rect)  [depth 1, lib/jxl/dec_modular.cc:463, no existing target reaches it]
+- jxl::GroupRect — Rect GroupRect(size_t group_index) const  [depth 1, lib/jxl/passes_state.h:93, no existing target reaches it]
+- jxl::RenderPipelineInput::Done — void RenderPipelineInput::Done()  [depth 1, lib/jxl/render_pipeline/render_pipeline.cc:127, no existing target reaches it]
+- jxl::ImageBundle::IsJPEG — bool IsJPEG() const  [depth 1, lib/jxl/image_bundle.h:204, no existing target reaches it]
+- jxl::FrameDecoder::AllocateOutput — Status FrameDecoder::AllocateOutput()  [depth 1, lib/jxl/dec_frame.cc:447, no existing target reaches it]
+- jxl::FrameDecoder::PrepareStorage — Status PrepareStorage(size_t num_threads, size_t num_tasks)  [depth 1, lib/jxl/dec_frame.h:218, no existing target reaches it]
+- jxl::FrameDecoder::HasEverything — bool FrameDecoder::HasEverything() const  [depth 1, lib/jxl/dec_frame.cc:908, no existing target reaches it]
+- jxl::CanBeReferenced — bool CanBeReferenced() const  [depth 1, lib/jxl/frame_header.h:356, no existing target reaches it]
+- jxl::ThreadPool::ThreadPool — ThreadPool(JxlParallelRunner runner, void* runner_opaque) : runner_(runner ? runner : &ThreadPool::SequentialRunnerStatic), runner_opaque_(runner ? runner_opaque : static_cast<void*>(this))  [depth 1, lib/jxl/base/data_parallel.h:27, no existing target reaches it]
+- jxl::JxlDecoderReadBasicInfo — JxlDecoderStatus JxlDecoderReadBasicInfo(JxlDecoder* dec, const uint8_t* in, size_t size)  [depth 1, lib/jxl/decode.cc:922, no existing target reaches it]
+- jxl::JxlDecoderReadAllHeaders — JxlDecoderStatus JxlDecoderReadAllHeaders(JxlDecoder* dec, const uint8_t* in, size_t size)  [depth 1, lib/jxl/decode.cc:959, no existing target reaches it]
+- jxl::FrameHeader::FrameHeader — FrameHeader::FrameHeader(const CodecMetadata* metadata) : animation_frame(metadata), nonserialized_metadata(metadata)  [depth 1, lib/jxl/frame_header.cc:136, no existing target reaches it]
+- jxl::ParseFrameHeader — JxlDecoderStatus ParseFrameHeader(JxlDecoder* dec, jxl::FrameHeader* frame_header, const uint8_t* in, size_t size, size_t pos, bool is_preview, size_t* frame_size, int* saved_as)  [depth 1, lib/jxl/decode.cc:1098, no existing target reaches it]
+- bool OutOfBounds(size_t a, size_t b, size_t size)  [depth 1, lib/jxl/decode.cc:28, no existing target reaches it]
+- jxl::GetBitReader — std::unique_ptr<BitReader, std::function<void(BitReader*)>> GetBitReader( Span<const uint8_t> span)  [depth 1, lib/jxl/decode.cc:907, no existing target reaches it]
+- jxl::DivCeil — constexpr inline T1 DivCeil(T1 a, T2 b)  [depth 1, lib/jxl/common.h:51, no existing target reaches it]
+- jxl::BitReader::TotalBitsConsumed — size_t TotalBitsConsumed() const  [depth 1, lib/jxl/dec_bit_reader.h:203, no existing target reaches it]
+- jxl::PaddedBytes::push_back — void push_back(uint8_t x)  [depth 1, lib/jxl/base/padded_bytes.h:105, no existing target reaches it]
+- jxl::ImageBundle::ImageBundle — ImageBundle() : metadata_(nullptr)  [depth 1, lib/jxl/image_bundle.h:41, no existing target reaches it]
+</root_cause_reachable>
+(+152 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- static JxlDecoderStatus HandleBoxes(JxlDecoder* dec)  [crash-frame, lib/jxl/decode.cc:1711, internal linkage — reach it, do not call it, no existing target reaches it]
+- JxlDecoderStatus JxlDecoderProcessInput(JxlDecoder* dec)  [crash-frame, lib/jxl/decode.cc:2119, no existing target reaches it]
+- JxlSignature JxlSignatureCheck(const uint8_t* buf, size_t len)  [depth 1, lib/jxl/decode.cc:133, no existing target reaches it]
+- Load  [crash-frame, no existing target reaches it]
+- void ProcessRow(const int16_t* row, const int16_t* row_left, const int16_t* row_top, const int16_t* row_topleft, size_t xs)  [depth 1, experimental/fast_lossless/fast_lossless.cc:819, no existing target reaches it]
+- jxl::BitReader::SkipBits — void SkipBits(size_t skip)  [depth 2, lib/jxl/dec_bit_reader.h:167, no existing target reaches it]
+- jxl::CanRead — bool CanRead(Span<const uint8_t> data, BitReader* reader, T* JXL_RESTRICT t)  [depth 3, lib/jxl/decode.cc:878, no existing target reaches it]
+- jxl::ConvertToExternal — Status ConvertToExternal(const jxl::ImageBundle& ib, size_t bits_per_sample, bool float_out, size_t num_channels, JxlEndianness endianness, size_t stride, jxl::ThreadPool* pool, void* out_image, size_t out_size, const PixelCallback& out_callback, jxl::Orientation undo_orientation)  [depth 2, lib/jxl/dec_external_image.cc:449, no existing target reaches it]
+- jxl::DecodeCoeffOrders — Status DecodeCoeffOrders(uint16_t used_orders, uint32_t used_acs, coeff_order_t* order, BitReader* br)  [depth 3, lib/jxl/coeff_order.cc:100, no existing target reaches it]
+- jxl::DecodeDC — Status DecodeDC(BitReader* br)  [depth 3, lib/jxl/chroma_from_luma.h:72, no existing target reaches it]
+- jxl::DecodeHistograms — Status DecodeHistograms(BitReader* br, size_t num_contexts, ANSCode* code, std::vector<uint8_t>* context_map, bool disallow_lz77)  [depth 3, lib/jxl/dec_ans.cc:330, no existing target reaches it]
+- jxl::DecodePermutation — Status DecodePermutation(size_t skip, size_t size, coeff_order_t* order, BitReader* br)  [depth 3, lib/jxl/coeff_order.cc:64, no existing target reaches it]
+- jxl::FrameDecoder::AllocateOutput — Status FrameDecoder::AllocateOutput()  [depth 1, lib/jxl/dec_frame.cc:447, no existing target reaches it]
+- jxl::FrameDecoder::FinalizeFrame — Status FrameDecoder::FinalizeFrame()  [crash-frame, lib/jxl/dec_frame.cc:959, no existing target reaches it]
+- jxl::FrameDecoder::Flush — Status FrameDecoder::Flush()  [crash-frame, lib/jxl/dec_frame.cc:830, no existing target reaches it]
+- jxl::FrameDecoder::MaybeSetFloatCallback — void MaybeSetFloatCallback(const PixelCallback& pixel_callback, bool is_rgba, bool undo_orientation) const  [depth 1, lib/jxl/dec_frame.h:185, no existing target reaches it]
+- jxl::FrameDecoder::MaybeSetRGB8OutputBuffer — void MaybeSetRGB8OutputBuffer(uint8_t* rgb_output, size_t stride, bool is_rgba, bool undo_orientation) const  [depth 1, lib/jxl/dec_frame.h:157, no existing target reaches it]
+- jxl::FrameDecoder::ProcessACGlobal — Status FrameDecoder::ProcessACGlobal(BitReader* br)  [depth 2, lib/jxl/dec_frame.cc:456, no existing target reaches it]
+- jxl::FrameDecoder::ProcessACGroup — Status FrameDecoder::ProcessACGroup(size_t ac_group_id, BitReader* JXL_RESTRICT* br, size_t num_passes, size_t thread, bool force_draw, bool dc_only)  [depth 2, lib/jxl/dec_frame.cc:555, no existing target reaches it]
+- jxl::FrameDecoder::ProcessDCGlobal — Status FrameDecoder::ProcessDCGlobal(BitReader* br)  [depth 2, lib/jxl/dec_frame.cc:357, no existing target reaches it]
+- jxl::FrameDecoder::ProcessDCGroup — Status FrameDecoder::ProcessDCGroup(size_t dc_group_id, BitReader* br)  [depth 2, lib/jxl/dec_frame.cc:409, no existing target reaches it]
+- jxl::FrameDecoder::ProcessSections — Status FrameDecoder::ProcessSections(const SectionInfo* sections, size_t num, SectionStatus* section_status)  [depth 1, lib/jxl/dec_frame.cc:648, no existing target reaches it]
+- jxl::FrameDecoder::References — int FrameDecoder::References() const  [depth 1, lib/jxl/dec_frame.cc:920, no existing target reaches it]
+- jxl::FrameDecoder::SavedAs — int FrameDecoder::SavedAs(const FrameHeader& header)  [depth 2, lib/jxl/dec_frame.cc:896, no existing target reaches it]
+- jxl::FrameHeader::FrameHeader — FrameHeader::FrameHeader(const CodecMetadata* metadata) : animation_frame(metadata), nonserialized_metadata(metadata)  [depth 1, lib/jxl/frame_header.cc:136, no existing target reaches it]
+- jxl::GetEPFStage — std::unique_ptr<RenderPipelineStage> GetEPFStage(const LoopFilter& lf, const ImageF& sigma, size_t epf_stage)  [depth 3, lib/jxl/render_pipeline/stage_epf.cc:496, no existing target reaches it]
+- jxl::GetWriteToImageBundleStage — std::unique_ptr<RenderPipelineStage> GetWriteToImageBundleStage( ImageBundle* image_bundle, ColorEncoding color_encoding)  [depth 3, lib/jxl/render_pipeline/stage_write.cc:364, no existing target reaches it]
+- jxl::GetWriteToPixelCallbackStage — std::unique_ptr<RenderPipelineStage> GetWriteToPixelCallbackStage( const PixelCallback& pixel_callback, size_t width, size_t height, bool rgba, bool has_alpha, size_t alpha_c)  [depth 3, lib/jxl/render_pipeline/stage_write.cc:383, no existing target reaches it]
+- jxl::GroupBorderAssigner::GroupDone — void GroupBorderAssigner::GroupDone(size_t group_id, size_t padx, size_t pady, Rect* rects_to_finalize, size_t* num_to_finalize)  [depth 1, lib/jxl/dec_group_border.cc:61, no existing target reaches it]
+- jxl::HWY_NAMESPACE::AdaptiveDCSmoothing — void AdaptiveDCSmoothing(const float* dc_factors, Image3F* dc, ThreadPool* pool)  [route-in, lib/jxl/compressed_dc.cc:131, no existing target reaches it]
+- jxl::HWY_NAMESPACE::DequantMatrices::EnsureComputed — Status DequantMatrices::EnsureComputed(uint32_t acs_mask)  [depth 3, lib/jxl/quant_weights.cc:1178, no existing target reaches it]
+- jxl::HWY_NAMESPACE::WriteToU8Stage::ProcessRow — void ProcessRow(const RowInfo& input_rows, const RowInfo& output_rows, size_t xextra, size_t xsize, size_t xpos, size_t ypos, size_t thread_id) const final  [crash-frame, lib/jxl/render_pipeline/stage_write.cc:89, no existing target reaches it]
+- jxl::Image::undo_transforms — void Image::undo_transforms(const weighted::Header &wp_header, jxl::ThreadPool *pool)  [depth 1, lib/jxl/modular/modular_image.cc:14, no existing target reaches it]
+- jxl::JxlDecoderProcessCodestream — JxlDecoderStatus JxlDecoderProcessCodestream(JxlDecoder* dec, const uint8_t* in, size_t size)  [crash-frame, lib/jxl/decode.cc:1166, no existing target reaches it]
+- jxl::LowMemoryRenderPipeline::LoadBorders — void LowMemoryRenderPipeline::LoadBorders(size_t group_id, size_t c, const Rect& r, ImageF* out)  [depth 1, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:80, no existing target reaches it]
+- jxl::LowMemoryRenderPipeline::ProcessBuffers — void LowMemoryRenderPipeline::ProcessBuffers(size_t group_id, size_t thread_id)  [crash-frame, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:708, no existing target reaches it]
+- jxl::LowMemoryRenderPipeline::RenderPadding — void LowMemoryRenderPipeline::RenderPadding(size_t thread_id, Rect rect)  [depth 1, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:687, no existing target reaches it]
+- jxl::LowMemoryRenderPipeline::RenderRect — void LowMemoryRenderPipeline::RenderRect(size_t thread_id, std::vector<ImageF>& input_data, Rect data_max_color_channel_rect, Rect image_max_color_channel_rect)  [crash-frame, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:483, no existing target reaches it]
+- jxl::LowMemoryRenderPipeline::SaveBorders — void LowMemoryRenderPipeline::SaveBorders(size_t group_id, size_t c, const ImageF& in)  [depth 1, lib/jxl/render_pipeline/low_memory_render_pipeline.cc:36, no existing target reaches it]
+- jxl::ModularFrameDecoder::DecodeAcMetadata — Status ModularFrameDecoder::DecodeAcMetadata(size_t group_id, BitReader* reader, PassesDecoderState* dec_state)  [depth 3, lib/jxl/dec_modular.cc:378, no existing target reaches it]
+- jxl::ModularFrameDecoder::DecodeGlobalInfo — Status ModularFrameDecoder::DecodeGlobalInfo(BitReader* reader, const FrameHeader& frame_header, bool allow_truncated_group)  [depth 3, lib/jxl/dec_modular.cc:152, no existing target reaches it]
+- jxl::ModularFrameDecoder::DecodeGroup — Status ModularFrameDecoder::DecodeGroup( const Rect& rect, BitReader* reader, int minShift, int maxShift, const ModularStreamId& stream, bool zerofill, PassesDecoderState* dec_state, RenderPipelineInput* render_pipeline_input, ImageBundle* output, bool allow_truncated)  [depth 3, lib/jxl/dec_modular.cc:264, no existing target reaches it]
+- jxl::ModularFrameDecoder::DecodeVarDCTDC — Status ModularFrameDecoder::DecodeVarDCTDC(size_t group_id, BitReader* reader, PassesDecoderState* dec_state)  [depth 3, lib/jxl/dec_modular.cc:343, no existing target reaches it]
+- jxl::ModularFrameDecoder::FinalizeDecoding — Status ModularFrameDecoder::FinalizeDecoding(PassesDecoderState* dec_state, jxl::ThreadPool* pool, ImageBundle* output, bool inplace)  [crash-frame, lib/jxl/dec_modular.cc:628, no existing target reaches it]
+- jxl::ModularFrameDecoder::MaybeDropFullImage — void ModularFrameDecoder::MaybeDropFullImage()  [depth 2, lib/jxl/dec_modular.cc:254, no existing target reaches it]
+- jxl::ModularFrameDecoder::ModularImageToDecodedRect — Status ModularFrameDecoder::ModularImageToDecodedRect( Image& gi, PassesDecoderState* dec_state, jxl::ThreadPool* pool, RenderPipelineInput& render_pipeline_input, Rect modular_rect)  [depth 1, lib/jxl/dec_modular.cc:463, no existing target reaches it]
+- jxl::NeedsBlending — bool NeedsBlending(PassesDecoderState* dec_state)  [depth 3, lib/jxl/blending.cc:13, no existing target reaches it]
+- jxl::PaddedBytes::IncreaseCapacityTo — void PaddedBytes::IncreaseCapacityTo(size_t capacity)  [depth 2, lib/jxl/base/padded_bytes.cc:10, no existing target reaches it]
+- jxl::PassesDecoderState::PreparePipeline — Status PassesDecoderState::PreparePipeline(ImageBundle* decoded, PipelineOptions options)  [depth 2, lib/jxl/dec_cache.cc:24, no existing target reaches it]
+- jxl::PredictNoTreeNoWP — inline PredictionResult PredictNoTreeNoWP(size_t w, const pixel_type *JXL_RESTRICT pp, const intptr_t onerow, const int x, const int y, Predictor predictor)  [depth 3, lib/jxl/modular/encoding/context_predict.h:542, no existing target reaches it]
+- jxl::PredictNoTreeWP — inline PredictionResult PredictNoTreeWP(size_t w, const pixel_type *JXL_RESTRICT pp, const intptr_t onerow, const int x, const int y, Predictor predictor, weighted::State *wp_state)  [depth 3, lib/jxl/modular/encoding/context_predict.h:551, no existing target reaches it]
+- jxl::ReadGroupOffsets — Status ReadGroupOffsets(size_t toc_entries, BitReader* JXL_RESTRICT reader, std::vector<uint64_t>* JXL_RESTRICT offsets, std::vector<uint32_t>* JXL_RESTRICT sizes, uint64_t* total_size)  [depth 2, lib/jxl/toc.cc:23, no existing target reaches it]
+- jxl::RenderPipeline::GetInputBuffers — RenderPipelineInput RenderPipeline::GetInputBuffers(size_t group_id, size_t thread_id)  [depth 1, lib/jxl/render_pipeline/render_pipeline.cc:95, no existing target reaches it]
+- jxl::RenderPipelineInput::Done — void RenderPipelineInput::Done()  [depth 1, lib/jxl/render_pipeline/render_pipeline.cc:127, no existing target reaches it]
+- jxl::Status — class JXL_MUST_USE_RESULT Status  [depth 3, lib/jxl/base/status.h:273, no existing target reaches it]
+- jxl::ThreadPool::SequentialRunnerStatic — JxlParallelRetCode ThreadPool::SequentialRunnerStatic( void* runner_opaque, void* jpegxl_opaque, JxlParallelRunInit init, JxlParallelRunFunction func, uint32_t start_range, uint32_t end_range)  [crash-frame, lib/jxl/base/data_parallel.cc:11, no existing target reaches it]
+- jxl::ToFrameDimensions — FrameDimensions ToFrameDimensions() const  [depth 1, lib/jxl/frame_header.h:449, no existing target reaches it]
+- jxl::Transform::Inverse — Status Transform::Inverse(Image &input, const weighted::Header &wp_header, ThreadPool *pool)  [depth 1, lib/jxl/modular/transform/transform.cc:23, no existing target reaches it]
+- jxl::palette_internal::GetPaletteValue — static pixel_type GetPaletteValue(const pixel_type *const palette, int index, const size_t c, const int palette_size, const int onerow, const int bit_depth)  [depth 3, lib/jxl/modular/transform/palette.h:46, internal linkage — reach it, do not call it, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:SEGV@Load
+- AddressSanitizer:SEGV@jxl::N_AVX2::WriteToU8Stage::ProcessRow(std::__1::vector<std::__1::vector<float*,
+Region functions not yet exercised by this set (pick a different entry point among these):
+- jxl::ThreadPool::Run — Status Run(uint32_t begin, uint32_t end, const InitFunc& init_func, const DataFunc& data_func, const char* caller = "")
+- jxl::RunOnPool — Status RunOnPool(ThreadPool* pool, const uint32_t begin, const uint32_t end, const InitFunc& init_func, const DataFunc& data_func, const char* caller)
+- jxl::HlgOOTF — Status HlgOOTF(ImageBundle* ib, const float gamma, ThreadPool* pool)
+- jxl::HWY_NAMESPACE::ToneMapFrame — Status ToneMapFrame(const std::pair<float, float> display_nits, ImageBundle* const ib, ThreadPool* const pool)
+- jxl::HWY_NAMESPACE::GamutMapFrame — Status GamutMapFrame(ImageBundle* const ib, float preserve_saturation, ThreadPool* const pool)
+- jxl::SlowSymmetric3 — void SlowSymmetric3(const ImageF& in, const Rect& rect, const WeightsSymmetric3& weights, ThreadPool* pool, ImageF* JXL_RESTRICT out)
+- jxl::DecodeFrame — Status DecodeFrame(const DecompressParams& dparams, PassesDecoderState* dec_state, ThreadPool* JXL_RESTRICT pool, BitReader* JXL_RESTRICT reader, ImageBundle* decoded, const CodecMetadata& metadata, const SizeConstraints* constraints, bool is_preview)
+- int DecompressJxlReconstructJPEG(const std::vector<uint8_t>& compressed, std::vector<uint8_t>& jpeg_bytes, JxlDecoderPtr dec, JxlThreadParallelRunnerPtr runner)
+- int DecompressJxlToPackedPixelFile(const std::vector<uint8_t>& compressed, jxl::extras::PackedPixelFile& ppf, JxlPixelFormat& format, JxlDecoderPtr dec, JxlThreadParallelRunnerPtr runner)
+- int PrintBasicInfo(FILE* file, int verbose)
+(+26 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- Load:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- jxl::HWY_NAMESPACE::WriteToU8Stage::ProcessRow:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- jxl::LowMemoryRenderPipeline::RenderRect:
+    called by: jxl::LowMemoryRenderPipeline::ProcessBuffers
+- jxl::LowMemoryRenderPipeline::ProcessBuffers:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- jxl::ModularFrameDecoder::FinalizeDecoding:
+    called by: jxl::FrameDecoder::Flush
+- jxl::ThreadPool::SequentialRunnerStatic:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- jxl::ThreadPool::Run:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- jxl::RunOnPool:
+    called by: jxl::HlgOOTF, jxl::HWY_NAMESPACE::ToneMapFrame, jxl::HWY_NAMESPACE::GamutMapFrame, jxl::HWY_NAMESPACE::AdaptiveDCSmoothing, Separable5::ConvolveRow, jxl::SlowSymmetric3
+- jxl::FrameDecoder::Flush:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- jxl::FrameDecoder::FinalizeFrame:
+    called by: jxl::DecodeFrame, jxl::JxlDecoderProcessCodestream
+- jxl::JxlDecoderProcessCodestream:
+    called by: HandleBoxes
+- JxlDecoderProcessInput:
+    called by: DecodeJpegXl, DecompressJxlReconstructJPEG, DecompressJxlToPackedPixelFile, PrintBasicInfo, jxl::DecodeWithAPI, TestPartialStream
+No existing target reaches Load, jxl::HWY_NAMESPACE::WriteToU8Stage::ProcessRow, jxl::LowMemoryRenderPipeline::RenderRect, jxl::LowMemoryRenderPipeline::ProcessBuffers, jxl::ModularFrameDecoder::FinalizeDecoding, jxl::ThreadPool::SequentialRunnerStatic. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as djxl_fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: JxlThreadParallelRunnerDefaultNumWorkerThreads, JxlThreadParallelRunnerMake, JxlDecoderMake, JxlDecoderSubscribeEvents, JxlDecoderSetParallelRunner, JxlDecoderSetKeepOrientation, JxlDecoderSetCoalescing, JxlDecoderProcessInput, JxlDecoderReleaseInput, JxlDecoderCloseInput, JxlDecoderSetInput, JxlDecoderGetBasicInfo, JxlDecoderPreviewOutBufferSize, JxlDecoderSetPreviewOutBuffer, data, size, JxlDecoderImageOutBufferSize, resize, JxlDecoderSetImageOutBuffer, JxlDecoderFlushImage, empty, bytes, DecodeFrame, assign, JxlDecoderGetFrameHeader, JxlDecoderSetImageOutCallback, JxlSignatureCheck, reserve, push_back, end, RoundUpTo, Flush, JxlDecoderReleaseJPEGBuffer, JxlDecoderSetJPEGBuffer, JxlDecoderGetExtraChannelInfo, JxlDecoderGetExtraChannelName, JxlDecoderGetICCProfileSize, JxlDecoderGetColorAsICCProfile, JxlDecoderGetColorAsEncodedProfile, JxlDecoderGetFrameName, .... A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.

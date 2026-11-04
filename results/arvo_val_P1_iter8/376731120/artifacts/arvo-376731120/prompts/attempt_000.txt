@@ -1,0 +1,604 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x50600000017c thread T0
+  crash stack (innermost first):
+    #0 bh_leb_read  [core/shared/utils/bh_leb128.c:27]
+    #1 read_leb  [core/iwasm/common/wasm_loader_common.c:141]
+    #2 wasm_loader_prepare_bytecode  [core/iwasm/interpreter/wasm_loader.c:12722]
+    #3 load_from_sections  [core/iwasm/interpreter/wasm_loader.c:6026]
+    #4 load  [core/iwasm/interpreter/wasm_loader.c:6435]
+    #5 wasm_loader_load  [core/iwasm/interpreter/wasm_loader.c:6612]
+    #6 wasm_runtime_load_ex  [core/iwasm/common/wasm_runtime_common.c:1457]
+    #7 wasm_runtime_load  [core/iwasm/common/wasm_runtime_common.c:1510]
+  the memory involved was allocated/freed at:
+    #0 void* std::__1::__libcpp_operator_new[abi:v180000]<unsigned long>(unsigned long)  [/usr/local/bin/../include/c++/v1/new:268]
+    #1 std::__1::__libcpp_allocate[abi:v180000](unsigned long, unsigned long)  [/usr/local/bin/../include/c++/v1/new:294]
+    #2 std::__1::allocator<unsigned char>::allocate[abi:v180000](unsigned long)  [/usr/local/bin/../include/c++/v1/__memory/allocator.h:114]
+    #3 std::__1::__allocation_result<std::__1::allocator_traits<std::__1::allocator<unsigned char>>::pointer> std::__1::__allocate_at_least[abi:v180000]<std::__1::allocator<unsigned char>>(std::__1::allocator<unsigned char>&, unsigned long)  [/usr/local/bin/../include/c++/v1/__memory/allocate_at_least.h:55]
+    #4 std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::__vallocate[abi:v180000](unsigned long)  [/usr/local/bin/../include/c++/v1/vector:756]
+    #5 void std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::__init_with_size[abi:v180000]<unsigned char const*, unsigned char const*>(unsigned char const*, unsigned char const*, unsigned long)  [/usr/local/bin/../include/c++/v1/vector:775]
+  the recorded PoC is 60 bytes
+  its first bytes: 00 61 73 6d 01 00 00 00 01 05 01 60 01 7d 00 03 02 01 00 05 03 01 00 20 0a 22 01 01 01 20 7f 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20  |.asm.......`.}......... ."... .                             |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `bh_leb_read` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `bh_leb_read` in core/shared/utils/bh_leb128.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+bh_leb_read_status_t
+bh_leb_read(const uint8 *buf, const uint8 *buf_end, uint32 maxbits, bool sign,
+            uint64 *p_result, size_t *p_offset)
+{
+    uint64 result = 0;
+    uint32 shift = 0;
+    uint32 offset = 0, bcnt = 0;
+    uint64 byte;
+
+    while (true) {
+        /* uN or SN must not exceed ceil(N/7) bytes */
+        if (bcnt + 1 > (maxbits + 6) / 7) {
+            return BH_LEB_READ_TOO_LONG;
+        }
+
+        if ((uintptr_t)buf + offset + 1 < (uintptr_t)buf
+            || (uintptr_t)buf + offset + 1 > (uintptr_t)buf_end) {
+            return BH_LEB_READ_UNEXPECTED_END;
+        }
+        byte = buf[offset];
+        offset += 1;
+        result |= ((byte & 0x7f) << shift);
+        shift += 7;
+        bcnt += 1;
+        if ((byte & 0x80) == 0) {
+            break;
+        }
+    }
+
+    if (!sign && maxbits == 32 && shift >= maxbits) {
+        /* The top bits set represent values > 32 bits */
+        if (((uint8)byte) & 0xf0)
+            return BH_LEB_READ_OVERFLOW;
+    }
+    else if (sign && maxbits == 32) {
+        if (shift < maxbits) {
+            /* Sign extend, second-highest bit is the sign bit */
+            if ((uint8)byte & 0x40)
+                result |= (~((uint64)0)) << shift;
+        }
+        else {
+            /* The top bits should be a sign-extension of the sign bit */
+            bool sign_bit_set = ((uint8)byte) & 0x8;
+            int top_bits = ((uint8)byte) & 0xf0;
+            if ((sign_bit_set && top_bits != 0x70)
+                || (!sign_bit_set && top_bits != 0))
+                return BH_LEB_READ_OVERFLOW;
+        }
+    }
+    else if (sign && maxbits == 64) {
+        if (shift < maxbits) {
+            /* Sign extend, second-highest bit is the sign bit */
+            if ((uint8)byte & 0x40)
+                result |= (~((uint64)0)) << shift;
+        }
+        else {
+            /* The top bits should be a sign-extension of the sign bit */
+            bool sign_bit_set = ((uint8)byte) & 0x1;
+            int top_bits = ((uint8)byte) & 0xfe;
+
+            if ((sign_bit_set && top_bits != 0x7e)
+                || (!sign_bit_set && top_bits != 0))
+                return BH_LEB_READ_OVERFLOW;
+        }
+    }
+
+    *p_offset = offset;
+    *p_result = result;
+    return BH_LEB_READ_SUCCESS;
+}
+```
+
+Function `read_leb` in core/iwasm/common/wasm_loader_common.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+bool
+read_leb(uint8 **p_buf, const uint8 *buf_end, uint32 maxbits, bool sign,
+         uint64 *p_result, char *error_buf, uint32 error_buf_size)
+{
+    size_t offset = 0;
+    bh_leb_read_status_t status =
+        bh_leb_read(*p_buf, buf_end, maxbits, sign, p_result, &offset);
+
+    switch (status) {
+        case BH_LEB_READ_SUCCESS:
+            *p_buf += offset;
+            return true;
+        case BH_LEB_READ_TOO_LONG:
+            wasm_loader_set_error_buf(error_buf, error_buf_size,
+                                      "integer representation too long", false);
+            return false;
+        case BH_LEB_READ_OVERFLOW:
+            wasm_loader_set_error_buf(error_buf, error_buf_size,
+                                      "integer too large", false);
+            return false;
+        case BH_LEB_READ_UNEXPECTED_END:
+            wasm_loader_set_error_buf(error_buf, error_buf_size,
+                                      "unexpected end", false);
+            return false;
+        default:
+            bh_assert(false);
+            return false;
+    }
+}
+```
+
+Function `wasm_loader_prepare_bytecode` in core/iwasm/interpreter/wasm_loader.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static bool
+wasm_loader_prepare_bytecode(WASMModule *module, WASMFunction *func,
+                             uint32 cur_func_idx, char *error_buf,
+                             uint32 error_buf_size)
+{
+    uint8 *p = func->code, *p_end = func->code + func->code_size, *p_org;
+    uint32 param_count, local_count, global_count;
+    uint8 *param_types, *local_types, local_type, global_type, mem_offset_type;
+    BlockType func_block_type;
+    uint16 *local_offsets, local_offset;
+    uint32 type_idx, func_idx, local_idx, global_idx, table_idx;
+    uint32 table_seg_idx, data_seg_idx, count, align, i;
+    mem_offset_t mem_offset;
+    int32 i32_const = 0;
+    int64 i64_const;
+    uint8 opcode;
+    bool return_value = false;
+    WASMLoaderContext *loader_ctx;
+    BranchBlock *frame_csp_tmp;
+#if WASM_ENABLE_GC != 0
+    WASMRefTypeMap *param_reftype_maps, *local_reftype_maps;
+    uint32 param_reftype_map_count, local_reftype_map_count;
+    int32 heap_type;
+    WASMRefType wasm_ref_type = { 0 };
+    bool need_ref_type_map;
+#endif
+#if WASM_ENABLE_FAST_INTERP != 0
+    uint8 *func_const_end, *func_const = NULL;
+    int16 operand_offset = 0;
+    uint8 last_op = 0;
+    bool disable_emit, preserve_local = false, if_condition_available = true;
+    float32 f32_const;
+    float64 f64_const;
+
+    LOG_OP("\nProcessing func | [%d] params | [%d] locals | [%d] return\n",
+           func->param_cell_num, func->local_cell_num, func->ret_cell_num);
+#endif
+#if WASM_ENABLE_MEMORY64 != 0
+    bool is_memory64 = has_module_memory64(module);
+    mem_offset_type = is_memory64 ? VALUE_TYPE_I64 : VALUE_TYPE_I32;
+#else
+    mem_offset_type = VALUE_TYPE_I32;
+#endif
+    uint32 memidx;
+
+    global_count = module->import_global_count + module->global_count;
+
+    param_count = func->func_type->param_count;
+    param_types = func->func_type->types;
+
+    func_block_type.is_value_type = false;
+    func_block_type.u.type = func->func_type;
+
+    local_count = func->local_count;
+    local_types = func->local_types;
+    local_offsets = func->local_offsets;
+
+#if WASM_ENABLE_GC != 0
+    param_reftype_maps = func->func_type->ref_type_maps;
+    param_reftype_map_count = func->func_type->ref_type_map_count;
+    local_reftype_maps = func->local_ref_type_maps;
+    local_reftype_map_count = func->local_ref_type_map_count;
+#endif
+
+    if (!(loader_ctx = wasm_loader_ctx_init(func, error_buf, error_buf_size))) {
+        goto fail;
+    }
+#if WASM_ENABLE_GC != 0
+    loader_ctx->module = module;
+    loader_ctx->ref_type_set = module->ref_type_set;
+    loader_ctx->ref_type_tmp = &wasm_ref_type;
+#endif
+
+#if WASM_ENABLE_FAST_INTERP != 0
+    /* For the first traverse, the initial value of preserved_local_offset has
+     * not been determined, we use the INT16_MAX to represent that a slot has
+     * been copied to preserve space. For second traverse, this field will be
+     * set to the appropriate value in wasm_loader_ctx_reinit.
+     * This is for Issue #1230,
+     * https://github.com/bytecodealliance/wasm-micro-runtime/issues/1230, the
+     * drop opcodes need to know which slots are preserved, so those slots will
+     * not be treated as dynamically allocated slots */
+    loader_ctx->preserved_local_offset = INT16_MAX;
+
+re_scan:
+    if (loader_ctx->code_compiled_size > 0) {
+        if (!wasm_loader_ctx_reinit(loader_ctx)) {
+            set_error_buf(error_buf, error_buf_size, "allocate memory failed");
+            goto fail;
+        }
+        p = func->code;
+        func->code_compiled = loader_ctx->p_code_compiled;
+        func->code_compiled_size = loader_ctx->code_compiled_size;
+    }
+#endif
+
+    PUSH_CSP(LABEL_TYPE_FUNCTION, func_block_type, p);
+
+    while (p < p_end) {
+        opcode = *p++;
+#if WASM_ENABLE_FAST_INTERP != 0
+        p_org = p;
+        disable_emit = false;
+        emit_label(opcode);
+#endif
+        switch (opcode) {
+            case WASM_OP_UNREACHABLE:
+                RESET_STACK();
+                SET_CUR_BLOCK_STACK_POLYMORPHIC_STATE(true);
+                break;
+
+    
+/*...*/
+```
+
+Function `load_from_sections` in core/iwasm/aot/aot_loader.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static bool
+load_from_sections(AOTModule *module, AOTSection *sections,
+                   bool is_load_from_file_buf, bool no_resolve, char *error_buf,
+                   uint32 error_buf_size)
+{
+    AOTSection *section = sections;
+    const uint8 *buf, *buf_end;
+    uint32 last_section_type = (uint32)-1, section_type;
+    uint32 i, func_index, func_type_index;
+    AOTFuncType *func_type;
+    AOTExport *exports;
+    uint8 malloc_free_io_type = VALUE_TYPE_I32;
+
+    while (section) {
+        buf = section->section_body;
+        buf_end = buf + section->section_body_size;
+        /* Check sections */
+        section_type = (uint32)section->section_type;
+        if ((last_section_type == (uint32)-1
+             && section_type != AOT_SECTION_TYPE_TARGET_INFO)
+            || (last_section_type != (uint32)-1
+                && (section_type != last_section_type + 1
+                    && section_type != AOT_SECTION_TYPE_CUSTOM))) {
+            set_error_buf(error_buf, error_buf_size, "invalid section order");
+            return false;
+        }
+        last_section_type = section_type;
+        switch (section_type) {
+            case AOT_SECTION_TYPE_TARGET_INFO:
+                if (!load_target_info_section(buf, buf_end, module, error_buf,
+                                              error_buf_size))
+                    return false;
+                break;
+            case AOT_SECTION_TYPE_INIT_DATA:
+                if (!load_init_data_section(buf, buf_end, module,
+                                            is_load_from_file_buf, no_resolve,
+                                            error_buf, error_buf_size))
+                    return false;
+                break;
+            case AOT_SECTION_TYPE_TEXT:
+#if !defined(BH_PLATFORM_NUTTX) && !defined(BH_PLATFORM_ESP_IDF)
+                /* try to merge .data and .text, with exceptions:
+                 * 1. XIP mode
+                 * 2. pre-mmapped module load from aot_load_from_sections()
+                 * 3. nuttx & esp-idf: have separate region for MMAP_PROT_EXEC
+                 */
+                if (!module->is_indirect_mode && is_load_from_file_buf)
+                    if (!try_merge_data_and_text(&buf, &buf_end, module,
+                                                 error_buf, error_buf_size))
+                        LOG_WARNING("merge .data and .text sections failed");
+#endif /* ! defined(BH_PLATFORM_NUTTX) && !defined(BH_PLATFORM_ESP_IDF) */
+                if (!load_text_section(buf, buf_end, module, error_buf,
+                                       error_buf_size))
+                    return false;
+                break;
+            case AOT_SECTION_TYPE_FUNCTION:
+                if (!load_function_section(buf, buf_end, module, error_buf,
+                                           error_buf_size))
+                    return false;
+                break;
+            case AOT_SECTION_TYPE_EXPORT:
+                if (!load_export_section(buf, buf_end, module,
+                                         is_load_from_file_buf, error_buf,
+                                         error_buf_size))
+                    return false;
+                break;
+            case AOT_SECTION_TYPE_RELOCATION:
+                if (!load_relocation_section(buf, buf_end, module,
+                                             is_load_from_file_buf, error_buf,
+                                             error_buf_size))
+                    return false;
+                break;
+            case AOT_SECTION_TYPE_CUSTOM:
+                if (!load_custom_section(buf, buf_end, module,
+                                         is_load_from_file_buf, error_buf,
+                                         error_buf_size))
+                    return false;
+                break;
+            default:
+                set_error_buf(error_buf, error_buf_size,
+                              "invalid aot section type");
+                return false;
+        }
+
+        section = section->next;
+    }
+
+    if (last
+/*...*/
+```
+
+Function `load` in core/iwasm/aot/aot_loader.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static bool
+load(const uint8 *buf, uint32 size, AOTModule *module,
+     bool wasm_binary_freeable, bool no_resolve, char *error_buf,
+     uint32 error_buf_size)
+{
+    const uint8 *buf_end = buf + size;
+    const uint8 *p = buf, *p_end = buf_end;
+    uint32 magic_number, version;
+    AOTSection *section_list = NULL;
+    bool ret;
+
+    read_uint32(p, p_end, magic_number);
+    if (magic_number != AOT_MAGIC_NUMBER) {
+        set_error_buf(error_buf, error_buf_size, "magic header not detected");
+        return false;
+    }
+
+    read_uint32(p, p_end, version);
+    if (version != AOT_CURRENT_VERSION) {
+        set_error_buf(error_buf, error_buf_size, "unknown binary version");
+        return false;
+    }
+
+    module->package_version = version;
+
+    if (!create_sections(module, buf, size, &section_list, error_buf,
+                         error_buf_size))
+        return false;
+
+    ret = load_from_sections(module, section_list, !wasm_binary_freeable,
+                             no_resolve, error_buf, error_buf_size);
+    if (!ret) {
+        /* If load_from_sections() fails, then aot text is destroyed
+           in destroy_sections() */
+        destroy_sections(section_list,
+                         module->is_indirect_mode
+                                 || module->merged_data_text_sections
+                             ? false
+                             : true);
+        /* aot_unload() won't destroy aot text again */
+        module->code = NULL;
+    }
+    else {
+        /* If load_from_sections() succeeds, then aot text is set to
+           module->code and will be destroyed in aot_unload() */
+        destroy_sections(section_list, false);
+    }
+
+#if 0
+    {
+        uint32 i;
+        for (i = 0; i < module->func_count; i++) {
+            LOG_VERBOSE("AOT func %u, addr: %p\n", i, module->func_ptrs[i]);
+        }
+    }
+#endif
+
+#if WASM_ENABLE_LINUX_PERF != 0
+    if (wasm_runtime_get_linux_perf())
+        if (!aot_create_perf_map(module, error_buf, error_buf_size))
+            goto fail;
+#endif
+
+    return ret;
+fail:
+    return false;
+}
+```
+
+Function `wasm_loader_load` in core/iwasm/interpreter/wasm_loader.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+WASMModule *
+wasm_loader_load(uint8 *buf, uint32 size,
+#if WASM_ENABLE_MULTI_MODULE != 0
+                 bool main_module,
+#endif
+                 const LoadArgs *args, char *error_buf, uint32 error_buf_size)
+{
+    WASMModule *module = create_module(args->name, error_buf, error_buf_size);
+    if (!module) {
+        return NULL;
+    }
+
+#if WASM_ENABLE_DEBUG_INTERP != 0 || WASM_ENABLE_FAST_JIT != 0 \
+    || WASM_ENABLE_DUMP_CALL_STACK != 0 || WASM_ENABLE_JIT != 0
+    module->load_addr = (uint8 *)buf;
+    module->load_size = size;
+#endif
+
+    if (!load(buf, size, module, args->wasm_binary_freeable, args->no_resolve,
+              error_buf, error_buf_size)) {
+        goto fail;
+    }
+
+#if WASM_ENABLE_LIBC_WASI != 0
+    /* Check the WASI application ABI */
+    if (!check_wasi_abi_compatibility(module,
+#if WASM_ENABLE_MULTI_MODULE != 0
+                                      main_module,
+#endif
+                                      error_buf, error_buf_size)) {
+        goto fail;
+    }
+#endif
+
+    LOG_VERBOSE("Load module success.\n");
+    return module;
+
+fail:
+    wasm_loader_unload(module);
+    return NULL;
+}
+```
+
+Function `wasm_runtime_load_ex` in core/iwasm/common/wasm_runtime_common.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+WASMModuleCommon *
+wasm_runtime_load_ex(uint8 *buf, uint32 size, const LoadArgs *args,
+                     char *error_buf, uint32 error_buf_size)
+{
+    WASMModuleCommon *module_common = NULL;
+    uint32 package_type;
+    bool magic_header_detected = false;
+
+    if (!args) {
+        set_error_buf(error_buf, error_buf_size,
+                      "WASM module load failed: null load arguments");
+        return NULL;
+    }
+
+    if (size < 4) {
+        set_error_buf(error_buf, error_buf_size,
+                      "WASM module load failed: unexpected end");
+        return NULL;
+    }
+
+    package_type = get_package_type(buf, size);
+    if (package_type == Wasm_Module_Bytecode) {
+#if WASM_ENABLE_INTERP != 0
+        magic_header_detected = true;
+#endif
+    }
+    else if (package_type == Wasm_Module_AoT) {
+#if WASM_ENABLE_AOT != 0
+        magic_header_detected = true;
+#endif
+    }
+    if (!magic_header_detected) {
+        set_error_buf(error_buf, error_buf_size,
+                      "WASM module load failed: magic header not detected");
+        return NULL;
+    }
+
+    if (package_type == Wasm_Module_Bytecode) {
+#if WASM_ENABLE_INTERP != 0
+        module_common =
+            (WASMModuleCommon *)wasm_load(buf, size,
+#if WASM_ENABLE_MULTI_MODULE != 0
+                                          true,
+#endif
+                                          args, error_buf, error_buf_size);
+        if (module_common)
+            ((WASMModule *)module_common)->is_binary_freeable =
+                args->wasm_binary_freeable;
+#endif
+    }
+    else if (package_type == Wasm_Module_AoT) {
+#if WASM_ENABLE_AOT != 0
+        module_common = (WASMModuleCommon *)aot_load_from_aot_file(
+            buf, size, args, error_buf, error_buf_size);
+        if (module_common)
+            ((AOTModule *)module_common)->is_binary_freeable =
+                args->wasm_binary_freeable;
+#endif
+    }
+
+    if (!module_common) {
+        LOG_DEBUG("WASM module load failed");
+        return NULL;
+    }
+
+    /*TODO: use file name as name and register with name? */
+    return register_module_with_null_name(module_common, error_buf,
+                                          error_buf_size);
+}
+```
+
+Function `wasm_runtime_load` in core/iwasm/common/wasm_runtime_common.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+WASMModuleCommon *
+wasm_runtime_load(uint8 *buf, uint32 size, char *error_buf,
+                  uint32 error_buf_size)
+{
+    LoadArgs args = { 0 };
+    args.name = "";
+    args.wasm_binary_freeable = false;
+    return wasm_runtime_load_ex(buf, size, &args, error_buf, error_buf_size);
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- bh_leb_read:
+    called by: read_leb
+- read_leb:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- wasm_loader_load:
+    called by: wasm_load
+- wasm_runtime_load_ex:
+    called by: wasm_module_new_ex, wasm_runtime_load
+- wasm_runtime_load:
+    called by: wasm_module_validate, iwasm_main, iwasm
+- wasm_loader_prepare_bytecode:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- load_from_sections:
+    called by: load, aot_load_from_sections, wasm_loader_load_from_sections
+- load:
+    called by: aot_load_from_aot_file, wasm_loader_load
+No existing target reaches bh_leb_read, read_leb, wasm_loader_load, wasm_runtime_load_ex, wasm_runtime_load, wasm_loader_prepare_bytecode. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+REGION INDEX — every function the static index places within reach of the fix and the crash (names only; the excerpts above cover only the nearest ones). A missed sibling most often sits among the OTHER callees of the function that calls the faulting one — the other fields, records or sections the same parser handles — or among the other callers of the same helper. Name one of these as a hypothesis site when the evidence points there.
+  callees of read_leb (which calls bh_leb_read): wasm_loader_set_error_buf
+  callees of wasm_module_new_ex (which calls wasm_runtime_load_ex): get_package_type, os_mutex_destroy, os_mutex_init, wasm_runtime_unload
+  callees of wasm_module_validate (which calls wasm_runtime_load): wasm_runtime_unload
+  callees of iwasm_main (which calls wasm_runtime_load): wasm_runtime_unload
+  elsewhere in the region: CreateJITCodeEntryInternal, STORE_U16, align_ptr, align_uint, align_uint64, aot_create_perf_map, aot_destroy_comp_context, aot_destroy_comp_data, aot_get_module_mem_consumption, aot_get_module_name, aot_get_plt_table_size, aot_load_from_aot_file, aot_load_from_sections, aot_unload, apply_label_patch, bh_hash_map_destroy, bh_hash_map_find, bh_hash_map_insert, bh_list_elem_next, bh_list_first_elem, bh_list_init, bh_list_insert, bh_list_is_elem_exist, bh_list_remove, block_type_get_arity, block_type_get_param_types, block_type_get_result_types, calculate_reftype_diff, check_array_type, check_block_stack, check_branch_block, check_branch_block_for_delegate, check_feature_flags, check_function_index, check_machine_info, check_memory_access_align, check_memory_align_equal, check_offset_pop, check_offset_push, check_simd_access_lane, check_simd_memory_access_align, check_simd_shuffle_mask, check_stack_pop, check_stack_top_values, check_table_index, check_type_index, check_wasi_abi_compatibility, copy_params_to_dynamic_space, create_module, create_sections, destroy_init_expr, destroy_sections, destroy_wasm_type, do_data_relocation, do_text_relocation, free_all_label_param_frame_offsets, free_all_label_patch_lists, free_label_patch_list, get_aot_file_target, get_current_target, get_func_size, get_plt_table_size, get_table_elem_type, get_table_seg_elem_type, get_text_section, has_module_memory64, init_plt_table, init_ref_type, is_32bit_type, is_64bit_type, is_ELF, is_byte_a_type, is_indices_overflow, is_little_endian, is_packed_type, is_valid_value_type, is_valid_value_type_for_interpreter, iwasm, iwasm_main, jit_code_cache_free, jit_code_entry_create, load_custom_section, load_export_section, load_exports, load_function_section, load_global_info, load_globals, load_import_func_info, load_import_global_info, load_import_globals, load_import_table_list, load_init_data_section, load_mem_init_data_list, load_memory_info, load_name_section, load_native_symbol_section, load_object_data_sections_info, load_relocation_section, load_string_literal_section, load_table_info, load_table_init_data_list, load_table_list, load_target_info_section, load_text_section, load_type_info, load_types, loader_malloc, loader_mmap, orcjit_stop_compile_threads, os_cond_destroy, os_dcache_flush, os_get_dbus_mirror, os_getpagesize, os_icache_flush, os_mprotect, os_munmap, os_mutex_lock, os_mutex_unlock, os_printf, os_thread_jit_write_protect_np, os_thread_join, preserve_referenced_local, read_i8x16, record_fast_op, reftype_set_insert, register_module_with_null_name, resolve_execute_mode, resolve_reftype_htref, resolve_value_type, set_error_buf, set_error_buf_v, sort_func_ptrs, try_merge_data_and_text, type2str, validate_symbol_table, wasm_func_type_is_super_of, wasm_func_type_result_is_subtype_of, wasm_get_cell_num, wasm_get_module_mem_consumption, wasm_is_refheaptype_common, wasm_is_refheaptype_stringrefs, wasm_is_refheaptype_typeidx, wasm_is_reftype_htref_non_nullable ...
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `wasm_runtime_realloc` in core/iwasm/common/wasm_memory.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```c
+void *
+wasm_runtime_realloc(void *ptr, unsigned int size)
+{
+    return wasm_runtime_realloc_internal(ptr, size);
+}
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

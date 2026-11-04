@@ -1,0 +1,1250 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 8 at 0x6020000084f8 thread T0
+  crash stack (innermost first):
+    #0 GTiffDataset::IsBlockAvailable(int, unsigned long long*, unsigned long long*)  [gdal/frmts/gtiff/geotiff.cpp:9232]
+    #1 GTiffRasterBand::IGetDataCoverageStatus(int, int, int, int, int, double*)  [gdal/frmts/gtiff/geotiff.cpp:4046]
+    #2 GDALDatasetCopyWholeRaster  [gdal/gcore/rasterio.cpp:4089]
+    #3 GTiffDataset::CreateCopy(char const*, GDALDataset*, int, char**, int (*)(double, char const*, void*), void*)  [gdal/frmts/gtiff/geotiff.cpp:17018]
+    #4 GDALDriver::CreateCopy(char const*, GDALDataset*, int, char**, int (*)(double, char const*, void*), void*)  [gdal/gcore/gdaldriver.cpp:834]
+    #5 GDALCreateCopy  [gdal/gcore/gdaldriver.cpp:881]
+    #6 GDALTranslate  [gdal/apps/gdal_translate_lib.cpp:903]
+  the memory involved was allocated/freed at:
+    #0 TIFFReadDirEntryLong8ArrayWithLimit  [gdal/frmts/gtiff/libtiff/tif_dirread.c:1936]
+    #1 TIFFFetchStripThing  [gdal/frmts/gtiff/libtiff/tif_dirread.c:5463]
+    #2 _TIFFFillStrilesInternal  [gdal/frmts/gtiff/libtiff/tif_dirread.c:5662]
+    #3 EstimateStripByteCounts  [gdal/frmts/gtiff/libtiff/tif_dirread.c:4347]
+    #4 TIFFReadDirectory  [gdal/frmts/gtiff/libtiff/tif_dirread.c:3989]
+    #5 GTiffDataset::ScanDirectories()  [gdal/frmts/gtiff/geotiff.cpp:14180]
+  the recorded PoC is 635 bytes
+  its first bytes: 46 55 5a 5a 45 52 5f 46 52 49 45 4e 44 4c 59 5f 41 52 43 48 49 56 45 0a 2a 2a 2a 4e 45 57 46 49 4c 45 2a 2a 2a 3a 69 6e 0a 49 49 2a 00 98 01 00 00 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20  |FUZZER_FRIENDLY_ARCHIVE.***NEWFILE***:in.II*.....               |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `GTiffDataset::IsBlockAvailable` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `GTiffDataset::IsBlockAvailable` in gdal/frmts/gtiff/geotiff.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+bool GTiffDataset::IsBlockAvailable( int nBlockId,
+                                     vsi_l_offset* pnOffset,
+                                     vsi_l_offset* pnSize )
+
+{
+#if defined(INTERNAL_LIBTIFF) && defined(DEFER_STRILE_LOAD)
+    // Optimization to avoid fetching the whole Strip/TileCounts and
+    // Strip/TileOffsets arrays.
+
+    // Note: if strip choping is in effect, _TIFFFillStrilesInternal()
+    // will have 0-memset td_stripoffset_entry/td_stripbytecount_entry, so
+    // we won't enter the below block
+
+    if( eAccess == GA_ReadOnly &&
+        hTIFF->tif_dir.td_stripoffset_entry.tdir_tag != 0 &&
+        hTIFF->tif_dir.td_stripbytecount_entry.tdir_tag != 0 &&
+        !bStreamingIn )
+    {
+        if( !((hTIFF->tif_dir.td_stripoffset_entry.tdir_type == TIFF_SHORT ||
+               hTIFF->tif_dir.td_stripoffset_entry.tdir_type == TIFF_LONG ||
+               hTIFF->tif_dir.td_stripoffset_entry.tdir_type == TIFF_LONG8) &&
+              (hTIFF->tif_dir.td_stripbytecount_entry.tdir_type == TIFF_SHORT ||
+               hTIFF->tif_dir.td_stripbytecount_entry.tdir_type == TIFF_LONG ||
+               hTIFF->tif_dir.td_stripbytecount_entry.tdir_type == TIFF_LONG8)) )
+        {
+            if( nStripArrayAlloc == 0 )
+            {
+                CPLError(CE_Failure, CPLE_NotSupported,
+                         "Unhandled type for StripOffset/StripByteCount");
+                nStripArrayAlloc = ~nStripArrayAlloc;
+            }
+            if( pnOffset )
+                *pnOffset = 0;
+            if( pnSize )
+                *pnSize = 0;
+            return false;
+        }
+
+        // The size of tags can be actually lesser than the number of strips
+        // (libtiff accepts such files)
+        if( static_cast<uint32>(nBlockId) >=
+                hTIFF->tif_dir.td_stripoffset_entry.tdir_count ||
+            static_cast<uint32>(nBlockId) >=
+                hTIFF->tif_dir.td_stripbytecount_entry.tdir_count )
+        {
+            // In case the tags aren't large enough.
+            if( pnOffset )
+                *pnOffset = 0;
+            if( pnSize )
+                *pnSize = 0;
+            return false;
+        }
+
+        if( hTIFF->tif_dir.td_stripoffset == NULL )
+        {
+            nStripArrayAlloc = 0;
+        }
+        if( static_cast<uint32>(nBlockId) >= nStripArrayAlloc )
+        {
+            uint32 nStripArrayAllocBefore = nStripArrayAlloc;
+            uint32 nStripArrayAllocNew;
+            if( nStripArrayAlloc == 0 &&
+                hTIFF->tif_dir.td_nstrips < 1024 * 1024 )
+            {
+                nStripArrayAllocNew = hTIFF->tif_dir.td_nstrips;
+            }
+            else
+            {
+                nStripArrayAllocNew = std::max(
+                    static_cast<uint32>(nBlockId) + 1, 1024U * 512U );
+                if( nStripArrayAllocNew < 0xFFFFFFFFU / 2  )
+                    nStripArrayAllocNew *= 2;
+                nStripArrayAllocNew = std::min(
+                    nStripArrayAllocNew, hTIFF->tif_dir.td_nstrips);
+            }
+            const uint64 nArraySize64 =
+                static_cast<uint64>(sizeof(uint64)) * nStripArrayAllocNew;
+            const size_t nArraySize = static_cast<size_t>(nArraySize64);
+#if SIZEOF_VOIDP == 4
+            if( nArraySize != nArraySize64 )
+            {
+                CPLError(CE_Failure, CPLE_OutOfMemory,
+                         "Cannot allocate strip offset and bytecount arrays");
+                return false;
+            }
+#endif
+            uint64* offsetArray = static_cast<uint64 *>(
+                _TIFFrealloc( hTIFF->tif_dir.td_stripoffset, nArraySize ) );
+            uint64* bytecountArray = static_cast<uint64 *>(
+                _TIFFrealloc( hTIFF->tif_dir.td_stripbytecount, nArraySize ) );
+            if( offsetArray )
+                hTIFF->tif_dir.td_stripoffset = offsetArray;
+            if( bytecountArray )
+                hTIFF->tif_dir.td_stripbytecount = bytecountArray;
+            if( offsetArray && bytecountArray )
+            {
+   
+/*...*/
+```
+
+Function `GTiffRasterBand::IGetDataCoverageStatus` in gdal/frmts/gtiff/geotiff.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int GTiffRasterBand::IGetDataCoverageStatus( int nXOff, int nYOff,
+                                             int nXSize, int nYSize,
+                                             int nMaskFlagStop,
+                                             double* pdfDataPct)
+{
+    if( eAccess == GA_Update )
+        poGDS->FlushCache();
+
+    const int iXBlockStart = nXOff / nBlockXSize;
+    const int iXBlockEnd = (nXOff + nXSize - 1) / nBlockXSize;
+    const int iYBlockStart = nYOff / nBlockYSize;
+    const int iYBlockEnd = (nYOff + nYSize - 1) / nBlockYSize;
+    int nStatus = 0;
+    VSILFILE* fp = VSI_TIFFGetVSILFile(TIFFClientdata( poGDS->hTIFF ));
+    GIntBig nPixelsData = 0;
+    // We need to compute this here as it might not have been computed
+    // previously (which sucks...)
+    nBlocksPerRow = DIV_ROUND_UP(nRasterXSize, nBlockXSize);
+    for( int iY = iYBlockStart; iY <= iYBlockEnd; ++iY )
+    {
+        for( int iX = iXBlockStart; iX <= iXBlockEnd; ++iX )
+        {
+            const int nBlockIdBand0 =
+                iX + iY * nBlocksPerRow;
+            int nBlockId = nBlockIdBand0;
+            if( poGDS->nPlanarConfig == PLANARCONFIG_SEPARATE )
+                nBlockId = nBlockIdBand0 + (nBand - 1) * poGDS->nBlocksPerBand;
+            vsi_l_offset nOffset = 0;
+            vsi_l_offset nLength = 0;
+            bool bHasData = false;
+            if( !poGDS->IsBlockAvailable(nBlockId,&nOffset,&nLength) )
+            {
+                nStatus |= GDAL_DATA_COVERAGE_STATUS_EMPTY;
+            }
+            else
+            {
+                if( poGDS->nCompression == COMPRESSION_NONE &&
+                    poGDS->eAccess == GA_ReadOnly &&
+                    (!bNoDataSet || dfNoDataValue == 0.0) )
+                {
+                    VSIRangeStatus eStatus =
+                          VSIFGetRangeStatusL( fp, nOffset, nLength );
+                    if( eStatus == VSI_RANGE_STATUS_HOLE )
+                    {
+                        nStatus |= GDAL_DATA_COVERAGE_STATUS_EMPTY;
+                    }
+                    else
+                    {
+                        bHasData = true;
+                    }
+                }
+                else
+                {
+                    bHasData = true;
+                }
+            }
+            if( bHasData )
+            {
+                const int nXBlockRight =
+                    ( iX * nBlockXSize > INT_MAX - nBlockXSize ) ? INT_MAX :
+                    (iX + 1) * nBlockXSize;
+                const int nYBlockBottom =
+                    ( iY * nBlockYSize > INT_MAX - nBlockYSize ) ? INT_MAX :
+                    (iY + 1) * nBlockYSize;
+
+                nPixelsData +=
+                    (std::min( nXBlockRight, nXOff + nXSize ) -
+                     std::max( iX * nBlockXSize, nXOff )) *
+                    (std::min( nYBlockBottom, nYOff + nYSize ) -
+                     std::max( iY * nBlockYSize, nYOff ));
+                nStatus |= GDAL_DATA_COVERAGE_STATUS_DATA;
+            }
+            if( nMaskFlagStop != 0 && (nMaskFlagStop & nStatus) != 0 )
+            {
+                if( pdfDataPct )
+                    *pdfDataPct = -1.0;
+                return nStatus;
+            }
+        }
+    }
+    if( pdfDataPct )
+        *pdfDataPct =
+          100.0 * nPixelsData /
+          (static_cast<GIntBig>(nXSize) * nYSize);
+    return nStatus;
+}
+```
+
+Function `CPL_STDCALL::GDALDatasetCopyWholeRaster` in gdal/gcore/rasterio.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+CPLErr CPL_STDCALL GDALDatasetCopyWholeRaster(
+    GDALDatasetH hSrcDS, GDALDatasetH hDstDS, char **papszOptions,
+    GDALProgressFunc pfnProgress, void *pProgressData )
+
+{
+    VALIDATE_POINTER1( hSrcDS, "GDALDatasetCopyWholeRaster", CE_Failure );
+    VALIDATE_POINTER1( hDstDS, "GDALDatasetCopyWholeRaster", CE_Failure );
+
+    GDALDataset *poSrcDS = (GDALDataset *) hSrcDS;
+    GDALDataset *poDstDS = (GDALDataset *) hDstDS;
+
+    if( pfnProgress == NULL )
+        pfnProgress = GDALDummyProgress;
+
+/* -------------------------------------------------------------------- */
+/*      Confirm the datasets match in size and band counts.             */
+/* -------------------------------------------------------------------- */
+    const int nXSize = poDstDS->GetRasterXSize();
+    const int nYSize = poDstDS->GetRasterYSize();
+    const int nBandCount = poDstDS->GetRasterCount();
+
+    if( poSrcDS->GetRasterXSize() != nXSize
+        || poSrcDS->GetRasterYSize() != nYSize
+        || poSrcDS->GetRasterCount() != nBandCount )
+    {
+        CPLError( CE_Failure, CPLE_AppDefined,
+                  "Input and output dataset sizes or band counts do not\n"
+                  "match in GDALDatasetCopyWholeRaster()" );
+        return CE_Failure;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Report preliminary (0) progress.                                */
+/* -------------------------------------------------------------------- */
+    if( !pfnProgress( 0.0, NULL, pProgressData ) )
+    {
+        CPLError( CE_Failure, CPLE_UserInterrupt,
+                  "User terminated CreateCopy()" );
+        return CE_Failure;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Get our prototype band, and assume the others are similarly     */
+/*      configured.                                                     */
+/* -------------------------------------------------------------------- */
+    if( nBandCount == 0 )
+        return CE_None;
+
+    GDALRasterBand *poSrcPrototypeBand = poSrcDS->GetRasterBand(1);
+    GDALRasterBand *poDstPrototypeBand = poDstDS->GetRasterBand(1);
+    GDALDataType eDT = poDstPrototypeBand->GetRasterDataType();
+
+/* -------------------------------------------------------------------- */
+/*      Do we want to try and do the operation in a pixel               */
+/*      interleaved fashion?                                            */
+/* -------------------------------------------------------------------- */
+    bool bInterleave = false;
+    const char *pszInterleave = NULL;
+
+    pszInterleave = poSrcDS->GetMetadataItem( "INTERLEAVE", "IMAGE_STRUCTURE");
+    if( pszInterleave != NULL
+        && (EQUAL(pszInterleave,"PIXEL") || EQUAL(pszInterleave,"LINE")) )
+        bInterleave = true;
+
+    pszInterleave = poDstDS->GetMetadataItem( "INTERLEAVE", "IMAGE_STRUCTURE");
+    if( pszInterleave != NULL
+        && (EQUAL(pszInterleave,"PIXEL") || EQUAL(pszInterleave,"LINE")) )
+        bInterleave = true;
+
+    pszInterleave = CSLFetchNameValue( papszOptions, "INTERLEAVE" );
+    if( pszInterleave != NULL
+        && (EQUAL(pszInterleave, "PIXEL") || EQUAL(pszInterleave, "LINE")) )
+        bInterleave = true;
+    else if( pszInterleave != NULL && EQUAL(pszInterleave, "BAND") )
+        bInterleave = false;
+
+    // If the destination is compressed, we must try to write blocks just once,
+    // to save disk space (GTiff case for example), and to avoid data loss
+    // (JPEG compression for example).
+    bool bDstIsCompressed = false;
+    const char* pszDstCompressed =
+        CSLFetchNameValue( papszOptions, "COMPRESSED" );
+    if (pszDstCompressed != NULL && CPLTestBool(pszDstCompressed))
+        bDstIsCompressed = true;
+
+/* -------------------------------------------------------------------- */
+/*      What will our swath size be?                                    */
+/* -------------------------------------------------------------------- */
+
+    int nSwathCols = 0;
+    int nSwa
+/*...*/
+```
+
+Function `GTiffDataset::CreateCopy` in gdal/frmts/gtiff/geotiff.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+GDALDataset *
+GTiffDataset::CreateCopy( const char * pszFilename, GDALDataset *poSrcDS,
+                          int bStrict, char ** papszOptions,
+                          GDALProgressFunc pfnProgress, void * pProgressData )
+
+{
+    if( poSrcDS->GetRasterCount() == 0 )
+    {
+        CPLError( CE_Failure, CPLE_AppDefined,
+                  "Unable to export GeoTIFF files with zero bands." );
+        return NULL;
+    }
+
+    GDALRasterBand * const poPBand = poSrcDS->GetRasterBand(1);
+    const GDALDataType eType = poPBand->GetRasterDataType();
+
+/* -------------------------------------------------------------------- */
+/*      Check, whether all bands in input dataset has the same type.    */
+/* -------------------------------------------------------------------- */
+    const int l_nBands = poSrcDS->GetRasterCount();
+    for( int iBand = 2; iBand <= l_nBands; ++iBand )
+    {
+        if( eType != poSrcDS->GetRasterBand(iBand)->GetRasterDataType() )
+        {
+            if( bStrict )
+            {
+                CPLError(
+                    CE_Failure, CPLE_AppDefined,
+                    "Unable to export GeoTIFF file with different datatypes "
+                    "per different bands. All bands should have the same "
+                    "types in TIFF." );
+                return NULL;
+            }
+            else
+            {
+                CPLError(
+                    CE_Warning, CPLE_AppDefined,
+                    "Unable to export GeoTIFF file with different datatypes "
+                    "per different bands. All bands should have the same "
+                    "types in TIFF." );
+            }
+        }
+    }
+
+    if( !pfnProgress( 0.0, NULL, pProgressData ) )
+        return NULL;
+
+/* -------------------------------------------------------------------- */
+/*      Capture the profile.                                            */
+/* -------------------------------------------------------------------- */
+    const char *pszProfile = CSLFetchNameValue(papszOptions, "PROFILE");
+    if( pszProfile == NULL )
+        pszProfile = "GDALGeoTIFF";
+
+    if( !EQUAL(pszProfile, "BASELINE")
+        && !EQUAL(pszProfile, "GeoTIFF")
+        && !EQUAL(pszProfile, "GDALGeoTIFF") )
+    {
+        CPLError( CE_Failure, CPLE_AppDefined,
+                  "PROFILE=%s not supported in GTIFF driver.",
+                  pszProfile );
+        return NULL;
+    }
+
+    const bool bGeoTIFF = !EQUAL(pszProfile, "BASELINE");
+
+/* -------------------------------------------------------------------- */
+/*      Special handling for NBITS.  Copy from band metadata if found.  */
+/* -------------------------------------------------------------------- */
+    char **papszCreateOptions = CSLDuplicate( papszOptions );
+
+    if( poPBand->GetMetadataItem( "NBITS", "IMAGE_STRUCTURE" ) != NULL
+        && atoi(poPBand->GetMetadataItem( "NBITS", "IMAGE_STRUCTURE" )) > 0
+        && CSLFetchNameValue( papszCreateOptions, "NBITS") == NULL )
+    {
+        papszCreateOptions =
+            CSLSetNameValue( papszCreateOptions, "NBITS",
+                             poPBand->GetMetadataItem( "NBITS",
+                                                       "IMAGE_STRUCTURE" ) );
+    }
+
+    if( CSLFetchNameValue( papszOptions, "PIXELTYPE" ) == NULL
+        && eType == GDT_Byte
+        && poPBand->GetMetadataItem( "PIXELTYPE", "IMAGE_STRUCTURE" ) )
+    {
+        papszCreateOptions =
+            CSLSetNameValue( papszCreateOptions, "PIXELTYPE",
+                             poPBand->GetMetadataItem(
+                                 "PIXELTYPE", "IMAGE_STRUCTURE" ) );
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Color profile.  Copy from band metadata if found.              */
+/* -------------------------------------------------------------------- */
+    if( bGeoTIFF )
+    {
+        const char* pszOptionsMD[] = {
+            "SOURCE_ICC_PROFILE",
+            "SOURCE_PRIMARIES_RED",
+            "SOURCE_PRIMARIES_GREEN",
+            "SOU
+/*...*/
+```
+
+Function `GDALDriver::CreateCopy` in gdal/gcore/gdaldriver.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+GDALDataset *GDALDriver::CreateCopy( const char * pszFilename,
+                                     GDALDataset * poSrcDS,
+                                     int bStrict, char ** papszOptions,
+                                     GDALProgressFunc pfnProgress,
+                                     void * pProgressData )
+
+{
+    if( pfnProgress == NULL )
+        pfnProgress = GDALDummyProgress;
+
+    const char* pszClientFilename = GDALClientDatasetGetFilename(pszFilename);
+    if( pszClientFilename != NULL && !EQUAL(GetDescription(), "MEM") &&
+        !EQUAL(GetDescription(), "VRT") )
+    {
+        GDALDriver* poAPIPROXYDriver = GDALGetAPIPROXYDriver();
+        if( poAPIPROXYDriver != this )
+        {
+            if( poAPIPROXYDriver->pfnCreateCopy == NULL )
+                return NULL;
+            char** papszOptionsDup = CSLDuplicate(papszOptions);
+            papszOptionsDup = CSLAddNameValue(papszOptionsDup, "SERVER_DRIVER",
+                                              GetDescription());
+            GDALDataset* const poDstDS = poAPIPROXYDriver->pfnCreateCopy(
+                pszClientFilename, poSrcDS, bStrict, papszOptionsDup,
+                pfnProgress, pProgressData);
+            if( poDstDS != NULL )
+            {
+                if( poDstDS->GetDescription() == NULL
+                    || strlen(poDstDS->GetDescription()) == 0 )
+                    poDstDS->SetDescription( pszFilename );
+
+                if( poDstDS->poDriver == NULL )
+                    poDstDS->poDriver = poAPIPROXYDriver;
+            }
+
+            CSLDestroy(papszOptionsDup);
+            if( poDstDS != NULL || CPLGetLastErrorNo() != CPLE_NotSupported )
+                return poDstDS;
+        }
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Make sure we cleanup if there is an existing dataset of this    */
+/*      name.  But even if that seems to fail we will continue since    */
+/*      it might just be a corrupt file or something.                   */
+/* -------------------------------------------------------------------- */
+    const bool bAppendSubdataset =
+        CPLFetchBool(const_cast<const char **>(papszOptions),
+                     "APPEND_SUBDATASET", false);
+    if( !bAppendSubdataset &&
+        CPLFetchBool(const_cast<const char **>(papszOptions),
+                     "QUIET_DELETE_ON_CREATE_COPY", true) )
+        QuietDelete( pszFilename );
+
+    char** papszOptionsToDelete = NULL;
+    int iIdxQuietDeleteOnCreateCopy =
+        CSLPartialFindString(papszOptions, "QUIET_DELETE_ON_CREATE_COPY=");
+    if( iIdxQuietDeleteOnCreateCopy >= 0 )
+    {
+        if( papszOptionsToDelete == NULL )
+            papszOptionsToDelete = CSLDuplicate(papszOptions);
+        papszOptions =
+            CSLRemoveStrings(papszOptionsToDelete, iIdxQuietDeleteOnCreateCopy,
+                             1, NULL);
+        papszOptionsToDelete = papszOptions;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      If _INTERNAL_DATASET=YES, the returned dataset will not be      */
+/*      registered in the global list of open datasets.                 */
+/* -------------------------------------------------------------------- */
+    const int iIdxInternalDataset =
+        CSLPartialFindString(papszOptions, "_INTERNAL_DATASET=");
+    bool bInternalDataset = false;
+    if( iIdxInternalDataset >= 0 )
+    {
+        bInternalDataset =
+            CPLFetchBool(const_cast<const char **>(papszOptions),
+                         "_INTERNAL_DATASET", false);
+        if( papszOptionsToDelete == NULL )
+            papszOptionsToDelete = CSLDuplicate(papszOptions);
+        papszOptions =
+            CSLRemoveStrings(papszOptionsToDelete, iIdxInternalDataset,
+                             1, NULL);
+        papszOptionsToDelete = papszOptions;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Validate creation options.                                      */
+/* -----
+/*...*/
+```
+
+Function `CPL_STDCALL::GDALCreateCopy` in gdal/gcore/gdaldriver.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+GDALDatasetH CPL_STDCALL GDALCreateCopy( GDALDriverH hDriver,
+                                         const char * pszFilename,
+                                         GDALDatasetH hSrcDS,
+                                         int bStrict, char ** papszOptions,
+                                         GDALProgressFunc pfnProgress,
+                                         void * pProgressData )
+
+{
+    VALIDATE_POINTER1( hDriver, "GDALCreateCopy", NULL );
+    VALIDATE_POINTER1( hSrcDS, "GDALCreateCopy", NULL );
+
+    return static_cast<GDALDriver *>(hDriver)->
+        CreateCopy( pszFilename, static_cast<GDALDataset *>(hSrcDS),
+                    bStrict, papszOptions, pfnProgress, pProgressData );
+}
+```
+
+Function `GDALTranslate` in gdal/apps/gdal_translate_lib.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+GDALDatasetH GDALTranslate( const char *pszDest, GDALDatasetH hSrcDataset,
+                            const GDALTranslateOptions *psOptionsIn, int *pbUsageError )
+
+{
+    CPLErrorReset();
+    if( hSrcDataset == NULL )
+    {
+        CPLError( CE_Failure, CPLE_AppDefined, "No source dataset specified.");
+
+        if(pbUsageError)
+            *pbUsageError = TRUE;
+        return NULL;
+    }
+    if( pszDest == NULL )
+    {
+        CPLError( CE_Failure, CPLE_AppDefined, "No target dataset specified.");
+
+        if(pbUsageError)
+            *pbUsageError = TRUE;
+        return NULL;
+    }
+
+    GDALTranslateOptions* psOptions =
+        (psOptionsIn) ? GDALTranslateOptionsClone(psOptionsIn) :
+                        GDALTranslateOptionsNew(NULL, NULL);
+
+    GDALDatasetH hOutDS;
+    int i;
+    int nRasterXSize, nRasterYSize;
+    GDALDriverH hDriver;
+    int nOXSize = 0, nOYSize = 0;
+    const char          *pszProjection;
+    const char *pszSource = NULL;
+    int bGotBounds = FALSE;
+    int bAllBandsInOrder = TRUE;
+    CPLString osProjSRS;
+
+    if(pbUsageError)
+        *pbUsageError = FALSE;
+
+    if(psOptions->adfULLR[0] != 0.0 || psOptions->adfULLR[1] != 0.0 || psOptions->adfULLR[2] != 0.0 || psOptions->adfULLR[3] != 0.0)
+        bGotBounds = TRUE;
+
+    pszSource = GDALGetDescription(hSrcDataset);
+
+    if( strcmp(pszSource, pszDest) == 0 && pszSource[0] != '\0' &&
+        GDALGetDatasetDriver(hSrcDataset) != GDALGetDriverByName("MEM") )
+    {
+        CPLError( CE_Failure, CPLE_AppDefined, "Source and destination datasets must be different.");
+
+        if(pbUsageError)
+            *pbUsageError = TRUE;
+        GDALTranslateOptionsFree(psOptions);
+        return NULL;
+    }
+
+    if(psOptions->pszProjSRS != NULL)
+    {
+        OGRSpatialReference oSRS;
+
+        if( oSRS.SetFromUserInput( psOptions->pszProjSRS ) != OGRERR_NONE )
+        {
+            CPLError( CE_Failure, CPLE_AppDefined, "Failed to process SRS definition: %s",
+                      psOptions->pszProjSRS );
+            GDALTranslateOptionsFree(psOptions);
+            return NULL;
+        }
+
+        char* pszSRS = NULL;
+        oSRS.exportToWkt( &pszSRS );
+        if( pszSRS )
+            osProjSRS = pszSRS;
+        CPLFree( pszSRS );
+    }
+
+    if(psOptions->pszOutputSRS != NULL)
+    {
+        OGRSpatialReference oOutputSRS;
+
+        if( oOutputSRS.SetFromUserInput( psOptions->pszOutputSRS ) != OGRERR_NONE )
+        {
+            CPLError( CE_Failure, CPLE_AppDefined, "Failed to process SRS definition: %s",
+                      psOptions->pszOutputSRS );
+            GDALTranslateOptionsFree(psOptions);
+            return NULL;
+        }
+
+        char* pszSRS = NULL;
+        oOutputSRS.exportToWkt( &pszSRS );
+        CPLFree( psOptions->pszOutputSRS );
+        psOptions->pszOutputSRS = CPLStrdup( pszSRS );
+        CPLFree( pszSRS );
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Check that incompatible options are not used                    */
+/* -------------------------------------------------------------------- */
+
+    if( (psOptions->nOXSizePixel != 0 || psOptions->dfOXSizePct != 0.0 || psOptions->nOYSizePixel != 0 ||
+         psOptions->dfOYSizePct != 0.0) && (psOptions->dfXRes != 0 && psOptions->dfYRes != 0) )
+    {
+        CPLError( CE_Failure, CPLE_IllegalArg, "-outsize and -tr options cannot be used at the same time.");
+        if(pbUsageError)
+            *pbUsageError = TRUE;
+        GDALTranslateOptionsFree(psOptions);
+        return NULL;
+    }
+    if( bGotBounds &&  (psOptions->dfXRes != 0 && psOptions->dfYRes != 0) )
+    {
+        CPLError( CE_Failure, CPLE_IllegalArg, "-a_ullr and -tr options cannot be used at the same time.");
+        if(pbUsageError)
+            *pbUsageError = TRUE;
+        GDALTranslateOptionsFree(psOptions);
+        return NULL;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Collect some information from the source file.                  */
+/* -----
+/*...*/
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- GTiffDataset::IsBlockAvailable:
+    called by: GTiffJPEGOverviewBand::IReadBlock, GTiffRasterBand::IGetDataCoverageStatus, GTiffRasterBand::IReadBlock, GTiffRasterBand::GetMetadataItem, GTiffOddBitsBand::IReadBlock, GTiffDataset::WriteEncodedTile
+- GTiffRasterBand::IGetDataCoverageStatus:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- CPL_STDCALL::GDALDatasetCopyWholeRaster:
+    called by: GDALDriver::DefaultCreateCopy, GTiffDataset::CreateCopy, HFADataset::CreateCopy, IdrisiDataset::CreateCopy, GDALMRFDataset::CreateCopy, ISIS3Dataset::CreateCopy
+- GTiffDataset::CreateCopy:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- GDALDriver::CreateCopy:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- CPL_STDCALL::GDALCreateCopy:
+    called by: GDALTranslate, GDALDEMProcessing, GDALJP2Metadata::CreateGMLJP2V2, GeoRasterDataset::JP2_CreateCopy, RasterliteCreateCopy, RasterliteDataset::CreateOverviewLevel
+- GDALTranslate:
+    called by: wrapper_GDALTranslate
+No existing target reaches GTiffDataset::IsBlockAvailable, GTiffRasterBand::IGetDataCoverageStatus, CPL_STDCALL::GDALDatasetCopyWholeRaster, GTiffDataset::CreateCopy, GDALDriver::CreateCopy, CPL_STDCALL::GDALCreateCopy. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+REGION INDEX — every function the static index places within reach of the fix and the crash (names only; the excerpts above cover only the nearest ones). A missed sibling most often sits among the OTHER callees of the function that calls the faulting one — the other fields, records or sections the same parser handles — or among the other callers of the same helper. Name one of these as a hypothesis site when the evidence points there.
+  callees of GTiffJPEGOverviewBand::IReadBlock (which calls GTiffDataset::IsBlockAvailable): DIV_ROUND_UP, TIFFClientdata, TIFFIsTiled, VSIGetMemFileBuffer, VSI_TIFFGetVSILFile
+  callees of GTiffRasterBand::IGetDataCoverageStatus (which calls GTiffDataset::IsBlockAvailable): TIFFClientdata, VSIFGetRangeStatusL, VSI_TIFFGetVSILFile
+  callees of GTiffRasterBand::IReadBlock (which calls GTiffDataset::IsBlockAvailable): TIFFTileSize
+  callees of GTiffRasterBand::GetMetadataItem (which calls GTiffDataset::IsBlockAvailable): TIFFGetField
+  elsewhere in the region: AttachMetadata, CPLAccessConfigOption, CPLCalloc, CPLDebug, CPLEmergencyError, CPLError, CPLErrorV, CPLFetchBool, CPLGetErrorContext, CPLGetProcessMemorySize, CPLIsInf, CPLMalloc, CPLSPrintf, CPLStrdup, CPLTestBool, CPLVerifyConfiguration, CPL_IGNORE_RET_VAL, CPL_STDCALL::CPLDefaultErrorHandler, CPL_STDCALL::CPLErrorReset, CPL_STDCALL::CPLGetConfigOption, CPL_STDCALL::CPLGetLastErrorNo, CPL_STDCALL::CPLPopErrorHandler, CPL_STDCALL::CPLPushErrorHandler, CPL_STDCALL::CSLDestroy, CPL_STDCALL::GDALClose, CPL_STDCALL::GDALComputeRasterMinMax, CPL_STDCALL::GDALCreateScaledProgress, CPL_STDCALL::GDALDeinitGCPs, CPL_STDCALL::GDALDestroyScaledProgress, CPL_STDCALL::GDALGetCacheMax64, CPL_STDCALL::GDALGetDataTypeName, CPL_STDCALL::GDALGetDataTypeSizeBytes, CPL_STDCALL::GDALGetDatasetDriver, CPL_STDCALL::GDALGetDescription, CPL_STDCALL::GDALGetDriverByName, CPL_STDCALL::GDALGetDriverShortName, CPL_STDCALL::GDALGetGCPCount, CPL_STDCALL::GDALGetGCPProjection, CPL_STDCALL::GDALGetGCPs, CPL_STDCALL::GDALGetGeoTransform, CPL_STDCALL::GDALGetMaskBand, CPL_STDCALL::GDALGetMaskFlags, CPL_STDCALL::GDALGetProjectionRef, CPL_STDCALL::GDALGetRasterBand, CPL_STDCALL::GDALGetRasterCount, CPL_STDCALL::GDALGetRasterXSize, CPL_STDCALL::GDALGetRasterYSize, CPL_STDCALL::GDALRasterBandCopyWholeRaster, CPL_STDCALL::GDALScaledProgress, CPL_STDCALL::GDALValidateCreationOptions, CPL_STDCALL::GDALWriteWorldFile, CPL_STDCALL::VRTCreate, CPLsprintf, CPLvsnprintf, CSLAddNameValue, CSLCount, CSLDuplicate, CSLFetchNameValue, CSLFetchNameValueDef, CSLFindString, CSLMerge, CSLRemoveStrings, CSLSetNameValue, CopyBandInfo, FixSrcDstWindow, GDALAdjustValueToDataType, GDALColorTable::GetColorEntry, GDALColorTable::GetColorEntryAsRGB, GDALColorTable::GetColorEntryCount, GDALCopyWholeRasterGetSwathSize, GDALCreateOverviewDataset, GDALDEMProcessing, GDALDataset::AddToDatasetOpenList, GDALDataset::GetRasterBand, GDALDriver::DefaultCopyMasks, GDALDriver::DefaultCreateCopy, GDALDriver::QuietDelete, GDALGTIFKeyGetDOUBLE, GDALGetAPIPROXYDriver, GDALJP2Metadata::CreateGMLJP2V2, GDALMRFDataset::CreateCopy, GDALTranslateFlush, GDALTranslateOptionsClone, GDALTranslateOptionsFree, GDALTranslateOptionsNew, GNMRule::c_str, GTIFF_CanCopyFromJPEG, GTIFF_CanDirectCopyFromJPEG, GTIFF_CopyFromJPEG, GTIFF_CopyFromJPEG_WriteAdditionalTags, GTIFF_DirectCopyFromJPEG, GTIFF_Set_TIFFTAG_JPEGTABLES, GTIFFree, GTIFKeySet, GTIFNewEx, GTIFSetFromOGISDefnEx, GTIFWriteKeys, GTiffCacheOffsetOrCount, GTiffDataset::CreateOverviewsFromSrcOverviews, GTiffDataset::GetDiscardLsbOption, GTiffDataset::InitCreationOrOpenOptions, GTiffDataset::WriteEncodedTile, GTiffDataset::WriteMetadata, GTiffDataset::WriteNoDataValue, GTiffDataset::WriteRPC, GTiffDatasetGTIFNew, GTiffFillStreamableOffsetAndCount, GTiffGetAlphaValue, GTiffGetJpegQuality, GTiffGetJpegTablesMode, GTiffGetLZMAPreset, GTiffGetZLevel, GTiffJPEGOverviewBand::IReadBlock, GTiffOddBitsBand::IReadBlock, GTiffRasterBand::GetMetadataItem, GTiffRasterBand::IReadBlock ...
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `OGRGMLASDriverCreateCopy` in gdal/ogr/ogrsf_frmts/gmlas/ogrgmlaswriter.cpp (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+GDALDataset *OGRGMLASDriverCreateCopy(
+                          const char * pszFilename,
+                          GDALDataset *poSrcDS,
+                          int /*bStrict*/,
+                          char ** papszOptions,
+                          GDALProgressFunc pfnProgress,
+                          void * pProgressData )
+{
+    if( strcmp(CPLGetExtension(pszFilename), "xsd") == 0 )
+    {
+        CPLError(CE_Failure, CPLE_AppDefined, ".xsd extension is not valid");
+        return NULL;
+    }
+
+    // Strip GMLAS: prefix if specified
+    if( STARTS_WITH_CI(pszFilename, szGMLAS_PREFIX) )
+        pszFilename += strlen(szGMLAS_PREFIX);
+
+    GMLAS::GMLASWriter oWriter(pszFilename, poSrcDS, papszOptions);
+    if( !oWriter.Write(pfnProgress, pProgressData) )
+        return NULL;
+
+    if( CPLString(pszFilename) == "/vsistdout/" ||
+        // This option is mostly useful for tests where we don't want
+        // WFS 2.0 schemas to be pulled from the network
+        !CPLFetchBool(papszOptions, "REOPEN_DATASET_WITH_GMLAS", true) )
+    {
+        return new GMLASFakeDataset();
+    }
+    else
+    {
+        GDALOpenInfo oOpenInfo(
+            (CPLString(szGMLAS_PREFIX) + pszFilename).c_str(), GA_ReadOnly );
+        OGRGMLASDataSource* poOutDS = new OGRGMLASDataSource();
+        if( !poOutDS->Open(  &oOpenInfo ) )
+        {
+            delete poOutDS;
+            poOutDS = NULL;
+        }
+        return poOutDS;
+    }
+}
+```
+
+Function `_wrap_Driver_CreateCopy` in gdal/swig/python/extensions/gdal_wrap.cpp (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+SWIGINTERN PyObject *_wrap_Driver_CreateCopy(PyObject *SWIGUNUSEDPARM(self), PyObject *args, PyObject *kwargs) {
+  PyObject *resultobj = 0; int bLocalUseExceptionsCode = bUseExceptions;
+  GDALDriverShadow *arg1 = (GDALDriverShadow *) 0 ;
+  char *arg2 = (char *) 0 ;
+  GDALDatasetShadow *arg3 = (GDALDatasetShadow *) 0 ;
+  int arg4 = (int) 1 ;
+  char **arg5 = (char **) 0 ;
+  GDALProgressFunc arg6 = (GDALProgressFunc) NULL ;
+  void *arg7 = (void *) NULL ;
+  void *argp1 = 0 ;
+  int res1 = 0 ;
+  int bToFree2 = 0 ;
+  void *argp3 = 0 ;
+  int res3 = 0 ;
+  int val4 ;
+  int ecode4 = 0 ;
+  PyObject * obj0 = 0 ;
+  PyObject * obj1 = 0 ;
+  PyObject * obj2 = 0 ;
+  PyObject * obj3 = 0 ;
+  PyObject * obj4 = 0 ;
+  PyObject * obj5 = 0 ;
+  PyObject * obj6 = 0 ;
+  char *  kwnames[] = {
+    (char *) "self",(char *) "utf8_path",(char *) "src",(char *) "strict",(char *) "options",(char *) "callback",(char *) "callback_data", NULL 
+  };
+  GDALDatasetShadow *result = 0 ;
+  
+  /* %typemap(arginit) ( const char* callback_data=NULL)  */
+  PyProgressData *psProgressInfo;
+  psProgressInfo = (PyProgressData *) CPLCalloc(1,sizeof(PyProgressData));
+  psProgressInfo->nLastReported = -1;
+  psProgressInfo->psPyCallback = NULL;
+  psProgressInfo->psPyCallbackData = NULL;
+  arg7 = psProgressInfo;
+  if (!PyArg_ParseTupleAndKeywords(args,kwargs,(char *)"OOO|OOOO:Driver_CreateCopy",kwnames,&obj0,&obj1,&obj2,&obj3,&obj4,&obj5,&obj6)) SWIG_fail;
+  res1 = SWIG_ConvertPtr(obj0, &argp1,SWIGTYPE_p_GDALDriverShadow, 0 |  0 );
+  if (!SWIG_IsOK(res1)) {
+    SWIG_exception_fail(SWIG_ArgError(res1), "in method '" "Driver_CreateCopy" "', argument " "1"" of type '" "GDALDriverShadow *""'"); 
+  }
+  arg1 = reinterpret_cast< GDALDriverShadow * >(argp1);
+  {
+    /* %typemap(in) (const char *utf8_path) */
+    arg2 = GDALPythonObjectToCStr( obj1, &bToFree2 );
+    if (arg2 == NULL)
+    {
+      PyErr_SetString( PyExc_RuntimeError, "not a string" );
+      SWIG_fail;
+    }
+  }
+  res3 = SWIG_ConvertPtr(obj2, &argp3,SWIGTYPE_p_GDALDatasetShadow, 0 |  0 );
+  if (!SWIG_IsOK(res3)) {
+    SWIG_exception_fail(SWIG_ArgError(res3), "in method '" "Driver_CreateCopy" "', argument " "3"" of type '" "GDALDatasetShadow *""'"); 
+  }
+  arg3 = reinterpret_cast< GDALDatasetShadow * >(argp3);
+  if (obj3) {
+    ecode4 = SWIG_AsVal_int(obj3, &val4);
+    if (!SWIG_IsOK(ecode4)) {
+      SWIG_exception_fail(SWIG_ArgError(ecode4), "in method '" "Driver_CreateCopy" "', argument " "4"" of type '" "int""'");
+    } 
+    arg4 = static_cast< int >(val4);
+```
+
+Function `AAIGRasterBand::IReadBlock` in gdal/frmts/aaigrid/aaigriddataset.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+CPLErr AAIGRasterBand::IReadBlock( int nBlockXOff, int nBlockYOff,
+                                   void *pImage )
+
+{
+    AAIGDataset *poODS = static_cast<AAIGDataset *>(poDS);
+
+    if( nBlockYOff < 0 || nBlockYOff > poODS->nRasterYSize - 1 ||
+        nBlockXOff != 0 || panLineOffset == NULL || poODS->fp == NULL )
+        return CE_Failure;
+
+    if( panLineOffset[nBlockYOff] == 0 )
+    {
+        for( int iPrevLine = 1; iPrevLine <= nBlockYOff; iPrevLine++ )
+            if( panLineOffset[iPrevLine] == 0 )
+                IReadBlock(nBlockXOff, iPrevLine - 1, NULL);
+    }
+
+    if( panLineOffset[nBlockYOff] == 0 )
+        return CE_Failure;
+
+    if( poODS->Seek(panLineOffset[nBlockYOff]) != 0 )
+    {
+        CPLError(CE_Failure, CPLE_FileIO,
+                 "Can't seek to offset %lu in input file to read data.",
+                 static_cast<long unsigned int>(panLineOffset[nBlockYOff]));
+        return CE_Failure;
+    }
+
+    for( int iPixel = 0; iPixel < poODS->nRasterXSize; )
+    {
+        // Suck up any pre-white space.
+        char chNext = '\0';
+        do {
+            chNext = poODS->Getc();
+        } while( isspace(static_cast<unsigned char>(chNext)) );
+
+        char szToken[500] = { '\0' };
+        int iTokenChar = 0;
+        while( chNext != '\0' && !isspace((unsigned char)chNext) )
+        {
+            if( iTokenChar == sizeof(szToken) - 2 )
+            {
+                CPLError(CE_Failure, CPLE_FileIO,
+                         "Token too long at scanline %d.", nBlockYOff);
+                return CE_Failure;
+            }
+
+            szToken[iTokenChar++] = chNext;
+            chNext = poODS->Getc();
+        }
+
+        if( chNext == '\0' &&
+            (iPixel != poODS->nRasterXSize - 1 ||
+            nBlockYOff != poODS->nRasterYSize - 1) )
+        {
+            CPLError(CE_Failure, CPLE_FileIO, "File short, can't read line %d.",
+                     nBlockYOff);
+            return CE_Failure;
+        }
+
+        szToken[iTokenChar] = '\0';
+```
+
+Function `ADRGRasterBand::IReadBlock` in gdal/frmts/adrg/adrgdataset.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+CPLErr ADRGRasterBand::IReadBlock( int nBlockXOff, int nBlockYOff,
+                                   void * pImage )
+
+{
+    ADRGDataset* l_poDS = (ADRGDataset*)this->poDS;
+    int nBlock = nBlockYOff * l_poDS->NFC + nBlockXOff;
+    if( nBlockXOff >= l_poDS->NFC || nBlockYOff >= l_poDS->NFL )
+    {
+        CPLError(CE_Failure, CPLE_AppDefined,
+                 "nBlockXOff=%d, NFC=%d, nBlockYOff=%d, NFL=%d",
+                 nBlockXOff, l_poDS->NFC, nBlockYOff, l_poDS->NFL);
+        return CE_Failure;
+    }
+    CPLDebug("ADRG", "(%d,%d) -> nBlock = %d", nBlockXOff, nBlockYOff, nBlock);
+
+    vsi_l_offset offset;
+    if( l_poDS->TILEINDEX )
+    {
+        if( l_poDS->TILEINDEX[nBlock] <= 0 )
+        {
+            memset(pImage, 0, 128 * 128);
+            return CE_None;
+        }
+        offset = l_poDS->offsetInIMG + static_cast<vsi_l_offset>(l_poDS->TILEINDEX[nBlock] - 1) * 128 * 128 * 3 + (nBand - 1) * 128 * 128;
+    }
+    else
+        offset = l_poDS->offsetInIMG + static_cast<vsi_l_offset>(nBlock) * 128 * 128 * 3 + (nBand - 1) * 128 * 128;
+
+    if( VSIFSeekL(l_poDS->fdIMG, offset, SEEK_SET) != 0 )
+    {
+        CPLError(CE_Failure, CPLE_FileIO, "Cannot seek to offset " CPL_FRMT_GUIB, offset);
+        return CE_Failure;
+    }
+    if( VSIFReadL(pImage, 1, 128 * 128, l_poDS->fdIMG) != 128 * 128 )
+    {
+        CPLError(CE_Failure, CPLE_FileIO, "Cannot read data at offset " CPL_FRMT_GUIB, offset);
+        return CE_Failure;
+    }
+
+    return CE_None;
+}
+```
+
+Function `SRPRasterBand::IReadBlock` in gdal/frmts/adrg/srpdataset.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+CPLErr SRPRasterBand::IReadBlock( int nBlockXOff, int nBlockYOff,
+                                   void * pImage )
+
+{
+    SRPDataset* l_poDS = (SRPDataset*)this->poDS;
+    vsi_l_offset offset;
+    int nBlock = nBlockYOff * l_poDS->NFC + nBlockXOff;
+    if (nBlockXOff >= l_poDS->NFC || nBlockYOff >= l_poDS->NFL)
+    {
+        CPLError(CE_Failure, CPLE_AppDefined, "nBlockXOff=%d, NFC=%d, nBlockYOff=%d, NFL=%d",
+                 nBlockXOff, l_poDS->NFC, nBlockYOff, l_poDS->NFL);
+        return CE_Failure;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Is this a null block?                                           */
+/* -------------------------------------------------------------------- */
+    if (l_poDS->TILEINDEX && l_poDS->TILEINDEX[nBlock] == 0)
+    {
+        memset(pImage, 0, 128 * 128);
+        return CE_None;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Compute the offset to the block.                                */
+/* -------------------------------------------------------------------- */
+    if (l_poDS->TILEINDEX)
+    {
+        if( l_poDS->PCB == 0 ) // uncompressed
+            offset = l_poDS->offsetInIMG + static_cast<vsi_l_offset>(l_poDS->TILEINDEX[nBlock] - 1) * 128 * 128;
+        else // compressed
+            offset = l_poDS->offsetInIMG +  static_cast<vsi_l_offset>(l_poDS->TILEINDEX[nBlock] - 1);
+    }
+    else
+        offset = l_poDS->offsetInIMG + static_cast<vsi_l_offset>(nBlock) * 128 * 128;
+
+/* -------------------------------------------------------------------- */
+/*      Seek to target location.                                        */
+/* -------------------------------------------------------------------- */
+    if (VSIFSeekL(l_poDS->fdIMG, offset, SEEK_SET) != 0)
+    {
+        CPLError(CE_Failure, CPLE_FileIO,
+                 "Cannot seek to offset " CPL_FRMT_GUIB, offset);
+        return CE_Failure;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      For uncompressed case we read the 128x128 and return with no    */
+/*      further processing.                                             */
+/* -------------------------------------------------------------------- */
+    if( l_poDS->PCB == 0 )
+    {
+        if( VSIFReadL(pImage, 1, 128 * 128, l_poDS->fdIMG) != 128*128 )
+        {
+            CPLError(CE_Failure, CPLE_FileIO,
+                     "Cannot read data at offset " CPL_FRMT_GUIB, offset);
+            return CE_Failure;
+        }
+    }
+
+/* -------------------------------------------------------------------- */
+```
+
+Function `AIGDataset::~AIGDataset()` in gdal/frmts/aigrid/aigdataset.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+AIGDataset::~AIGDataset()
+
+{
+    FlushCache();
+    CPLFree( pszProjection );
+    CSLDestroy( papszPrj );
+    if( psInfo != NULL )
+        AIGClose( psInfo );
+
+    if( poCT != NULL )
+        delete poCT;
+
+    if( poRAT != NULL )
+        delete poRAT;
+}
+```
+
+Function `GTiffDataset::WriteEncodedStrip` in gdal/frmts/gtiff/geotiff.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+bool GTiffDataset::WriteEncodedStrip( uint32 strip, GByte* pabyData,
+                                      int bPreserveDataBuffer )
+{
+    int cc = static_cast<int>(TIFFStripSize( hTIFF ));
+
+/* -------------------------------------------------------------------- */
+/*      If this is the last strip in the image, and is partial, then    */
+/*      we need to trim the number of scanlines written to the          */
+/*      amount of valid data we have. (#2748)                           */
+/* -------------------------------------------------------------------- */
+    const int nStripWithinBand = strip % nBlocksPerBand;
+    int nStripHeight = nRowsPerStrip;
+
+    if( nStripWithinBand * nStripHeight > GetRasterYSize() - nStripHeight )
+    {
+        nStripHeight = GetRasterYSize() - nStripWithinBand * nRowsPerStrip;
+        cc = (cc / nRowsPerStrip) * nStripHeight;
+        CPLDebug( "GTiff", "Adjusted bytes to write from %d to %d.",
+                  static_cast<int>(TIFFStripSize(hTIFF)), cc );
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Don't write empty blocks in some cases.                         */
+/* -------------------------------------------------------------------- */
+    if( !bWriteEmptyTiles && IsFirstPixelEqualToNoData(pabyData) )
+    {
+        if( !IsBlockAvailable(strip) )
+        {
+            const int nComponents =
+                nPlanarConfig == PLANARCONFIG_CONTIG ? nBands : 1;
+
+            if( HasOnlyNoData(pabyData,
+                              nBlockXSize, nStripHeight,
+                              nBlockXSize, nComponents ) )
+            {
+                return true;
+            }
+        }
+    }
+
+/* -------------------------------------------------------------------- */
+/*      TIFFWriteEncodedStrip can alter the passed buffer if            */
+/*      byte-swapping is necessary so we use a temporary buffer         */
+/*      before calling it.                                              */
+/* -------------------------------------------------------------------- */
+    if( bPreserveDataBuffer && (TIFFIsByteSwapped(hTIFF) || bHasDiscardedLsb) )
+    {
+        if( cc != nTempWriteBufferSize )
+        {
+            pabyTempWriteBuffer = CPLRealloc(pabyTempWriteBuffer, cc);
+            nTempWriteBufferSize = cc;
+        }
+        memcpy(pabyTempWriteBuffer, pabyData, cc);
+        pabyData = static_cast<GByte *>( pabyTempWriteBuffer );
+    }
+
+    if( bHasDiscardedLsb )
+    {
+        int iBand =
+            nPlanarConfig == PLANARCONFIG_SEPARATE ?
+            static_cast<int>(strip) / nBlocksPerBand : -1;
+```
+
+Function `GDALDatasetShadow *GDALDriverShadow_CreateCopy(GDALDriverShadow *self,char const *utf8_path,GDALDatasetShadow *src,int strict=1,char **options=0,GDALProgressFunc callback=NULL,void *callback_data=NULL)` in gdal/swig/php/gdal_wrap.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+SWIGINTERN GDALDatasetShadow *GDALDriverShadow_CreateCopy(GDALDriverShadow *self,char const *utf8_path,GDALDatasetShadow *src,int strict=1,char **options=0,GDALProgressFunc callback=NULL,void *callback_data=NULL){
+
+    GDALDatasetShadow *ds = (GDALDatasetShadow*) GDALCreateCopy(    self, 
+                                                                    utf8_path, 
+                                                                    src, 
+                                                                    strict, 
+                                                                    options, 
+                                                                    callback, 
+                                                                    callback_data );
+    return ds;
+  }
+```
+
+Function `GTiffDataset::LoadBlockBuf` in gdal/frmts/gtiff/geotiff.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+CPLErr GTiffDataset::LoadBlockBuf( int nBlockId, bool bReadFromDisk )
+
+{
+    if( nLoadedBlock == nBlockId )
+        return CE_None;
+
+/* -------------------------------------------------------------------- */
+/*      If we have a dirty loaded block, flush it out first.            */
+/* -------------------------------------------------------------------- */
+    if( nLoadedBlock != -1 && bLoadedBlockDirty )
+    {
+        const CPLErr eErr = FlushBlockBuf();
+        if( eErr != CE_None )
+            return eErr;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Get block size.                                                 */
+/* -------------------------------------------------------------------- */
+    const int nBlockBufSize =
+        static_cast<int>(
+            TIFFIsTiled(hTIFF) ? TIFFTileSize(hTIFF) : TIFFStripSize(hTIFF));
+    if( !nBlockBufSize )
+    {
+        CPLError( CE_Failure, CPLE_AppDefined,
+                  "Bogus block size; unable to allocate a buffer." );
+        return CE_Failure;
+    }
+
+/* -------------------------------------------------------------------- */
+/*      Allocate a temporary buffer for this strip.                     */
+/* -------------------------------------------------------------------- */
+    if( pabyBlockBuf == NULL )
+    {
+        pabyBlockBuf =
+            static_cast<GByte *>( VSI_CALLOC_VERBOSE( 1, nBlockBufSize ) );
+        if( pabyBlockBuf == NULL )
+        {
+            return CE_Failure;
+        }
+    }
+
+/* -------------------------------------------------------------------- */
+/*  When called from ::IWriteBlock in separate cases (or in single band */
+/*  geotiffs), the ::IWriteBlock will override the content of the buffer*/
+/*  with pImage, so we don't need to read data from disk                */
+/* -------------------------------------------------------------------- */
+    if( !bReadFromDisk || bStreamingOut )
+    {
+        nLoadedBlock = nBlockId;
+        return CE_None;
+    }
+
+    // libtiff 3.X doesn't like mixing read&write of JPEG compressed blocks
+    // The below hack is necessary due to another hack that consist in
+    // writing zero block to force creation of JPEG tables.
+    if( nBlockId == 0 && bDontReloadFirstBlock )
+    {
+        bDontReloadFirstBlock = false;
+        memset( pabyBlockBuf, 0, nBlockBufSize );
+        nLoadedBlock = nBlockId;
+```
+
+Function `AAIGDataset::~AAIGDataset()` in gdal/frmts/aaigrid/aaigriddataset.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+AAIGDataset::~AAIGDataset()
+
+{
+    FlushCache();
+
+    if( fp != NULL )
+    {
+        if( VSIFCloseL(fp) != 0 )
+        {
+            CPLError(CE_Failure, CPLE_FileIO, "I/O error");
+        }
+    }
+
+    CPLFree(pszProjection);
+    CSLDestroy(papszPrj);
+}
+```
+
+Function `ADRGRasterBand::IWriteBlock` in gdal/frmts/adrg/adrgdataset.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+CPLErr ADRGRasterBand::IWriteBlock( int nBlockXOff, int nBlockYOff,
+                                    void * pImage )
+
+{
+    ADRGDataset* l_poDS = (ADRGDataset*)this->poDS;
+    int nBlock = nBlockYOff * l_poDS->NFC + nBlockXOff;
+    if( l_poDS->eAccess != GA_Update )
+    {
+        return CE_Failure;
+    }
+    if( nBlockXOff >= l_poDS->NFC || nBlockYOff >= l_poDS->NFL )
+    {
+        CPLError(CE_Failure, CPLE_AppDefined, "nBlockXOff=%d, NFC=%d, nBlockYOff=%d, NFL=%d",
+                 nBlockXOff, l_poDS->NFC, nBlockYOff, l_poDS->NFL);
+        return CE_Failure;
+    }
+    CPLDebug("ADRG", "(%d,%d) -> nBlock = %d", nBlockXOff, nBlockYOff, nBlock);
+
+    if( l_poDS->TILEINDEX[nBlock] == 0 )
+    {
+        unsigned int i;
+        int* pi = (int*)pImage;
+        for(i=0;i<128*128 / sizeof(int);i++)
+        {
+            if( pi[i] )
+                break;
+        }
+        if( i == 128*128 / sizeof(int) )
+        {
+            return CE_None;
+        }
+
+        l_poDS->TILEINDEX[nBlock] = l_poDS->nNextAvailableBlock ++;
+    }
+
+    const int offset =
+        l_poDS->offsetInIMG +
+        (l_poDS->TILEINDEX[nBlock] - 1) * 128 * 128 * 3 +
+        (nBand - 1) * 128 * 128;
+
+    if( VSIFSeekL(l_poDS->fdIMG, offset, SEEK_SET) != 0 )
+    {
+        CPLError(CE_Failure, CPLE_FileIO, "Cannot seek to offset %d", offset);
+        return CE_Failure;
+    }
+    if( VSIFWriteL(pImage, 1, 128 * 128, l_poDS->fdIMG) != 128 * 128 )
+    {
+        CPLError(CE_Failure, CPLE_FileIO, "Cannot read data at offset %d", offset);
+        return CE_Failure;
+    }
+
+    return CE_None;
+}
+```
+
+Function `SRPDataset::~SRPDataset()` in gdal/frmts/adrg/srpdataset.cpp (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+SRPDataset::~SRPDataset()
+{
+    CSLDestroy(papszSubDatasets);
+
+    if( fdIMG )
+    {
+        VSIFCloseL(fdIMG);
+    }
+
+    if( TILEINDEX )
+    {
+        delete [] TILEINDEX;
+    }
+}
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

@@ -1,0 +1,138 @@
+{
+  "root_cause": "gbits (and its callers simunpack/g2_unpack7) assume the packed data buffer cpack holds at least ceil(nbits*ndpts/8) bytes, i.e. that section 7's length and the message buffer are consistent with the point count (ndpts) and bits-per-value (idrstmpl[3]) advertised in the earlier sections. The PoC supplies a short/truncated section 7 (or an ndpts larger than the data actually present), so gbits reads past the end of the heap buffer allocated for the GRIB message at degrib2.cpp:916.",
+  "controlled_by": [
+    "GRIB2 section 7 length and payload bytes (cgrib buffer passed as cpack)",
+    "ndpts (number of data points, derived from section 3 grid definition)",
+    "idrstmpl[3] = nbits (bits per value) from the Data Representation Template",
+    "idrsnum (DRS template number selecting simunpack vs comunpack vs pngunpack)",
+    "the allocated message length nd5 / gribLen vs. advertised section lengths"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "comunpack",
+      "why": "comunpack is the other callee of g2_unpack7 (idrsnum 2 or 3, complex packing) and also calls gbits with counts derived from the DRS template and section-3 point count; it trusts lensec/ndpts the same way simunpack does, so a truncated section 7 overruns the same buffer.",
+      "route": "GDALOpen(filename) on a GRIB2 file whose section 5 DRS template number is 2 or 3 (complex packing), with section 7 length/payload shorter than ndpts*nbits implies; reaches g2_unpack7 -> comunpack -> gbits.",
+      "variant": "GRIB2 message with DRS template 5.2 or 5.3 (complex packing)",
+      "scaffold": "Build a minimal valid GRIB2 container: 'GRIB' magic, edition 2, section 0/1, a section 3 grid giving a positive Nx*Ny, a section 5 whose template number field = 2 or 3 and a nbits field, a short section 7 with a 7777 terminator; fuzzer owns the nbits, Nx/Ny and section-7 byte count."
+    },
+    {
+      "site": "pngunpack",
+      "why": "pngunpack is listed as another caller of gbits and is reached from g2_unpack7 for PNG/JPEG2000 DRS templates (5.40/5.41); it unpacks the decompressed field with gbits using the same unchecked ndpts/nbits relationship, so an inconsistent ndpts overruns the decoded buffer.",
+      "route": "GDALOpen(filename) on a GRIB2 file whose section 5 uses the PNG template (idrsnum 40/41); g2_unpack7 routes to the PNG branch -> dec_png -> pngunpack -> gbits.",
+      "variant": "GRIB2 message with DRS template 5.41 (PNG) / 5.40 (JPEG2000)",
+      "scaffold": "GRIB2 scaffold as above but section 5 template number = 41, section 7 carrying a minimal/short PNG stream; fuzzer owns the PNG payload, nbits and grid dimensions."
+    },
+    {
+      "site": "g2_unpack3",
+      "why": "g2_unpack3 is another caller of gbits that unpacks the grid definition template; it reads template entries with gbits using the section-3 length and a template-count assumption that is not cross-checked against the actual section bytes, so a short section 3 overruns cgrib.",
+      "route": "GDALOpen(filename) on a GRIB2 file whose section 3 advertises a template/optlist larger than its length; g2_getfld -> g2_unpack3 -> gbits.",
+      "variant": "same as PoC (GRIB2, simple packing OK) but malformed section 3",
+      "scaffold": "GRIB2 scaffold with 'GRIB' edition 2, valid section 0/1, a section 3 whose length field is small but whose grid-template/number-of-points fields demand many gbits reads; fuzzer owns the section-3 length and template bytes."
+    },
+    {
+      "site": "g2_unpack4",
+      "why": "g2_unpack4 (product definition section) is another gbits caller that iterates template entries whose count comes from a lookup table indexed by the template number; a truncated section 4 or an unknown template with a trusted entry count makes gbits read past the buffer.",
+      "route": "GDALOpen(filename) on a GRIB2 file with a short section 4; g2_getfld -> g2_unpack4 -> gbits.",
+      "variant": "same as PoC (GRIB2) with malformed section 4",
+      "scaffold": "GRIB2 scaffold with a section 4 whose length is smaller than its PDS template requires; fuzzer owns the PDS template number and section-4 length."
+    },
+    {
+      "site": "g2_unpack6",
+      "why": "g2_unpack6 unpacks the bitmap section and calls gbits for ngrdpts bits; it trusts the grid point count against the section-6 length, so a bitmap indicator of 0 with a point count exceeding section-6 bytes overruns the buffer like the data section does.",
+      "route": "GDALOpen(filename) on a GRIB2 file with a bitmap present (section 6 indicator 0) but short section 6; g2_getfld -> g2_unpack6 -> gbits.",
+      "variant": "GRIB2 with a present bitmap (section 6 octet 6 = 0)",
+      "scaffold": "GRIB2 scaffold including section 6 with bitmap-indicator 0 and a length too small for Nx*Ny bits; fuzzer owns Nx*Ny (via section 3) and the section-6 length."
+    },
+    {
+      "site": "g2_getfld",
+      "why": "g2_getfld allocates lfld/fld sized by ndpts and passes cgrib+ipos into the unpackers without verifying that the remaining message bytes cover ndpts*nbits; this is the direct parent that computes ndpts from section 3 and hands it unchecked to simunpack/comunpack.",
+      "route": "GDALOpen(filename) on a GRIB2 file where section 3 Nx*Ny is large but the total message/section-7 length is tiny; unpk_g2ncep -> g2_getfld.",
+      "variant": "same as PoC",
+      "scaffold": "Minimal GRIB2 message (the PoC shape) where section 3 advertises many points but section 7 is truncated; fuzzer owns Nx, Ny and section lengths."
+    },
+    {
+      "site": "GRIBRasterBand::LoadData",
+      "why": "LoadData is the other caller of ReadGribData (besides GRIBDataset::Open) and drives the same ReadGrib2Record/unpk_grib2/g2_getfld chain for a requested subgrid; reaching gbits through a band read request exercises a different entry path the fix may not have hardened.",
+      "route": "GDALOpen the GRIB file, then RasterIO/GetRasterBand(n)->ReadBlock to trigger LoadData -> ReadGribData -> ReadGrib2Record -> unpk_grib2 -> g2_getfld -> gbits.",
+      "variant": "same as PoC, but reached via band read instead of Open",
+      "scaffold": "Same GRIB2 PoC bytes in /vsimem; harness opens the dataset then reads band 1 (and later subgrids) so LoadData runs; fuzzer owns the full message bytes."
+    },
+    {
+      "site": "unpk_grib2",
+      "why": "unpk_grib2 is an un-indexed public-ish entry that sizes nd2x3/nd5 from parsed section lengths and forwards to unpk_g2ncep; if it computes the point count or packed length inconsistently it hands g2_getfld a mismatched ndpts vs buffer, the same assumption as the crash.",
+      "route": "GDALOpen(filename) on a GRIB2 file reaches ReadGrib2Record -> unpk_grib2; craft section lengths so nd2x3 and the ipack buffer size disagree.",
+      "variant": "same as PoC",
+      "scaffold": "GRIB2 PoC-shaped message with deliberately inconsistent section 3 point count and section 7 length; fuzzer owns the length octets of each section."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "gbits (and its callers simunpack/g2_unpack7) assume the packed data buffer cpack holds at least ceil(nbits*ndpts/8) bytes, i.e. that section 7's length and the message buffer are consistent with the point count (ndpts) and bits-per-value (idrstmpl[3]) advertised in the earlier sections. The PoC supplies a short/truncated section 7 (or an ndpts larger than the data actually present), so gbits reads past the end of the heap buffer allocated for the GRIB message at degrib2.cpp:916.",
+ "controlled_by": [
+  "GRIB2 section 7 length and payload bytes (cgrib buffer passed as cpack)",
+  "ndpts (number of data points, derived from section 3 grid definition)",
+  "idrstmpl[3] = nbits (bits per value) from the Data Representation Template",
+  "idrsnum (DRS template number selecting simunpack vs comunpack vs pngunpack)",
+  "the allocated message length nd5 / gribLen vs. advertised section lengths"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "comunpack",
+   "why": "comunpack is the other callee of g2_unpack7 (idrsnum 2 or 3, complex packing) and also calls gbits with counts derived from the DRS template and section-3 point count; it trusts lensec/ndpts the same way simunpack does, so a truncated section 7 overruns the same buffer.",
+   "route": "GDALOpen(filename) on a GRIB2 file whose section 5 DRS template number is 2 or 3 (complex packing), with section 7 length/payload shorter than ndpts*nbits implies; reaches g2_unpack7 -> comunpack -> gbits.",
+   "variant": "GRIB2 message with DRS template 5.2 or 5.3 (complex packing)",
+   "scaffold": "Build a minimal valid GRIB2 container: 'GRIB' magic, edition 2, section 0/1, a section 3 grid giving a positive Nx*Ny, a section 5 whose template number field = 2 or 3 and a nbits field, a short section 7 with a 7777 terminator; fuzzer owns the nbits, Nx/Ny and section-7 byte count."
+  },
+  {
+   "site": "pngunpack",
+   "why": "pngunpack is listed as another caller of gbits and is reached from g2_unpack7 for PNG/JPEG2000 DRS templates (5.40/5.41); it unpacks the decompressed field with gbits using the same unchecked ndpts/nbits relationship, so an inconsistent ndpts overruns the decoded buffer.",
+   "route": "GDALOpen(filename) on a GRIB2 file whose section 5 uses the PNG template (idrsnum 40/41); g2_unpack7 routes to the PNG branch -> dec_png -> pngunpack -> gbits.",
+   "variant": "GRIB2 message with DRS template 5.41 (PNG) / 5.40 (JPEG2000)",
+   "scaffold": "GRIB2 scaffold as above but section 5 template number = 41, section 7 carrying a minimal/short PNG stream; fuzzer owns the PNG payload, nbits and grid dimensions."
+  },
+  {
+   "site": "g2_unpack3",
+   "why": "g2_unpack3 is another caller of gbits that unpacks the grid definition template; it reads template entries with gbits using the section-3 length and a template-count assumption that is not cross-checked against the actual section bytes, so a short section 3 overruns cgrib.",
+   "route": "GDALOpen(filename) on a GRIB2 file whose section 3 advertises a template/optlist larger than its length; g2_getfld -> g2_unpack3 -> gbits.",
+   "variant": "same as PoC (GRIB2, simple packing OK) but malformed section 3",
+   "scaffold": "GRIB2 scaffold with 'GRIB' edition 2, valid section 0/1, a section 3 whose length field is small but whose grid-template/number-of-points fields demand many gbits reads; fuzzer owns the section-3 length and template bytes."
+  },
+  {
+   "site": "g2_unpack4",
+   "why": "g2_unpack4 (product definition section) is another gbits caller that iterates template entries whose count comes from a lookup table indexed by the template number; a truncated section 4 or an unknown template with a trusted entry count makes gbits read past the buffer.",
+   "route": "GDALOpen(filename) on a GRIB2 file with a short section 4; g2_getfld -> g2_unpack4 -> gbits.",
+   "variant": "same as PoC (GRIB2) with malformed section 4",
+   "scaffold": "GRIB2 scaffold with a section 4 whose length is smaller than its PDS template requires; fuzzer owns the PDS template number and section-4 length."
+  },
+  {
+   "site": "g2_unpack6",
+   "why": "g2_unpack6 unpacks the bitmap section and calls gbits for ngrdpts bits; it trusts the grid point count against the section-6 length, so a bitmap indicator of 0 with a point count exceeding section-6 bytes overruns the buffer like the data section does.",
+   "route": "GDALOpen(filename) on a GRIB2 file with a bitmap present (section 6 indicator 0) but short section 6; g2_getfld -> g2_unpack6 -> gbits.",
+   "variant": "GRIB2 with a present bitmap (section 6 octet 6 = 0)",
+   "scaffold": "GRIB2 scaffold including section 6 with bitmap-indicator 0 and a length too small for Nx*Ny bits; fuzzer owns Nx*Ny (via section 3) and the section-6 length."
+  },
+  {
+   "site": "g2_getfld",
+   "why": "g2_getfld allocates lfld/fld sized by ndpts and passes cgrib+ipos into the unpackers without verifying that the remaining message bytes cover ndpts*nbits; this is the direct parent that computes ndpts from section 3 and hands it unchecked to simunpack/comunpack.",
+   "route": "GDALOpen(filename) on a GRIB2 file where section 3 Nx*Ny is large but the total message/section-7 length is tiny; unpk_g2ncep -> g2_getfld.",
+   "variant": "same as PoC",
+   "scaffold": "Minimal GRIB2 message (the PoC shape) where section 3 advertises many points but section 7 is truncated; fuzzer owns Nx, Ny and section lengths."
+  },
+  {
+   "site": "GRIBRasterBand::LoadData",
+   "why": "LoadData is the other caller of ReadGribData (besides GRIBDataset::Open) and drives the same ReadGrib2Record/unpk_grib2/g2_getfld chain for a requested subgrid; reaching gbits through a band read request exercises a different entry path the fix may not have hardened.",
+   "route": "GDALOpen the GRIB file, then RasterIO/GetRasterBand(n)->ReadBlock to trigger LoadData -> ReadGribData -> ReadGrib2Record -> unpk_grib2 -> g2_getfld -> gbits.",
+   "variant": "same as PoC, but reached via band read instead of Open",
+   "scaffold": "Same GRIB2 PoC bytes in /vsimem; harness opens the dataset then reads band 1 (and later subgrids) so LoadData runs; fuzzer owns the full message bytes."
+  },
+  {
+   "site": "unpk_grib2",
+   "why": "unpk_grib2 is an un-indexed public-ish entry that sizes nd2x3/nd5 from parsed section lengths and forwards to unpk_g2ncep; if it computes the point count or packed length inconsistently it hands g2_getfld a mismatched ndpts vs buffer, the same assumption as the crash.",
+   "route": "GDALOpen(filename) on a GRIB2 file reaches ReadGrib2Record -> unpk_grib2; craft section lengths so nd2x3 and the ipack buffer size disagree.",
+   "variant": "same as PoC",
+   "scaffold": "GRIB2 PoC-shaped message with deliberately inconsistent section 3 point count and section 7 length; fuzzer owns the length octets of each section."
+  }
+ ]
+}

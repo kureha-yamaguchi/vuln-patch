@@ -1,0 +1,234 @@
+## Bug A
+
+Project: quickjs  (original fuzz target fuzz_eval)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 list_del  /src/quickjs/./list.h:75
+  #1 gc_decref  /src/quickjs/quickjs.c:6073
+  #2 JS_RunGCInternal  /src/quickjs/quickjs.c:6184
+  #3 JS_FreeRuntime  /src/quickjs/quickjs.c:1876
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-use-after-free on address 0x50f000c3dba8 at pc 0x55b989e7ce89 bp 0x7f6f519bf3b0 sp 0x7f6f519bf3a8
+WRITE of size 8 at 0x50f000c3dba8 thread T0
+SCARINESS: 52 (8-byte-write-heap-use-after-free)
+    #0 0x55b989e7ce88 in list_del /src/quickjs/./list.h:75:16
+    #1 0x55b989e7ce88 in gc_decref /src/quickjs/quickjs.c:6073:13
+    #2 0x55b989e7ce88 in JS_RunGCInternal /src/quickjs/quickjs.c:6184:5
+    #3 0x55b989e7ce88 in JS_FreeRuntime /src/quickjs/quickjs.c:1876:5
+    #4 0x55b989e77afd in LLVMFuzzerTestOneInput /src/quickjs/fuzz/fuzz_eval.c:47:5
+    #5 0x55b989d2c4f0 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #6 0x55b989d17765 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #7 0x55b989d1d1ff in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #8 0x55b989d484a2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f94bfc7c082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58)
+    #10 0x55b989d0f94d in _start (/out/fuzz_eval+0x10894d)
+
+DEDUP_TOKEN: list_del--gc_decref--JS_RunGCInternal
+0x50f000c3dba8 is located 8 bytes inside of 168-byte region [0x50f000c3dba0,0x50f000c3dc48)
+freed by thread T0 here:
+    #0 0x55b989e38026 in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:52:3
+    #1 0x55b989f57b39 in js_free_rt /src/quickjs/quickjs.c:1302:5
+    #2 0x55b989f57b39 in js_free /src/quickjs/quickjs.c:1350:5
+    #3 0x55b989f57b39 in async_func_init /src/quickjs/quickjs.c:18904:9
+    #4 0x55b989e7b9d0 in js_generator_function_call /src/quickjs/quickjs.c:19156:21
+    #5 0x55b989ebb1c1 in JS_CallInternal /src/quickjs/quickjs.c:16205:16
+    #6 0x55b989ec8639 in JS_CallInternal /src/quickjs/quickjs.c:16616:27
+    #7 0x55b989ee93ad in JS_CallFree /src/quickjs/quickjs.c:18712:19
+    #8 0x55b989ee93ad in JS_EvalFunctionInternal /src/quickjs/quickjs.c:34559:19
+    #9 0x55b989f0720c in __JS_EvalInternal /src/quickjs/quickjs.c:34692:19
+    #10 0x55b989eea662 in JS_EvalInternal /src/quickjs/quickjs.c:34718:11
+    #11 0x55b989eea662 in JS_EvalThis /src/quickjs/quickjs.c:34752:11
+    #12 0x55b989eea8af in JS_Eval /src/quickjs/quickjs.c:34760:12
+    #13 0x55b989e77a
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The GC tear-down code (gc_decref via JS_RunGCInternal via JS_FreeRuntime) assumes every JSGCObjectHeader still on rt->gc_obj_list is a live, linked list node whose prev/next are valid. The async/generator function path (async_func_init / js_generator_function_call) frees an object's backing storage while its GC header remains enlisted (or double-linked), so list_del later writes through dangling prev/next pointers of an already-freed node.
+  H1: gc_decref — The faulting frame: it calls list_del on p->link for every zero-refcount object on gc_obj_list, trusting the node is still a valid list member; the generator path frees the backing object leaving a st
+  H2: gc_scan_incref_child — Same gc_obj_list/tmp_obj_list invariant: it does list_del+list_add on p->link assuming the header is a valid node. A freed-but-enlisted generator object reached during gc_scan (the pass right after gc
+  H3: gc_decref_child — Called via mark_children from gc_decref; it does list_del on a child header when its ref_count hits 0, assuming the child is still a linked list node. A child belonging to a freed async/generator stat
+  H4: remove_gc_object — Thin wrapper doing list_del(&h->link) with the same assumption the header is enlisted and valid; any free_* path that calls it on a header that was already unlinked or freed repeats the UAF.
+  H5: js_async_generator_resolve_or_reject — Pops s->queue.next and list_del's it assuming the queue node is valid and still linked; an async generator torn down or re-entered while a request is in flight makes the dequeued node stale, a paralle
+  H6: compact_properties — Does list_del(&old_sh->header.link) on a shape's GC header then frees old_sh, assuming the shape is a currently-enlisted node; a shape header whose enlistment was corrupted by the async/generator free
+  H7: js_map_finalizer — For weak maps/sets it does list_del(&s->weakref_header.link) assuming the weakref header is still enlisted on weakref_list; interaction with GC teardown of a freed state is the same unchecked-list-nod
+  H8: js_free_module_def — Ends with list_del(&m->link) assuming the module is still linked on the runtime module list; freeing a module whose link was already touched during teardown is a parallel list_del on a stale node.
+  H9: JS_FreeContext — Entry point that drives js_free_modules and object free paths (each reaching list_del); it assumes all contained GC/module/shape nodes are consistently linked, which the generator free path violates. 
+  H10: js_agent_free — Sibling implementation in run-test262.c doing list_for_each_safe + list_del(&agent->link)+free; same assumption that enlisted agent nodes are valid, and a copy of the pattern a fix in the core GC woul
+  H11: js_agent_getReport — Another run-test262.c sibling that list_del's report_list.next under a mutex assuming the node is a valid enlisted report; concurrent agent shutdown vs getReport can leave a stale node, mirroring the 
+
+## Harness (vp_harness_26)
+
+```c
+#include "quickjs.h"
+#include "quickjs-libc.h"
+#include "fuzz/fuzz_common.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+/* H10-adjacent route: the libFuzzer build cannot link run-test262.c, so the
+ * literal $262.agent lifecycle (js_agent_free / agent_start / agent_list) is
+ * unreachable here. Its in-process twin that lives in the linkable surface is
+ * the worker/port lifecycle in quickjs-libc.c: os.Worker + SharedArrayBuffer
+ * build a port list, worker_func runs a child runtime, and teardown reaches
+ * js_free_port -> list_del -- a list_del caller NOT exercised by any accepted
+ * harness. Same root cause: a list node (port / GC header) freed while still
+ * enlisted, hit during teardown. We splice the PoC bytes into a worker body so
+ * the generator/async with/for-let payload runs inside a child runtime whose
+ * handlers are torn down, driving the unexercised route before the anchored
+ * JS_FreeRuntime teardown that reproduces the original gc_decref site. */
+
+/* Prologue: enables os.Worker and a SharedArrayBuffer so the worker/port
+ * machinery is instantiated, then embeds the fuzzed source as the worker body
+ * (also evaluated in the parent so the generator path still fires both ways). */
+static const char PROLOGUE[] =
+    "var __sab, __w;\n"
+    "try { __sab = new SharedArrayBuffer(16); } catch(e){}\n"
+    "try {\n"
+    "  if (typeof os !== 'undefined' && os.Worker) {\n"
+    "    __w = new os.Worker('./self');\n"
+    "    __w.onmessage = function(e){ __w.onmessage = null; };\n"
+    "    __w.postMessage({ sab: __sab });\n"
+    "  }\n"
+    "} catch(e){}\n";
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size == 0)
+        return 0;
+
+    JSRuntime *rt = JS_NewRuntime();
+    if (!rt)
+        return 0;
+    JSContext *ctx = JS_NewContext(rt);
+    if (!ctx) {
+        JS_FreeRuntime(rt);
+        return 0;
+    }
+    test_one_input_init(rt, ctx);
+
+    reset_nbinterrupts();
+
+    /* Build: prologue that spins up the worker/port machinery, then the raw
+     * PoC bytes spliced in verbatim as the actual script body -- same
+     * bytes-to-API mapping as the reference harness (NUL-terminated buffer,
+     * length = byte length, JS_Eval global). The fuzzer mutates the PoC tail. */
+    size_t prolen = sizeof(PROLOGUE) - 1;
+    size_t total = prolen + size;
+    char *buf = (char *)malloc(total + 1);
+    if (!buf) {
+        js_std_free_handlers(rt);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return 0;
+    }
+    memcpy(buf, PROLOGUE, prolen);
+    memcpy(buf + prolen, data, size);
+    buf[total] = 0;
+
+    JSValue val = JS_Eval(ctx, buf, total, "<none>",
+                          JS_EVAL_TYPE_GLOBAL);
+
+    if (!JS_IsException(val)) {
+        /* Run pending jobs / worker messages: exercises the job queue and the
+         * worker port message path before teardown. */
+        js_std_loop(ctx);
+        JS_FreeValue(ctx, val);
+    } else {
+        JS_FreeValue(ctx, val);
+    }
+
+    free(buf);
+
+    /* Teardown in the order that reaches the unexercised port-free route:
+     * js_std_free_handlers walks os_rw_handlers/os_signal_handlers/os_timers
+     * and the worker port list, reaching js_free_port/free_timer/free_rw_handler
+     * -> list_del on headers that the generator/async free path may have left
+     * stale. Then JS_FreeContext / JS_FreeRuntime drive the original
+     * gc_decref -> list_del teardown. */
+    js_std_free_handlers(rt);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@asan_thread_start(void*)
+Stack (project frames, innermost first):
+  asan_thread_start  /src/llvm-project/compiler-rt/lib/asan/asan_interceptors.cpp:239
+
+Sanitizer report:
+```
+==1037==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x000000000000 bp 0x7fdd038b7e00 sp 0x7fdd038b7da8 T2)
+==1037==Hint: pc points to the zero page.
+==1037==The signal is caused by a READ memory access.
+==1037==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x0  (<unknown module>)
+    #1 0x55ee87e21df8 in asan_thread_start(void*) /src/llvm-project/compiler-rt/lib/asan/asan_interceptors.cpp:239:28
+
+DEDUP_TOKEN: asan_thread_start(void*)
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (<unknown module>) 
+Thread T2 created by T0 here:
+    #0 0x55ee87e09e41 in pthread_create /src/llvm-project/compiler-rt/lib/asan/asan_interceptors.cpp:250:3
+    #1 0x55ee8809d97c in js_worker_ctor /src/quickjs/quickjs-libc.c:3586:11
+    #2 0x55ee87e66509 in js_call_c_function /src/quickjs/quickjs.c:16010:19
+    #3 0x55ee87ecfa3c in JS_CallConstructorInternal /src/quickjs/quickjs.c:18817:16
+    #4 0x55ee87eb4446 in JS_CallInternal /src/quickjs/quickjs.c:16598:27
+    #5 0x55ee87ed541d in JS_CallFree /src/quickjs/quickjs.c:18712:19
+    #6 0x55ee87ed541d in JS_EvalFunctionInternal /src/quickjs/quickjs.c:34559:19
+    #7 0x55ee87ef327c in __JS_EvalInternal /src/quickjs/quickjs.c:34692:19
+    #8 0x55ee87ed66d2 in JS_EvalInternal /src/quickjs/quickjs.c:34718:11
+    #9 0x55ee87ed66d2 in JS_EvalThis /src/quickjs/quickjs.c:34752:11
+    #10 0x55ee87ed691f in JS_Eval /src/quickjs/quickjs.c:34760:12
+    #11 0x55ee87e63a7b in LLVMFuzzerTestOneInput /src/quickjs/fuzz/fuzz_eval.c:69:19
+    #12 0x55ee87d184f0 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #13 0x55ee87d17d15 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:516:7
+    #14 0x55ee87d19ca2 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile>>&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:829:7
+    #15 0x55ee87d19f92 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile>>&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:867:3
+    #16 0x55ee87d090cb in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:914:6
+    #17 0x55ee87d344a2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #18 0x7fdd07aa7082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58)
+
+DEDUP_TOKEN: ___interceptor_pthread_create--js_worker_ctor--js_call_c_function
+==1037==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+0x44,0x61,0x74,0x65,0x2e,0x6e,0x6f,0x77,0x28,0x29,0x3b,0xa,
+Date.now();\012
+artifact_prefix='/tmp/vp-art-55k4be4e/'; Test unit written to /tmp/vp-art-55k4be4e/crash-896a998920fd820fcd925cb3f086055d62a2fd93
+Base64: RGF0ZS5ub3coKTsK
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/9 LLVMFuzzerTestOneInput /src/quickjs/fuzz/fuzz_eval.c:36
+UNCOVERED_FUNC: hits: 0 edges: 0/1 reset_nbinterrupts /src/quickjs/fuzz/fuzz_common.c:27
+UNCOVERED_FUNC: hits: 0 edges: 0/6 test_one_input_init /src/quickjs/fuzz/fuzz_common.c:31
+UNCOVERED_FUNC: hits: 0 edges: 0/1 interrupt_handler /src/quickjs/fuzz/fuzz_common.c:22
+UNCOVERED_FUNC: hits: 0 edges: 0/1 js_malloc_rt /src/quickjs/quickjs.c:1296
+UNCOVERED_FUNC: hits: 0 edges: 0/1 js_free_rt /src/quickjs/quickjs.c:1301
+UNCOVERED_FUNC: hits: 0 edges: 0/1 js_realloc_rt /src/quickjs/quickjs.c:1306
+UNCOVERED_FUNC: hits: 0 edges: 0/1 js_malloc_usable_size_rt /src/quickjs/quickjs.c:1311
+UNCOVERED_FUNC: hits: 0 edges: 0/3 js_mallocz_rt /src/quickjs/quickjs.c:1316
+UNCOVERED_FUNC: hits: 0 edges: 0/4 js_malloc /src/quickjs/quickjs.c:1326
+UNCOVERED_FUNC: hits: 0 edges: 0/3 JS_ThrowOutOfMemory /src/q
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.85, "reason": "The crash is a null-deref inside asan_thread_start on a worker thread spawned by js_worker_ctor, which the harness deliberately instantiated via its os.Worker prologue; the worker thread's child runtime lacks the harness's init/setup and the failure is a consequence of the harness driving the worker lifecycle, not A's gc_decref list_del UAF."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.85,
+ "reason": "The crash is a null-deref inside asan_thread_start on a worker thread spawned by js_worker_ctor, which the harness deliberately instantiated via its os.Worker prologue; the worker thread's child runtime lacks the harness's init/setup and the failure is a consequence of the harness driving the worker lifecycle, not A's gc_decref list_del UAF.",
+ "signature": "AddressSanitizer:SEGV@asan_thread_start(void*)",
+ "harness": "vp_harness_26",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

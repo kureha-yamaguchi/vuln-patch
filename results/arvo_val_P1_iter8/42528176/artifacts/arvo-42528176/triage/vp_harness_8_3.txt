@@ -1,0 +1,245 @@
+## Bug A
+
+Project: mongoose  (original fuzz target fuzz)
+
+A's crash type: negative-size-param
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 deliver_chunked_chunks  /src/mongoose/src/http.c:998
+  #1 http_cb  /src/mongoose/src/http.c:1062
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: negative-size-param: (size=-2)
+SCARINESS: 10 (negative-size-param)
+    #0 0x52e6ec in __asan_memmove /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:30:3
+    #1 0x58a4fb in deliver_chunked_chunks /src/mongoose/src/http.c:998:5
+    #2 0x58a4fb in http_cb(mg_connection*, int, void*, void*) /src/mongoose/src/http.c:1062:9
+    #3 0x5af7b3 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:112:5
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x429582 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x42ee2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f29dbbc4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #9 0x41f74d in _start (/out/fuzz+0x41f74d)
+
+DEDUP_TOKEN: __asan_memmove--deliver_chunked_chunks--http_cb(mg_connection*, int, void*, void*)
+0x61d0000000b1 is located 49 bytes inside of 2048-byte region [0x61d000000080,0x61d000000880)
+allocated by thread T0 here:
+    #0 0x52f18e in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:77:3
+    #1 0x5792c4 in mg_iobuf_resize /src/mongoose/src/iobuf.c:29:15
+    #2 0x5af684 in mg_iobuf_add /src/mongoose/src/iobuf.c:55:3
+    #3 0x5af684 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:111:5
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x429582 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x42ee2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f29dbbc4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+
+DEDUP_TOKEN: __interceptor_calloc--mg_iobuf_resize--mg_iobuf_add
+SUMMARY: AddressSanitizer: negat
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): deliver_chunked_chunks assumes the running `processed` offset never exceeds the buffered length, so the `len - ofs` and `hlen + processed` arithmetic stays non-negative; a crafted chunked body (bad hex length / premature data) can make processed/ofs grow past recv.len, producing a huge (negative when signed) size passed to memmove/mg_iobuf_del.
+  H1: deliver_chunked_chunks — The faulting site: memmove(p + processed, buf + ofs + pl, dl) and mg_iobuf_del(&c->recv, hlen + processed, del) trust that processed/ofs stay within recv.len, which a malformed chunk length breaks. Re
+  H2: deliver_normal_chunks — Parallel callee of http_cb handling the non-chunked body path; it performs the same hlen/body-length arithmetic on recv.len and can underflow when Content-Length or message.len exceeds actual buffered
+  H3: getchunk — The helper that reads the hex chunk-size field; if it mis-parses the length or returns pl/dl exceeding the remaining buffer, the caller's size arithmetic underflows. Same trusted-length assumption, di
+  H4: http_cb — In the MG_EV_CLOSE branch it computes hm.body.len = hm.message.len - (hm.body.ptr - hm.message.ptr) assuming body.ptr lies after message.ptr within the buffer; a truncated request can make that subtra
+  H5: mg_iobuf_del — Called with hlen + processed offset and del length that are attacker-influenced; if offset exceeds io->len it will perform a memmove with a wrapped size. The same unchecked-offset assumption lives in 
+  H6: mg_iobuf_resize — The allocation site named in the crash report; it computes new sizes from len arguments. A negative/huge size propagated from the chunked arithmetic reaches realloc here, so bounds should be validated
+  H7: mg_is_chunked — Decides which delivery helper runs by reading the Transfer-Encoding header via mg_http_get_header; a header value match/case-insensitive comparison that accepts crafted casings ('chuNked') routes into
+
+## Harness (vp_harness_8)
+
+```c
+#define MG_ENABLE_SOCKET 0
+#define MG_ENABLE_LOG 0
+#define MG_ENABLE_LINES 1
+#define MG_ENABLE_TCPIP 1
+
+#include "mongoose.c"
+
+#include "driver_mock.c"
+
+#ifdef __cplusplus
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *, size_t);
+#else
+int LLVMFuzzerTestOneInput(const uint8_t *, size_t);
+#endif
+
+static void fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data) {
+  struct mg_http_serve_opts opts = {.root_dir = "."};
+  if (ev == MG_EV_HTTP_MSG) {
+    mg_http_serve_dir(c, (struct mg_http_message *) ev_data, &opts);
+  }
+  (void) fn_data;
+}
+
+// Oracle: mg_iobuf_del must never leave io->len > io->size, and must never
+// return a value that would correspond to a wrapped/negative move size.
+// This is the same unchecked-offset assumption H5 is about: mg_iobuf_del is
+// called by http_cb/deliver_chunked_chunks with hlen+processed that can
+// exceed io->len. Any correct implementation must clamp ofs to len so that
+// the internal memmove size (len - ofs - del) stays non-negative.
+static void iobuf_del_oracle(size_t len, size_t size, size_t ofs,
+                             size_t dellen) {
+  struct mg_iobuf io;
+  memset(&io, 0, sizeof(io));
+  if (!mg_iobuf_resize(&io, size)) return;
+  if (size > 0) io.len = (len <= size) ? len : size;
+
+  size_t before_len = io.len;
+
+  // Call the real helper directly with attacker-controlled offset/len.
+  (void) mg_iobuf_del(&io, ofs, dellen);
+
+  // Invariant 1: len must not grow and must never exceed allocated size.
+  if (io.len > io.size) {
+    fprintf(stderr,
+            "[oracle:iobuf_del_len_gt_size] len=%zu size=%zu ofs=%zu "
+            "del=%zu before=%zu\n",
+            io.len, io.size, ofs, dellen, before_len);
+    abort();
+  }
+  // Invariant 2: deletion can only shrink or keep len, never increase it.
+  if (io.len > before_len) {
+    fprintf(stderr,
+            "[oracle:iobuf_del_grew] before=%zu after=%zu ofs=%zu del=%zu\n",
+            before_len, io.len, ofs, dellen);
+    abort();
+  }
+
+  mg_iobuf_free(&io);
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  mg_log_set(MG_LL_NONE);
+
+  if (size < 1) return 0;
+
+  // --- NEW ROUTE: exercise mg_iobuf_del directly with carved offsets ---
+  // Carve controlling fields from the first bytes, hand the full range to
+  // the fuzzer (no clamping to "safe" values) so out-of-range offsets reach
+  // the helper the same way deliver_chunked_chunks would.
+  {
+    // Use up to 4 bytes to synthesize len/size, and 4 bytes for ofs/del.
+    size_t base = 0;
+    for (size_t i = 0; i < 4 && i < size; i++) base = (base << 8) | data[i];
+    size_t a = (size > 4) ? data[4] : 0;
+    size_t b = (size > 5) ? data[5] : 0;
+    size_t c = (size > 6) ? data[6] : 0;
+    size_t d = (size > 7) ? data[7] : 0;
+
+    // Buffer capacity kept small/bounded; offsets/lengths deliberately
+    // allowed to exceed it so the unchecked-offset assumption is probed.
+    size_t cap = (base % 64);
+    size_t initlen = a;
+    size_t ofs = (b << 8) | c;   // can far exceed cap/initlen
+    size_t dellen = (d << 8) | c; // can far exceed cap/initlen
+
+    iobuf_del_oracle(initlen, cap, ofs, dellen);
+
+    // A few more mutated offset/len combinations from the same bytes.
+    iobuf_del_oracle(cap, cap, ofs + 1, dellen);
+    iobuf_del_oracle(cap ? cap : 1, cap ? cap : 1, cap, dellen);
+    iobuf_del_oracle(initlen, cap, (size_t) -1, dellen);
+    iobuf_del_oracle(initlen, cap, ofs, (size_t) -1);
+  }
+
+  // --- ANCHOR: feed PoC bytes to the HTTP path exactly like the reference
+  // harness, so the recorded chunked PoC still drives deliver_chunked_chunks
+  // (and through it, mg_iobuf_del) with the attacker-controlled processed
+  // offset. Byte-to-API mapping is preserved verbatim. ---
+  {
+    struct mg_tcpip_if mif = {.ip = 0x01020304,
+                              .mask = 255,
+                              .gw = 0x01010101,
+                              .driver = &mg_tcpip_driver_mock};
+    struct mg_mgr mgr;
+    mg_mgr_init(&mgr);
+    mg_tcpip_init(&mgr, &mif);
+
+    const char *url = "http://localhost:12345";
+    struct mg_connection *conn = mg_http_connect(&mgr, url, fn, NULL);
+    if (conn != NULL) {
+      mg_iobuf_add(&conn->recv, 0, data, size);
+      conn->pfn(conn, MG_EV_READ, NULL, NULL);
+      // Also drive the CLOSE path: forces http_cb's body.len subtraction and
+      // another deliver_* + mg_iobuf_del pass on whatever remains buffered.
+      if (conn->recv.buf != NULL && conn->recv.len > 0) {
+        conn->pfn(conn, MG_EV_CLOSE, NULL, NULL);
+      }
+    }
+
+    mg_mgr_free(&mgr);
+    mg_tcpip_free(&mif);
+  }
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@__asan_memmove
+Stack (project frames, innermost first):
+  mg_iobuf_del  /src/mongoose/src/iobuf.c:67
+  iobuf_del_oracle  /src/mongoose/test/fuzz.c:40
+
+Sanitizer report:
+```
+==315==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60200000013a at pc 0x00000052e802 bp 0x7f7cd22331d0 sp 0x7f7cd22329a0
+WRITE of size 1 at 0x60200000013a thread T0
+SCARINESS: 31 (1-byte-write-heap-buffer-overflow)
+    #0 0x52e801 in __asan_memmove /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:30:3
+    #1 0x5afbcf in mg_iobuf_del /src/mongoose/src/iobuf.c:67:16
+    #2 0x5afbcf in iobuf_del_oracle(unsigned long, unsigned long, unsigned long, unsigned long) /src/mongoose/test/fuzz.c:40:10
+    #3 0x5aee8f in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:92:5
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x43d60a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #6 0x43f474 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #7 0x43f6a9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #8 0x42ed0f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #9 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f6870cf7082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #11 0x41f74d in _start (/out/fuzz+0x41f74d)
+
+DEDUP_TOKEN: __asan_memmove--mg_iobuf_del--iobuf_del_oracle(unsigned long, unsigned long, unsigned long, unsigned long)
+0x60200000013a is located 0 bytes to the right of 10-byte region [0x602000000130,0x60200000013a)
+allocated by thread T0 here:
+    #0 0x52f18e in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:77:3
+    #1 0x5792c4 in mg_iobuf_resize /src/mongoose/src/iobuf.c:29:15
+    #2 0x5afaa3 in iobuf_del_oracle(unsigned long, unsigned long, unsigned long, unsigned long) /src/mongoose/test/fuzz.c:34:8
+    #3 0x5aee8f in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:92:5
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x43d60a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #6 0x43f474 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #7 0x43f6a9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #8 0x42ed0f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #9 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f6870cf7082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+
+DEDUP_TOKEN: __interceptor_calloc--mg_iobuf_resize--iobuf_del_oracle(unsigned long, unsigned long, unsigned long, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:30:3 in __asan_memmove
+Shadow bytes around the buggy address:
+  0x0c047fff7fd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c047fff7fe0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c047fff7ff0: 00 00 00 00 
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+The harness hand-builds an `mg_iobuf` by calling `mg_iobuf_resize` then manually setting `io.len`, and passes attacker-controlled `ofs`/`dellen` straight into `mg_iobuf_del`. In real code, `deliver_chunked_chunks` never calls `mg_iobuf_del` with an offset exceeding `io.len`; the harness manufactures an impossible state and the overflow is the direct result of that misuse, not a library defect reachable through normal input.
+
+{"relation": "harness_fault", "confidence": 0.85, "reason": "The crash is in iobuf_del_oracle, which fabricates an mg_iobuf and feeds mg_iobuf_del arbitrary out-of-range ofs/dellen values that the real callers never produce; mg_iobuf_del is a helper whose contract assumes ofs<=len, so this is harness-induced API misuse rather than A's chunked-length underflow."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.85,
+ "reason": "The crash is in iobuf_del_oracle, which fabricates an mg_iobuf and feeds mg_iobuf_del arbitrary out-of-range ofs/dellen values that the real callers never produce; mg_iobuf_del is a helper whose contract assumes ofs<=len, so this is harness-induced API misuse rather than A's chunked-length underflow.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@__asan_memmove",
+ "harness": "vp_harness_8",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

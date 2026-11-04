@@ -1,0 +1,886 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x621000006300 thread T0
+  crash stack (innermost first):
+    #0 libspdm_copy_mem  [os_stub/memlib/copy_mem.c:30]
+    #1 libspdm_get_response_chunk_send  [library/spdm_responder_lib/libspdm_rsp_chunk_send_ack.c:121]
+    #2 libspdm_test_responder_chunk_send_ack_case1  [unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c:146]
+    #3 libspdm_run_test_harness  [unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c:178]
+  the memory involved was allocated/freed at:
+    #0 allocate_zero_pool  [os_stub/malloclib/malloclib.c:22]
+  the recorded PoC is 4605 bytes
+  its first bytes: 12 00 ee 00 00 00 00 00 00 12 00 00 21 00 00 00 86 86 86 86 85 00 00 01 00 30 00 21 00 00 ec 1a 11 6c 00 00 00 00 30 00 00 00 00 00 00 00 00 e0 00 00 00 00 00 12 00 00 12 00 ee 00 e4 00 08 ff  |............!............0.!.....l....0.........................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `libspdm_copy_mem` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `libspdm_copy_mem` in os_stub/memlib/copy_mem.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void libspdm_copy_mem(void *dst_buf, size_t dst_len,
+                      const void *src_buf, size_t src_len)
+{
+    volatile uint8_t* dst;
+    const volatile uint8_t* src;
+
+    dst = (volatile uint8_t*) dst_buf;
+    src = (const volatile uint8_t*) src_buf;
+
+    if ((dst == NULL) || (src == NULL)) {
+        LIBSPDM_ASSERT(0);
+    }
+    if (((src < dst) && ((src + src_len) > dst)) || ((dst < src) && ((dst + src_len) > src))) {
+        LIBSPDM_ASSERT(0);
+    }
+    if (src_len > dst_len) {
+        LIBSPDM_ASSERT(0);
+    }
+
+    while (src_len-- != 0) {
+        *(dst++) = *(src++);
+    }
+}
+```
+
+Function `libspdm_get_response_chunk_send` in library/spdm_responder_lib/libspdm_rsp_chunk_send_ack.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+libspdm_return_t libspdm_get_response_chunk_send(libspdm_context_t *spdm_context,
+                                                 size_t request_size,
+                                                 const void *request,
+                                                 size_t *response_size,
+                                                 void *response)
+{
+    const spdm_chunk_send_request_t *spdm_request;
+    spdm_chunk_send_ack_response_t *spdm_response;
+    libspdm_chunk_info_t *send_info;
+    libspdm_return_t status = LIBSPDM_STATUS_SUCCESS;
+    const uint8_t *chunk;
+    uint32_t large_message_size;
+    uint32_t calc_max_chunk_size;
+    uint8_t *scratch_buffer;
+    size_t scratch_buffer_size;
+    uint8_t* chunk_response;
+    size_t chunk_response_size;
+
+    spdm_request = (const spdm_chunk_send_request_t*) request;
+
+    if (libspdm_get_connection_version(spdm_context) < SPDM_MESSAGE_VERSION_12) {
+        return libspdm_generate_error_response(spdm_context,
+                                               SPDM_ERROR_CODE_UNSUPPORTED_REQUEST, 0,
+                                               response_size, response);
+    }
+
+    if (!libspdm_is_capabilities_flag_supported(
+            spdm_context, false, SPDM_GET_CAPABILITIES_REQUEST_FLAGS_CHUNK_CAP,
+            SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_CHUNK_CAP)) {
+        return libspdm_generate_error_response(
+            spdm_context,
+            SPDM_ERROR_CODE_UNEXPECTED_REQUEST, 0,
+            response_size, response);
+    }
+
+    /*chunk mechanism can be used for normal or encap state*/
+    if ((spdm_context->response_state != LIBSPDM_RESPONSE_STATE_NORMAL) &&
+        (spdm_context->response_state != LIBSPDM_RESPONSE_STATE_PROCESSING_ENCAP)) {
+        return libspdm_responder_handle_response_state(
+            spdm_context,
+            spdm_request->header.request_response_code,
+            response_size, response);
+    }
+
+    if (spdm_context->connection_info.connection_state <
+        LIBSPDM_CONNECTION_STATE_AFTER_CAPABILITIES) {
+        libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_UNEXPECTED_REQUEST, 0,
+            response_size, response);
+        return LIBSPDM_STATUS_SUCCESS;
+    }
+
+    if (request_size < sizeof(spdm_chunk_send_request_t)) {
+        libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_INVALID_REQUEST, 0,
+            response_size, response);
+        return LIBSPDM_STATUS_SUCCESS;
+    }
+
+    if (spdm_request->header.spdm_version < SPDM_MESSAGE_VERSION_12) {
+        return libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_UNSUPPORTED_REQUEST, SPDM_CHUNK_SEND,
+            response_size, response);
+    }
+
+    if (spdm_request->header.spdm_version
+        != libspdm_get_connection_version(spdm_context)) {
+        return libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_VERSION_MISMATCH, 0,
+            response_size, response);
+    }
+
+    if (spdm_context->chunk_context.get.chunk_in_use) {
+        /* Spec does not support simultanious chunk send and chunk get */
+        return libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_UNEXPECTED_REQUEST, 0,
+            response_size, response);
+    }
+
+    send_info = &spdm_context->chunk_context.send;
+
+    if (!send_info->chunk_in_use) {
+
+        large_message_size = *(const uint32_t*) (spdm_request + 1);
+        chunk = (((const uint8_t*) (spdm_request + 1)) + sizeof(uint32_t));
+        calc_max_chunk_size =
+            ((uint32_t)request_size - (uint32_t)(chunk - (const uint8_t*) spdm_request));
+
+        if (spdm_request->chunk_seq_no != 0
+            || spdm_request->chunk_size > calc_max_chunk_size
+            || (uint32_t)request_size > spdm_context->local_context.capability.data_transfer_size
+            || large_message_size > spdm_context->local_context.capability.max_spdm_msg_size
+            || (spdm_request->header.param1 & SPDM_CHUNK_SEND_REQUEST_ATTRIBUTE_LAST_CHUNK)
+        
+/*...*/
+```
+
+Function `libspdm_test_responder_chunk_send_ack_case1` in unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void libspdm_test_responder_chunk_send_ack_case1(void **State)
+{
+    libspdm_return_t status;
+    libspdm_test_context_t *spdm_test_context;
+    libspdm_context_t *spdm_context;
+
+    size_t request_size;
+    size_t response_size;
+
+    uint8_t *request;
+    uint8_t response[LIBSPDM_MAX_SPDM_MSG_SIZE];
+
+    spdm_chunk_send_request_t *chunk_send_request;
+
+    uint16_t chunk_num;
+    size_t bytes_sent;
+    size_t bytes_total;
+
+    spdm_test_context = *State;
+    spdm_context = spdm_test_context->spdm_context;
+    libspdm_test_responder_chunk_send_ack_setup_algo_state(spdm_context);
+
+    chunk_num = 0;
+    bytes_sent = 0;
+    bytes_total = spdm_test_context->test_buffer_size;
+
+    request = (uint8_t *)spdm_test_context->test_buffer;
+
+    do
+    {
+        if (chunk_num == 0) {
+            chunk_send_request = (spdm_chunk_send_request_t *)request;
+            spdm_message_header_t *test_spdm_message_header_t;
+
+            request_size = sizeof(spdm_chunk_send_request_t) + sizeof(uint32_t) +
+                           chunk_send_request->chunk_size;
+
+            if (chunk_send_request->chunk_size > bytes_total) {
+                break;
+            }
+            if (chunk_send_request->chunk_size >
+                (request_size - sizeof(spdm_chunk_send_request_t) - sizeof(uint32_t)) ||
+                chunk_send_request->chunk_size == 0) {
+                break;
+            }
+            test_spdm_message_header_t =
+                (spdm_message_header_t *)(((uint8_t*) (chunk_send_request + 1)) + sizeof(uint32_t));
+            if (test_spdm_message_header_t->request_response_code == SPDM_RESPOND_IF_READY) {
+                break;
+            }
+            spdm_context->local_context.capability.data_transfer_size =
+                chunk_send_request->chunk_size + sizeof(spdm_chunk_send_request_t) +
+                sizeof(uint32_t);
+        } else {
+            chunk_send_request = (spdm_chunk_send_request_t *)request;
+            spdm_message_header_t *test_spdm_message_header_t;
+
+            request_size = sizeof(spdm_chunk_send_request_t) + chunk_send_request->chunk_size;
+
+            if (chunk_send_request->chunk_size > bytes_total) {
+                break;
+            }
+            if (chunk_send_request->chunk_size >
+                (request_size - sizeof(spdm_chunk_send_request_t) - bytes_sent) ||
+                chunk_send_request->chunk_size == 0) {
+                break;
+            }
+
+            test_spdm_message_header_t =
+                (spdm_message_header_t *)(((uint8_t*) (chunk_send_request + 1)));
+            if (test_spdm_message_header_t->request_response_code == SPDM_RESPOND_IF_READY) {
+                break;
+            }
+
+            spdm_context->local_context.capability.data_transfer_size =
+                chunk_send_request->chunk_size + sizeof(spdm_chunk_send_request_t);
+
+            if (bytes_total - bytes_sent == chunk_send_request->chunk_size) {
+                chunk_send_request->header.param1 = SPDM_CHUNK_SEND_REQUEST_ATTRIBUTE_LAST_CHUNK;
+            }
+        }
+
+
+        response_size = sizeof(response);
+        status = libspdm_get_response_chunk_send(
+            spdm_context,
+            request_size, request,
+            &response_size, response);
+
+        request += request_size;
+        bytes_sent += request_size;
+        chunk_num++;
+
+        if (status != LIBSPDM_STATUS_SUCCESS) {
+            break;
+        }
+    } while (bytes_sent < bytes_total);
+}
+```
+
+Function `libspdm_run_test_harness` in unit_test/fuzzing/test_requester/test_spdm_requester_challenge/challenge.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void libspdm_run_test_harness(void *test_buffer, size_t test_buffer_size)
+{
+    void *State;
+
+    libspdm_setup_test_context(&m_libspdm_requester_challenge_test_context);
+
+    m_libspdm_requester_challenge_test_context.test_buffer = test_buffer;
+    m_libspdm_requester_challenge_test_context.test_buffer_size = test_buffer_size;
+
+    /* Successful response*/
+    libspdm_unit_test_group_setup(&State);
+    libspdm_test_requester_challenge_case1(&State);
+    libspdm_unit_test_group_teardown(&State);
+
+    libspdm_unit_test_group_setup(&State);
+    libspdm_test_requester_challenge_ex_case1(&State);
+    libspdm_unit_test_group_teardown(&State);
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- libspdm_copy_mem:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> FuzzerTestOneInput -> ASN1_item_i2d -> asn1_item_flags_i2d -> ASN1_item_ex_i2d -> ossl_asn1_enc_restore -> memcpy -> libspdm_copy_mem
+    called by: libspdm_import_fips_selftest_context_to_spdm_context, libspdm_set_last_spdm_error_struct, libspdm_get_data, libspdm_append_message_k, libspdm_set_data, libspdm_get_last_spdm_error_struct
+- libspdm_get_response_chunk_send:
+    called by: libspdm_test_responder_chunk_send_ack_rsp_case12, libspdm_test_responder_chunk_send_ack_rsp_case18, libspdm_test_responder_chunk_send_ack_rsp_case3, libspdm_test_responder_chunk_send_ack_rsp_case7, libspdm_test_responder_chunk_send_ack_rsp_case11, libspdm_test_responder_chunk_send_ack_rsp_case16
+- libspdm_test_responder_chunk_send_ack_case1:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- libspdm_run_test_harness:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches libspdm_get_response_chunk_send, libspdm_test_responder_chunk_send_ack_case1, libspdm_run_test_harness. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `libspdm_get_response_chunk_get` in library/spdm_responder_lib/libspdm_rsp_chunk_get.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```c
+libspdm_return_t libspdm_get_response_chunk_get(
+    libspdm_context_t *spdm_context,
+    size_t request_size,
+    const void* request,
+    size_t* response_size,
+    void* response)
+{
+    libspdm_chunk_info_t* get_info;
+    uint32_t min_data_transfer_size;
+
+    const spdm_chunk_get_request_t* spdm_request;
+    spdm_chunk_response_response_t* spdm_response;
+
+    uint8_t* spdm_chunk;
+
+    spdm_request = (const spdm_chunk_get_request_t*) request;
+    spdm_response = (spdm_chunk_response_response_t*) response;
+    get_info = &spdm_context->chunk_context.get;
+
+    if (libspdm_get_connection_version(spdm_context) < SPDM_MESSAGE_VERSION_12) {
+        return libspdm_generate_error_response(spdm_context,
+                                               SPDM_ERROR_CODE_UNSUPPORTED_REQUEST, 0,
+                                               response_size, response);
+    }
+
+    if (!libspdm_is_capabilities_flag_supported(
+            spdm_context, false, SPDM_GET_CAPABILITIES_REQUEST_FLAGS_CHUNK_CAP,
+            SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_CHUNK_CAP)) {
+        return libspdm_generate_error_response(
+            spdm_context,
+            SPDM_ERROR_CODE_UNEXPECTED_REQUEST, 0,
+            response_size, response);
+    }
+
+    /*chunk mechanism can be used for normal or encap state*/
+    if ((spdm_context->response_state != LIBSPDM_RESPONSE_STATE_NORMAL) &&
+        (spdm_context->response_state != LIBSPDM_RESPONSE_STATE_PROCESSING_ENCAP)) {
+        return libspdm_responder_handle_response_state(
+            spdm_context,
+            spdm_request->header.request_response_code,
+            response_size, response);
+    }
+
+    if (spdm_context->connection_info.connection_state <
+        LIBSPDM_CONNECTION_STATE_AFTER_CAPABILITIES) {
+        return libspdm_generate_error_response(
+            spdm_context,
+            SPDM_ERROR_CODE_UNEXPECTED_REQUEST, 0,
+            response_size, response);
+    }
+
+    if (request_size < sizeof(spdm_chunk_get_request_t)) {
+        return libspdm_generate_error_response(
+            spdm_context,
+            SPDM_ERROR_CODE_INVALID_REQUEST, 0,
+            response_size, response);
+    }
+
+    if (spdm_request->header.spdm_version < SPDM_MESSAGE_VERSION_12) {
+        return libspdm_generate_error_response(
+            spdm_context,
+```
+
+Function `libspdm_set_mem` in os_stub/memlib/set_mem.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```c
+void libspdm_set_mem(void *buffer, size_t length, uint8_t value)
+{
+    volatile uint8_t *pointer;
+
+    pointer = (uint8_t *)buffer;
+    while (length-- != 0) {
+        *(pointer++) = value;
+    }
+}
+```
+
+Function `libspdm_allocate_mem` in unit_test/test_size/malloclib_simple/malloclib.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```c
+void *libspdm_allocate_mem(size_t need_allocation_size)
+{
+    uint8_t *alloc_ptr;
+    size_t required_pages;
+    size_t index;
+    size_t start_page;
+    size_t alloc_offset;
+
+    alloc_ptr = NULL;
+    required_pages = 0;
+
+    /* Look for available consecutive memory region starting from last_empty_page_offset.
+     * If no proper memory region found, look up from the beginning.
+     * If still not found, return NULL to indicate failed allocation.
+     */
+    alloc_offset = libspdm_find_free_mem_region (need_allocation_size);
+    if (alloc_offset == (size_t)(-1)) {
+        return NULL;
+    }
+
+    /* Allocates consecutive memory pages with length of Size. Update the page
+     * table status. Returns the starting address.
+     */
+    required_pages = LIBSPDM_RT_SIZE_TO_PAGES (need_allocation_size);
+    alloc_ptr = m_libspdm_rt_page_table->data_area_base + alloc_offset;
+    start_page = LIBSPDM_RT_SIZE_TO_PAGES (alloc_offset);
+    index = 0;
+    while (index < required_pages) {
+        m_libspdm_rt_page_table->Pages[start_page + index].page_flag |= LIBSPDM_RT_PAGE_USED;
+        m_libspdm_rt_page_table->Pages[start_page + index].start_page_offset = alloc_offset;
+
+        index++;
+    }
+
+    m_libspdm_rt_page_table->last_empty_page_offset = alloc_offset +
+                                                      LIBSPDM_RT_PAGES_TO_SIZE (required_pages);
+
+    /* Returns a void pointer to the allocated space*/
+    return alloc_ptr;
+}
+```
+
+Function `libspdm_free_mem` in unit_test/test_size/malloclib_simple/malloclib.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```c
+void libspdm_free_mem(void *buffer)
+{
+    size_t start_offset;
+    size_t start_page_index;
+
+    start_offset = (size_t)buffer - (size_t)m_libspdm_rt_page_table->data_area_base;
+    start_page_index = LIBSPDM_RT_SIZE_TO_PAGES
+                           (m_libspdm_rt_page_table->Pages[LIBSPDM_RT_SIZE_TO_PAGES (
+                                                               start_offset)].start_page_offset);
+
+    while (start_page_index < m_libspdm_rt_page_table->page_count) {
+        if (((m_libspdm_rt_page_table->Pages[start_page_index].page_flag &
+              LIBSPDM_RT_PAGE_USED) != 0) &&
+            (m_libspdm_rt_page_table->Pages[start_page_index].start_page_offset == start_offset)) {
+            /* Free this page*/
+            m_libspdm_rt_page_table->Pages[start_page_index].page_flag &= ~LIBSPDM_RT_PAGE_USED;
+            m_libspdm_rt_page_table->Pages[start_page_index].start_page_offset = 0;
+
+            start_page_index++;
+        } else {
+            break;
+        }
+    }
+
+    return;
+}
+```
+
+Function `rand_get_bytes` in os_stub/openssllib/rand_pool.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```c
+static bool rand_get_bytes(size_t length, uint8_t *rand_buffer)
+{
+    bool ret;
+    uint64_t temp_rand;
+
+    ret = false;
+
+    if (rand_buffer == NULL) {
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR,
+                       "[OPENSSL_RAND_POOL] NULL rand_buffer. No random numbers are generated and your system is not secure\n"));
+        LIBSPDM_ASSERT(rand_buffer !=
+                       NULL); /* Since we can't generate random numbers, we should assert. Otherwise we will just blow up later.*/
+        return ret;
+    }
+
+    while (length > 0) {
+        /* Use rnglib to get random number*/
+        ret = libspdm_get_random_number_64(&temp_rand);
+
+        if (!ret) {
+            return ret;
+        }
+        if (length >= sizeof(temp_rand)) {
+            libspdm_copy_mem(rand_buffer, length, &temp_rand, sizeof(uint64_t));
+            rand_buffer += sizeof(uint64_t);
+            length -= sizeof(temp_rand);
+        } else {
+            libspdm_copy_mem(rand_buffer, length, &temp_rand, length);
+            length = 0;
+        }
+    }
+
+    return ret;
+}
+```
+
+Function `libspdm_read_responder_root_public_certificate_slot` in os_stub/spdm_device_secret_lib_sample/cert.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```c
+bool libspdm_read_responder_root_public_certificate_slot(uint8_t slot_id,
+                                                         uint32_t base_hash_algo,
+                                                         uint32_t base_asym_algo,
+                                                         void **data, size_t *size,
+                                                         void **hash,
+                                                         size_t *hash_size)
+{
+    bool res;
+    void *file_data;
+    size_t file_size;
+    spdm_cert_chain_t *cert_chain;
+    size_t cert_chain_size;
+    char *file;
+    size_t digest_size;
+
+    *data = NULL;
+    *size = 0;
+    if (hash != NULL) {
+        *hash = NULL;
+    }
+    if (hash_size != NULL) {
+        *hash_size = 0;
+    }
+
+    if (base_asym_algo == 0) {
+        return false;
+    }
+
+    if (slot_id == 0) {
+        switch (base_asym_algo) {
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_2048:
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_2048:
+            file = "rsa2048/ca.cert.der";
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072:
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_3072:
+            file = "rsa3072/ca.cert.der";
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_4096:
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_4096:
+            file = "rsa4096/ca.cert.der";
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256:
+            file = "ecp256/ca.cert.der";
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384:
+            file = "ecp384/ca.cert.der";
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P521:
+            file = "ecp521/ca.cert.der";
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_SM2_ECC_SM2_P256:
+            file = "sm2/ca.cert.der";
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_EDDSA_ED25519:
+            file = "ed25519/ca.cert.der";
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_EDDSA_ED448:
+            file = "ed448/ca.cert.der";
+            break;
+        default:
+```
+
+Function `libspdm_read_responder_public_certificate_chain_alias_cert` in os_stub/spdm_device_secret_lib_sample/cert.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```c
+bool libspdm_read_responder_public_certificate_chain_alias_cert(
+    uint32_t base_hash_algo, uint32_t base_asym_algo, void **data,
+    size_t *size, void **hash, size_t *hash_size)
+{
+    bool res;
+    void *file_data;
+    size_t file_size;
+    spdm_cert_chain_t *cert_chain;
+    size_t cert_chain_size;
+    char *file;
+    const uint8_t *root_cert;
+    size_t root_cert_len;
+    const uint8_t *leaf_cert;
+    size_t leaf_cert_len;
+    size_t digest_size;
+    bool is_requester_cert;
+    bool is_device_cert_model;
+
+    is_requester_cert = false;
+
+    /*default is false*/
+    is_device_cert_model = false;
+
+    *data = NULL;
+    *size = 0;
+    if (hash != NULL) {
+        *hash = NULL;
+    }
+    if (hash_size != NULL) {
+        *hash_size = 0;
+    }
+
+    if (base_asym_algo == 0) {
+        return false;
+    }
+
+    switch (base_asym_algo) {
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_2048:
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_2048:
+        file = "rsa2048/bundle_responder.certchain_alias.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072:
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_3072:
+        file = "rsa3072/bundle_responder.certchain_alias.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_4096:
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_4096:
+        file = "rsa4096/bundle_responder.certchain_alias.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256:
+        file = "ecp256/bundle_responder.certchain_alias.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384:
+        file = "ecp384/bundle_responder.certchain_alias.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P521:
+        file = "ecp521/bundle_responder.certchain_alias.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_SM2_ECC_SM2_P256:
+        file = "sm2/bundle_responder.certchain_alias.der";
+        break;
+```
+
+Function `libspdm_read_requester_public_certificate_chain` in os_stub/spdm_device_secret_lib_sample/cert.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```c
+bool libspdm_read_requester_public_certificate_chain(
+    uint32_t base_hash_algo, uint16_t req_base_asym_alg, void **data,
+    size_t *size, void **hash, size_t *hash_size)
+{
+    bool res;
+    void *file_data;
+    size_t file_size;
+    spdm_cert_chain_t *cert_chain;
+    size_t cert_chain_size;
+    char *file;
+    const uint8_t *root_cert;
+    size_t root_cert_len;
+    size_t digest_size;
+    bool is_requester_cert;
+    bool is_device_cert_model;
+
+    is_requester_cert = false;
+
+    /*default is true*/
+    is_device_cert_model = true;
+
+    *data = NULL;
+    *size = 0;
+    if (hash != NULL) {
+        *hash = NULL;
+    }
+    if (hash_size != NULL) {
+        *hash_size = 0;
+    }
+
+    if (req_base_asym_alg == 0) {
+        return false;
+    }
+
+    switch (req_base_asym_alg) {
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_2048:
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_2048:
+        file = "rsa2048/bundle_requester.certchain.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072:
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_3072:
+        file = "rsa3072/bundle_requester.certchain.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_4096:
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_4096:
+        file = "rsa4096/bundle_requester.certchain.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256:
+        file = "ecp256/bundle_requester.certchain.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384:
+        file = "ecp384/bundle_requester.certchain.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P521:
+        file = "ecp521/bundle_requester.certchain.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_SM2_ECC_SM2_P256:
+        file = "sm2/bundle_requester.certchain.der";
+        break;
+    case SPDM_ALGORITHMS_BASE_ASYM_ALGO_EDDSA_ED25519:
+        file = "ed25519/bundle_requester.certchain.der";
+```
+
+Function `libspdm_append_message_f` in library/spdm_common_lib/libspdm_com_context_data.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+libspdm_return_t libspdm_append_message_f(libspdm_context_t *spdm_context,
+                                          void *session_info,
+                                          bool is_requester, const void *message,
+                                          size_t message_size)
+{
+    libspdm_session_info_t *spdm_session_info;
+
+    spdm_session_info = session_info;
+#if LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT
+    return libspdm_append_managed_buffer(
+        &spdm_session_info->session_transcript.message_f, message,
+        message_size);
+#else
+    {
+        const uint8_t *mut_cert_chain_buffer;
+        size_t mut_cert_chain_buffer_size;
+        bool result;
+        uint8_t mut_cert_chain_buffer_hash[LIBSPDM_MAX_HASH_SIZE];
+        uint32_t hash_size;
+        libspdm_return_t status;
+        uint8_t slot_id;
+
+        hash_size = libspdm_get_hash_size(spdm_context->connection_info.algorithm.base_hash_algo);
+
+        if (!spdm_session_info->session_transcript.message_f_initialized) {
+            /* digest_context_th might be NULL in unit test, where message_k is hardcoded. */
+            if (spdm_session_info->session_transcript.digest_context_th == NULL) {
+                status =
+                    libspdm_append_message_k (spdm_context, session_info, is_requester, NULL, 0);
+                if (LIBSPDM_STATUS_IS_ERROR(status)) {
+                    return status;
+                }
+            }
+
+            if (!spdm_session_info->use_psk && spdm_session_info->mut_auth_requested) {
+                if (is_requester) {
+                    slot_id = spdm_context->connection_info.local_used_cert_chain_slot_id;
+                    LIBSPDM_ASSERT((slot_id < SPDM_MAX_SLOT_COUNT) || (slot_id == 0xFF));
+                    if (slot_id == 0xFF) {
+                        result = libspdm_get_local_public_key_buffer(
+                            spdm_context,
+                            (const void **)&mut_cert_chain_buffer,
+                            &mut_cert_chain_buffer_size);
+                    } else {
+                        result = libspdm_get_local_cert_chain_buffer(
+                            spdm_context,
+                            (const void **)&mut_cert_chain_buffer,
+                            &mut_cert_chain_buffer_size);
+                    }
+                    if (!result) {
+                        return LIBSPDM_STATUS_INVALID_STATE_LOCAL;
+                    }
+
+                    result = libspdm_hash_all(
+                        spdm_context->connection_info.algorithm.base_hash_algo,
+                        mut_cert_chain_buffer, mut_cert_chain_buffer_size,
+                        mut_cert_chain_buffer_hash);
+                    if (!result) {
+                        return LIBSPDM_STATUS_CRYPTO_ERROR;
+                    }
+                } else {
+```
+
+Function `libspdm_append_msg_log` in library/spdm_common_lib/libspdm_com_msg_log.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+void libspdm_append_msg_log(libspdm_context_t *spdm_context, void *message, size_t message_size)
+{
+    LIBSPDM_ASSERT((spdm_context != NULL) && (message != NULL));
+
+    if (((spdm_context->msg_log.mode & LIBSPDM_MSG_LOG_MODE_ENABLE) != 0) &&
+        ((spdm_context->msg_log.status & LIBSPDM_MSG_LOG_STATUS_BUFFER_FULL) == 0)) {
+        if (spdm_context->msg_log.buffer_size + message_size >
+            spdm_context->msg_log.max_buffer_size) {
+            libspdm_copy_mem((uint8_t *)spdm_context->msg_log.buffer +
+                             spdm_context->msg_log.buffer_size,
+                             spdm_context->msg_log.max_buffer_size, message,
+                             spdm_context->msg_log.max_buffer_size -
+                             spdm_context->msg_log.buffer_size);
+            spdm_context->msg_log.status |= LIBSPDM_MSG_LOG_STATUS_BUFFER_FULL;
+            spdm_context->msg_log.buffer_size = spdm_context->msg_log.max_buffer_size;
+        } else {
+            libspdm_copy_mem((uint8_t *)spdm_context->msg_log.buffer +
+                             spdm_context->msg_log.buffer_size,
+                             spdm_context->msg_log.max_buffer_size, message, message_size);
+            spdm_context->msg_log.buffer_size += message_size;
+        }
+
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_INFO, "Message Logging Status = [%x] Buffer Size = [%zx] "
+                       "Max Buffer Size = [%zx]\n", spdm_context->msg_log.status,
+                       spdm_context->msg_log.buffer_size, spdm_context->msg_log.max_buffer_size));
+        LIBSPDM_INTERNAL_DUMP_HEX(spdm_context->msg_log.buffer, spdm_context->msg_log.buffer_size);
+    }
+}
+```
+
+Function `libspdm_append_managed_buffer` in library/spdm_common_lib/libspdm_com_support.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+libspdm_return_t libspdm_append_managed_buffer(void *m_buffer, const void *buffer,
+                                               size_t buffer_size)
+{
+    libspdm_managed_buffer_t *managed_buffer;
+
+    LIBSPDM_ASSERT(buffer != NULL);
+
+    if (buffer_size == 0) {
+        return LIBSPDM_STATUS_SUCCESS;
+    }
+
+    managed_buffer = m_buffer;
+
+    LIBSPDM_ASSERT(buffer_size != 0);
+    LIBSPDM_ASSERT(managed_buffer->max_buffer_size >= managed_buffer->buffer_size);
+
+    if (buffer_size > managed_buffer->max_buffer_size - managed_buffer->buffer_size) {
+        /* Do not LIBSPDM_ASSERT here, because command processor will append message from external.*/
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR,
+                       "libspdm_append_managed_buffer 0x%x fail, rest 0x%x only\n",
+                       (uint32_t)buffer_size,
+                       (uint32_t)(managed_buffer->max_buffer_size - managed_buffer->buffer_size)));
+        return LIBSPDM_STATUS_BUFFER_FULL;
+    }
+    LIBSPDM_ASSERT(buffer_size <= managed_buffer->max_buffer_size - managed_buffer->buffer_size);
+
+    libspdm_copy_mem((uint8_t *)(managed_buffer + 1) + managed_buffer->buffer_size,
+                     buffer_size, buffer, buffer_size);
+    managed_buffer->buffer_size += buffer_size;
+
+    return LIBSPDM_STATUS_SUCCESS;
+}
+```
+
+Function `libspdm_asym_verify_hash_ex` in library/spdm_crypt_lib/libspdm_crypt_asym.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+bool libspdm_asym_verify_hash_ex(
+    spdm_version_number_t spdm_version, uint8_t op_code,
+    uint32_t base_asym_algo, uint32_t base_hash_algo,
+    void *context, const uint8_t *message_hash,
+    size_t hash_size, const uint8_t *signature,
+    size_t sig_size, uint8_t *endian)
+{
+    bool need_hash;
+    uint8_t *message;
+    size_t message_size;
+    uint8_t full_message_hash[LIBSPDM_MAX_HASH_SIZE];
+    bool result;
+    size_t hash_nid;
+    uint8_t spdm12_signing_context_with_hash[SPDM_VERSION_1_2_SIGNING_CONTEXT_SIZE +
+                                             LIBSPDM_MAX_HASH_SIZE];
+    const void *param;
+    size_t param_size;
+
+    bool try_big_endian;
+    bool try_little_endian;
+    bool little_endian_succeeded;
+    uint8_t endian_swapped_signature[LIBSPDM_MAX_ASYM_SIG_SIZE];
+
+    hash_nid = libspdm_get_hash_nid(base_hash_algo);
+    need_hash = libspdm_asym_func_need_hash(base_asym_algo);
+    LIBSPDM_ASSERT (hash_size == libspdm_get_hash_size(base_hash_algo));
+
+    param = NULL;
+    param_size = 0;
+    try_big_endian = true;
+    try_little_endian = false;
+    little_endian_succeeded = false;
+
+    if ((spdm_version >> SPDM_VERSION_NUMBER_SHIFT_BIT) > SPDM_MESSAGE_VERSION_11) {
+        /* Need use SPDM 1.2 signing */
+        switch (base_asym_algo) {
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_SM2_ECC_SM2_P256:
+            param = "";
+            param_size = 0;
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_EDDSA_ED25519:
+            hash_nid = LIBSPDM_CRYPTO_NID_NULL;
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_EDDSA_ED448:
+            hash_nid = LIBSPDM_CRYPTO_NID_NULL;
+            param = libspdm_get_signing_context_string (spdm_version, op_code, false, &param_size);
+            break;
+        default:
+            /* pass thru for rest algorithm */
+            break;
+        }
+
+        libspdm_create_signing_context (spdm_version, op_code, false,
+                                        spdm12_signing_context_with_hash);
+        libspdm_copy_mem(&spdm12_signing_context_with_hash[SPDM_VERSION_1_2_SIGNING_CONTEXT_SIZE],
+                         sizeof(spdm12_signing_context_with_hash)
+                         - (&spdm12_signing_context_with_hash[SPDM_VERSION_1_2_SIGNING_CONTEXT_SIZE]
+                            - spdm12_signing_context_with_hash),
+                         message_hash, hash_size);
+
+        /* assign message and message_size for signing */
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

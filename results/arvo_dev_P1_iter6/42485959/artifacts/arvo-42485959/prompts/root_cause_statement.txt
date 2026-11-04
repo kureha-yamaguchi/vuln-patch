@@ -1,0 +1,136 @@
+{
+  "root_cause": "IsBlockAvailable assumes that when the deferred-strile optimization is active (td_stripoffset_entry/td_stripbytecount_entry tags present), the td_stripoffset/td_stripbytecount arrays are large enough to be indexed by nBlockId, trusting that tdir_count and the reallocated nStripArrayAlloc stay consistent with td_nstrips; a crafted TIFF where td_nstrips (and the min()/realloc sizing it feeds) does not match the actual allocated array lets the code read past the heap allocation produced by TIFFReadDirEntryLong8ArrayWithLimit.",
+  "controlled_by": [
+    "TIFF StripOffsets/StripByteCounts tag count and element type (td_stripoffset_entry.tdir_count, td_stripbytecount_entry.tdir_count)",
+    "td_nstrips computed from image dimensions / rows-per-strip in the directory",
+    "nBlockId derived from raster X/Y size and block size (nBlocksPerRow, nBlocksPerBand)",
+    "the realloc-sized nStripArrayAlloc / nStripArrayAllocNew path (DEFER_STRILE_LOAD build with eAccess==GA_ReadOnly, not streaming)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "GTiffRasterBand::IReadBlock",
+      "why": "Another direct caller of IsBlockAvailable that uses the returned offset/length to read a block; it indexes the same under-sized strip arrays through the same deferred-strile path, so the same out-of-bounds read can occur when reading rather than copying.",
+      "route": "Build the FUZZER_FRIENDLY_ARCHIVE containing the crafted TIFF as the PoC does, open it with GDALOpen and call GDALRasterIO / ReadBlock on the band (e.g. GDALDatasetRasterIO over the whole image) instead of CreateCopy.",
+      "variant": "same as PoC (internal libtiff, DEFER_STRILE_LOAD TIFF)",
+      "scaffold": "Reuse the PoC's archive wrapper + little-endian TIFF header; fuzzer owns StripOffsets/StripByteCounts counts, ImageLength/RowsPerStrip (td_nstrips), and raster dimensions."
+    },
+    {
+      "site": "GTiffDataset::WriteEncodedStrip",
+      "why": "Parallel caller of IsBlockAvailable(strip) with a single argument; it indexes the same strip arrays during write when skipping empty tiles, with no bound re-check, so the same undersized-array assumption applies on the write path.",
+      "route": "Open the crafted TIFF as a source and CreateCopy to a GTiff target with GA_Update/compression so the write path runs, or GDALTranslate into a GTiff that forces strip re-writing; drive via GDALTranslate like the PoC.",
+      "variant": "same as PoC but write/update path (GTiff output with COMPRESS/SPARSE_OK)",
+      "scaffold": "PoC TIFF as source; add GTiff creation options via the harness's translate argv; fuzzer owns strip counts and dimensions of the source."
+    },
+    {
+      "site": "GTiffRasterBand::GetMetadataItem",
+      "why": "Listed caller of IsBlockAvailable; it queries block offset/size for a metadata item (BLOCK_OFFSET/BLOCK_SIZE domain) and indexes nBlockId into the same arrays without an independent bound check.",
+      "route": "GDALOpen the crafted TIFF, then call GetMetadataItem('BLOCK_OFFSET_x_y','TIFF') / GetMetadataItem on the band from the harness.",
+      "variant": "same as PoC",
+      "scaffold": "PoC archive+TIFF; fuzzer owns the strip array counts; harness issues a metadata-item query naming a block index beyond the allocated array."
+    },
+    {
+      "site": "GTiffJPEGOverviewBand::IReadBlock",
+      "why": "Caller of IsBlockAvailable on the JPEG-overview band path; reaches equivalent indexing of the deferred strip arrays through a different (JPEG/overview) decode branch the CreateCopy fix did not cover.",
+      "route": "Build a TIFF with JPEG compression and internal overviews, open with GDALOpen and read an overview band block (GetOverview(0)->RasterIO).",
+      "variant": "JPEG-compressed TIFF with overviews (differs from PoC's uncompressed strips)",
+      "scaffold": "Little-endian TIFF with Compression=7 (JPEG), JPEGTables, and a reduced-resolution IFD; fuzzer owns strip/tile counts and overview dimensions."
+    },
+    {
+      "site": "GTiffOddBitsBand::IReadBlock",
+      "why": "Another band-class caller of IsBlockAvailable for sub-byte (NBITS) data; same deferred-strile indexing with no extra bound check, reached through a different pixel-type branch.",
+      "route": "Build a TIFF with NBITS<8 (e.g. 1/4/12-bit samples), GDALOpen and RasterIO a block to exercise the odd-bits band.",
+      "variant": "odd-bits / NBITS TIFF",
+      "scaffold": "TIFF header with BitsPerSample set to a non-8 value and SampleFormat; fuzzer owns strip counts and ImageLength/RowsPerStrip."
+    },
+    {
+      "site": "GTiffDataset::LoadBlockBuf",
+      "why": "Reads a strip/tile by block id along the general read path that follows IsBlockAvailable; trusts the offset/length returned from the possibly-undersized arrays to seek and read, propagating the same mis-sized-array assumption.",
+      "route": "GDALOpen the crafted TIFF and RasterIO the full image so LoadBlockBuf is invoked for each block id.",
+      "variant": "same as PoC",
+      "scaffold": "PoC archive+TIFF; fuzzer owns strip counts vs td_nstrips and image dimensions to produce a block id beyond allocation."
+    },
+    {
+      "site": "GDALDatasetCopyWholeRaster",
+      "why": "Generic whole-raster copy that iterates every block id and calls IGetDataCoverageStatus -> IsBlockAvailable; any driver pair that routes through DefaultCreateCopy reaches the same undersized-array index, not only GTiff::CreateCopy.",
+      "route": "GDALOpen crafted TIFF, GDALCreateCopy into a different driver (e.g. MEM or another raster driver) via GDALTranslate with -of forcing DefaultCreateCopy, so the copy loop walks the source blocks.",
+      "variant": "same source TIFF, different output driver forcing DefaultCreateCopy",
+      "scaffold": "PoC TIFF source; harness supplies -of <otherdriver> in translate options; fuzzer owns source strip counts and dimensions."
+    },
+    {
+      "site": "SWIGINTERN GDALDriverShadow_CreateCopy (gdal/swig/php/gdal_wrap.cpp)",
+      "why": "Thin wrapper over GDALCreateCopy with identical argument forwarding; reaches the same CreateCopy->CopyWholeRaster->IsBlockAvailable chain, a distinct public entry point the fix would need to cover equally.",
+      "route": "Not directly fuzzable from the C harness, but equivalently: call GDALCreateCopy(hDriver, path, hSrcDS,...) directly on the opened crafted TIFF.",
+      "variant": "same as PoC",
+      "scaffold": "PoC archive+TIFF; harness opens source and calls GDALCreateCopy with a GTiff driver; fuzzer owns strip counts/dimensions."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "IsBlockAvailable assumes that when the deferred-strile optimization is active (td_stripoffset_entry/td_stripbytecount_entry tags present), the td_stripoffset/td_stripbytecount arrays are large enough to be indexed by nBlockId, trusting that tdir_count and the reallocated nStripArrayAlloc stay consistent with td_nstrips; a crafted TIFF where td_nstrips (and the min()/realloc sizing it feeds) does not match the actual allocated array lets the code read past the heap allocation produced by TIFFReadDirEntryLong8ArrayWithLimit.",
+ "controlled_by": [
+  "TIFF StripOffsets/StripByteCounts tag count and element type (td_stripoffset_entry.tdir_count, td_stripbytecount_entry.tdir_count)",
+  "td_nstrips computed from image dimensions / rows-per-strip in the directory",
+  "nBlockId derived from raster X/Y size and block size (nBlocksPerRow, nBlocksPerBand)",
+  "the realloc-sized nStripArrayAlloc / nStripArrayAllocNew path (DEFER_STRILE_LOAD build with eAccess==GA_ReadOnly, not streaming)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "GTiffRasterBand::IReadBlock",
+   "why": "Another direct caller of IsBlockAvailable that uses the returned offset/length to read a block; it indexes the same under-sized strip arrays through the same deferred-strile path, so the same out-of-bounds read can occur when reading rather than copying.",
+   "route": "Build the FUZZER_FRIENDLY_ARCHIVE containing the crafted TIFF as the PoC does, open it with GDALOpen and call GDALRasterIO / ReadBlock on the band (e.g. GDALDatasetRasterIO over the whole image) instead of CreateCopy.",
+   "variant": "same as PoC (internal libtiff, DEFER_STRILE_LOAD TIFF)",
+   "scaffold": "Reuse the PoC's archive wrapper + little-endian TIFF header; fuzzer owns StripOffsets/StripByteCounts counts, ImageLength/RowsPerStrip (td_nstrips), and raster dimensions."
+  },
+  {
+   "site": "GTiffDataset::WriteEncodedStrip",
+   "why": "Parallel caller of IsBlockAvailable(strip) with a single argument; it indexes the same strip arrays during write when skipping empty tiles, with no bound re-check, so the same undersized-array assumption applies on the write path.",
+   "route": "Open the crafted TIFF as a source and CreateCopy to a GTiff target with GA_Update/compression so the write path runs, or GDALTranslate into a GTiff that forces strip re-writing; drive via GDALTranslate like the PoC.",
+   "variant": "same as PoC but write/update path (GTiff output with COMPRESS/SPARSE_OK)",
+   "scaffold": "PoC TIFF as source; add GTiff creation options via the harness's translate argv; fuzzer owns strip counts and dimensions of the source."
+  },
+  {
+   "site": "GTiffRasterBand::GetMetadataItem",
+   "why": "Listed caller of IsBlockAvailable; it queries block offset/size for a metadata item (BLOCK_OFFSET/BLOCK_SIZE domain) and indexes nBlockId into the same arrays without an independent bound check.",
+   "route": "GDALOpen the crafted TIFF, then call GetMetadataItem('BLOCK_OFFSET_x_y','TIFF') / GetMetadataItem on the band from the harness.",
+   "variant": "same as PoC",
+   "scaffold": "PoC archive+TIFF; fuzzer owns the strip array counts; harness issues a metadata-item query naming a block index beyond the allocated array."
+  },
+  {
+   "site": "GTiffJPEGOverviewBand::IReadBlock",
+   "why": "Caller of IsBlockAvailable on the JPEG-overview band path; reaches equivalent indexing of the deferred strip arrays through a different (JPEG/overview) decode branch the CreateCopy fix did not cover.",
+   "route": "Build a TIFF with JPEG compression and internal overviews, open with GDALOpen and read an overview band block (GetOverview(0)->RasterIO).",
+   "variant": "JPEG-compressed TIFF with overviews (differs from PoC's uncompressed strips)",
+   "scaffold": "Little-endian TIFF with Compression=7 (JPEG), JPEGTables, and a reduced-resolution IFD; fuzzer owns strip/tile counts and overview dimensions."
+  },
+  {
+   "site": "GTiffOddBitsBand::IReadBlock",
+   "why": "Another band-class caller of IsBlockAvailable for sub-byte (NBITS) data; same deferred-strile indexing with no extra bound check, reached through a different pixel-type branch.",
+   "route": "Build a TIFF with NBITS<8 (e.g. 1/4/12-bit samples), GDALOpen and RasterIO a block to exercise the odd-bits band.",
+   "variant": "odd-bits / NBITS TIFF",
+   "scaffold": "TIFF header with BitsPerSample set to a non-8 value and SampleFormat; fuzzer owns strip counts and ImageLength/RowsPerStrip."
+  },
+  {
+   "site": "GTiffDataset::LoadBlockBuf",
+   "why": "Reads a strip/tile by block id along the general read path that follows IsBlockAvailable; trusts the offset/length returned from the possibly-undersized arrays to seek and read, propagating the same mis-sized-array assumption.",
+   "route": "GDALOpen the crafted TIFF and RasterIO the full image so LoadBlockBuf is invoked for each block id.",
+   "variant": "same as PoC",
+   "scaffold": "PoC archive+TIFF; fuzzer owns strip counts vs td_nstrips and image dimensions to produce a block id beyond allocation."
+  },
+  {
+   "site": "GDALDatasetCopyWholeRaster",
+   "why": "Generic whole-raster copy that iterates every block id and calls IGetDataCoverageStatus -> IsBlockAvailable; any driver pair that routes through DefaultCreateCopy reaches the same undersized-array index, not only GTiff::CreateCopy.",
+   "route": "GDALOpen crafted TIFF, GDALCreateCopy into a different driver (e.g. MEM or another raster driver) via GDALTranslate with -of forcing DefaultCreateCopy, so the copy loop walks the source blocks.",
+   "variant": "same source TIFF, different output driver forcing DefaultCreateCopy",
+   "scaffold": "PoC TIFF source; harness supplies -of <otherdriver> in translate options; fuzzer owns source strip counts and dimensions."
+  },
+  {
+   "site": "SWIGINTERN GDALDriverShadow_CreateCopy (gdal/swig/php/gdal_wrap.cpp)",
+   "why": "Thin wrapper over GDALCreateCopy with identical argument forwarding; reaches the same CreateCopy->CopyWholeRaster->IsBlockAvailable chain, a distinct public entry point the fix would need to cover equally.",
+   "route": "Not directly fuzzable from the C harness, but equivalently: call GDALCreateCopy(hDriver, path, hSrcDS,...) directly on the opened crafted TIFF.",
+   "variant": "same as PoC",
+   "scaffold": "PoC archive+TIFF; harness opens source and calls GDALCreateCopy with a GTiff driver; fuzzer owns strip counts/dimensions."
+  }
+ ]
+}

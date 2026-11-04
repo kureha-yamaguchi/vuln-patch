@@ -1,0 +1,692 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x6020000002e0 thread T0
+  crash stack (innermost first):
+    #0 operandmismatch  [src/lib/libdwarf/dwarf_line_table_reader_common.h:93]
+    #1 _dwarf_read_line_table_header  [src/lib/libdwarf/dwarf_line_table_reader_common.h:352]
+    #2 dwarf_srcfiles  [src/lib/libdwarf/dwarf_line.c:553]
+    #3 examplee  [fuzz/fuzz_srcfiles.c:99]
+  the memory involved was allocated/freed at:
+    #0 elf_load_nolibelf_section  [src/lib/libdwarf/dwarf_elfread.c:230]
+    #1 _dwarf_load_section  [src/lib/libdwarf/dwarf_init_finish.c:1999]
+    #2 dwarf_srcfiles  [src/lib/libdwarf/dwarf_line.c:459]
+    #3 examplee  [fuzz/fuzz_srcfiles.c:99]
+  the recorded PoC is 102574 bytes
+  its first bytes: 7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00 03 00 3e 00 01 00 00 00 60 10 00 00 00 00 00 00 40 07 00 00 00 00 00 00 e8 ad 00 00 00 00 00 00 00 00 00 00 40 00 38 00 0d 00 40 00 29 00 28 00  |.ELF..............>.....`.......@...................@.8...@.).(.|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `operandmismatch` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : operandmismatch loops `check_count` times indexing both `table[i]` and `linetable[i]`, assuming both buffers are at least `check_count` bytes long; the bounds test uses `i > table_length` (off-by-one, and wrong buffer) so it reads one past the end of the line-table data allocated from the ELF section. The caller trusts standard-opcode / operand counts read from the .debug_line prologue without validating them against the remaining section bytes.
+  controlled by: the standard_opcode_lengths / check_count derived from the .debug_line line-table header; line-table version field (v2/v3/v4/v5/experimental) selecting the header layout; total_length and prologue_length fields in the .debug_line unit header; DW_AT_stmt_list offset into .debug_line (line_offset); size of the .debug_line ELF section as loaded by elf_load_nolibelf_section
+  sibling hypotheses (other sites that make the same assumption):
+    H1. operandmismatch [DWARF v5 line table] — The same off-by-one/unchecked-length read is reached through the v5 line-table header branch, which reads address_size and segment_selector_size and a different prologue layout before computing the opcode table and calling operandmismatch; the bounds assumption is identical but the preceding parse differs, so a v5 scaffold exercises a distinct path the fix may not harden.
+    H2. _dwarf_read_line_table_header [same as PoC (v2 .debug_line) via srclines entry] — This is the caller that computes check_count/table_length from prologue fields and invokes operandmismatch; it is also entered from _dwarf_internal_srclines (dwarf_srclines family) with the same trusted counts, so a different public entry reaches the same unchecked compare.
+    H3. _dwarf_read_line_table_header [EXPERIMENTAL_LINE_TABLES_VERSION line table] — Reached from _dwarf_internal_printlines, another caller in the call graph; the EXPERIMENTAL_LINE_TABLES_VERSION branch reads different prologue structure before the opcode-count loop, giving a distinct unvalidated path to operandmismatch.
+    H4. dwarf_srcfiles [same as PoC, alternate stmt_list form] — dwarf_srcfiles trusts line_offset and section data without re-validating that the computed opcode table fits; the same function is the direct faulting caller but via a different DW_AT_stmt_list form (DW_FORM_data4/data8/addr) the offset arithmetic changes, potentially reaching an equally unchecked line-table parse.
+    H5. operandmismatch [DWARF v4 line table] — The DWARF v4 branch sets maximum_operations_per_instruction and a v4-specific prologue before the opcode table; the count passed to operandmismatch is derived the same unchecked way, so v4 is a separate reachable path with the same bug.
+    H6. elf_load_nolibelf_section [same as PoC, mutated ELF section header sizes] — This is where the under-sized .debug_line buffer is allocated; if the section size trusted from the ELF section header is smaller than the line-table total_length implies, every downstream reader over-reads. A fix validating section bounds here would be a different site; a harness mutating section header sizes exercises it.
+
+THIS HARNESS IS ASSIGNED H1: operandmismatch.
+  route: Build an ELF with a CU whose DW_AT_stmt_list points at a .debug_line unit with version=5; call dwarf_srcfiles via the same examplee flow as the PoC harness.
+  variant: DWARF v5 line table
+  scaffold: ELF64 container + .debug_abbrev/.debug_info with one CU having DW_AT_stmt_list=DW_FORM_sec_offset, .debug_line unit header version byte=5, valid address_size/segment_selector_size, total_length and prologue_length fields; fuzzer owns standard_opcode_lengths/operand counts and remaining prologue bytes.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `operandmismatch` in src/lib/libdwarf/dwarf_line_table_reader_common.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static int
+operandmismatch(unsigned char * table,unsigned table_length,
+    unsigned char *linetable,
+    unsigned check_count,
+    unsigned * mismatch_entry, unsigned * tabval,unsigned *lineval)
+{
+    unsigned i = 0;
+
+    /* check_count better be <= table_length */
+    for (i = 0; i<check_count; ++i) {
+        if (i > table_length) {
+            *mismatch_entry = i;
+            *lineval = linetable[i];
+            *tabval = 0; /* No entry present. */
+            /* A kind of mismatch */
+            return  TRUE;
+        }
+        if (table[i] == linetable[i]) {
+            continue;
+        }
+        *mismatch_entry = i;
+        *tabval = table[i];
+        *lineval = linetable[i];
+        return  TRUE;
+    }
+    /* Matches. */
+    return FALSE;
+}
+```
+
+Function `_dwarf_read_line_table_header` in src/lib/libdwarf/dwarf_line_table_reader_common.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static int
+_dwarf_read_line_table_header(Dwarf_Debug dbg,
+    Dwarf_CU_Context cu_context,
+    Dwarf_Small * section_start,
+    Dwarf_Small * data_start,
+    Dwarf_Unsigned section_length,
+    Dwarf_Small ** updated_data_start_out,
+    Dwarf_Line_Context  line_context,
+    Dwarf_Small ** bogus_bytes_ptr,
+    Dwarf_Unsigned *bogus_bytes,
+    Dwarf_Error * err,
+    int *err_count_out)
+{
+    Dwarf_Small *line_ptr = data_start;
+    Dwarf_Small *starting_line_ptr = data_start;
+    Dwarf_Unsigned total_length = 0;
+    int local_length_size = 0;
+    int local_extension_size = 0;
+    Dwarf_Unsigned prologue_length = 0;
+    Dwarf_Half version = 0;
+    /*  Both of the next two should point *one past*
+        the end of actual data of interest. */
+    Dwarf_Small *section_end = section_start + section_length;
+    Dwarf_Small *line_ptr_end = 0;
+    Dwarf_Small *lp_begin = 0;
+    int res = 0;
+    Dwarf_Unsigned htmp = 0;
+
+    if (bogus_bytes_ptr) *bogus_bytes_ptr = 0;
+    if (bogus_bytes) *bogus_bytes= 0;
+
+    line_context->lc_line_ptr_start = starting_line_ptr;
+    /* READ_AREA_LENGTH updates line_ptr for consumed bytes */
+    READ_AREA_LENGTH_CK(dbg, total_length, Dwarf_Unsigned,
+        line_ptr, local_length_size, local_extension_size,
+        err, section_length,section_end);
+    line_ptr_end = line_ptr + total_length;
+    line_context->lc_line_ptr_end = line_ptr_end;
+    line_context->lc_length_field_length = local_length_size +
+        local_extension_size;
+    line_context->lc_section_offset = starting_line_ptr -
+        dbg->de_debug_line.dss_data;
+    /*  ASSERT: line_context->lc_length_field_length == line_ptr
+        -line_context->lc_line_ptr_start; */
+    if (line_ptr_end > section_end) {
+        _dwarf_error(dbg, err, DW_DLE_DEBUG_LINE_LENGTH_BAD);
+        return DW_DLV_ERROR;
+    }
+    line_context->lc_total_length = total_length;
+
+    /* READ_UNALIGNED_CK(dbg, version, Dwarf_Half,
+        line_ptr, DWARF_HALF_SIZE,
+        err,line_ptr_end); */
+    res = _dwarf_read_unaligned_ck_wrapper(dbg,
+        &htmp,line_ptr,DWARF_HALF_SIZE,line_ptr_end,err);
+    if (res == DW_DLV_ERROR) {
+        return res;
+    }
+    version = htmp;
+
+    line_context->lc_version_number = version;
+    line_ptr += DWARF_HALF_SIZE;
+    if (version != DW_LINE_VERSION2 &&
+        version != DW_LINE_VERSION3 &&
+        version != DW_LINE_VERSION4 &&
+        version != DW_LINE_VERSION5 &&
+        version != EXPERIMENTAL_LINE_TABLES_VERSION) {
+        _dwarf_error(dbg, err, DW_DLE_VERSION_STAMP_ERROR);
+        return DW_DLV_ERROR;
+    }
+    if (version == DW_LINE_VERSION5) {
+        if (line_ptr >= line_ptr_end) {
+            _dwarf_error(dbg, err, DW_DLE_DEBUG_LINE_LENGTH_BAD);
+            return (DW_DLV_ERROR);
+        }
+        line_context->lc_address_size = *(unsigned char *) line_ptr;
+        line_ptr = line_ptr + sizeof(Dwarf_Small);
+        if (line_ptr >= line_ptr_end) {
+            _dwarf_error(dbg, err, DW_DLE_DEBUG_LINE_LENGTH_BAD);
+            return (DW_DLV_ERROR);
+        }
+        line_context->lc_segment_selector_size =
+            *(unsigned char *) line_ptr;
+        line_ptr = line_ptr + sizeof(Dwarf_Small);
+    } else {
+        line_context->lc_address_size = cu_context->cc_address_size;
+        line_context->lc_segment_selector_size =
+            cu_context->cc_segment_selector_size;
+    }
+
+    READ_UNALIGNED_CK(dbg, prologue_length, Dwarf_Unsigned,
+        line_ptr, local_length_size,
+        err,line_ptr_end);
+    line_context->lc_prologue_length = prologue_length;
+    line_ptr += local_length_size;
+    line_context->lc_line_prologue_start = line_ptr;
+    if (line_ptr >= line_ptr_end) {
+        _dwarf_error(dbg, err, DW_DLE_DEBUG_LINE_LENGTH_BAD);
+        return (DW_DLV_ERROR);
+    }
+    line_context->lc_minimum_instruction_length =
+        *(unsigned char *) line_ptr;
+    line_ptr = line_ptr + sizeof(Dwarf_Small);
+
+    if (version == DW_LINE_VERSION4 ||
+        version == DW_LINE_VERSION5 ||
+        version == EXPERIMENTAL_LINE_TABL
+/*...*/
+```
+
+Function `dwarf_srcfiles` in src/lib/libdwarf/dwarf_line.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int
+dwarf_srcfiles(Dwarf_Die die,
+    char ***srcfiles,
+    Dwarf_Signed * srcfilecount, Dwarf_Error * error)
+{
+    /*  This pointer is used to scan the portion of the .debug_line
+        section for the current cu. */
+    Dwarf_Small *line_ptr = 0;
+
+    /*  Pointer to a DW_AT_stmt_list attribute
+        in case it exists in the die. */
+    Dwarf_Attribute stmt_list_attr = 0;
+
+    const char * const_comp_name = 0;
+    /*  Pointer to name of compilation directory. */
+    const char * const_comp_dir = 0;
+    Dwarf_Small *comp_dir = 0;
+
+    /*  Offset into .debug_line specified by a DW_AT_stmt_list
+        attribute. */
+    Dwarf_Unsigned line_offset = 0;
+
+    /*  This points to a block of char *'s, each of which points to a
+        file name. */
+    char **ret_files = 0;
+
+    /*  The Dwarf_Debug this die belongs to. */
+    Dwarf_Debug dbg = 0;
+    Dwarf_CU_Context context = 0;
+    Dwarf_Line_Context  line_context = 0;
+
+    /*  Used to chain the file names. */
+    Dwarf_Chain curr_chain = NULL;
+    Dwarf_Chain head_chain = NULL;
+    Dwarf_Chain * plast = &head_chain;
+
+    Dwarf_Half attrform = 0;
+    int resattr = DW_DLV_ERROR;
+    int lres = DW_DLV_ERROR;
+    unsigned i = 0;
+    int res = DW_DLV_ERROR;
+    Dwarf_Small *section_start = 0;
+
+    /*  ***** BEGIN CODE ***** */
+    /*  Reset error. */
+
+    if (error != NULL) {
+        *error = NULL;
+    }
+
+    CHECK_DIE(die, DW_DLV_ERROR);
+    context = die->di_cu_context;
+    dbg = context->cc_dbg;
+
+    resattr = dwarf_attr(die, DW_AT_stmt_list,
+        &stmt_list_attr, error);
+    if (resattr != DW_DLV_OK) {
+        return resattr;
+    }
+
+    if (dbg->de_debug_line.dss_index == 0) {
+        dwarf_dealloc(dbg, stmt_list_attr, DW_DLA_ATTR);
+        _dwarf_error(dbg, error, DW_DLE_DEBUG_LINE_NULL);
+        return DW_DLV_ERROR;
+    }
+
+    res = _dwarf_load_section(dbg, &dbg->de_debug_line,error);
+    if (res != DW_DLV_OK) {
+        dwarf_dealloc(dbg, stmt_list_attr, DW_DLA_ATTR);
+        return res;
+    }
+    if (!dbg->de_debug_line.dss_size) {
+        dwarf_dealloc(dbg, stmt_list_attr, DW_DLA_ATTR);
+        return DW_DLV_NO_ENTRY;
+    }
+    section_start = dbg->de_debug_line.dss_data;
+
+    lres = dwarf_whatform(stmt_list_attr,&attrform,error);
+    if (lres != DW_DLV_OK) {
+        dwarf_dealloc(dbg, stmt_list_attr, DW_DLA_ATTR);
+        return lres;
+    }
+    if (attrform == DW_FORM_addr) {
+        Dwarf_Addr addr = 0;
+        /*  DW_AT_producer
+            4.2.1 (Based on Apple Inc. build 5658) (LLVM build 2.9)
+            generated DW_FORM_addr for DW_AT_stmt_list! */
+        lres = dwarf_formaddr(stmt_list_attr,&addr,error);
+        if (lres != DW_DLV_OK) {
+            if (lres == DW_DLV_ERROR) {
+                report_bogus_stmt_list_form(dbg,
+                    attrform,error);
+                dwarf_dealloc(dbg, stmt_list_attr, DW_DLA_ATTR);
+            }
+            return lres;
+        }
+        line_offset = (Dwarf_Unsigned)addr;
+    } else if (attrform != DW_FORM_data4 &&
+        attrform != DW_FORM_data8 &&
+        attrform != DW_FORM_sec_offset  &&
+        attrform != DW_FORM_GNU_ref_alt) {
+        report_bogus_stmt_list_form(dbg,
+            attrform,error);
+        dwarf_dealloc(dbg, stmt_list_attr, DW_DLA_ATTR);
+        return DW_DLV_ERROR;
+    } else {
+        /* standard setup. */
+        lres = dwarf_global_formref(stmt_list_attr,
+            &line_offset, error);
+        if (lres != DW_DLV_OK) {
+            dwarf_dealloc(dbg, stmt_list_attr, DW_DLA_ATTR);
+            return lres;
+        }
+    }
+    if (line_offset >= dbg->de_debug_line.dss_size) {
+        dwarf_dealloc(dbg, stmt_list_attr, DW_DLA_ATTR);
+        _dwarf_error(dbg, error, DW_DLE_LINE_OFFSET_BAD);
+        return DW_DLV_ERROR;
+    }
+    line_ptr = dbg->de_debug_line.dss_data + line_offset;
+    {
+        Dwarf_Unsigned fission_offset = 0;
+        Dwarf_Unsigned fission_size = 0;
+        int resl = _dwarf_get_fission_addition_die(die, DW_SECT_LINE,
+            &fission_offset,&fission_size,error);
+        i
+/*...*/
+```
+
+Function `examplee` in fuzz/fuzz_srcfiles.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int examplee(Dwarf_Debug dbg, Dwarf_Die somedie, Dwarf_Error *error) {
+  Dwarf_Signed count = 0;
+  char **srcfiles = 0;
+  Dwarf_Signed i = 0;
+  int res = 0;
+
+  res = dwarf_srcfiles(somedie, &srcfiles, &count, error);
+  if (res != DW_DLV_OK) {
+    return res;
+  }
+  for (i = 0; i < count; ++i) {
+    dwarf_dealloc(dbg, srcfiles[i], DW_DLA_STRING);
+  }
+  dwarf_dealloc(dbg, srcfiles, DW_DLA_LIST);
+  return DW_DLV_OK;
+}
+```
+
+The include block of libdwarf/fuzz/fuzz_srcfiles.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include "dwarf.h"
+#include "libdwarf.h"
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (libdwarf/fuzz/fuzz_srcfiles.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+/* Copyright 2021 Google LLC
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+      http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+#include "dwarf.h"
+#include "libdwarf.h"
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+int examplee(Dwarf_Debug dbg, Dwarf_Die somedie, Dwarf_Error *error);
+int exampled(Dwarf_Die somedie, Dwarf_Error *error);
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  char filename[256];
+  sprintf(filename, "/tmp/libfuzzer.%d", getpid());
+
+  FILE *fp = fopen(filename, "wb");
+  if (!fp) {
+    return 0;
+  }
+  fwrite(data, size, 1, fp);
+  fclose(fp);
+
+  Dwarf_Debug dbg = 0;
+  int fuzz_fd = 0;
+  int res = DW_DLV_ERROR;
+  Dwarf_Error error;
+  Dwarf_Handler errhand = 0;
+  Dwarf_Ptr errarg = 0;
+  Dwarf_Sig8 hash8;
+  Dwarf_Error *errp = 0;
+  int simpleerrhand = 0;
+  int i = 0;
+  Dwarf_Die die;
+
+  fuzz_fd = open(filename, O_RDONLY);
+  if (fuzz_fd != -1) {
+    res =
+        dwarf_init_b(fuzz_fd, DW_GROUPNUMBER_ANY, errhand, errarg, &dbg, errp);
+    if (res == DW_DLV_OK) {
+      Dwarf_Bool is_info = 0;
+      Dwarf_Unsigned cu_header_length = 0;
+      Dwarf_Half version_stamp = 0;
+      Dwarf_Off abbrev_offset = 0;
+      Dwarf_Half address_size = 0;
+      Dwarf_Half length_size = 0;
+      Dwarf_Half extension_size = 0;
+      Dwarf_Sig8 type_signature;
+      Dwarf_Unsigned typeoffset = 0;
+      Dwarf_Unsigned next_cu_header_offset = 0;
+      Dwarf_Half header_cu_type = 0;
+      int res = 0;
+      Dwarf_Die cu_die = 0;
+      int level = 0;
+      static const Dwarf_Sig8 zerosignature;
+
+      type_signature = zerosignature;
+      res = dwarf_next_cu_header_d(
+          dbg, is_info, &cu_header_length, &version_stamp, &abbrev_offset,
+          &address_size, &length_size, &extension_size, &type_signature,
+          &typeoffset, &next_cu_header_offset, &header_cu_type, errp);
+      if (res == DW_DLV_OK) {
+        res = dwarf_siblingof_b(dbg, NULL, is_info, &cu_die, errp);
+        if (res == DW_DLV_OK) {
+          examplee(dbg, cu_die, errp);
+          exampled(cu_die, errp);
+        } else {
+        }
+
+        dwarf_dealloc(dbg, cu_die, DW_DLA_DIE);
+      }
+    }
+  }
+  free(errp);
+  dwarf_finish(dbg);
+  close(fuzz_fd);
+  unlink(filename);
+  return 0;
+}
+
+int examplee(Dwarf_Debug dbg, Dwarf_Die somedie, Dwarf_Error *error) {
+  Dwarf_Signed count = 0;
+  char **srcfiles = 0;
+  Dwarf_Signed i = 0;
+  int res = 0;
+
+  res = dwarf_srcfiles(somedie, &srcfiles, &count, error);
+  if (res != DW_DLV_OK) {
+    return res;
+  }
+  for (i = 0; i < count; ++i) {
+    dwarf_dealloc(dbg, srcfiles[i], DW_DLA_STRING);
+  }
+  dwarf_dealloc(dbg, srcfiles, DW_DLA_LIST);
+  return DW_DLV_OK;
+}
+
+int exampled(Dwarf_Die somedie, Dwarf_Error *error) {
+  Dwarf_Signed count = 0;
+  Dwarf_Line_Context context = 0;
+  Dwarf_Line *linebuf = 0;
+  Dwarf_Signed i = 0;
+  Dwarf_Line line;
+  Dwarf_Small table_count = 0;
+  Dwarf_Unsigned version = 0;
+  int sres = 0;
+
+  int lineheader_errcount = 0;
+  dwarf_check_lineheader_b(somedie, &lineheader_errcount, error);
+  dwarf_print_lines(somedie, error, &lineheader_errcount);
+
+  sres = dwarf_srclines_b(somedie, &version, &table_count, &context, error);
+  if (sres != DW_DLV_OK) {
+    return sres;
+  }
+  sres = dwarf_srclines_from_linecontext(context, &linebuf, &count, error);
+  if (sres != DW_DLV_OK) {
+    dwarf_srclines_dealloc_b(context);
+    return sres;
+  }
+
+  Dwarf_Line *dw_linebuf_actuals;
+  Dwarf_Signed dw_linecount_actuals;
+
+  sres = dwarf_srclines_two_level_from_linecontext(
+/* ...truncated */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- int dwarf_srcfiles(Dwarf_Die die, char ***srcfiles, Dwarf_Signed * srcfilecount, Dwarf_Error * error)  [crash-frame, src/lib/libdwarf/dwarf_line.c:393, no existing target reaches it]
+- static int operandmismatch(unsigned char * table,unsigned table_length, unsigned char *linetable, unsigned check_count, unsigned * mismatch_entry, unsigned * tabval,unsigned *lineval)  [crash-frame, src/lib/libdwarf/dwarf_line_table_reader_common.h:76, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int _dwarf_read_line_table_header(Dwarf_Debug dbg, Dwarf_CU_Context cu_context, Dwarf_Small * section_start, Dwarf_Small * data_start, Dwarf_Unsigned section_length, Dwarf_Small ** updated_data_start_out, Dwarf_Line_Context line_context, Dwarf_Small ** bogus_bytes_ptr, Dwarf_Unsigned *bogus_b...  [crash-frame, src/lib/libdwarf/dwarf_line_table_reader_common.h:170, internal linkage — reach it, do not call it, no existing target reaches it]
+- int _dwarf_internal_srclines(Dwarf_Die die, Dwarf_Bool is_new_interface, Dwarf_Unsigned * version, Dwarf_Small * table_count, /* returns 0,1, or 2 */ Dwarf_Line_Context *line_context_out, Dwarf_Line ** linebuf, Dwarf_Signed * linecount, Dwarf_Line ** linebuf_actuals, Dwarf_Signed * linecount_actuals...  [route-in, src/lib/libdwarf/dwarf_line.c:671, no existing target reaches it]
+- int print_macinfo_by_offset(Dwarf_Debug dbg, Dwarf_Die cu_die, Dwarf_Unsigned offset, Dwarf_Error *error)  [route-in, src/bin/dwarfdump/print_macinfo.c:181, no existing target reaches it]
+- static int _dwarf_internal_printlines(Dwarf_Die die, int * err_count_out, int only_line_header, Dwarf_Error * error)  [route-in, src/lib/libdwarf/dwarf_print_lines.c:553, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int print_one_die_section(Dwarf_Debug dbg,Dwarf_Bool is_info, Dwarf_Error *pod_err)  [route-in, src/bin/dwarfdump/print_die.c:1063, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void print_comp_dir(Dwarf_Debug dbg,Dwarf_Die die, int level, struct srcfilesdata *sf)  [route-in, src/bin/dwarfexample/simplereader.c:986, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int _dwarf_internal_macro_context(Dwarf_Die die, Dwarf_Bool offset_specified, Dwarf_Unsigned offset_in, Dwarf_Unsigned * version_out, Dwarf_Macro_Context * macro_context_out, Dwarf_Unsigned * macro_unit_offset_out, Dwarf_Unsigned * macro_ops_count_out, Dwarf_Unsigned * macro_ops_data_length, ...  [route-in, src/lib/libdwarf/dwarf_macro5.c:1138, internal linkage — reach it, do not call it, no existing target reaches it]
+- void _dwarf_error(Dwarf_Debug dbg, Dwarf_Error * error, Dwarf_Signed errval)  [depth 1, src/lib/libdwarf/dwarf_error.c:105]
+- int _dwarf_read_unaligned_ck_wrapper(Dwarf_Debug dbg, Dwarf_Unsigned *out_value, Dwarf_Small *readfrom, int readlength, Dwarf_Small *end_arange, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_util.c:1516]
+- void _dwarf_error_string(Dwarf_Debug dbg, Dwarf_Error * error, Dwarf_Signed errval,char *msg)  [depth 1, src/lib/libdwarf/dwarf_error.c:111]
+- void dwarf_dealloc(Dwarf_Debug dbg, Dwarf_Ptr space, Dwarf_Unsigned alloc_type)  [depth 1, src/lib/libdwarf/dwarf_alloc.c:785]
+- int _dwarf_load_section(Dwarf_Debug dbg, struct Dwarf_Section_s *section, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_init_finish.c:1973]
+- char * _dwarf_get_alloc(Dwarf_Debug dbg, Dwarf_Small alloc_type, Dwarf_Unsigned count)  [depth 1, src/lib/libdwarf/dwarf_alloc.c:562]
+- void _dwarf_print_header_issue(Dwarf_Debug dbg, const char *specific_msg, Dwarf_Small *data_start, Dwarf_Signed value, unsigned index, unsigned tabv, unsigned linetabv, int *err_count_out)  [depth 1, src/lib/libdwarf/dwarf_line.c:1866, no existing target reaches it]
+- int _dwarf_check_string_valid(Dwarf_Debug dbg,void *areaptr, void *strptr, void *areaendptr, int suggested_error, Dwarf_Error*error)  [depth 1, src/lib/libdwarf/dwarf_util.c:977, no existing target reaches it]
+- int _dwarf_add_to_files_list(Dwarf_Line_Context context, Dwarf_File_Entry fe)  [depth 1, src/lib/libdwarf/dwarf_line.c:2216, no existing target reaches it]
+- int _dwarf_decode_line_string_form(Dwarf_Debug dbg, Dwarf_Unsigned ltype, Dwarf_Unsigned form, Dwarf_Unsigned offset_size, Dwarf_Small **line_ptr, Dwarf_Small *line_ptr_end, char **return_str, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_line.c:2008, no existing target reaches it]
+- int _dwarf_decode_line_udata_form(Dwarf_Debug dbg, Dwarf_Unsigned ltype, Dwarf_Unsigned form, Dwarf_Small **line_ptr, Dwarf_Unsigned *return_val, Dwarf_Small *line_end_ptr, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_line.c:2072, no existing target reaches it]
+- int _dwarf_extract_data16(Dwarf_Debug dbg, Dwarf_Small *data, Dwarf_Small *section_start, Dwarf_Small *section_end, Dwarf_Form_Data16 * returned_val, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_form.c:1089, no existing target reaches it]
+- void _dwarf_report_bad_lnct( Dwarf_Debug dbg, Dwarf_Unsigned ltype, int dlecode, const char *dlename, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_line.c:1919, no existing target reaches it]
+- int dwarf_attr(Dwarf_Die die, Dwarf_Half attr, Dwarf_Attribute *ret_attr, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_query.c:848, no existing target reaches it]
+- int dwarf_whatform(Dwarf_Attribute attr, Dwarf_Half * return_form, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_form.c:270, no existing target reaches it]
+- int dwarf_formaddr(Dwarf_Attribute attr, Dwarf_Addr * return_addr, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_form.c:1173, no existing target reaches it]
+- int dwarf_global_formref(Dwarf_Attribute attr, Dwarf_Off * ret_offset, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_form.c:670, no existing target reaches it]
+- int _dwarf_get_fission_addition_die(Dwarf_Die die, int dw_sect_index, Dwarf_Unsigned *offset, Dwarf_Unsigned *size, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_die_deliv.c:232, no existing target reaches it]
+- int _dwarf_internal_get_die_comp_dir(Dwarf_Die die, const char **compdir_out, const char **compname_out, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_util.c:204, no existing target reaches it]
+- int dwarf_srclines_files_indexes(Dwarf_Line_Context line_context, Dwarf_Signed *baseindex, Dwarf_Signed *file_count, Dwarf_Signed *endindex, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_line.c:1254, no existing target reaches it]
+- static int read_uword_de(Dwarf_Small **lp, Dwarf_Unsigned *out_p, Dwarf_Debug dbg, Dwarf_Error *err, Dwarf_Small *lpend)  [depth 1, src/lib/libdwarf/dwarf_line_table_reader_common.h:108, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void report_bogus_stmt_list_form(Dwarf_Debug dbg, Dwarf_Half attrform, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_line.c:342, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int create_fullest_file_path(Dwarf_Debug dbg, Dwarf_File_Entry fe, Dwarf_Line_Context line_context, char ** name_ptr_out, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_line.c:169, internal linkage — reach it, do not call it, no existing target reaches it]
+- int dwarfstring_constructor(struct dwarfstring_s *g)  [depth 2, src/lib/libdwarf/dwarf_string.c:60]
+- int dwarfstring_append(struct dwarfstring_s *g,char *str)  [depth 2, src/lib/libdwarf/dwarf_string.c:186]
+- int dwarfstring_append_printf_u(dwarfstring *data, char *format, dwarfstring_u v)  [depth 2, src/lib/libdwarf/dwarf_string.c:661]
+- char * dwarfstring_string(struct dwarfstring_s *g)  [depth 2, src/lib/libdwarf/dwarf_string.c:198]
+- void dwarfstring_destructor(struct dwarfstring_s *g)  [depth 2, src/lib/libdwarf/dwarf_string.c:142]
+- struct Dwarf_Error_s * _dwarf_special_no_dbg_error_malloc(void)  [depth 2, src/lib/libdwarf/dwarf_alloc.c:1158]
+- void _dwarf_add_to_static_err_list(Dwarf_Error error)  [depth 2, src/lib/libdwarf/dwarf_alloc.c:222]
+- char* dwarf_errmsg_by_number(Dwarf_Unsigned errornum )  [depth 2, src/lib/libdwarf/dwarf_error.c:209]
+- int dwarfstring_constructor_static(struct dwarfstring_s *g, char * space, size_t len)  [depth 2, src/lib/libdwarf/dwarf_string.c:128]
+- int dwarfstring_append_printf_s(dwarfstring *data, char *format,char *s)  [depth 2, src/lib/libdwarf/dwarf_string.c:250]
+- void _dwarf_error_destructor(void *m)  [depth 2, src/lib/libdwarf/dwarf_alloc.c:135]
+- void * dwarf_tdelete(const void *key, void **rootp, int (*compar)(const void *, const void *))  [depth 2, src/bin/dwarfdump/dd_tsearchbal.c:923]
+- void * dwarf_tsearch(const void *key, void **headin, int (*compar)(const void *, const void *))  [depth 2, src/bin/dwarfdump/dd_tsearchbal.c:553]
+- void _dwarf_safe_strcpy(char *out, size_t outlen, const char *in_s, size_t inlen)  [depth 2, src/lib/libdwarf/dwarf_safe_strcpy.c:71]
+- static void dw_empty_errlist_item(Dwarf_Error e_in)  [depth 2, src/lib/libdwarf/dwarf_alloc.c:188, internal linkage — reach it, do not call it]
+- static int string_is_in_debug_section(Dwarf_Debug dbg,void * space)  [depth 2, src/lib/libdwarf/dwarf_alloc.c:672, internal linkage — reach it, do not call it]
+- static int do_decompress(Dwarf_Debug dbg, struct Dwarf_Section_s *section, Dwarf_Error * error)  [depth 2, src/lib/libdwarf/dwarf_init_finish.c:1715, internal linkage — reach it, do not call it]
+- int dwarfstring_append_printf_i(dwarfstring *data, char *format, dwarfstring_i v)  [depth 2, src/lib/libdwarf/dwarf_string.c:380, no existing target reaches it]
+- int _dwarf_printf(Dwarf_Debug dbg, const char * data)  [depth 2, src/lib/libdwarf/dwarf_util.c:1340, no existing target reaches it]
+- int dwarf_get_LNCT_name (unsigned int val, const char ** s_out)  [depth 2, src/bin/dwarfdump/dwarf_names.c:3020, no existing target reaches it]
+- int _dwarf_get_abbrev_for_code(Dwarf_CU_Context context, Dwarf_Unsigned code, Dwarf_Abbrev_List *list_out, Dwarf_Unsigned *highest_known_code, Dwarf_Error *error)  [depth 2, src/lib/libdwarf/dwarf_util.c:725, no existing target reaches it]
+- Dwarf_Byte_Ptr _dwarf_calculate_abbrev_section_end_ptr(Dwarf_CU_Context context)  [depth 2, src/lib/libdwarf/dwarf_query.c:1967, no existing target reaches it]
+- int _dwarf_fill_in_attr_form_abtable(Dwarf_CU_Context context, Dwarf_Byte_Ptr abbrev_ptr, Dwarf_Byte_Ptr abbrev_end, Dwarf_Abbrev_List abbrev_list, Dwarf_Error *error)  [depth 2, src/lib/libdwarf/dwarf_fill_in_attr_form.c:56, no existing target reaches it]
+- Dwarf_Bool dwarf_addr_form_is_indexed(int form)  [depth 2, src/lib/libdwarf/dwarf_form.c:1156, no existing target reaches it]
+- int _dwarf_look_in_local_and_tied(Dwarf_Half attr_form, Dwarf_CU_Context context, Dwarf_Small *info_ptr, Dwarf_Addr *return_addr, Dwarf_Error *error)  [depth 2, src/lib/libdwarf/dwarf_query.c:1059, no existing target reaches it]
+- Dwarf_Byte_Ptr _dwarf_calculate_info_section_end_ptr(Dwarf_CU_Context context)  [depth 2, src/lib/libdwarf/dwarf_query.c:1948, no existing target reaches it]
+- int dwarf_get_FORM_name (unsigned int val, const char ** s_out)  [depth 2, src/bin/dwarfdump/dwarf_names.c:393, no existing target reaches it]
+- int dwarfstring_constructor_fixed(struct dwarfstring_s *g, size_t len)  [depth 2, src/lib/libdwarf/dwarf_string.c:111, no existing target reaches it]
+</root_cause_reachable>
+(+39 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- int _dwarf_add_to_files_list(Dwarf_Line_Context context, Dwarf_File_Entry fe)  [depth 1, src/lib/libdwarf/dwarf_line.c:2216, no existing target reaches it]
+- void _dwarf_add_to_static_err_list(Dwarf_Error error)  [depth 2, src/lib/libdwarf/dwarf_alloc.c:222]
+- Dwarf_Byte_Ptr _dwarf_calculate_abbrev_section_end_ptr(Dwarf_CU_Context context)  [depth 2, src/lib/libdwarf/dwarf_query.c:1967, no existing target reaches it]
+- Dwarf_Byte_Ptr _dwarf_calculate_info_section_end_ptr(Dwarf_CU_Context context)  [depth 2, src/lib/libdwarf/dwarf_query.c:1948, no existing target reaches it]
+- int _dwarf_check_string_valid(Dwarf_Debug dbg,void *areaptr, void *strptr, void *areaendptr, int suggested_error, Dwarf_Error*error)  [depth 1, src/lib/libdwarf/dwarf_util.c:977, no existing target reaches it]
+- int _dwarf_count_abbrev_entries(Dwarf_Debug dbg, Dwarf_Byte_Ptr abbrev_ptr, Dwarf_Byte_Ptr abbrev_section_end, Dwarf_Unsigned *abbrev_count_out, Dwarf_Unsigned *abbrev_implicit_const_count_out, Dwarf_Byte_Ptr *abbrev_ptr_out, Dwarf_Error *error)  [depth 3, src/lib/libdwarf/dwarf_abbrev.c:51, no existing target reaches it]
+- int _dwarf_decode_line_string_form(Dwarf_Debug dbg, Dwarf_Unsigned ltype, Dwarf_Unsigned form, Dwarf_Unsigned offset_size, Dwarf_Small **line_ptr, Dwarf_Small *line_ptr_end, char **return_str, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_line.c:2008, no existing target reaches it]
+- int _dwarf_decode_line_udata_form(Dwarf_Debug dbg, Dwarf_Unsigned ltype, Dwarf_Unsigned form, Dwarf_Small **line_ptr, Dwarf_Unsigned *return_val, Dwarf_Small *line_end_ptr, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_line.c:2072, no existing target reaches it]
+- void _dwarf_error(Dwarf_Debug dbg, Dwarf_Error * error, Dwarf_Signed errval)  [depth 1, src/lib/libdwarf/dwarf_error.c:105]
+- void _dwarf_error_destructor(void *m)  [depth 2, src/lib/libdwarf/dwarf_alloc.c:135]
+- void _dwarf_error_string(Dwarf_Debug dbg, Dwarf_Error * error, Dwarf_Signed errval,char *msg)  [depth 1, src/lib/libdwarf/dwarf_error.c:111]
+- int _dwarf_extract_data16(Dwarf_Debug dbg, Dwarf_Small *data, Dwarf_Small *section_start, Dwarf_Small *section_end, Dwarf_Form_Data16 * returned_val, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_form.c:1089, no existing target reaches it]
+- int _dwarf_extract_local_debug_str_string_given_offset(Dwarf_Debug dbg, unsigned attrform, Dwarf_Unsigned offset, char ** return_str, Dwarf_Error * error)  [depth 3, src/lib/libdwarf/dwarf_form.c:1765, no existing target reaches it]
+- int _dwarf_extract_string_offset_via_str_offsets(Dwarf_Debug dbg, Dwarf_Small *data_ptr, Dwarf_Small *end_data_ptr, Dwarf_Half attrform, Dwarf_CU_Context cu_context, Dwarf_Unsigned *str_sect_offset_out, Dwarf_Error *error)  [depth 3, src/lib/libdwarf/dwarf_form.c:1648, no existing target reaches it]
+- int _dwarf_fill_in_attr_form_abtable(Dwarf_CU_Context context, Dwarf_Byte_Ptr abbrev_ptr, Dwarf_Byte_Ptr abbrev_end, Dwarf_Abbrev_List abbrev_list, Dwarf_Error *error)  [depth 2, src/lib/libdwarf/dwarf_fill_in_attr_form.c:56, no existing target reaches it]
+- void _dwarf_free_abbrev_hash_table_contents(Dwarf_Hash_Table hash_table, Dwarf_Bool keep_abbrev_list)  [depth 3, src/lib/libdwarf/dwarf_util.c:1213]
+- int _dwarf_get_abbrev_for_code(Dwarf_CU_Context context, Dwarf_Unsigned code, Dwarf_Abbrev_List *list_out, Dwarf_Unsigned *highest_known_code, Dwarf_Error *error)  [depth 2, src/lib/libdwarf/dwarf_util.c:725, no existing target reaches it]
+- int _dwarf_get_addr_index_itself(int theform, Dwarf_Small *info_ptr, Dwarf_Debug dbg, Dwarf_CU_Context cu_context, Dwarf_Unsigned *val_out, Dwarf_Error * error)  [depth 3, src/lib/libdwarf/dwarf_form.c:925, no existing target reaches it]
+- char * _dwarf_get_alloc(Dwarf_Debug dbg, Dwarf_Small alloc_type, Dwarf_Unsigned count)  [depth 1, src/lib/libdwarf/dwarf_alloc.c:562]
+- int _dwarf_get_fission_addition_die(Dwarf_Die die, int dw_sect_index, Dwarf_Unsigned *offset, Dwarf_Unsigned *size, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_die_deliv.c:232, no existing target reaches it]
+- int _dwarf_get_size_of_val(Dwarf_Debug dbg, Dwarf_Unsigned form, Dwarf_Half cu_version, Dwarf_Half address_size, Dwarf_Small * val_ptr, int v_length_size, Dwarf_Unsigned *size_out, Dwarf_Small *section_end_ptr, Dwarf_Error*error)  [depth 3, src/lib/libdwarf/dwarf_util.c:266, no existing target reaches it]
+- static int _dwarf_get_value_ptr(Dwarf_Die die, Dwarf_Half attrnum_in, Dwarf_Half *attr_form, Dwarf_Byte_Ptr *ptr_to_value, Dwarf_Signed *implicit_const_out, Dwarf_Error *error)  [depth 2, src/lib/libdwarf/dwarf_query.c:629, internal linkage — reach it, do not call it, no existing target reaches it]
+- int _dwarf_internal_get_die_comp_dir(Dwarf_Die die, const char **compdir_out, const char **compname_out, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_util.c:204, no existing target reaches it]
+- static int _dwarf_internal_printlines(Dwarf_Die die, int * err_count_out, int only_line_header, Dwarf_Error * error)  [route-in, src/lib/libdwarf/dwarf_print_lines.c:553, internal linkage — reach it, do not call it, no existing target reaches it]
+- int _dwarf_internal_srclines(Dwarf_Die die, Dwarf_Bool is_new_interface, Dwarf_Unsigned * version, Dwarf_Small * table_count, /* returns 0,1, or 2 */ Dwarf_Line_Context *line_context_out, Dwarf_Line ** linebuf, Dwarf_Signed * linecount, Dwarf_Line ** linebuf_actuals, Dwarf_Signed * linecount_actuals...  [route-in, src/lib/libdwarf/dwarf_line.c:671, no existing target reaches it]
+- int _dwarf_leb128_sword_wrapper(Dwarf_Debug dbg, Dwarf_Small ** startptr, Dwarf_Small * endptr, Dwarf_Signed *out_value, Dwarf_Error * error)  [depth 3, src/lib/libdwarf/dwarf_util.c:1577, no existing target reaches it]
+- int _dwarf_leb128_uword_wrapper(Dwarf_Debug dbg, Dwarf_Small ** startptr, Dwarf_Small * endptr, Dwarf_Unsigned *out_value, Dwarf_Error * error)  [depth 3, src/lib/libdwarf/dwarf_util.c:1562, no existing target reaches it]
+- int _dwarf_load_section(Dwarf_Debug dbg, struct Dwarf_Section_s *section, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_init_finish.c:1973]
+- int _dwarf_look_in_local_and_tied(Dwarf_Half attr_form, Dwarf_CU_Context context, Dwarf_Small *info_ptr, Dwarf_Addr *return_addr, Dwarf_Error *error)  [depth 2, src/lib/libdwarf/dwarf_query.c:1059, no existing target reaches it]
+- int _dwarf_pathjoinl(dwarfstring *target,dwarfstring * input)  [depth 2, src/lib/libdwarf/dwarf_debuglink.c:237, no existing target reaches it]
+- int _dwarf_printf(Dwarf_Debug dbg, const char * data)  [depth 2, src/lib/libdwarf/dwarf_util.c:1340, no existing target reaches it]
+- static int _dwarf_read_line_table_header(Dwarf_Debug dbg, Dwarf_CU_Context cu_context, Dwarf_Small * section_start, Dwarf_Small * data_start, Dwarf_Unsigned section_length, Dwarf_Small ** updated_data_start_out, Dwarf_Line_Context line_context, Dwarf_Small ** bogus_bytes_ptr, Dwarf_Unsigned *bogus_b...  [crash-frame, src/lib/libdwarf/dwarf_line_table_reader_common.h:170, internal linkage — reach it, do not call it, no existing target reaches it]
+- int _dwarf_read_unaligned_ck_wrapper(Dwarf_Debug dbg, Dwarf_Unsigned *out_value, Dwarf_Small *readfrom, int readlength, Dwarf_Small *end_arange, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_util.c:1516]
+- void _dwarf_safe_strcpy(char *out, size_t outlen, const char *in_s, size_t inlen)  [depth 2, src/lib/libdwarf/dwarf_safe_strcpy.c:71]
+- struct Dwarf_Error_s * _dwarf_special_no_dbg_error_malloc(void)  [depth 2, src/lib/libdwarf/dwarf_alloc.c:1158]
+- int _dwarf_valid_form_we_know(Dwarf_Unsigned at_form, Dwarf_Unsigned at_name)  [depth 3, src/lib/libdwarf/dwarf_util.c:651, no existing target reaches it]
+- static int _dwarfstring_append_spaces(dwarfstring *data, size_t count)  [depth 3, src/lib/libdwarf/dwarf_string.c:210, internal linkage — reach it, do not call it]
+- static int _dwarfstring_append_zeros(dwarfstring *data, size_t l)  [depth 3, src/lib/libdwarf/dwarf_string.c:230, internal linkage — reach it, do not call it]
+- static int create_fullest_file_path(Dwarf_Debug dbg, Dwarf_File_Entry fe, Dwarf_Line_Context line_context, char ** name_ptr_out, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_line.c:169, internal linkage — reach it, do not call it, no existing target reaches it]
+- Dwarf_Bool dwarf_addr_form_is_indexed(int form)  [depth 2, src/lib/libdwarf/dwarf_form.c:1156, no existing target reaches it]
+- int dwarf_attr(Dwarf_Die die, Dwarf_Half attr, Dwarf_Attribute *ret_attr, Dwarf_Error *error)  [depth 1, src/lib/libdwarf/dwarf_query.c:848, no existing target reaches it]
+- void dwarf_dealloc(Dwarf_Debug dbg, Dwarf_Ptr space, Dwarf_Unsigned alloc_type)  [depth 1, src/lib/libdwarf/dwarf_alloc.c:785]
+- void dwarf_dealloc_error(Dwarf_Debug dbg, Dwarf_Error err)  [depth 3, src/lib/libdwarf/dwarf_alloc.c:707]
+- int dwarf_decode_leb128(char * leb128, Dwarf_Unsigned * leb128_length, Dwarf_Unsigned *outval, char * endptr)  [depth 3, src/lib/libdwarf/dwarf_leb.c:135, no existing target reaches it]
+- int dwarf_formaddr(Dwarf_Attribute attr, Dwarf_Addr * return_addr, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_form.c:1173, no existing target reaches it]
+- int dwarf_formstring(Dwarf_Attribute attr, char **return_str, Dwarf_Error * error)  [depth 2, src/lib/libdwarf/dwarf_form.c:1859, no existing target reaches it]
+- int dwarf_get_FORM_name (unsigned int val, const char ** s_out)  [depth 2, src/bin/dwarfdump/dwarf_names.c:393, no existing target reaches it]
+- int dwarf_get_LNCT_name (unsigned int val, const char ** s_out)  [depth 2, src/bin/dwarfdump/dwarf_names.c:3020, no existing target reaches it]
+- int dwarf_global_formref(Dwarf_Attribute attr, Dwarf_Off * ret_offset, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_form.c:670, no existing target reaches it]
+- int dwarf_global_formref_b(Dwarf_Attribute attr, Dwarf_Off * ret_offset, Dwarf_Bool * offset_is_info, Dwarf_Error * error)  [depth 2, src/lib/libdwarf/dwarf_form.c:682, no existing target reaches it]
+- int dwarf_srcfiles(Dwarf_Die die, char ***srcfiles, Dwarf_Signed * srcfilecount, Dwarf_Error * error)  [crash-frame, src/lib/libdwarf/dwarf_line.c:393, no existing target reaches it]
+- int dwarf_srclines_files_indexes(Dwarf_Line_Context line_context, Dwarf_Signed *baseindex, Dwarf_Signed *file_count, Dwarf_Signed *endindex, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_line.c:1254, no existing target reaches it]
+- int dwarf_whatform(Dwarf_Attribute attr, Dwarf_Half * return_form, Dwarf_Error * error)  [depth 1, src/lib/libdwarf/dwarf_form.c:270, no existing target reaches it]
+- int dwarfstring_append(struct dwarfstring_s *g,char *str)  [depth 2, src/lib/libdwarf/dwarf_string.c:186]
+- int dwarfstring_append_length(struct dwarfstring_s *g,char *str, size_t slen)  [depth 3, src/lib/libdwarf/dwarf_string.c:160]
+- int dwarfstring_append_printf_i(dwarfstring *data, char *format, dwarfstring_i v)  [depth 2, src/lib/libdwarf/dwarf_string.c:380, no existing target reaches it]
+- int dwarfstring_append_printf_s(dwarfstring *data, char *format,char *s)  [depth 2, src/lib/libdwarf/dwarf_string.c:250]
+- int dwarfstring_append_printf_u(dwarfstring *data, char *format, dwarfstring_u v)  [depth 2, src/lib/libdwarf/dwarf_string.c:661]
+- int dwarfstring_constructor(struct dwarfstring_s *g)  [depth 2, src/lib/libdwarf/dwarf_string.c:60]
+- int dwarfstring_constructor_fixed(struct dwarfstring_s *g, size_t len)  [depth 2, src/lib/libdwarf/dwarf_string.c:111, no existing target reaches it]
+- int dwarfstring_constructor_static(struct dwarfstring_s *g, char * space, size_t len)  [depth 2, src/lib/libdwarf/dwarf_string.c:128]
+- void dwarfstring_destructor(struct dwarfstring_s *g)  [depth 2, src/lib/libdwarf/dwarf_string.c:142]
+- int dwarfstring_reset(struct dwarfstring_s *g)  [depth 2, src/lib/libdwarf/dwarf_string.c:99, no existing target reaches it]
+- char * dwarfstring_string(struct dwarfstring_s *g)  [depth 2, src/lib/libdwarf/dwarf_string.c:198]
+- size_t dwarfstring_strlen(struct dwarfstring_s *g)  [depth 2, src/lib/libdwarf/dwarf_string.c:204, no existing target reaches it]
+- static int operandmismatch(unsigned char * table,unsigned table_length, unsigned char *linetable, unsigned check_count, unsigned * mismatch_entry, unsigned * tabval,unsigned *lineval)  [crash-frame, src/lib/libdwarf/dwarf_line_table_reader_common.h:76, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int read_uword_de(Dwarf_Small **lp, Dwarf_Unsigned *out_p, Dwarf_Debug dbg, Dwarf_Error *err, Dwarf_Small *lpend)  [depth 1, src/lib/libdwarf/dwarf_line_table_reader_common.h:108, internal linkage — reach it, do not call it, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@operandmismatch
+- AddressSanitizer:heap-buffer-overflow@build_debug_line_v4
+Region functions not yet exercised by this set (pick a different entry point among these):
+- int print_macinfo_by_offset(Dwarf_Debug dbg, Dwarf_Die cu_die, Dwarf_Unsigned offset, Dwarf_Error *error)
+- static int print_one_die_section(Dwarf_Debug dbg,Dwarf_Bool is_info, Dwarf_Error *pod_err)
+- static void print_comp_dir(Dwarf_Debug dbg,Dwarf_Die die, int level, struct srcfilesdata *sf)
+- static int _dwarf_internal_macro_context(Dwarf_Die die, Dwarf_Bool offset_specified, Dwarf_Unsigned offset_in, Dwarf_Unsigned * version_out, Dwarf_Macro_Context * macro_context_out, Dwarf_Unsigned * macro_unit_offset_out, Dwarf_Unsigned * macro_ops_count_out, Dwarf_Unsigned * macro_ops_data_length, ...
+- void _dwarf_print_header_issue(Dwarf_Debug dbg, const char *specific_msg, Dwarf_Small *data_start, Dwarf_Signed value, unsigned index, unsigned tabv, unsigned linetabv, int *err_count_out)
+- void _dwarf_report_bad_lnct( Dwarf_Debug dbg, Dwarf_Unsigned ltype, int dlecode, const char *dlename, Dwarf_Error *error)
+- static void report_bogus_stmt_list_form(Dwarf_Debug dbg, Dwarf_Half attrform, Dwarf_Error *error)
+- char* dwarf_errmsg_by_number(Dwarf_Unsigned errornum )
+- void * dwarf_tdelete(const void *key, void **rootp, int (*compar)(const void *, const void *))
+- void * dwarf_tsearch(const void *key, void **headin, int (*compar)(const void *, const void *))
+(+3 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- dwarf_srcfiles:
+    called by: examplee, print_one_die_section, print_macinfo_by_offset, print_comp_dir, _dwarf_internal_macro_context
+- operandmismatch:
+    called by: _dwarf_read_line_table_header
+- _dwarf_read_line_table_header:
+    called by: _dwarf_internal_srclines, dwarf_srcfiles, _dwarf_internal_printlines
+No existing target reaches dwarf_srcfiles, operandmismatch, _dwarf_read_line_table_header. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_srcfiles.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: _dwarf_read_line_table_header, dwarf_srclines_b, dwarf_dealloc, dwarf_srclines_from_linecontext, dwarf_srclines_files_indexes, dwarf_srclines_dealloc_b, dwarf_init_b, dwarf_next_cu_header_d, dwarf_siblingof_b, dwarf_finish, dwarf_print_lines, dwarf_check_lineheader_b, _dwarf_internal_printlines, dwarf_dealloc_error, dwarf_srcfiles, dwarf_attr, dwarf_whatform, dwarf_formaddr, dwarf_global_formref, dwarf_child. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.

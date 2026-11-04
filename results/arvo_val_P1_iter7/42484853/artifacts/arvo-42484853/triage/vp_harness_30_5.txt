@@ -1,0 +1,238 @@
+## Bug A
+
+Project: libraw  (original fuzz target libraw_cr2_fuzzer)
+
+A's crash type: global-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 LLVMFuzzerTestOneInput
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: global-buffer-overflow on address 0x000000774e7c at pc 0x0000005503a0 bp 0x7f3de85775d0 sp 0x7f3de85775c8
+READ of size 4 at 0x000000774e7c thread T0
+SCARINESS: 17 (4-byte-read-global-buffer-overflow)
+    #0 0x55039f in LLVMFuzzerTestOneInput /src/libraw_fuzzer.cc:55:63
+    #1 0x459571 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:558:15
+    #2 0x444cf2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #3 0x44ad4e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:796:9
+    #4 0x4726c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #5 0x7f468d79a82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #6 0x41f388 in _start (/out/libraw_cr2_fuzzer+0x41f388)
+
+DEDUP_TOKEN: LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+0x000000774e7c is located 0 bytes to the right of global variable '__const.LLVMFuzzerTestOneInput.options' defined in '/src/libraw_fuzzer.cc' (0x774e60) of size 28
+SUMMARY: AddressSanitizer: global-buffer-overflow /src/libraw_fuzzer.cc:55:63 in LLVMFuzzerTestOneInput
+Shadow bytes around the buggy address:
+  0x0000800e6970: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6980: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e6990: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69a0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69b0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x0000800e69c0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00[04]
+  0x0000800e69d0: f9 f9 f9 f9 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69e0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0000800e69f0: 00 00 01 f9 f9 f9 f9 f9 06 f9 f9 f9 f9 f9 f9 f9
+  0x0000800e6a00: 00 03 f9 f9 f9 f9 f9 f9 00 00 00 00 00 00 00 00
+  0x0000800e6a10: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Sta
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The TIFF reader trusts count/offset fields in an IFD entry (e.g. a tag's value count or strip/tile array length) without validating that the referenced data stays inside the mapped file buffer, so it reads an array element past the end of the allocated memory.
+  H1: TIFFReadDirectory / tag-count loop — The same count field read from an IFD entry is used to index a value array without bounding it against the file size; the main parse path makes this assumption for every tag.
+  H2: big-endian IFD parser (MM\0* branch) — The byte-swapped parsing branch reads the identical count/offset fields with the same missing bound; a fix on the LE path may not cover the swapped path.
+  H3: BigTIFF directory reader (version 43 branch) — BigTIFF uses 64-bit count/offset fields but the same trust-the-count-without-bound assumption; a separate code path reads the array.
+  H4: strip offset/count array reader (TIFFReadStrips/StripOffsets handling) — StripOffsets/StripByteCounts arrays are indexed by a count derived from image dimensions and the tag count, read from file without validating array length vs buffer.
+  H5: tile offset/count array reader (TIFFReadTiles/TileOffsets handling) — Tiled images use a parallel offset/count array with the same unchecked indexing as strips; distinct function, same assumption.
+  H6: ColorMap / palette tag reader — Palette entries are read using a count computed from BitsPerSample without verifying the ColorMap array length in the file, repeating the trust-the-count pattern.
+  H7: EXIF/GPS sub-IFD parser — A sub-IFD reached via an ExifIFD/GPS pointer tag re-enters the same directory-reading code with a file-controlled offset; the bound check may be missing at the recursive entry.
+
+## Harness (vp_harness_30)
+
+```c
+/*  Copyright 2020 Google Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+*/
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <string>
+
+#include <libraw.h>
+
+// H4: strip offset/count array reader (StripOffsets/StripByteCounts handling).
+//
+// The PoC is a TIFF-dialect raw file (starts with "II*\0", classic little-endian
+// TIFF). LibRaw's TIFF parser trusts count/offset fields in IFD entries and the
+// strip offset/byte-count arrays without bounding them against the mapped file.
+//
+// To keep the recorded PoC a valid seed we must feed (data, size) to
+// open_buffer() exactly as the reference harness does (no prefix consumed, no
+// re-encoding). We then diverge from the reference harness by driving the same
+// parsed state through a DIFFERENT set of public API calls that force the strip
+// decode path: adjust_sizes_info_only(), unpack() with a raw copy mode, and the
+// raw2image / dcraw_process route, so the strip array readers run on the fuzzed
+// container.
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  // Input less than 15mb (match reference harness bound).
+  if (size > 15000000) {
+    return 0;
+  }
+  if (size == 0) {
+    return 0;
+  }
+
+  LibRaw lib_raw;
+
+  // Feed the PoC bytes to the API EXACTLY as the reference harness does.
+  int result = lib_raw.open_buffer(
+      const_cast<char *>(reinterpret_cast<const char *>(data)), size);
+  if (result != LIBRAW_SUCCESS) {
+    return 0;
+  }
+
+  // New route #1: query size info before unpacking. This exercises the
+  // sizing/dimension computation that strip-array length derivation depends on,
+  // which the accepted harnesses only reach after unpack().
+  lib_raw.adjust_sizes_info_only();
+
+  // Toggle output params that steer the raw-copy / strip-read path. Give the
+  // fuzzer control over a couple of decode-steering fields via the input bytes,
+  // without clamping them to "safe" values.
+  if (size >= 4) {
+    libraw_output_params_t *p = lib_raw.output_params_ptr();
+    if (p) {
+      // use_camera_wb / half_size / four_color_rgb toggles change which decode
+      // branch (and thus which strip reader) runs.
+      p->half_size = (data[0] & 1);
+      p->use_camera_wb = (data[1] & 1);
+      p->four_color_rgb = (data[2] & 1);
+      p->user_flip = (data[3] & 3);
+    }
+  }
+
+  // Now drive the strip decode: unpack() reads StripOffsets/StripByteCounts
+  // arrays and copies the referenced strip data. This is the H4 site.
+  result = lib_raw.unpack();
+  if (result != LIBRAW_SUCCESS) {
+    return 0;
+  }
+
+  // New route #2: raw2image reconstructs the image from the unpacked raw data,
+  // re-walking per-strip geometry. Not called by the accepted harnesses.
+  result = lib_raw.raw2image();
+  if (result != LIBRAW_SUCCESS) {
+    // Still attempt the processing path below; raw2image failure does not
+    // preclude dcraw_process exercising other strip readers.
+    return 0;
+  }
+
+  // Finally run the full processing pipeline to reach any remaining
+  // strip/tile-indexed consumers of the parsed arrays.
+  lib_raw.dcraw_process();
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:stack-buffer-overflow@LibRaw_buffer_datastream::gets(char*,
+Stack (project frames, innermost first):
+  LibRaw_buffer_datastream::gets  /src/libraw/src/libraw_datastream.cpp:436
+  LibRaw::parse_rollei  /src/libraw/src/metadata/misc_parsers.cpp:302
+  LibRaw::identify  /src/libraw/src/metadata/identify.cpp:654
+  LibRaw::open_datastream  /src/libraw/src/utils/open.cpp:390
+  LibRaw::open_buffer  /src/libraw/src/utils/open.cpp:153
+
+Sanitizer report:
+```
+==27437==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7fc3067ffaa0 at pc 0x0000005863c5 bp 0x7fedd0137db0 sp 0x7fedd0137da8
+WRITE of size 1 at 0x7fc3067ffaa0 thread T0
+SCARINESS: 46 (1-byte-write-stack-buffer-overflow)
+    #0 0x5863c4 in LibRaw_buffer_datastream::gets(char*, int) /src/libraw/src/libraw_datastream.cpp:436:16
+    #1 0x65fce4 in LibRaw::parse_rollei() /src/libraw/src/metadata/misc_parsers.cpp:302:10
+    #2 0x641254 in LibRaw::identify() /src/libraw/src/metadata/identify.cpp:654:5
+    #3 0x56f572 in LibRaw::open_datastream(LibRaw_abstract_datastream*) /src/libraw/src/utils/open.cpp:390:4
+    #4 0x56e67a in LibRaw::open_buffer(void*, unsigned long) /src/libraw/src/utils/open.cpp:153:13
+    #5 0x550242 in LLVMFuzzerTestOneInput /src/libraw_fuzzer.cc:40:24
+    #6 0x459571 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:558:15
+    #7 0x458cb5 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #8 0x45a6d1 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:701:19
+    #9 0x45b155 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:837:5
+    #10 0x44abc5 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:846:6
+    #11 0x4726c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #12 0x7fc30578782f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #13 0x41f388 in _start (/out/libraw_cr2_fuzzer+0x41f388)
+
+DEDUP_TOKEN: LibRaw_buffer_datastream::gets(char*, int)--LibRaw::parse_rollei()--LibRaw::identify()
+Address 0x7fc3067ffaa0 is located in stack of thread T0 at offset 160 in frame
+    #0 0x65f9ff in LibRaw::parse_rollei() /src/libraw/src/metadata/misc_parsers.cpp:293
+
+DEDUP_TOKEN: LibRaw::parse_rollei()
+  This frame has 2 object(s):
+    [32, 160) 'line' (line 294) <== Memory access at offset 160 overflows this variable
+    [192, 248) 't' (line 295)
+HINT: this may be a false positive if your program uses some custom stack unwind mechanism, swapcontext or vfork
+      (longjmp and C++ exceptions *are* supported)
+SUMMARY: AddressSanitizer: stack-buffer-overflow /src/libraw/src/libraw_datastream.cpp:436:16 in LibRaw_buffer_datastream::gets(char*, int)
+Shadow bytes around the buggy address:
+  0x0ff8e0cf7f00: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0ff8e0cf7f10: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0ff8e0cf7f20: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0ff8e0cf7f30: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0ff8e0cf7f40: f1 f1 f1 f1 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x0ff8e0cf7f50: 00 00 00 00[f2]f2 f2 f2 00 00 00 00 00 00 00 f3
+  0x0ff8e0cf7f60: f3 f3 f3 f3 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0ff8e0cf7f70: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0ff8e0cf7f80: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0ff8e0cf7f90: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+  0x0ff8e0cf7fa0: f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5 f5
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+  Shadow gap:              cc
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.85, "reason": "A is an out-of-bounds read of the reference harness's own global `options` array at libraw_fuzzer.cc:55, with no library frames. This crash is a genuine library defect: `LibRaw_buffer_datastream::gets` writes one byte past the stack `line[128]` buffer in `parse_rollei` during `identify()`. That is a different defect in the Rollei parser and datastream logic, which is not part of A's stack and is not a TIFF count/offset issue."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.85,
+ "reason": "A is an out-of-bounds read of the reference harness's own global `options` array at libraw_fuzzer.cc:55, with no library frames. This crash is a genuine library defect: `LibRaw_buffer_datastream::gets` writes one byte past the stack `line[128]` buffer in `parse_rollei` during `identify()`. That is a different defect in the Rollei parser and datastream logic, which is not part of A's stack and is not a TIFF count/offset issue.",
+ "signature": "AddressSanitizer:stack-buffer-overflow@LibRaw_buffer_datastream::gets(char*,",
+ "harness": "vp_harness_30",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

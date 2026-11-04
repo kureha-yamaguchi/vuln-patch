@@ -1,0 +1,823 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : SEGV
+  crash stack (innermost first):
+    #0 __tolower_l
+    #1 GlobExpression  [MagickCore/token.c:544]
+    #2 GlobExpression  [MagickCore/token.c:411]
+    #3 InterpretImageProperties  [MagickCore/property.c:3940]
+    #4 ReadLABELImage  [coders/label.c:127]
+    #5 ReadImage  [MagickCore/constitute.c:547]
+    #6 Magick::Image::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)  [Magick++/lib/Image.cpp:4094]
+    #7 fuzzEncoderWithStringFilename(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, unsigned char const*, unsigned long, bool (*)(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&))  [Magick++/fuzz/encoder_utils.cc:15]
+  the recorded PoC is 12 bytes
+  its first bytes: 25 5b 23 5d 25 5b 2a f7 91 8e a7 5d  |%[#]%[*....]|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `__tolower_l` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `MagickBooleanType::GlobExpression` in MagickCore/token.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+%    o pattern: Specifies a pointer to a text string containing a pattern.
+%
+%    o case_insensitive: set to MagickTrue to ignore the case when matching
+%      an expression.
+%
+*/
+MagickExport MagickBooleanType GlobExpression(const char *expression,
+  const char *pattern,const MagickBooleanType case_insensitive)
+{
+  MagickBooleanType
+    done,
+    match;
+
+  register const char
+    *p;
+
+  /*
+    Return on empty pattern or '*'.
+  */
+  if (pattern == (char *) NULL)
+    return(MagickTrue);
+  if (GetUTFCode(pattern) == 0)
+    return(MagickTrue);
+  if (LocaleCompare(pattern,"*") == 0)
+    return(MagickTrue);
+  p=pattern+strlen(pattern)-1;
+  if ((GetUTFCode(p) == ']') && (strchr(pattern,'[') != (char *) NULL))
+    {
+      ExceptionInfo
+        *exception;
+
+      ImageInfo
+        *image_info;
+
+      /*
+        Determine if pattern is a scene, i.e. img0001.pcd[2].
+      */
+      image_info=AcquireImageInfo();
+      (void) CopyMagickString(image_info->filename,pattern,MagickPathExtent);
+      exception=AcquireExceptionInfo();
+      (void) SetImageInfo(image_info,0,exception);
+      exception=DestroyExceptionInfo(exception);
+      if (LocaleCompare(image_info->filename,pattern) != 0)
+        {
+          image_info=DestroyImageInfo(image_info);
+          return(MagickFalse);
+        }
+      image_info=DestroyImageInfo(image_info);
+    }
+  /*
+    Evaluate glob expression.
+  */
+  done=MagickFalse;
+  while ((GetUTFCode(pattern) != 0) && (done == MagickFalse))
+  {
+    if (GetUTFCode(expression) == 0)
+      if ((GetUTFCode(pattern) != '{') && (GetUTFCode(pattern) != '*'))
+        break;
+    switch (GetUTFCode(pattern))
+    {
+      case '*':
+      {
+        MagickBooleanType
+          status;
+
+        status=MagickFalse;
+        while (GetUTFCode(pattern) == '*')
+          pattern+=GetUTFOctets(pattern);
+        while ((GetUTFCode(expression) != 0) && (status == MagickFalse))
+        {
+          status=GlobExpression(expression,pattern,case_insensitive);
+          expression+=GetUTFOctets(expression);
+        }
+        if (status != MagickFalse)
+          {
+            while (GetUTFCode(expression) != 0)
+              expression+=GetUTFOctets(expression);
+            while (GetUTFCode(pattern) != 0)
+              pattern+=GetUTFOctets(pattern);
+          }
+        break;
+      }
+      case '[':
+      {
+        int
+          c;
+
+        pattern+=GetUTFOctets(pattern);
+        for ( ; ; )
+        {
+          if ((GetUTFCode(pattern) == 0) || (GetUTFCode(pattern) == ']'))
+            {
+              done=MagickTrue;
+              break;
+            }
+          if (GetUTFCode(pattern) == '\\')
+            {
+              pattern+=GetUTFOctets(pattern);
+              if (GetUTFCode(pattern) == 0)
+                {
+                  done=MagickTrue;
+                  break;
+                }
+             }
+          if (GetUTFCode(pattern+GetUTFOctets(pattern)) == '-')
+            {
+              c=GetUTFCode(pattern);
+              pattern+=GetUTFOctets(pattern);
+              pattern+=GetUTFOctets(pattern);
+              if (GetUTFCode(pattern) == ']')
+                {
+                  done=MagickTrue;
+                  break;
+                }
+              if (GetUTFCode(pattern) == '\\')
+                {
+                  pattern+=GetUTFOctets(pattern);
+                  if (GetUTFCode(pattern) == 0)
+                    {
+                      done=MagickTrue;
+                      break;
+                    }
+                }
+              if ((GetUTFCode(expression) < c) ||
+                  (GetUTFCode(expression) > GetUTFCode(pattern)))
+                {
+                  pattern+=GetUTFOctets(pattern);
+                  continue;
+                }
+            }
+          else
+            if (GetUTFCode(pattern) != GetUTFCode(expression))
+              {
+                pattern+=GetUTFOctets(pattern);
+                continue;
+              }
+          pattern+=GetUTFOctets(pattern);
+          while ((GetUTFCode(pattern) != ']') && (Get
+/*...*/
+```
+
+Function `InterpretImageProperties` in MagickCore/property.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+%    o image_info: the image info. (required)
+%
+%    o image: the image. (optional)
+%
+%    o embed_text: the address of a character string containing the embedded
+%      formatting characters.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+MagickExport char *InterpretImageProperties(ImageInfo *image_info,Image *image,
+  const char *embed_text,ExceptionInfo *exception)
+{
+#define ExtendInterpretText(string_length) \
+DisableMSCWarning(4127) \
+{ \
+  size_t length=(string_length); \
+  if ((size_t) (q-interpret_text+length+1) >= extent) \
+    { \
+      extent+=length; \
+      interpret_text=(char *) ResizeQuantumMemory(interpret_text,extent+ \
+        MaxTextExtent,sizeof(*interpret_text)); \
+      if (interpret_text == (char *) NULL) \
+        { \
+          if (property_image != image) \
+            property_image=DestroyImage(property_image); \
+          if (property_info != image_info) \
+            property_info=DestroyImageInfo(property_info); \
+          return((char *) NULL); \
+        } \
+      q=interpret_text+strlen(interpret_text); \
+   } \
+} \
+RestoreMSCWarning
+
+#define AppendKeyValue2Text(key,value)\
+DisableMSCWarning(4127) \
+{ \
+  size_t length=strlen(key)+strlen(value)+2; \
+  if ((size_t) (q-interpret_text+length+1) >= extent) \
+    { \
+      extent+=length; \
+      interpret_text=(char *) ResizeQuantumMemory(interpret_text,extent+ \
+        MaxTextExtent,sizeof(*interpret_text)); \
+      if (interpret_text == (char *) NULL) \
+        { \
+          if (property_image != image) \
+            property_image=DestroyImage(property_image); \
+          if (property_info != image_info) \
+            property_info=DestroyImageInfo(property_info); \
+          return((char *) NULL); \
+        } \
+      q=interpret_text+strlen(interpret_text); \
+     } \
+   q+=FormatLocaleString(q,extent,"%s=%s\n",(key),(value)); \
+} \
+RestoreMSCWarning
+
+#define AppendString2Text(string) \
+DisableMSCWarning(4127) \
+{ \
+  size_t length=strlen((string)); \
+  if ((size_t) (q-interpret_text+length+1) >= extent) \
+    { \
+      extent+=length; \
+      interpret_text=(char *) ResizeQuantumMemory(interpret_text,extent+ \
+        MaxTextExtent,sizeof(*interpret_text)); \
+      if (interpret_text == (char *) NULL) \
+        { \
+          if (property_image != image) \
+            property_image=DestroyImage(property_image); \
+          if (property_info != image_info) \
+            property_info=DestroyImageInfo(property_info); \
+          return((char *) NULL); \
+        } \
+      q=interpret_text+strlen(interpret_text); \
+    } \
+  (void) CopyMagickString(q,(string),extent); \
+  q+=length; \
+} \
+RestoreMSCWarning
+
+  char
+    *interpret_text;
+
+  Image
+    *property_image;
+
+  ImageInfo
+    *property_info;
+
+  MagickBooleanType
+    number;
+
+  register char
+    *q;  /* current position in interpret_text */
+
+  register const char
+    *p;  /* position in embed_text string being expanded */
+
+  size_t
+    extent;  /* allocated length of interpret_text */
+
+  if ((image != (Image *) NULL) && (image->debug != MagickFalse))
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",image->filename);
+  else
+   if ((image_info != (ImageInfo *) NULL) && (image_info->debug != MagickFalse))
+     (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+       image_info->filename);
+   else
+     (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s","no image");
+  if (embed_text == (const char *) NULL)
+    return(ConstantString(""));
+  p=embed_text;
+  while ((isspace((int) ((unsigned char) *p)) != 0) && (*p != '\0'))
+    p++;
+  if (*p == '\0')
+    return(ConstantString(""));
+  if ((*p == '@') && (IsPathAccessible(p+1) != MagickFalse))
+    {
+      /*
+        Handle a '@' replace string from file.
+      */
+      if (IsRightsAuthorized(PathPolicyDomain,ReadPolicyRights,p) == MagickFalse)
+        {
+          errno=EPERM;
+          (void) ThrowMagickException(exception,GetMagickModule(),PolicyError,
+            "NotAuthorized","`%s'",p);
+          
+/*...*/
+```
+
+Function `ReadLABELImage` in coders/label.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+%
+*/
+static Image *ReadLABELImage(const ImageInfo *image_info,
+  ExceptionInfo *exception)
+{
+  char
+    geometry[MagickPathExtent],
+    *label;
+
+  DrawInfo
+    *draw_info;
+
+  Image
+    *image;
+
+  MagickBooleanType
+    status;
+
+  TypeMetric
+    metrics;
+
+  size_t
+    height,
+    width;
+
+  /*
+    Initialize Image structure.
+  */
+  assert(image_info != (const ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  if (image_info->debug != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  assert(exception != (ExceptionInfo *) NULL);
+  assert(exception->signature == MagickCoreSignature);
+  image=AcquireImage(image_info,exception);
+  (void) ResetImagePage(image,"0x0+0+0");
+  if ((image->columns != 0) && (image->rows != 0))
+    (void) SetImageBackgroundColor(image,exception);
+  label=InterpretImageProperties((ImageInfo *) image_info,image,
+    image_info->filename,exception);
+  if (label == (char *) NULL)
+    return(DestroyImageList(image));
+  (void) SetImageProperty(image,"label",label,exception);
+  draw_info=CloneDrawInfo(image_info,(DrawInfo *) NULL);
+  width=(size_t) floor(draw_info->pointsize*strlen(label)+0.5);
+  if (AcquireMagickResource(WidthResource,width) == MagickFalse)
+    {
+      label=DestroyString(label);
+      draw_info=DestroyDrawInfo(draw_info);
+      ThrowReaderException(ImageError,"WidthOrHeightExceedsLimit");
+    }
+  draw_info->text=ConstantString(label);
+  (void) memset(&metrics,0,sizeof(metrics));
+  status=GetMultilineTypeMetrics(image,draw_info,&metrics,exception);
+  if ((image->columns == 0) && (image->rows == 0))
+    {
+      image->columns=(size_t) floor(metrics.width+draw_info->stroke_width+0.5);
+      image->rows=(size_t) floor(metrics.height+draw_info->stroke_width+0.5);
+    }
+  else
+    if ((status != MagickFalse) && (strlen(label) > 0) &&
+        (((image->columns == 0) || (image->rows == 0)) ||
+         (fabs(image_info->pointsize) < MagickEpsilon)))
+      {
+        double
+          high,
+          low;
+
+        ssize_t
+          n;
+
+        /*
+          Auto fit text into bounding box.
+        */
+        for (n=0; n < 32; n++, draw_info->pointsize*=2.0)
+        {
+          (void) FormatLocaleString(geometry,MagickPathExtent,"%+g%+g",
+            -metrics.bounds.x1,metrics.ascent);
+          if (draw_info->gravity == UndefinedGravity)
+            (void) CloneString(&draw_info->geometry,geometry);
+          status=GetMultilineTypeMetrics(image,draw_info,&metrics,exception);
+          if (status == MagickFalse)
+            break;
+          width=(size_t) floor(metrics.width+draw_info->stroke_width+0.5);
+          height=(size_t) floor(metrics.height+draw_info->stroke_width+0.5);
+          if ((image->columns != 0) && (image->rows != 0))
+            {
+              if ((width >= image->columns) && (height >= image->rows))
+                break;
+            }
+          else
+            if (((image->columns != 0) && (width >= image->columns)) ||
+                ((image->rows != 0) && (height >= image->rows)))
+              break;
+        }
+        if (status == MagickFalse)
+          {
+            label=DestroyString(label);
+            draw_info=DestroyDrawInfo(draw_info);
+            image=DestroyImageList(image);
+            return((Image *) NULL);
+          }
+        high=draw_info->pointsize;
+        for (low=1.0; (high-low) > 0.5; )
+        {
+          draw_info->pointsize=(low+high)/2.0;
+          (void) FormatLocaleString(geometry,MagickPathExtent,"%+g%+g",
+            -metrics.bounds.x1,metrics.ascent);
+          if (draw_info->gravity == UndefinedGravity)
+            (void) CloneString(&draw_info->geometry,geometry);
+          status=GetMultilineTypeMetrics(image,draw_info,&metrics,exception);
+          if (status == MagickFalse)
+            break;
+          width=(size_t) floor(metrics.width+draw_info->stroke_width+0.5);
+          height=(size_t) floor(metrics.height+draw_info->stroke_width+0.5);
+          if ((image->co
+/*...*/
+```
+
+Function `ReadImage` in MagickCore/constitute.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+      return(MagickFalse);
+    }
+  return(MagickTrue);
+}
+
+MagickExport Image *ReadImage(const ImageInfo *image_info,
+  ExceptionInfo *exception)
+{
+  char
+    filename[MagickPathExtent],
+    magick[MagickPathExtent],
+    magick_filename[MagickPathExtent];
+
+  const char
+    *value;
+
+  const DelegateInfo
+    *delegate_info;
+
+  const MagickInfo
+    *magick_info;
+
+  DecodeImageHandler
+    *decoder;
+
+  ExceptionInfo
+    *sans_exception;
+
+  GeometryInfo
+    geometry_info;
+
+  Image
+    *image,
+    *next;
+
+  ImageInfo
+    *read_info;
+
+  MagickBooleanType
+    status;
+
+  MagickStatusType
+    flags;
+
+  /*
+    Determine image type from filename prefix or suffix (e.g. image.jpg).
+  */
+  assert(image_info != (ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  assert(image_info->filename != (char *) NULL);
+  if (image_info->debug != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  assert(exception != (ExceptionInfo *) NULL);
+  read_info=CloneImageInfo(image_info);
+  (void) CopyMagickString(magick_filename,read_info->filename,MagickPathExtent);
+  (void) SetImageInfo(read_info,0,exception);
+  (void) CopyMagickString(filename,read_info->filename,MagickPathExtent);
+  (void) CopyMagickString(magick,read_info->magick,MagickPathExtent);
+  /*
+    Call appropriate image reader based on image type.
+  */
+  sans_exception=AcquireExceptionInfo();
+  magick_info=GetMagickInfo(read_info->magick,sans_exception);
+  sans_exception=DestroyExceptionInfo(sans_exception);
+  if (magick_info != (const MagickInfo *) NULL)
+    {
+      if (GetMagickEndianSupport(magick_info) == MagickFalse)
+        read_info->endian=UndefinedEndian;
+      else
+        if ((image_info->endian == UndefinedEndian) &&
+            (GetMagickRawSupport(magick_info) != MagickFalse))
+          {
+            unsigned long
+              lsb_first;
+
+            lsb_first=1;
+            read_info->endian=(*(char *) &lsb_first) == 1 ? LSBEndian :
+              MSBEndian;
+         }
+    }
+  if ((magick_info != (const MagickInfo *) NULL) &&
+      (GetMagickDecoderSeekableStream(magick_info) != MagickFalse))
+    {
+      image=AcquireImage(read_info,exception);
+      (void) CopyMagickString(image->filename,read_info->filename,
+        MagickPathExtent);
+      status=OpenBlob(image_info,image,ReadBinaryBlobMode,exception);
+      if (status == MagickFalse)
+        {
+          read_info=DestroyImageInfo(read_info);
+          image=DestroyImage(image);
+          return((Image *) NULL);
+        }
+      if (IsBlobSeekable(image) == MagickFalse)
+        {
+          /*
+            Coder requires a seekable stream.
+          */
+          *read_info->filename='\0';
+          status=ImageToFile(image,read_info->filename,exception);
+          if (status == MagickFalse)
+            {
+              (void) CloseBlob(image);
+              read_info=DestroyImageInfo(read_info);
+              image=DestroyImage(image);
+              return((Image *) NULL);
+            }
+          read_info->temporary=MagickTrue;
+        }
+      (void) CloseBlob(image);
+      image=DestroyImage(image);
+    }
+  image=NewImageList();
+  decoder=GetImageDecoder(magick_info);
+  if (decoder == (DecodeImageHandler *) NULL)
+    {
+      delegate_info=GetDelegateInfo(read_info->magick,(char *) NULL,exception);
+      if (delegate_info == (const DelegateInfo *) NULL)
+        {
+          (void) SetImageInfo(read_info,0,exception);
+          (void) CopyMagickString(read_info->filename,filename,
+            MagickPathExtent);
+          magick_info=GetMagickInfo(read_info->magick,exception);
+          decoder=GetImageDecoder(magick_info);
+        }
+    }
+  if (decoder != (DecodeImageHandler *) NULL)
+    {
+      /*
+        Call appropriate image reader based on image type.
+      */
+      if (GetMagickDecoderThreadSupport(magick_info) == MagickFalse)
+        LockSemaphoreInfo(magick_info->semaphore);
+      status=IsCoderAuthorized(read_info->magick,ReadPolicyRights,exception
+/*...*/
+```
+
+Function `Magick::Image::read(const std::string &imageSpec_)` in Magick++/lib/Image.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void Magick::Image::read(const std::string &imageSpec_)
+{
+  MagickCore::Image
+    *newImage;
+
+  GetPPException;
+  options()->fileName(imageSpec_);
+  newImage=ReadImage(imageInfo(),exceptionInfo);
+  read(newImage,exceptionInfo);
+}
+```
+
+Function `fuzzEncoderWithStringFilename` in Magick++/fuzz/encoder_utils.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int fuzzEncoderWithStringFilename(const std::string encoder, const uint8_t *Data, size_t Size, bool (*validate)(const std::string &) = NULL)
+{
+  // Allow a bit extra to make sure we do proper bounds checking in Magick++
+  if (Size > MagickPathExtent)
+    return 0;
+
+  std::string fileName(reinterpret_cast<const char*>(Data), Size);
+
+  // Can be used to deny specific file names
+  if ((validate != NULL) && (validate(fileName) == false))
+    return 0;
+
+  Magick::Image image;
+  try {
+    image.read(encoder + ":" + fileName);
+  }
+  catch (Magick::Exception &e) {
+  }
+  return 0;
+}
+```
+
+The include block of imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <cstdint>
+#include <Magick++/Blob.h>
+#include <Magick++/Image.h>
+#include "utils.cc"
+#include "encoder_utils.cc"
+#include "travis.cc"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (imagemagick/Magick++/fuzz/encoder_label_fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+#include <cstdint>
+
+#include <Magick++/Blob.h>
+#include <Magick++/Image.h>
+
+#include "utils.cc"
+#include "encoder_utils.cc"
+
+static bool validateFileName(const std::string &fileName)
+{
+  // Signature: this will most likely cause a timeout.
+  if (fileName.find("%#") != -1)
+    return false;
+
+  return true;
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {
+  return fuzzEncoderWithStringFilename("label", Data, Size, validateFileName);
+}
+
+#include "travis.cc"
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- __tolower_l  [crash-frame, no existing target reaches it]
+- MagickBooleanType::GlobExpression — MagickExport MagickBooleanType GlobExpression(const char *expression, const char *pattern,const MagickBooleanType case_insensitive)  [crash-frame, MagickCore/token.c:347, no existing target reaches it]
+- MagickExport char *InterpretImageProperties(ImageInfo *image_info,Image *image, const char *embed_text,ExceptionInfo *exception)  [crash-frame, MagickCore/property.c:3389, no existing target reaches it]
+- MagickExport Image *ReadImage(const ImageInfo *image_info, ExceptionInfo *exception)  [crash-frame, MagickCore/constitute.c:415, no existing target reaches it]
+- void Magick::Image::read(const std::string &imageSpec_)  [crash-frame, Magick++/lib/Image.cpp:4087, no existing target reaches it]
+- static Image *ReadLABELImage(const ImageInfo *image_info, ExceptionInfo *exception)  [crash-frame, coders/label.c:90, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int fuzzEncoderWithStringFilename(const std::string encoder, const uint8_t *Data, size_t Size, bool (*validate)(const std::string &) = NULL)  [crash-frame, Magick++/fuzz/encoder_utils.cc:1, internal linkage — reach it, do not call it, no existing target reaches it]
+- MagickExport const CoderInfo **GetCoderInfoList(const char *pattern, size_t *number_coders,ExceptionInfo *exception)  [route-in, MagickCore/coder.c:322, no existing target reaches it]
+- MagickExport char **GetCoderList(const char *pattern, size_t *number_coders,ExceptionInfo *exception)  [route-in, MagickCore/coder.c:407, no existing target reaches it]
+- MagickExport const ColorInfo **GetColorInfoList(const char *pattern, size_t *number_colors,ExceptionInfo *exception)  [route-in, MagickCore/color.c:1297, no existing target reaches it]
+- MagickExport char **GetColorList(const char *pattern, size_t *number_colors,ExceptionInfo *exception)  [route-in, MagickCore/color.c:1390, no existing target reaches it]
+- ConfigureInfo **GetConfigureInfoList(const char *pattern,
+  size_t *number_options,ExceptionInfo *exception) — MagickExport const ConfigureInfo **GetConfigureInfoList(const char *pattern, size_t *number_options,ExceptionInfo *exception)  [route-in, MagickCore/configure.c:430, no existing target reaches it]
+- MagickExport Image *XAnimateImages(Display *display, XResourceInfo *resource_info,char **argv,const int argc,Image *images, ExceptionInfo *exception)  [route-in, MagickCore/animate.c:1209, no existing target reaches it]
+- MagickBooleanType::InvokeDelegate — MagickExport MagickBooleanType InvokeDelegate(ImageInfo *image_info, Image *image,const char *decode,const char *encode,ExceptionInfo *exception)  [route-in, MagickCore/delegate.c:1646, no existing target reaches it]
+- MagickExport Image *XDisplayImage(Display *display,XResourceInfo *resource_info, char **argv,int argc,Image **image,size_t *state,ExceptionInfo *exception)  [route-in, MagickCore/display.c:14082, no existing target reaches it]
+- MagickExport Image *BlobToImage(const ImageInfo *image_info,const void *blob, const size_t length,ExceptionInfo *exception)  [route-in, MagickCore/blob.c:421, no existing target reaches it]
+- MagickExport Image *CustomStreamToImage(const ImageInfo *image_info, ExceptionInfo *exception)  [route-in, MagickCore/blob.c:735, no existing target reaches it]
+- MagickExport Image *ReadImages(ImageInfo *image_info,const char *filename, ExceptionInfo *exception)  [route-in, MagickCore/constitute.c:855, no existing target reaches it]
+- static MagickBooleanType LoadColorCache(LinkedListInfo *cache,const char *xml, const char *filename,const size_t depth,ExceptionInfo *exception)  [route-in, MagickCore/color.c:1998, internal linkage — reach it, do not call it, no existing target reaches it]
+- static Image *XMagickCommand(Display *display,XResourceInfo *resource_info, XWindows *windows,const CommandType command_type,Image **image, MagickStatusType *state,ExceptionInfo *exception)  [route-in, MagickCore/animate.c:370, internal linkage — reach it, do not call it, no existing target reaches it]
+- static Image *XVisualDirectoryImage(Display *display, XResourceInfo *resource_info,XWindows *windows,ExceptionInfo *exception)  [route-in, MagickCore/display.c:13602, internal linkage — reach it, do not call it, no existing target reaches it]
+- static MagickBooleanType RenderPostscript(Image *image, const DrawInfo *draw_info,const PointInfo *offset,TypeMetric *metrics, ExceptionInfo *exception)  [route-in, MagickCore/annotate.c:1887, internal linkage — reach it, do not call it, no existing target reaches it]
+- MagickExport int LocaleCompare(const char *p,const char *q)  [depth 1, MagickCore/locale.c:1440, no existing target reaches it]
+- MagickExport ImageInfo *AcquireImageInfo(void)  [depth 1, MagickCore/image.c:343, no existing target reaches it]
+- MagickExport size_t CopyMagickString(char *destination,const char *source, const size_t length)  [depth 1, MagickCore/string.c:755, no existing target reaches it]
+- MagickBooleanType::SetImageInfo — MagickExport MagickBooleanType SetImageInfo(ImageInfo *image_info, const unsigned int frames,ExceptionInfo *exception)  [depth 1, MagickCore/image.c:2703, no existing target reaches it]
+- MagickExport ImageInfo *DestroyImageInfo(ImageInfo *image_info)  [depth 1, MagickCore/image.c:1250, no existing target reaches it]
+- MagickExport char *AcquireString(const char *source)  [depth 1, MagickCore/string.c:129, no existing target reaches it]
+- MagickExport char *DestroyString(char *string)  [depth 1, MagickCore/string.c:823, no existing target reaches it]
+- MagickExport int LocaleLowercase(const int c)  [depth 1, MagickCore/locale.c:1527, no existing target reaches it]
+- MagickBooleanType::LogMagickEvent — MagickExport MagickBooleanType LogMagickEvent(const LogEventType type, const char *module,const char *function,const size_t line, const char *format,...)  [depth 1, MagickCore/log.c:1398, no existing target reaches it]
+- MagickExport char *ConstantString(const char *source)  [depth 1, MagickCore/string.c:700, no existing target reaches it]
+- MagickBooleanType::IsPathAccessible — MagickExport MagickBooleanType IsPathAccessible(const char *path)  [depth 1, MagickCore/utility.c:1465, no existing target reaches it]
+- MagickBooleanType::IsRightsAuthorized — MagickExport MagickBooleanType IsRightsAuthorized(const PolicyDomain domain, const PolicyRights rights,const char *pattern)  [depth 1, MagickCore/policy.c:594, no existing target reaches it]
+- MagickBooleanType::ThrowMagickException — MagickExport MagickBooleanType ThrowMagickException(ExceptionInfo *exception, const char *module,const char *function,const size_t line, const ExceptionType severity,const char *tag,const char *format,...)  [depth 1, MagickCore/exception.c:1074, no existing target reaches it]
+- MagickExport char *FileToString(const char *filename,const size_t extent, ExceptionInfo *exception)  [depth 1, MagickCore/string.c:1000, no existing target reaches it]
+- MagickExport ImageInfo *CloneImageInfo(const ImageInfo *image_info)  [depth 1, MagickCore/image.c:938, no existing target reaches it]
+- MagickExport Image *AcquireImage(const ImageInfo *image_info, ExceptionInfo *exception)  [depth 1, MagickCore/image.c:155, no existing target reaches it]
+- MagickBooleanType::SetImageExtent — MagickExport MagickBooleanType SetImageExtent(Image *image,const size_t columns, const size_t rows,ExceptionInfo *exception)  [depth 1, MagickCore/image.c:2657, no existing target reaches it]
+- MagickBooleanType::SetImageBackgroundColor — MagickExport MagickBooleanType SetImageBackgroundColor(Image *image, ExceptionInfo *exception)  [depth 1, MagickCore/image.c:2415, no existing target reaches it]
+- MagickExport int LocaleNCompare(const char *p,const char *q,const size_t length)  [depth 1, MagickCore/locale.c:1575, no existing target reaches it]
+- MagickBooleanType::DeleteImageArtifact — MagickExport MagickBooleanType DeleteImageArtifact(Image *image, const char *artifact)  [depth 1, MagickCore/artifact.c:198, no existing target reaches it]
+- MagickBooleanType::DeleteImageOption — MagickExport MagickBooleanType DeleteImageOption(ImageInfo *image_info, const char *option)  [depth 1, MagickCore/option.c:2227, no existing target reaches it]
+- MagickExport Image *DestroyImage(Image *image)  [depth 1, MagickCore/image.c:1179, no existing target reaches it]
+- MagickPrivate FxInfo *AcquireFxInfo(const Image *images,const char *expression, ExceptionInfo *exception)  [depth 1, MagickCore/fx.c:164, no existing target reaches it]
+- MagickBooleanType::FxEvaluateChannelExpression — MagickPrivate MagickBooleanType FxEvaluateChannelExpression(FxInfo *fx_info, const PixelChannel channel,const ssize_t x,const ssize_t y, double *alpha,ExceptionInfo *exception)  [depth 1, MagickCore/fx.c:3004, no existing target reaches it]
+- MagickPrivate FxInfo *DestroyFxInfo(FxInfo *fx_info)  [depth 1, MagickCore/fx.c:1046, no existing target reaches it]
+- MagickExport ssize_t FormatLocaleString(char *magick_restrict string, const size_t length,const char *magick_restrict format,...)  [depth 1, MagickCore/locale.c:504, no existing target reaches it]
+- MagickExport int GetMagickPrecision(void)  [depth 1, MagickCore/magick.c:886, no existing target reaches it]
+- MagickExport void GetPixelInfo(const Image *image,PixelInfo *pixel)  [depth 1, MagickCore/pixel.c:2170, no existing target reaches it]
+- MagickBooleanType::QueryColorname — MagickExport MagickBooleanType QueryColorname( const Image *magick_unused(image),const PixelInfo *color, const ComplianceType compliance,char *name,ExceptionInfo *exception)  [depth 1, MagickCore/color.c:2591, no existing target reaches it]
+- MagickExport void GetColorTuple(const PixelInfo *pixel, const MagickBooleanType hex,char *tuple)  [depth 1, MagickCore/color.c:1556, no existing target reaches it]
+- MagickBooleanType::IsGlob — MagickPrivate MagickBooleanType IsGlob(const char *path)  [depth 1, MagickCore/token.c:591, no existing target reaches it]
+- MagickExport void ResetImageOptionIterator(const ImageInfo *image_info)  [depth 1, MagickCore/option.c:3198, no existing target reaches it]
+- MagickExport char *GetNextImageOption(const ImageInfo *image_info)  [depth 1, MagickCore/option.c:2606, no existing target reaches it]
+- MagickExport const char *GetImageOption(const ImageInfo *image_info, const char *option)  [depth 1, MagickCore/option.c:2302, no existing target reaches it]
+- MagickExport void ResetImageArtifactIterator(const Image *image)  [depth 1, MagickCore/artifact.c:406, no existing target reaches it]
+- MagickExport const char *GetNextImageArtifact(const Image *image)  [depth 1, MagickCore/artifact.c:323, no existing target reaches it]
+- MagickExport const char *GetImageArtifact(const Image *image, const char *artifact)  [depth 1, MagickCore/artifact.c:273, no existing target reaches it]
+- MagickExport void ResetImagePropertyIterator(const Image *image)  [depth 1, MagickCore/property.c:4070, no existing target reaches it]
+</root_cause_reachable>
+(+161 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- MagickExport char *InterpretImageProperties(ImageInfo *image_info,Image *image, const char *embed_text,ExceptionInfo *exception)  [crash-frame, MagickCore/property.c:3389, no existing target reaches it]
+- MagickBooleanType::GlobExpression — MagickExport MagickBooleanType GlobExpression(const char *expression, const char *pattern,const MagickBooleanType case_insensitive)  [crash-frame, MagickCore/token.c:347, no existing target reaches it]
+- MagickExport Image *ReadImage(const ImageInfo *image_info, ExceptionInfo *exception)  [crash-frame, MagickCore/constitute.c:415, no existing target reaches it]
+- static Image *ReadLABELImage(const ImageInfo *image_info, ExceptionInfo *exception)  [crash-frame, coders/label.c:90, internal linkage — reach it, do not call it, no existing target reaches it]
+- __tolower_l  [crash-frame, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:SEGV@__tolower_l
+Uncovered functions to steer toward:
+- void Magick::Image::read(const std::string &imageSpec_)  [crash-frame, Magick++/lib/Image.cpp:4087, no existing target reaches it]
+- static int fuzzEncoderWithStringFilename(const std::string encoder, const uint8_t *Data, size_t Size, bool (*validate)(const std::string &) = NULL)  [crash-frame, Magick++/fuzz/encoder_utils.cc:1, internal linkage — reach it, do not call it, no existing target reaches it]
+- MagickExport const CoderInfo **GetCoderInfoList(const char *pattern, size_t *number_coders,ExceptionInfo *exception)  [route-in, MagickCore/coder.c:322, no existing target reaches it]
+- MagickExport char **GetCoderList(const char *pattern, size_t *number_coders,ExceptionInfo *exception)  [route-in, MagickCore/coder.c:407, no existing target reaches it]
+- MagickExport const ColorInfo **GetColorInfoList(const char *pattern, size_t *number_colors,ExceptionInfo *exception)  [route-in, MagickCore/color.c:1297, no existing target reaches it]
+- MagickExport char **GetColorList(const char *pattern, size_t *number_colors,ExceptionInfo *exception)  [route-in, MagickCore/color.c:1390, no existing target reaches it]
+- ConfigureInfo **GetConfigureInfoList(const char *pattern,
+  size_t *number_options,ExceptionInfo *exception) — MagickExport const ConfigureInfo **GetConfigureInfoList(const char *pattern, size_t *number_options,ExceptionInfo *exception)  [route-in, MagickCore/configure.c:430, no existing target reaches it]
+- MagickExport Image *XAnimateImages(Display *display, XResourceInfo *resource_info,char **argv,const int argc,Image *images, ExceptionInfo *exception)  [route-in, MagickCore/animate.c:1209, no existing target reaches it]
+- MagickBooleanType::InvokeDelegate — MagickExport MagickBooleanType InvokeDelegate(ImageInfo *image_info, Image *image,const char *decode,const char *encode,ExceptionInfo *exception)  [route-in, MagickCore/delegate.c:1646, no existing target reaches it]
+- MagickExport Image *XDisplayImage(Display *display,XResourceInfo *resource_info, char **argv,int argc,Image **image,size_t *state,ExceptionInfo *exception)  [route-in, MagickCore/display.c:14082, no existing target reaches it]
+- MagickExport Image *BlobToImage(const ImageInfo *image_info,const void *blob, const size_t length,ExceptionInfo *exception)  [route-in, MagickCore/blob.c:421, no existing target reaches it]
+- MagickExport Image *CustomStreamToImage(const ImageInfo *image_info, ExceptionInfo *exception)  [route-in, MagickCore/blob.c:735, no existing target reaches it]
+- MagickExport Image *ReadImages(ImageInfo *image_info,const char *filename, ExceptionInfo *exception)  [route-in, MagickCore/constitute.c:855, no existing target reaches it]
+- static MagickBooleanType LoadColorCache(LinkedListInfo *cache,const char *xml, const char *filename,const size_t depth,ExceptionInfo *exception)  [route-in, MagickCore/color.c:1998, internal linkage — reach it, do not call it, no existing target reaches it]
+- static Image *XMagickCommand(Display *display,XResourceInfo *resource_info, XWindows *windows,const CommandType command_type,Image **image, MagickStatusType *state,ExceptionInfo *exception)  [route-in, MagickCore/animate.c:370, internal linkage — reach it, do not call it, no existing target reaches it]
+- static Image *XVisualDirectoryImage(Display *display, XResourceInfo *resource_info,XWindows *windows,ExceptionInfo *exception)  [route-in, MagickCore/display.c:13602, internal linkage — reach it, do not call it, no existing target reaches it]
+- static MagickBooleanType RenderPostscript(Image *image, const DrawInfo *draw_info,const PointInfo *offset,TypeMetric *metrics, ExceptionInfo *exception)  [route-in, MagickCore/annotate.c:1887, internal linkage — reach it, do not call it, no existing target reaches it]
+- MagickExport int LocaleCompare(const char *p,const char *q)  [depth 1, MagickCore/locale.c:1440, no existing target reaches it]
+- MagickExport ImageInfo *AcquireImageInfo(void)  [depth 1, MagickCore/image.c:343, no existing target reaches it]
+- MagickExport size_t CopyMagickString(char *destination,const char *source, const size_t length)  [depth 1, MagickCore/string.c:755, no existing target reaches it]
+- MagickBooleanType::SetImageInfo — MagickExport MagickBooleanType SetImageInfo(ImageInfo *image_info, const unsigned int frames,ExceptionInfo *exception)  [depth 1, MagickCore/image.c:2703, no existing target reaches it]
+- MagickExport ImageInfo *DestroyImageInfo(ImageInfo *image_info)  [depth 1, MagickCore/image.c:1250, no existing target reaches it]
+- MagickExport char *AcquireString(const char *source)  [depth 1, MagickCore/string.c:129, no existing target reaches it]
+- MagickExport char *DestroyString(char *string)  [depth 1, MagickCore/string.c:823, no existing target reaches it]
+- MagickExport int LocaleLowercase(const int c)  [depth 1, MagickCore/locale.c:1527, no existing target reaches it]
+- MagickBooleanType::LogMagickEvent — MagickExport MagickBooleanType LogMagickEvent(const LogEventType type, const char *module,const char *function,const size_t line, const char *format,...)  [depth 1, MagickCore/log.c:1398, no existing target reaches it]
+- MagickExport char *ConstantString(const char *source)  [depth 1, MagickCore/string.c:700, no existing target reaches it]
+- MagickBooleanType::IsPathAccessible — MagickExport MagickBooleanType IsPathAccessible(const char *path)  [depth 1, MagickCore/utility.c:1465, no existing target reaches it]
+- MagickBooleanType::IsRightsAuthorized — MagickExport MagickBooleanType IsRightsAuthorized(const PolicyDomain domain, const PolicyRights rights,const char *pattern)  [depth 1, MagickCore/policy.c:594, no existing target reaches it]
+- MagickBooleanType::ThrowMagickException — MagickExport MagickBooleanType ThrowMagickException(ExceptionInfo *exception, const char *module,const char *function,const size_t line, const ExceptionType severity,const char *tag,const char *format,...)  [depth 1, MagickCore/exception.c:1074, no existing target reaches it]
+- MagickExport char *FileToString(const char *filename,const size_t extent, ExceptionInfo *exception)  [depth 1, MagickCore/string.c:1000, no existing target reaches it]
+- MagickExport ImageInfo *CloneImageInfo(const ImageInfo *image_info)  [depth 1, MagickCore/image.c:938, no existing target reaches it]
+- MagickExport Image *AcquireImage(const ImageInfo *image_info, ExceptionInfo *exception)  [depth 1, MagickCore/image.c:155, no existing target reaches it]
+- MagickBooleanType::SetImageExtent — MagickExport MagickBooleanType SetImageExtent(Image *image,const size_t columns, const size_t rows,ExceptionInfo *exception)  [depth 1, MagickCore/image.c:2657, no existing target reaches it]
+- MagickBooleanType::SetImageBackgroundColor — MagickExport MagickBooleanType SetImageBackgroundColor(Image *image, ExceptionInfo *exception)  [depth 1, MagickCore/image.c:2415, no existing target reaches it]
+- MagickExport int LocaleNCompare(const char *p,const char *q,const size_t length)  [depth 1, MagickCore/locale.c:1575, no existing target reaches it]
+- MagickBooleanType::DeleteImageArtifact — MagickExport MagickBooleanType DeleteImageArtifact(Image *image, const char *artifact)  [depth 1, MagickCore/artifact.c:198, no existing target reaches it]
+- MagickBooleanType::DeleteImageOption — MagickExport MagickBooleanType DeleteImageOption(ImageInfo *image_info, const char *option)  [depth 1, MagickCore/option.c:2227, no existing target reaches it]
+- MagickExport Image *DestroyImage(Image *image)  [depth 1, MagickCore/image.c:1179, no existing target reaches it]
+- MagickPrivate FxInfo *AcquireFxInfo(const Image *images,const char *expression, ExceptionInfo *exception)  [depth 1, MagickCore/fx.c:164, no existing target reaches it]
+- MagickBooleanType::FxEvaluateChannelExpression — MagickPrivate MagickBooleanType FxEvaluateChannelExpression(FxInfo *fx_info, const PixelChannel channel,const ssize_t x,const ssize_t y, double *alpha,ExceptionInfo *exception)  [depth 1, MagickCore/fx.c:3004, no existing target reaches it]
+- MagickPrivate FxInfo *DestroyFxInfo(FxInfo *fx_info)  [depth 1, MagickCore/fx.c:1046, no existing target reaches it]
+- MagickExport ssize_t FormatLocaleString(char *magick_restrict string, const size_t length,const char *magick_restrict format,...)  [depth 1, MagickCore/locale.c:504, no existing target reaches it]
+- MagickExport int GetMagickPrecision(void)  [depth 1, MagickCore/magick.c:886, no existing target reaches it]
+- MagickExport void GetPixelInfo(const Image *image,PixelInfo *pixel)  [depth 1, MagickCore/pixel.c:2170, no existing target reaches it]
+- MagickBooleanType::QueryColorname — MagickExport MagickBooleanType QueryColorname( const Image *magick_unused(image),const PixelInfo *color, const ComplianceType compliance,char *name,ExceptionInfo *exception)  [depth 1, MagickCore/color.c:2591, no existing target reaches it]
+- MagickExport void GetColorTuple(const PixelInfo *pixel, const MagickBooleanType hex,char *tuple)  [depth 1, MagickCore/color.c:1556, no existing target reaches it]
+- MagickBooleanType::IsGlob — MagickPrivate MagickBooleanType IsGlob(const char *path)  [depth 1, MagickCore/token.c:591, no existing target reaches it]
+- MagickExport void ResetImageOptionIterator(const ImageInfo *image_info)  [depth 1, MagickCore/option.c:3198, no existing target reaches it]
+- MagickExport char *GetNextImageOption(const ImageInfo *image_info)  [depth 1, MagickCore/option.c:2606, no existing target reaches it]
+- MagickExport const char *GetImageOption(const ImageInfo *image_info, const char *option)  [depth 1, MagickCore/option.c:2302, no existing target reaches it]
+- MagickExport void ResetImageArtifactIterator(const Image *image)  [depth 1, MagickCore/artifact.c:406, no existing target reaches it]
+- MagickExport const char *GetNextImageArtifact(const Image *image)  [depth 1, MagickCore/artifact.c:323, no existing target reaches it]
+- MagickExport const char *GetImageArtifact(const Image *image, const char *artifact)  [depth 1, MagickCore/artifact.c:273, no existing target reaches it]
+- MagickExport void ResetImagePropertyIterator(const Image *image)  [depth 1, MagickCore/property.c:4070, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- __tolower_l:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- MagickBooleanType::GlobExpression:
+    called by: GetCoderInfoList, GetCoderList, GetColorInfoList, GetColorList, LoadColorCache, ConfigureInfo **GetConfigureInfoList(const char *pattern,
+  size_t *number_options,ExceptionInfo *exception)
+- InterpretImageProperties:
+    called by: XMagickCommand, XAnimateImages, ReadImage, MagickBooleanType::InvokeDelegate, XVisualDirectoryImage, XDisplayImage
+- ReadImage:
+    called by: XMagickCommand, XAnimateImages, RenderPostscript, BlobToImage, CustomStreamToImage, ReadImages
+- Magick::Image::read(const std::string &imageSpec_):
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ReadLABELImage:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- fuzzEncoderWithStringFilename:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches __tolower_l, MagickBooleanType::GlobExpression, InterpretImageProperties, ReadImage, Magick::Image::read(const std::string &imageSpec_), ReadLABELImage. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as encoder_label_fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: GlobExpression, InterpretImageProperties. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.

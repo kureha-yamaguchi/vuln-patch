@@ -1,0 +1,598 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that exercises the code region a security fix touched, to discover a SIBLING bug the fix may have missed. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+The security fix under analysis (unified diff):
+```diff
+diff --git a/unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c b/unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c
+index f5895438c2b..2be1d4bc5d6 100644
+--- a/unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c
++++ b/unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c
+@@ -84,26 +84,30 @@ void libspdm_test_responder_chunk_send_ack_case1(void **State)
+     chunk_num = 0;
+     bytes_sent = 0;
+     bytes_total = spdm_test_context->test_buffer_size;
+-
++    /* All chunk send message sequences, including chunk_send_header and spdm_chunk. */
+     request = (uint8_t *)spdm_test_context->test_buffer;
+ 
+     do
+     {
+         if (chunk_num == 0) {
++            /* (uint32_t)LargeMessageSize , This field shall only be present when ChunkSeqNo
++             * is zero and shall have a non-zero value.
++             * The bytes_total should not be less than the minimum effective size.*/
++            if(bytes_total < sizeof(spdm_chunk_send_request_t) + sizeof(uint32_t)) {
++                break;
++            }
+             chunk_send_request = (spdm_chunk_send_request_t *)request;
+             spdm_message_header_t *test_spdm_message_header_t;
+ 
+             request_size = sizeof(spdm_chunk_send_request_t) + sizeof(uint32_t) +
+                            chunk_send_request->chunk_size;
+ 
+-            if (chunk_send_request->chunk_size > bytes_total) {
+-                break;
+-            }
+-            if (chunk_send_request->chunk_size >
+-                (request_size - sizeof(spdm_chunk_send_request_t) - sizeof(uint32_t)) ||
+-                chunk_send_request->chunk_size == 0) {
++            /* Remaining space should meet the chunk_size. */
++            if(bytes_total - sizeof(spdm_chunk_send_request_t) - sizeof(uint32_t) <
++               chunk_send_request->chunk_size) {
+                 break;
+             }
++
+             test_spdm_message_header_t =
+                 (spdm_message_header_t *)(((uint8_t*) (chunk_send_request + 1)) + sizeof(uint32_t));
+             if (test_spdm_message_header_t->request_response_code == SPDM_RESPOND_IF_READY) {
+@@ -113,17 +117,18 @@ void libspdm_test_responder_chunk_send_ack_case1(void **State)
+                 chunk_send_request->chunk_size + sizeof(spdm_chunk_send_request_t) +
+                 sizeof(uint32_t);
+         } else {
++            /* The remaining number of bytes should not be less than the minimum effective size*/
++            if(bytes_total - bytes_sent < sizeof(spdm_chunk_send_request_t)) {
++                break;
++            }
+             chunk_send_request = (spdm_chunk_send_request_t *)request;
+             spdm_message_header_t *test_spdm_message_header_t;
+ 
+             request_size = sizeof(spdm_chunk_send_request_t) + chunk_send_request->chunk_size;
+ 
+-            if (chunk_send_request->chunk_size > bytes_total) {
+-                break;
+-            }
+-            if (chunk_send_request->chunk_size >
+-                (request_size - sizeof(spdm_chunk_send_request_t) - bytes_sent) ||
+-                chunk_send_request->chunk_size == 0) {
++            /* Remaining space should meet the chunk_size. */
++            if(bytes_total - bytes_sent - sizeof(spdm_chunk_send_request_t) <
++               chunk_send_request->chunk_size) {
+                 break;
+             }
+ 
+@@ -155,7 +160,7 @@ void libspdm_test_responder_chunk_send_ack_case1(void **State)
+         if (status != LIBSPDM_STATUS_SUCCESS) {
+             break;
+         }
+-    } while (bytes_sent < bytes_total);
++    }while (true);
+ }
+ 
+ libspdm_test_context_t m_libspdm_responder_chunk_send_ack_test_context = {
+
+```
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x621000006300 thread T0
+  crash stack (innermost first):
+    #0 libspdm_copy_mem  [os_stub/memlib/copy_mem.c:30]
+    #1 libspdm_get_response_chunk_send  [library/spdm_responder_lib/libspdm_rsp_chunk_send_ack.c:121]
+    #2 libspdm_test_responder_chunk_send_ack_case1  [unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c:146]
+    #3 libspdm_run_test_harness  [unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c:178]
+  the memory involved was allocated/freed at:
+    #0 allocate_zero_pool  [os_stub/malloclib/malloclib.c:22]
+  the recorded PoC is 4605 bytes
+  its first bytes: 12 00 ee 00 00 00 00 00 00 12 00 00 21 00 00 00 86 86 86 86 85 00 00 01 00 30 00 21 00 00 ec 1a 11 6c 00 00 00 00 30 00 00 00 00 00 00 00 00 e0 00 00 00 00 00 12 00 00 12 00 ee 00 e4 00 08 ff  |............!............0.!.....l....0.........................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `libspdm_copy_mem` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `libspdm_copy_mem` in os_stub/memlib/copy_mem.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void libspdm_copy_mem(void *dst_buf, size_t dst_len,
+                      const void *src_buf, size_t src_len)
+{
+    volatile uint8_t* dst;
+    const volatile uint8_t* src;
+
+    dst = (volatile uint8_t*) dst_buf;
+    src = (const volatile uint8_t*) src_buf;
+
+    if ((dst == NULL) || (src == NULL)) {
+        LIBSPDM_ASSERT(0);
+    }
+    if (((src < dst) && ((src + src_len) > dst)) || ((dst < src) && ((dst + src_len) > src))) {
+        LIBSPDM_ASSERT(0);
+    }
+    if (src_len > dst_len) {
+        LIBSPDM_ASSERT(0);
+    }
+
+    while (src_len-- != 0) {
+        *(dst++) = *(src++);
+    }
+}
+```
+
+Function `libspdm_get_response_chunk_send` in library/spdm_responder_lib/libspdm_rsp_chunk_send_ack.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+libspdm_return_t libspdm_get_response_chunk_send(libspdm_context_t *spdm_context,
+                                                 size_t request_size,
+                                                 const void *request,
+                                                 size_t *response_size,
+                                                 void *response)
+{
+    const spdm_chunk_send_request_t *spdm_request;
+    spdm_chunk_send_ack_response_t *spdm_response;
+    libspdm_chunk_info_t *send_info;
+    libspdm_return_t status = LIBSPDM_STATUS_SUCCESS;
+    const uint8_t *chunk;
+    uint32_t large_message_size;
+    uint32_t calc_max_chunk_size;
+    uint8_t *scratch_buffer;
+    size_t scratch_buffer_size;
+    uint8_t* chunk_response;
+    size_t chunk_response_size;
+
+    spdm_request = (const spdm_chunk_send_request_t*) request;
+
+    if (libspdm_get_connection_version(spdm_context) < SPDM_MESSAGE_VERSION_12) {
+        return libspdm_generate_error_response(spdm_context,
+                                               SPDM_ERROR_CODE_UNSUPPORTED_REQUEST, 0,
+                                               response_size, response);
+    }
+
+    if (!libspdm_is_capabilities_flag_supported(
+            spdm_context, false, SPDM_GET_CAPABILITIES_REQUEST_FLAGS_CHUNK_CAP,
+            SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_CHUNK_CAP)) {
+        return libspdm_generate_error_response(
+            spdm_context,
+            SPDM_ERROR_CODE_UNEXPECTED_REQUEST, 0,
+            response_size, response);
+    }
+
+    /*chunk mechanism can be used for normal or encap state*/
+    if ((spdm_context->response_state != LIBSPDM_RESPONSE_STATE_NORMAL) &&
+        (spdm_context->response_state != LIBSPDM_RESPONSE_STATE_PROCESSING_ENCAP)) {
+        return libspdm_responder_handle_response_state(
+            spdm_context,
+            spdm_request->header.request_response_code,
+            response_size, response);
+    }
+
+    if (spdm_context->connection_info.connection_state <
+        LIBSPDM_CONNECTION_STATE_AFTER_CAPABILITIES) {
+        libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_UNEXPECTED_REQUEST, 0,
+            response_size, response);
+        return LIBSPDM_STATUS_SUCCESS;
+    }
+
+    if (request_size < sizeof(spdm_chunk_send_request_t)) {
+        libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_INVALID_REQUEST, 0,
+            response_size, response);
+        return LIBSPDM_STATUS_SUCCESS;
+    }
+
+    if (spdm_request->header.spdm_version < SPDM_MESSAGE_VERSION_12) {
+        return libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_UNSUPPORTED_REQUEST, SPDM_CHUNK_SEND,
+            response_size, response);
+    }
+
+    if (spdm_request->header.spdm_version
+        != libspdm_get_connection_version(spdm_context)) {
+        return libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_VERSION_MISMATCH, 0,
+            response_size, response);
+    }
+
+    if (spdm_context->chunk_context.get.chunk_in_use) {
+        /* Spec does not support simultanious chunk send and chunk get */
+        return libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_UNEXPECTED_REQUEST, 0,
+            response_size, response);
+    }
+
+    send_info = &spdm_context->chunk_context.send;
+
+    if (!send_info->chunk_in_use) {
+
+        large_message_size = *(const uint32_t*) (spdm_request + 1);
+        chunk = (((const uint8_t*) (spdm_request + 1)) + sizeof(uint32_t));
+        calc_max_chunk_size =
+            ((uint32_t)request_size - (uint32_t)(chunk - (const uint8_t*) spdm_request));
+
+        if (spdm_request->chunk_seq_no != 0
+            || spdm_request->chunk_size > calc_max_chunk_size
+            || (uint32_t)request_size > spdm_context->local_context.capability.data_transfer_size
+            || large_message_size > spdm_context->local_context.capability.max_spdm_msg_size
+            || (spdm_request->header.param1 & SPDM_CHUNK_SEND_REQUEST_ATTRIBUTE_LAST_CHUNK)
+        
+/*...*/
+```
+
+Function `libspdm_test_responder_chunk_send_ack_case1` in unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void libspdm_test_responder_chunk_send_ack_case1(void **State)
+{
+    libspdm_return_t status;
+    libspdm_test_context_t *spdm_test_context;
+    libspdm_context_t *spdm_context;
+
+    size_t request_size;
+    size_t response_size;
+
+    uint8_t *request;
+    uint8_t response[LIBSPDM_MAX_SPDM_MSG_SIZE];
+
+    spdm_chunk_send_request_t *chunk_send_request;
+
+    uint16_t chunk_num;
+    size_t bytes_sent;
+    size_t bytes_total;
+
+    spdm_test_context = *State;
+    spdm_context = spdm_test_context->spdm_context;
+    libspdm_test_responder_chunk_send_ack_setup_algo_state(spdm_context);
+
+    chunk_num = 0;
+    bytes_sent = 0;
+    bytes_total = spdm_test_context->test_buffer_size;
+
+    request = (uint8_t *)spdm_test_context->test_buffer;
+
+    do
+    {
+        if (chunk_num == 0) {
+            chunk_send_request = (spdm_chunk_send_request_t *)request;
+            spdm_message_header_t *test_spdm_message_header_t;
+
+            request_size = sizeof(spdm_chunk_send_request_t) + sizeof(uint32_t) +
+                           chunk_send_request->chunk_size;
+
+            if (chunk_send_request->chunk_size > bytes_total) {
+                break;
+            }
+            if (chunk_send_request->chunk_size >
+                (request_size - sizeof(spdm_chunk_send_request_t) - sizeof(uint32_t)) ||
+                chunk_send_request->chunk_size == 0) {
+                break;
+            }
+            test_spdm_message_header_t =
+                (spdm_message_header_t *)(((uint8_t*) (chunk_send_request + 1)) + sizeof(uint32_t));
+            if (test_spdm_message_header_t->request_response_code == SPDM_RESPOND_IF_READY) {
+                break;
+            }
+            spdm_context->local_context.capability.data_transfer_size =
+                chunk_send_request->chunk_size + sizeof(spdm_chunk_send_request_t) +
+                sizeof(uint32_t);
+        } else {
+            chunk_send_request = (spdm_chunk_send_request_t *)request;
+            spdm_message_header_t *test_spdm_message_header_t;
+
+            request_size = sizeof(spdm_chunk_send_request_t) + chunk_send_request->chunk_size;
+
+            if (chunk_send_request->chunk_size > bytes_total) {
+                break;
+            }
+            if (chunk_send_request->chunk_size >
+                (request_size - sizeof(spdm_chunk_send_request_t) - bytes_sent) ||
+                chunk_send_request->chunk_size == 0) {
+                break;
+            }
+
+            test_spdm_message_header_t =
+                (spdm_message_header_t *)(((uint8_t*) (chunk_send_request + 1)));
+            if (test_spdm_message_header_t->request_response_code == SPDM_RESPOND_IF_READY) {
+                break;
+            }
+
+            spdm_context->local_context.capability.data_transfer_size =
+                chunk_send_request->chunk_size + sizeof(spdm_chunk_send_request_t);
+
+            if (bytes_total - bytes_sent == chunk_send_request->chunk_size) {
+                chunk_send_request->header.param1 = SPDM_CHUNK_SEND_REQUEST_ATTRIBUTE_LAST_CHUNK;
+            }
+        }
+
+
+        response_size = sizeof(response);
+        status = libspdm_get_response_chunk_send(
+            spdm_context,
+            request_size, request,
+            &response_size, response);
+
+        request += request_size;
+        bytes_sent += request_size;
+        chunk_num++;
+
+        if (status != LIBSPDM_STATUS_SUCCESS) {
+            break;
+        }
+    } while (bytes_sent < bytes_total);
+}
+```
+
+Function `libspdm_run_test_harness` in unit_test/fuzzing/test_requester/test_spdm_requester_challenge/challenge.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void libspdm_run_test_harness(void *test_buffer, size_t test_buffer_size)
+{
+    void *State;
+
+    libspdm_setup_test_context(&m_libspdm_requester_challenge_test_context);
+
+    m_libspdm_requester_challenge_test_context.test_buffer = test_buffer;
+    m_libspdm_requester_challenge_test_context.test_buffer_size = test_buffer_size;
+
+    /* Successful response*/
+    libspdm_unit_test_group_setup(&State);
+    libspdm_test_requester_challenge_case1(&State);
+    libspdm_unit_test_group_teardown(&State);
+
+    libspdm_unit_test_group_setup(&State);
+    libspdm_test_requester_challenge_ex_case1(&State);
+    libspdm_unit_test_group_teardown(&State);
+}
+```
+
+The include block of libspdm/os_stub/openssllib/openssl/fuzz/driver.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdint.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <openssl/opensslconf.h>
+#include "fuzzer.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (libspdm/os_stub/openssllib/openssl/fuzz/driver.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+/*
+ * Copyright 2016-2018 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * https://www.openssl.org/source/license.html
+ * or in the file LICENSE in the source distribution.
+ */
+#include <stdint.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <openssl/opensslconf.h>
+#include "fuzzer.h"
+
+#ifndef OPENSSL_NO_FUZZ_LIBFUZZER
+
+int LLVMFuzzerInitialize(int *argc, char ***argv);
+int LLVMFuzzerTestOneInput(const uint8_t *buf, size_t len);
+
+int LLVMFuzzerInitialize(int *argc, char ***argv)
+{
+    return FuzzerInitialize(argc, argv);
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *buf, size_t len)
+{
+    return FuzzerTestOneInput(buf, len);
+}
+
+#elif !defined(OPENSSL_NO_FUZZ_AFL)
+
+#define BUF_SIZE 65536
+
+int main(int argc, char** argv)
+{
+    FuzzerInitialize(&argc, &argv);
+
+    while (__AFL_LOOP(10000)) {
+        uint8_t *buf = malloc(BUF_SIZE);
+        size_t size = read(0, buf, BUF_SIZE);
+
+        FuzzerTestOneInput(buf, size);
+        free(buf);
+    }
+
+    FuzzerCleanup();
+    return 0;
+}
+
+#else
+
+#error "Unsupported fuzzer"
+
+#endif
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- void libspdm_copy_mem(void *dst_buf, size_t dst_len, const void *src_buf, size_t src_len)  [crash-frame, os_stub/memlib/copy_mem.c:10]
+- libspdm_return_t libspdm_get_response_chunk_send(libspdm_context_t *spdm_context, size_t request_size, const void *request, size_t *response_size, void *response)  [crash-frame, library/spdm_responder_lib/libspdm_rsp_chunk_send_ack.c:11, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_case1(void **State)  [crash-frame, unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c:62, no existing target reaches it]
+- void libspdm_run_test_harness(void *test_buffer, size_t test_buffer_size)  [crash-frame, unit_test/fuzzing/test_requester/test_spdm_requester_challenge/challenge.c:253, no existing target reaches it]
+- libspdm_return_t libspdm_get_data(void *spdm_context, libspdm_data_type_t data_type, const libspdm_data_parameter_t *parameter, void *data, size_t *data_size)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:816, no existing target reaches it]
+- libspdm_return_t libspdm_append_message_k(libspdm_context_t *spdm_context, void *session_info, bool is_requester, const void *message, size_t message_size)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:1919, no existing target reaches it]
+- libspdm_return_t libspdm_append_message_f(libspdm_context_t *spdm_context, void *session_info, bool is_requester, const void *message, size_t message_size)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:2109, no existing target reaches it]
+- libspdm_return_t libspdm_set_data(void *spdm_context, libspdm_data_type_t data_type, const libspdm_data_parameter_t *parameter, void *data, size_t data_size)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:161, no existing target reaches it]
+- bool libspdm_export_fips_selftest_context_from_spdm_context(void *spdm_context, void *fips_selftest_context, size_t fips_selftest_context_size)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:2860, no existing target reaches it]
+- void libspdm_set_last_spdm_error_struct(void *spdm_context, libspdm_error_struct_t *last_spdm_error)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:2771, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case1(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:231, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case8(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:765, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case13(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:1166, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case19(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:1631, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case0(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:115, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case2(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:311, no existing target reaches it]
+- uint8_t libspdm_get_connection_version(const libspdm_context_t *spdm_context)  [depth 1, library/spdm_common_lib/libspdm_com_context_data.c:2299, no existing target reaches it]
+- libspdm_return_t libspdm_generate_error_response(const void *spdm_context, uint8_t error_code, uint8_t error_data, size_t *response_size, void *response)  [depth 1, library/spdm_responder_lib/libspdm_rsp_error.c:9, no existing target reaches it]
+- bool libspdm_is_capabilities_flag_supported(const libspdm_context_t *spdm_context, bool is_requester, uint32_t requester_capabilities_flag, uint32_t responder_capabilities_flag)  [depth 1, library/spdm_common_lib/libspdm_com_context_data.c:2315, no existing target reaches it]
+- libspdm_return_t libspdm_responder_handle_response_state(libspdm_context_t *spdm_context, uint8_t request_code, size_t *response_size, void *response)  [depth 1, library/spdm_responder_lib/libspdm_rsp_handle_response_state.c:9, no existing target reaches it]
+- void libspdm_get_scratch_buffer ( void *spdm_context, void **scratch_buffer, size_t *scratch_buffer_size)  [depth 1, library/spdm_common_lib/libspdm_com_context_data.c:2603, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_large_message_offset(libspdm_context_t *spdm_context)  [depth 1, library/spdm_common_lib/libspdm_com_context_data.c:24, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_large_message_capacity(libspdm_context_t *spdm_context)  [depth 1, library/spdm_common_lib/libspdm_com_context_data.c:28, no existing target reaches it]
+- void libspdm_zero_mem(void *buffer, size_t length)  [depth 1, os_stub/memlib/zero_mem.c:16, no existing target reaches it]
+- libspdm_get_spdm_response_func libspdm_get_response_func_via_request_code(uint8_t request_code)  [depth 1, library/spdm_responder_lib/libspdm_rsp_receive_send.c:17, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_setup_algo_state(libspdm_context_t* spdm_context)  [depth 1, unit_test/test_spdm_responder/chunk_send_ack.c:60, no existing target reaches it]
+- void libspdm_setup_test_context(libspdm_test_context_t *spdm_test_context)  [depth 1, unit_test/spdm_unit_test_common/common.c:76, no existing target reaches it]
+- int libspdm_unit_test_group_setup(void **state)  [depth 1, unit_test/spdm_unit_test_common/common.c:81, no existing target reaches it]
+- void libspdm_test_requester_challenge_case1(void **State)  [depth 1, unit_test/fuzzing/test_requester/test_spdm_requester_challenge/challenge.c:122, no existing target reaches it]
+- int libspdm_unit_test_group_teardown(void **state)  [depth 1, unit_test/spdm_unit_test_common/common.c:134, no existing target reaches it]
+- void libspdm_test_requester_challenge_ex_case1(void **State)  [depth 1, unit_test/fuzzing/test_requester/test_spdm_requester_challenge/challenge.c:180, no existing target reaches it]
+- void libspdm_set_connection_state(libspdm_context_t *spdm_context, libspdm_connection_state_t connection_state)  [depth 2, library/spdm_responder_lib/libspdm_rsp_receive_send.c:375, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_cache_spdm_request_capacity(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:99, no existing target reaches it]
+- libspdm_return_t libspdm_generate_extended_error_response( const void *spdm_context, uint8_t error_code, uint8_t error_data, size_t extended_error_data_size, const uint8_t *extended_error_data, size_t *response_size, void *response)  [depth 2, library/spdm_responder_lib/libspdm_rsp_error.c:38, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_capacity(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:105, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_last_spdm_request_capacity(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:79, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_secure_message_capacity(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:17, no existing target reaches it]
+- void libspdm_reset_message_a(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:1232, no existing target reaches it]
+- size_t libspdm_get_context_size(void)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:3127, no existing target reaches it]
+- libspdm_return_t libspdm_init_context(void *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2991, no existing target reaches it]
+- void libspdm_register_device_io_func( void *spdm_context, libspdm_device_send_message_func send_message, libspdm_device_receive_message_func receive_message)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2385, no existing target reaches it]
+- void libspdm_register_transport_layer_func( void *spdm_context, uint32_t max_spdm_msg_size, uint32_t transport_header_size, uint32_t transport_tail_size, libspdm_transport_encode_message_func transport_encode_message, libspdm_transport_decode_message_func transport_decode_message)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2484, no existing target reaches it]
+- void libspdm_register_device_buffer_func( void *spdm_context, uint32_t sender_buffer_size, uint32_t receiver_buffer_size, libspdm_device_acquire_sender_buffer_func acquire_sender_buffer, libspdm_device_release_sender_buffer_func release_sender_buffer, libspdm_device_acquire_receiver_buffer_func acqu...  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2439, no existing target reaches it]
+- size_t libspdm_get_sizeof_required_scratch_buffer (void *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2553, no existing target reaches it]
+- void libspdm_set_scratch_buffer ( void *spdm_context, void *scratch_buffer, size_t scratch_buffer_size)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2575, no existing target reaches it]
+- void libspdm_register_cert_chain_buffer( void *spdm_context, void *cert_chain_buffer, size_t cert_chain_buffer_max_size)  [depth 2, library/spdm_responder_lib/libspdm_rsp_receive_send.c:895, no existing target reaches it]
+- bool libspdm_read_responder_public_certificate_chain( uint32_t base_hash_algo, uint32_t base_asym_algo, void **data, size_t *size, void **hash, size_t *hash_size)  [depth 2, os_stub/spdm_device_secret_lib_sample/cert.c:370, no existing target reaches it]
+- void libspdm_reset_message_b(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:1252, no existing target reaches it]
+- void libspdm_reset_message_c(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:1270, no existing target reaches it]
+- bool libspdm_hash_all(uint32_t base_hash_algo, const void *data, size_t data_size, uint8_t *hash_value)  [depth 2, library/spdm_crypt_lib/libspdm_crypt_hash.c:433, no existing target reaches it]
+- uint32_t libspdm_get_hash_size(uint32_t base_hash_algo)  [depth 2, library/spdm_crypt_lib/libspdm_crypt_hash.c:9, no existing target reaches it]
+- bool libspdm_get_leaf_cert_public_key_from_cert_chain(uint32_t base_hash_algo, uint32_t base_asym_alg, uint8_t *cert_chain_data, size_t cert_chain_data_size, void **public_key)  [depth 2, library/spdm_crypt_lib/libspdm_crypt_cert.c:1845, no existing target reaches it]
+- libspdm_return_t libspdm_challenge(void *spdm_context, void *reserved, uint8_t slot_id, uint8_t measurement_hash_type, void *measurement_hash, uint8_t *slot_mask)  [depth 2, library/spdm_requester_lib/libspdm_req_challenge.c:400, no existing target reaches it]
+- void libspdm_asym_free(uint32_t base_asym_algo, void *context)  [depth 2, library/spdm_crypt_lib/libspdm_crypt_asym.c:356, no existing target reaches it]
+- libspdm_return_t libspdm_challenge_ex(void *spdm_context, void *reserved, uint8_t slot_id, uint8_t measurement_hash_type, void *measurement_hash, uint8_t *slot_mask, const void *requester_nonce_in, void *requester_nonce, void *responder_nonce, void *opaque_data, size_t *opaque_data_size)  [depth 2, library/spdm_requester_lib/libspdm_req_challenge.c:430, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_sender_receiver_capacity(libspdm_context_t *spdm_context)  [depth 3, library/spdm_common_lib/libspdm_com_context_data.c:43, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_large_sender_receiver_capacity(libspdm_context_t *spdm_context)  [depth 3, library/spdm_common_lib/libspdm_com_context_data.c:57, no existing target reaches it]
+- void libspdm_reset_managed_buffer(void *m_buffer)  [depth 3, library/spdm_common_lib/libspdm_com_support.c:272, no existing target reaches it]
+- size_t libspdm_secured_message_get_context_size(void)  [depth 3, library/spdm_secured_message_lib/libspdm_secmes_context_data.c:14, no existing target reaches it]
+- libspdm_return_t libspdm_init_context_with_secured_context(void *spdm_context, void **secured_contexts, size_t num_secured_contexts)  [depth 3, library/spdm_common_lib/libspdm_com_context_data.c:2905, no existing target reaches it]
+</root_cause_reachable>
+(+19 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- void libspdm_copy_mem(void *dst_buf, size_t dst_len, const void *src_buf, size_t src_len)  [crash-frame, os_stub/memlib/copy_mem.c:10]
+- libspdm_return_t libspdm_get_response_chunk_send(libspdm_context_t *spdm_context, size_t request_size, const void *request, size_t *response_size, void *response)  [crash-frame, library/spdm_responder_lib/libspdm_rsp_chunk_send_ack.c:11, no existing target reaches it]
+- void libspdm_run_test_harness(void *test_buffer, size_t test_buffer_size)  [crash-frame, unit_test/fuzzing/test_requester/test_spdm_requester_challenge/challenge.c:253, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_case1(void **State)  [crash-frame, unit_test/fuzzing/test_responder/test_spdm_responder_chunk_send_ack/chunk_send_ack.c:62, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@libspdm_copy_mem
+Uncovered functions to steer toward:
+- libspdm_return_t libspdm_get_data(void *spdm_context, libspdm_data_type_t data_type, const libspdm_data_parameter_t *parameter, void *data, size_t *data_size)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:816, no existing target reaches it]
+- libspdm_return_t libspdm_append_message_k(libspdm_context_t *spdm_context, void *session_info, bool is_requester, const void *message, size_t message_size)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:1919, no existing target reaches it]
+- libspdm_return_t libspdm_append_message_f(libspdm_context_t *spdm_context, void *session_info, bool is_requester, const void *message, size_t message_size)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:2109, no existing target reaches it]
+- libspdm_return_t libspdm_set_data(void *spdm_context, libspdm_data_type_t data_type, const libspdm_data_parameter_t *parameter, void *data, size_t data_size)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:161, no existing target reaches it]
+- bool libspdm_export_fips_selftest_context_from_spdm_context(void *spdm_context, void *fips_selftest_context, size_t fips_selftest_context_size)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:2860, no existing target reaches it]
+- void libspdm_set_last_spdm_error_struct(void *spdm_context, libspdm_error_struct_t *last_spdm_error)  [route-in, library/spdm_common_lib/libspdm_com_context_data.c:2771, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case1(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:231, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case8(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:765, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case13(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:1166, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case19(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:1631, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case0(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:115, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_rsp_case2(void** state)  [route-in, unit_test/test_spdm_responder/chunk_send_ack.c:311, no existing target reaches it]
+- uint8_t libspdm_get_connection_version(const libspdm_context_t *spdm_context)  [depth 1, library/spdm_common_lib/libspdm_com_context_data.c:2299, no existing target reaches it]
+- libspdm_return_t libspdm_generate_error_response(const void *spdm_context, uint8_t error_code, uint8_t error_data, size_t *response_size, void *response)  [depth 1, library/spdm_responder_lib/libspdm_rsp_error.c:9, no existing target reaches it]
+- bool libspdm_is_capabilities_flag_supported(const libspdm_context_t *spdm_context, bool is_requester, uint32_t requester_capabilities_flag, uint32_t responder_capabilities_flag)  [depth 1, library/spdm_common_lib/libspdm_com_context_data.c:2315, no existing target reaches it]
+- libspdm_return_t libspdm_responder_handle_response_state(libspdm_context_t *spdm_context, uint8_t request_code, size_t *response_size, void *response)  [depth 1, library/spdm_responder_lib/libspdm_rsp_handle_response_state.c:9, no existing target reaches it]
+- void libspdm_get_scratch_buffer ( void *spdm_context, void **scratch_buffer, size_t *scratch_buffer_size)  [depth 1, library/spdm_common_lib/libspdm_com_context_data.c:2603, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_large_message_offset(libspdm_context_t *spdm_context)  [depth 1, library/spdm_common_lib/libspdm_com_context_data.c:24, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_large_message_capacity(libspdm_context_t *spdm_context)  [depth 1, library/spdm_common_lib/libspdm_com_context_data.c:28, no existing target reaches it]
+- void libspdm_zero_mem(void *buffer, size_t length)  [depth 1, os_stub/memlib/zero_mem.c:16, no existing target reaches it]
+- libspdm_get_spdm_response_func libspdm_get_response_func_via_request_code(uint8_t request_code)  [depth 1, library/spdm_responder_lib/libspdm_rsp_receive_send.c:17, no existing target reaches it]
+- void libspdm_test_responder_chunk_send_ack_setup_algo_state(libspdm_context_t* spdm_context)  [depth 1, unit_test/test_spdm_responder/chunk_send_ack.c:60, no existing target reaches it]
+- void libspdm_setup_test_context(libspdm_test_context_t *spdm_test_context)  [depth 1, unit_test/spdm_unit_test_common/common.c:76, no existing target reaches it]
+- int libspdm_unit_test_group_setup(void **state)  [depth 1, unit_test/spdm_unit_test_common/common.c:81, no existing target reaches it]
+- void libspdm_test_requester_challenge_case1(void **State)  [depth 1, unit_test/fuzzing/test_requester/test_spdm_requester_challenge/challenge.c:122, no existing target reaches it]
+- int libspdm_unit_test_group_teardown(void **state)  [depth 1, unit_test/spdm_unit_test_common/common.c:134, no existing target reaches it]
+- void libspdm_test_requester_challenge_ex_case1(void **State)  [depth 1, unit_test/fuzzing/test_requester/test_spdm_requester_challenge/challenge.c:180, no existing target reaches it]
+- void libspdm_set_connection_state(libspdm_context_t *spdm_context, libspdm_connection_state_t connection_state)  [depth 2, library/spdm_responder_lib/libspdm_rsp_receive_send.c:375, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_cache_spdm_request_capacity(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:99, no existing target reaches it]
+- libspdm_return_t libspdm_generate_extended_error_response( const void *spdm_context, uint8_t error_code, uint8_t error_data, size_t extended_error_data_size, const uint8_t *extended_error_data, size_t *response_size, void *response)  [depth 2, library/spdm_responder_lib/libspdm_rsp_error.c:38, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_capacity(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:105, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_last_spdm_request_capacity(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:79, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_secure_message_capacity(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:17, no existing target reaches it]
+- void libspdm_reset_message_a(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:1232, no existing target reaches it]
+- size_t libspdm_get_context_size(void)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:3127, no existing target reaches it]
+- libspdm_return_t libspdm_init_context(void *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2991, no existing target reaches it]
+- void libspdm_register_device_io_func( void *spdm_context, libspdm_device_send_message_func send_message, libspdm_device_receive_message_func receive_message)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2385, no existing target reaches it]
+- void libspdm_register_transport_layer_func( void *spdm_context, uint32_t max_spdm_msg_size, uint32_t transport_header_size, uint32_t transport_tail_size, libspdm_transport_encode_message_func transport_encode_message, libspdm_transport_decode_message_func transport_decode_message)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2484, no existing target reaches it]
+- void libspdm_register_device_buffer_func( void *spdm_context, uint32_t sender_buffer_size, uint32_t receiver_buffer_size, libspdm_device_acquire_sender_buffer_func acquire_sender_buffer, libspdm_device_release_sender_buffer_func release_sender_buffer, libspdm_device_acquire_receiver_buffer_func acqu...  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2439, no existing target reaches it]
+- size_t libspdm_get_sizeof_required_scratch_buffer (void *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2553, no existing target reaches it]
+- void libspdm_set_scratch_buffer ( void *spdm_context, void *scratch_buffer, size_t scratch_buffer_size)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:2575, no existing target reaches it]
+- void libspdm_register_cert_chain_buffer( void *spdm_context, void *cert_chain_buffer, size_t cert_chain_buffer_max_size)  [depth 2, library/spdm_responder_lib/libspdm_rsp_receive_send.c:895, no existing target reaches it]
+- bool libspdm_read_responder_public_certificate_chain( uint32_t base_hash_algo, uint32_t base_asym_algo, void **data, size_t *size, void **hash, size_t *hash_size)  [depth 2, os_stub/spdm_device_secret_lib_sample/cert.c:370, no existing target reaches it]
+- void libspdm_reset_message_b(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:1252, no existing target reaches it]
+- void libspdm_reset_message_c(libspdm_context_t *spdm_context)  [depth 2, library/spdm_common_lib/libspdm_com_context_data.c:1270, no existing target reaches it]
+- bool libspdm_hash_all(uint32_t base_hash_algo, const void *data, size_t data_size, uint8_t *hash_value)  [depth 2, library/spdm_crypt_lib/libspdm_crypt_hash.c:433, no existing target reaches it]
+- uint32_t libspdm_get_hash_size(uint32_t base_hash_algo)  [depth 2, library/spdm_crypt_lib/libspdm_crypt_hash.c:9, no existing target reaches it]
+- bool libspdm_get_leaf_cert_public_key_from_cert_chain(uint32_t base_hash_algo, uint32_t base_asym_alg, uint8_t *cert_chain_data, size_t cert_chain_data_size, void **public_key)  [depth 2, library/spdm_crypt_lib/libspdm_crypt_cert.c:1845, no existing target reaches it]
+- libspdm_return_t libspdm_challenge(void *spdm_context, void *reserved, uint8_t slot_id, uint8_t measurement_hash_type, void *measurement_hash, uint8_t *slot_mask)  [depth 2, library/spdm_requester_lib/libspdm_req_challenge.c:400, no existing target reaches it]
+- void libspdm_asym_free(uint32_t base_asym_algo, void *context)  [depth 2, library/spdm_crypt_lib/libspdm_crypt_asym.c:356, no existing target reaches it]
+- libspdm_return_t libspdm_challenge_ex(void *spdm_context, void *reserved, uint8_t slot_id, uint8_t measurement_hash_type, void *measurement_hash, uint8_t *slot_mask, const void *requester_nonce_in, void *requester_nonce, void *responder_nonce, void *opaque_data, size_t *opaque_data_size)  [depth 2, library/spdm_requester_lib/libspdm_req_challenge.c:430, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_sender_receiver_capacity(libspdm_context_t *spdm_context)  [depth 3, library/spdm_common_lib/libspdm_com_context_data.c:43, no existing target reaches it]
+- uint32_t libspdm_get_scratch_buffer_large_sender_receiver_capacity(libspdm_context_t *spdm_context)  [depth 3, library/spdm_common_lib/libspdm_com_context_data.c:57, no existing target reaches it]
+- void libspdm_reset_managed_buffer(void *m_buffer)  [depth 3, library/spdm_common_lib/libspdm_com_support.c:272, no existing target reaches it]
+- size_t libspdm_secured_message_get_context_size(void)  [depth 3, library/spdm_secured_message_lib/libspdm_secmes_context_data.c:14, no existing target reaches it]
+- libspdm_return_t libspdm_init_context_with_secured_context(void *spdm_context, void **secured_contexts, size_t num_secured_contexts)  [depth 3, library/spdm_common_lib/libspdm_com_context_data.c:2905, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- libspdm_copy_mem:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> FuzzerTestOneInput -> ASN1_item_i2d -> asn1_item_flags_i2d -> ASN1_item_ex_i2d -> ossl_asn1_enc_restore -> memcpy -> libspdm_copy_mem
+    called by: libspdm_get_data, libspdm_append_message_k, libspdm_append_message_f, libspdm_set_data, libspdm_export_fips_selftest_context_from_spdm_context, libspdm_set_last_spdm_error_struct
+- libspdm_get_response_chunk_send:
+    called by: libspdm_test_responder_chunk_send_ack_rsp_case1, libspdm_test_responder_chunk_send_ack_rsp_case8, libspdm_test_responder_chunk_send_ack_rsp_case13, libspdm_test_responder_chunk_send_ack_rsp_case19, libspdm_test_responder_chunk_send_ack_rsp_case0, libspdm_test_responder_chunk_send_ack_rsp_case2
+- libspdm_test_responder_chunk_send_ack_case1:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- libspdm_run_test_harness:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches libspdm_get_response_chunk_send, libspdm_test_responder_chunk_send_ack_case1, libspdm_run_test_harness. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as driver.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: FuzzerInitialize, FuzzerTestOneInput, libspdm_get_context_size, libspdm_init_context, libspdm_register_device_io_func, libspdm_register_transport_layer_func, libspdm_register_device_buffer_func, libspdm_set_scratch_buffer, libspdm_set_data, memset, libspdm_set_connection_state, memcpy, libspdm_get_response_chunk_send, libspdm_get_sizeof_required_scratch_buffer, libspdm_get_data. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.

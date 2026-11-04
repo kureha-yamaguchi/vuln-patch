@@ -1,0 +1,253 @@
+## Bug A
+
+Project: mruby  (original fuzz target mruby_fuzzer)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 mrb_byte_hash_step  /src/mruby/src/string.c:1685
+  #1 mrb_byte_hash  /src/mruby/src/string.c:1695
+  #2 mrb_str_hash  /src/mruby/src/string.c:1702
+  #3 mrb_str_hash_m  /src/mruby/src/string.c:1715
+  #4 mrb_vm_exec /src/mruby/src/vm.c
+  #5 mrb_vm_run  /src/mruby/src/vm.c:1303
+  #6 mrb_run  /src/mruby/src/vm.c:3120
+  #7 mrb_funcall_with_block  /src/mruby/src/vm.c:698
+  #8 mrb_funcall_argv  /src/mruby/src/vm.c:709
+  #9 obj_hash_code  /src/mruby/src/hash.c:345
+  #10 ib_it_init  /src/mruby/src/hash.c:645
+  #11 ht_set_without_ib_adjustment  /src/mruby/src/hash.c:855
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-use-after-free on address 0x60b000003ed0 at pc 0x000000611593 bp 0x7f82f887fd10 sp 0x7f82f887fd08
+READ of size 1 at 0x60b000003ed0 thread T0
+SCARINESS: 40 (1-byte-read-heap-use-after-free)
+    #0 0x611592 in mrb_byte_hash_step /src/mruby/src/string.c:1685:23
+    #1 0x611592 in mrb_byte_hash /src/mruby/src/string.c:1695:10
+    #2 0x611592 in mrb_str_hash /src/mruby/src/string.c:1702:10
+    #3 0x611592 in mrb_str_hash_m /src/mruby/src/string.c:1715:17
+    #4 0x661e88 in mrb_vm_exec /src/mruby/src/vm.c
+    #5 0x64f10c in mrb_vm_run /src/mruby/src/vm.c:1303:12
+    #6 0x649ce2 in mrb_run /src/mruby/src/vm.c:3120:10
+    #7 0x649ce2 in mrb_funcall_with_block /src/mruby/src/vm.c:698:13
+    #8 0x6486e2 in mrb_funcall_argv /src/mruby/src/vm.c:709:10
+    #9 0x6a100c in obj_hash_code /src/mruby/src/hash.c:345:5
+    #10 0x6a100c in ib_it_init /src/mruby/src/hash.c:645:31
+    #11 0x6a33c6 in ht_set_without_ib_adjustment /src/mruby/src/hash.c:855:3
+    #12 0x6a33c6 in ht_set /src/mruby/src/hash.c:897:3
+    #13 0x6a266c in ar_set /src/mruby/src/hash.c:536:11
+    #14 0x69d95e in h_set /src/mruby/src/hash.c:1013:3
+    #15 0x69d95e in mrb_hash_set /src/mruby/src/hash.c:1246:3
+    #16 0x69f143 in mrb_hash_aset /src/mruby/src/hash.c:1566:3
+    #17 0x661e88 in mrb_vm_exec /src/mruby/src/vm.c
+    #18 0x64f10c in mrb_vm_run /src/mruby/src/vm.c:1303:12
+    #19 0x64bfd8 in mrb_top_run /src/mruby/src/vm.c
+    #20 0x5c8121 in mrb_load_exec /src/mruby/mrbgems/mruby-compiler/core/parse.y:6917:7
+    #21 0x5c93a6 in mrb_load_nstring_cxt /src/mruby/mrbgems/mruby-compiler/core/parse.y:6989:10
+    #22 0x5c955b in mrb_load_string_cxt /src/mruby/mrbgems/mruby-compiler/core/parse.y:7001:10
+    #23 0x5c955b in mrb_load_string /src/mruby/mrbgems/mruby-compiler/core/parse.y:7007:10
+    #24 0x56d8ef in LLVMFuzzerTestOneInput /src/mruby/oss-fuzz/mruby_fuzzer.c:14:5
+    #25 0x43f2a3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #26 0x42aa02 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #27 0x4302ac in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #28 0x4597e2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #29 0x7feae8e99082 in __libc_start_main (/lib/x86_64
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): When a Hash's index table is rebuilt (ht_init or ea_compress, reached from ar_set at the AR_MAX_SIZE conversion or from ht_set growth/compaction), the code assumes the existing entry keys stay reachable for the whole rebuild. But each key is re-hashed through obj_hash_code. For any non-immediate, non-String key that calls a user-defined #hash (and #eql? via obj_eql) through mrb_funcall_argv. That Ruby code can run incremental GC steps while the table is half-built. Keys not yet re-inserted (or not yet write-barriered) are swept. Sweeping sets the freed RString's tt to FREE, so obj_hash_code takes the default branch and dispatches String#hash (mrb_str_hash_m) on the dead object. mrb_byte_hash_step then reads its freed buffer.
+  H1: ar_set — When size reaches AR_MAX_SIZE, ar_set calls ht_init(... ar_ea(h) ...) and then ht_set, which re-inserts every existing entry via obj_hash_code. A user #hash on any key can trigger GC while the remaini
+  H2: ht_set — The 'compress' path (ea_compress + ht_adjust_ea + ht_init) and the growth path (++ib_bit_width) both rebuild the index while hashing keys through user code. Deletions with Hash#delete or #shift make s
+  H3: ht_set_without_ib_adjustment — This is the direct faulting caller: ib_it_init -> obj_hash_code re-enters the VM for every probe. The obj_eql check inside it also dereferences ib_it_entry(it)->key, another freed-key read. Reaching i
+  H4: obj_hash_code — The MRB_TT_STRING fast path calls mrb_str_hash directly on the key with no liveness check, assuming the key RString is live. A String key whose buffer was freed by a concurrent sweep (large string, GC
+  H5: mrb_hash_set — mrb_hash_set field-write-barriers the key only AFTER h_set returns. During the rebuild inside h_set the key is not yet barriered, so an incremental GC inside obj_hash_code can collect a key that the c
+  H6: obj_hash_code — The default branch builds hash_code from mrb_integer(hash_code_obj) after h_check_modified. A Bignum/Rational/Complex/Time key (parallel callers mrb_bint_hash, complex_hash, rational_hash, mrb_time_ha
+  H7: const_get — const_get calls mrb_funcall_argv(const_missing) which can allocate and insert into internal constant/hash tables and run GC; it is a parallel caller of the same funcall-into-VM-during-table-mutation p
+  H8: mrb_obj_ceqq — mrb_obj_ceqq repeatedly calls mrb_funcall_argv on array elements inside a === loop; a sibling caller of the re-entrant VM dispatch where an element can be collected between dispatches. It reaches the 
+
+## Harness (vp_harness_28)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <mruby.h>
+#include <mruby/compile.h>
+#include <mruby/error.h>
+#include <mruby/string.h>
+#include <mruby/hash.h>
+#include <mruby/value.h>
+#include <mruby/class.h>
+
+/* H5: mrb_hash_set barrier-ordering root cause.
+ *
+ * Anchor: the PoC bytes drive mrb_load_string exactly as the reference
+ * harness does (NUL-terminated copy, no re-encoding), so the recorded
+ * crash site (hash rebuild re-hashing keys through user #hash while an
+ * incremental GC sweep frees a not-yet-barriered key) is still reachable.
+ *
+ * New route: after loading, we take the same fuzz bytes and feed them
+ * through mrb_make_exception() -- a public C entry point NOT exercised by
+ * the accepted set.  mrb_make_exception -> mrb_funcall_argv re-enters the
+ * VM with the same funcall-into-VM-during-allocation pattern that the
+ * root cause describes, but reached from exception construction rather
+ * than Hash#[]=.  We do this under deliberate GC pressure so that any
+ * key/value whose field write-barrier is applied only after h_set returns
+ * can be swept mid-rebuild.
+ */
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 1) {
+        return 0;
+    }
+
+    char *code = (char *)malloc(size + 1);
+    if (!code) {
+        return 0;
+    }
+    memcpy(code, data, size);
+    code[size] = '\0';
+
+    mrb_state *mrb = mrb_open();
+    if (!mrb) {
+        free(code);
+        return 0;
+    }
+
+    /* ANCHOR: same bytes-to-API mapping as the reference harness.
+     * This is the direct route to the recorded crash site. */
+    mrb_load_string(mrb, code);
+
+    /* If the script raised, clear it so the exploration below runs cleanly
+     * on the fixed build (and so the fuzzer can go deeper). */
+    if (mrb->exc) {
+        mrb->exc = NULL;
+    }
+
+    /* NEW ROUTE: drive the same fuzz bytes into mrb_make_exception, a public
+     * entry point into mrb_funcall_argv not used by the accepted set.
+     * We build a message String from the raw bytes (field write-barrier
+     * ordering for that String is exactly what H5 interrogates) and ask the
+     * runtime to materialise an exception from it, which re-enters the VM. */
+    {
+        int ai = mrb_gc_arena_save(mrb);
+
+        /* Force incremental GC into an active state so a sweep can race the
+         * table/exception construction that follows. */
+        mrb_full_gc(mrb);
+        mrb_incremental_gc(mrb);
+
+        /* message string carved directly from the fuzz payload */
+        mrb_value msg = mrb_str_new(mrb, code, (mrb_int)size);
+
+        /* Exercise mrb_make_exception with a StandardError class as the exc
+         * argument and the fuzzed string as the message.  This dispatches
+         * through mrb_funcall_argv (the shared re-entrant pattern). */
+        struct RClass *exc_class = mrb_class_get(mrb, "StandardError");
+        if (exc_class) {
+            mrb_value excv = mrb_obj_value(exc_class);
+            mrb_make_exception(mrb, excv, msg);
+            if (mrb->exc) {
+                mrb->exc = NULL;
+            }
+        }
+
+        /* Also drive the string itself through make_exception as the first
+         * argument, a different dialect of the same call. */
+        mrb_make_exception(mrb, msg, msg);
+        if (mrb->exc) {
+            mrb->exc = NULL;
+        }
+
+        /* Keep stressing the collector so any key/value inserted into
+         * internal tables during the above funcalls, before its field
+         * write-barrier lands, can be swept. */
+        mrb_incremental_gc(mrb);
+        mrb_full_gc(mrb);
+
+        mrb_gc_arena_restore(mrb, ai);
+    }
+
+    mrb_close(mrb);
+    free(code);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  exc_throw  /src/mruby/src/error.c:199
+  mrb_exc_raise  /src/mruby/src/error.c:216
+  mrb_raise  /src/mruby/src/error.c:222
+  mrb_make_exception /src/mruby/src/error.c
+
+Sanitizer report:
+```
+==2501==ERROR: AddressSanitizer: ABRT on unknown address 0x0000000009c5 (pc 0x7f21df29500b bp 0x7fd7929e6220 sp 0x7fd7929e5fc0 T0)
+SCARINESS: 10 (signal)
+    #0 0x7f21df29500b in raise (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #1 0x7f21df274858 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x22858) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #2 0x58b989 in exc_throw /src/mruby/src/error.c:199:5
+    #3 0x58b806 in mrb_exc_raise /src/mruby/src/error.c:216:3
+    #4 0x58a735 in mrb_raise /src/mruby/src/error.c:222:3
+    #5 0x58ded7 in mrb_make_exception /src/mruby/src/error.c
+    #6 0x56da4f in LLVMFuzzerTestOneInput /src/mruby/oss-fuzz/mruby_fuzzer.c:90:9
+    #7 0x43f2a3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x43ea8a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #9 0x4408f4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #10 0x440b29 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #11 0x43018f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #12 0x4597e2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7f21df276082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #14 0x420bcd in _start (/out/mruby_fuzzer+0x420bcd)
+
+DEDUP_TOKEN: raise--abort--exc_throw
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee) in raise
+==2501==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+0x72,0x65,0x66,0x3a,0x20,0x72,0x65,0x66,0x73,0x2f,0x68,0x65,0x61,0x64,0x73,0x2f,0x6d,0x61,0x73,0x74,0x65,0x72,0xa,
+ref: refs/heads/master\012
+artifact_prefix='/tmp/vp-art-5e4y8n7r/'; Test unit written to /tmp/vp-art-5e4y8n7r/crash-acbaef275e46a7f14c1ef456fff2c8bbe8c84724
+Base64: cmVmOiByZWZzL2hlYWRzL21hc3Rlcgo=
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/11 LLVMFuzzerTestOneInput /src/mruby/oss-fuzz/mruby_fuzzer.c:32
+UNCOVERED_FUNC: hits: 0 edges: 0/15 mrb_mt_foreach /src/mruby/src/class.c:265
+UNCOVERED_FUNC: hits: 0 edges: 0/10 mrb_gc_mark_mt /src/mruby/src/class.c:286
+UNCOVERED_FUNC: hits: 0 edges: 0/3 mrb_gc_mark_mt_size /src/mruby/src/class.c:306
+UNCOVERED_FUNC: hits: 0 edges: 0/3 mrb_gc_free_mt /src/mruby/src/class.c:315
+UNCOVERED_FUNC: hits: 0 edges: 0/11 mrb_class_name_class /src/mruby/src/class.c:321
+UNCOVERED_FUNC: hits: 0 edges: 0/4 mrb_class_path /src/mruby/src/class.c:2118
+UNCOVERED_FUNC: hits: 0 edges: 0/4 mrb_const_name_p /src/mruby/src/class.c:351
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mrb_define_module_id /src/mruby/src/class.c:469
+UNCOVERED_FUNC: hits: 0 edges: 0/4 define_module /src/mruby/src/class.c:455
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mrb_define_module /src/mruby/src/class.c:475
+UNCOVERED_FUNC: hits: 0 edges: 0/16 mrb_vm_define_module /src/mruby/src/class.c:481
+UNCOVERED_FUNC: hits: 0 edges: 0/7 mrb_exc_get_id /src/mruby/src/class.c:673
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mrb_define_module_under_id /src/mruby/src/class.c:496
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mrb_define_module_under /src/mruby/src/class.c:505
+UNCOVERED_FUNC: hits: 0 edges: 0/3 mrb_define_class_id /src/mruby/src/class.c:543
+UNCOVERED_FUNC: hits: 0 edges: 0/14 define_class /src/mruby/src/class.c:522
+UNCOVERED_FUNC: hits: 0 edges: 0/3 mrb_define_class /src/mruby/src/class.c:552
+UNCOV
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "reason": "The harness calls mrb_make_exception(mrb, msg, msg) with a String as the exception class argument at line 90; mrb_make_exception raises a TypeError (mrb_raise) which, uncaught in C, aborts via exc_throw. This is a misuse of the API, not a library defect or A's use-after-free."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.0,
+ "reason": "The harness calls mrb_make_exception(mrb, msg, msg) with a String as the exception class argument at line 90; mrb_make_exception raises a TypeError (mrb_raise) which, uncaught in C, aborts via exc_throw. This is a misuse of the API, not a library defect or A's use-after-free.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_28",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

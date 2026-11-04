@@ -1,0 +1,61 @@
+"""Offline tests for the ARVO backend's pure helpers."""
+import os
+import tempfile
+
+from oss_fuzz.arvo import (ArvoCase, crib_from_trace, find_harness_source,
+                           project_dir)
+
+
+def test_crib_from_trace_tracks_cd_and_picks_the_target_line():
+    log = "\n".join([
+        "+ cmake .",
+        "+ make -j8",
+        "+ cd build",
+        "+ clang -O1 -fsanitize=fuzzer /src/p/fuzz/a.c -o /out/fuzz_a ./lib.a",
+        "+ clang -O1 -fsanitize=fuzzer /src/p/fuzz/tie.c -o /out/fuzz_tie ./lib.a -lz",
+        "+ clang -O1 -fsanitize=fuzzer /src/p/fuzz/tie2.c -o /out/fuzz_tie2 ./lib.a",
+    ])
+    cwd, cmd = crib_from_trace(log, "fuzz_tie", "/src/p")
+    assert cwd == "/src/p/build"
+    assert cmd.endswith("-o /out/fuzz_tie ./lib.a -lz")
+    # pushd/popd restore the directory; an unrelated target yields nothing.
+    log2 = "+ pushd sub\n+ clang x.c -o /out/other\n+ popd\n+ clang y.c -o /out/t\n"
+    assert crib_from_trace(log2, "t", "/src/p") == ("/src/p", "clang y.c -o /out/t")
+    assert crib_from_trace(log2, "missing", "/src/p") is None
+    # A make-driven build leaves no traced link line -> None (full rebuild).
+    assert crib_from_trace("+ make\n+ cp build/t /out/t\n", "t", "/src/p") is None
+
+
+def test_find_harness_source_skips_engine_dirs_and_prefers_the_target_name():
+    d = tempfile.mkdtemp()
+    os.makedirs(f"{d}/libfuzzer/tests")
+    os.makedirs(f"{d}/proj/fuzz")
+    open(f"{d}/libfuzzer/tests/FuzzerUnittest.cpp", "w").write(
+        "int LLVMFuzzerTestOneInput(const uint8_t*d,size_t s){return 0;}")
+    open(f"{d}/proj/fuzz/other_fuzzer.cc", "w").write(
+        "extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s) {\n return 0;}")
+    open(f"{d}/proj/fuzz/set_eval_fuzzer.cc", "w").write(
+        "extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s) {\n return 0;}")
+    assert find_harness_source(d, "set_eval_fuzzer") == "proj/fuzz/set_eval_fuzzer.cc"
+    assert find_harness_source(d, "nothing_like_it") in (
+        "proj/fuzz/other_fuzzer.cc", "proj/fuzz/set_eval_fuzzer.cc")
+    assert project_dir(d, "proj") == f"{d}/proj"
+
+
+def test_arvo_case_round_trips_and_parses_project_frames():
+    c = ArvoCase(local_id=1, project="p", fuzz_target="t", crash_output=
+                 "    #0 0x4 in bad_fn /src/p/a.c:10:3\n"
+                 "    #1 0x5 in __asan_x /src/llvm-project/compiler-rt/x.cc:1\n"
+                 "    #2 0x6 in caller(int) /src/p/b.cc:20\n")
+    assert c.crash_state == ["bad_fn", "caller"]
+    assert ArvoCase.from_json(c.to_json()) == c
+
+
+def test_covered_functions_parses_libfuzzer_coverage_for_the_project_only():
+    from oss_fuzz.arvo import covered_functions
+    out = ("COVERED_FUNC: hits: 3 edges: 2/4 run_filter /src/p/lib/rar5.c:587\n"
+           "COVERED_FUNC: hits: 1 edges: 1/1 mu::ParserBase::Eval(int) const /src/p/src/a.cpp:9\n"
+           "COVERED_FUNC: hits: 9 edges: 9/9 fuzzer::Foo() /src/llvm-project/x.cpp:1\n"
+           "COVERED_FUNC: hits: 9 edges: 9/9 other /src/other/x.c:1\n"
+           "COVERED_FUNC: hits: 2 edges: 1/4 run_filter /src/p/lib/rar5.c:587\n")
+    assert covered_functions(out, "/src/p") == ["run_filter", "Eval"]

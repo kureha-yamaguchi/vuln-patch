@@ -1,0 +1,140 @@
+```json
+{
+  "root_cause": "When the loader parses a function body's local declarations (load_function_section), it assumes they fit inside the declared body size. Some reads (local-decl count, run count, or value type) are bounded by the code-section end (buf_end) rather than the body end (buf_code_end). The PoC declares body size 1, so the run (count 0x20, type 0x7f) is read past that end. func->code_size = buf_code_end - p_code then wraps to a huge uint32. wasm_loader_prepare_bytecode trusts func->code + code_size as p_end, so read_leb/bh_leb_read get a buf_end far beyond the 60-byte heap buffer and read past the end of the module.",
+  "controlled_by": [
+    "per-function body size LEB in the code section (0x01 in the PoC)",
+    "local declaration count and per-run local count/type bytes that follow the body size",
+    "code section size (0x22) versus total file length (the body runs to EOF)",
+    "opcode bytes after the locals (0x20 local.get, whose LEB immediate is read past EOF)",
+    "function/type section contents that make the function count consistent"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "load_function_section",
+      "why": "The second pass of load_function_section re-walks the local declarations to fill func->local_types. If only the first (counting) pass was rebounded to buf_code_end, the second loop can still read count/type bytes past the body end. code_size, or local_types indexing, is then derived from a pointer beyond the body.",
+      "route": "LLVMFuzzerTestOneInput -> wasm_runtime_init -> wasm_runtime_load(data,size) -> wasm_loader_load -> load -> load_from_sections -> load_function_section; on success -> wasm_loader_prepare_bytecode -> read_leb",
+      "variant": "same as PoC (MVP wasm, classic/fast interp)",
+      "scaffold": "\\0asm v1 header; type section with one func type; function section with one index; code section where the body size is small and the local-decl count is >1, so a later run straddles the body end. Fuzzer owns the body size, decl count, run counts/types and trailing opcodes."
+    },
+    {
+      "site": "load_function_section",
+      "why": "In the GC/reference-types build, a local can be a ref type (0x6c/0x6b...) requiring an extra heap-type LEB; that extra read_leb is bounded by the code-section buf_end, not the per-function body end, so a ref-typed local declared with a truncated body reads past the body.",
+      "route": "wasm_runtime_load(data,size) with WASM_ENABLE_GC build -> wasm_loader_load -> load -> load_from_sections -> load_function_section (ref-type local branch) -> read_leb -> bh_leb_read",
+      "variant": "GC / reference-types wasm (WASM_ENABLE_GC != 0)",
+      "scaffold": "\\0asm v1 header; type section with a ref-type-capable func sig; code section whose body size is truncated and whose local run uses a ref value type (e.g. 0x6b/0x6c) followed by a heap-type index. Fuzzer owns the body size and heap-type bytes."
+    },
+    {
+      "site": "wasm_loader_prepare_bytecode",
+      "why": "This is the frame where bh_leb_read overflowed: it sets p_end = func->code + func->code_size and trusts code_size. Any opcode-immediate read_leb (local.get/global.get index, br_table targets, memory offset/align, i32/i64.const) reaches read_leb with a buf_end derived from an unchecked code_size, so a body shorter than its declared opcode stream overreads.",
+      "route": "wasm_runtime_load(data,size) -> wasm_loader_load -> load -> load_from_sections -> (function/code sections parsed) -> wasm_loader_prepare_bytecode; mutate trailing opcode immediates",
+      "variant": "same as PoC (local.get opcode 0x20 with truncated immediate)",
+      "scaffold": "\\0asm v1 header; minimal type/function/code sections; a function body ending in an opcode that expects a LEB immediate but is truncated before the immediate completes. Fuzzer owns opcode and immediate bytes."
+    },
+    {
+      "site": "load_from_sections",
+      "why": "The AOT loader is a parallel implementation (aot_loader.c) of the same section-dispatch pattern; load_function_section/load_init_data_section there read LEB-encoded counts bounded by section_body_size with the same trust-the-count assumption, and the overread in a LEB helper would recur on AOT input.",
+      "route": "LLVMFuzzerTestOneInput -> wasm_runtime_load(data,size) with get_package_type -> Wasm_Module_AoT -> aot_load_from_aot_file -> load -> load_from_sections -> load_* section parsers",
+      "variant": "AOT module (package type Wasm_Module_AoT, AOT_MAGIC_NUMBER + AOT_CURRENT_VERSION)",
+      "scaffold": "AOT magic number + current version words, then a create_sections-parseable section list starting with TARGET_INFO, including a FUNCTION/INIT_DATA section whose declared element count exceeds its section_body_size. Fuzzer owns the section bodies and counts."
+    },
+    {
+      "site": "aot_load_from_sections",
+      "why": "A second public caller of load_from_sections (sections supplied directly rather than created from a file buffer); it skips the file-buffer size framing, so the same count-vs-body trust bug is reachable through a different entry with is_load_from_file_buf=false.",
+      "route": "aot_load_from_sections(section list) -> load_from_sections -> load_function_section -> LEB reads",
+      "variant": "AOT pre-built section list",
+      "scaffold": "Construct an AOTSection list (section_type, section_body, section_body_size) with a FUNCTION section whose internal count is larger than its body. Fuzzer owns body bytes and sizes."
+    },
+    {
+      "site": "wasm_loader_load_from_sections",
+      "why": "Sibling caller of load_from_sections for the interpreter's section-list entry point; shares the assumption that LEB reads inside a section stay within section bounds and that function code_size is trustworthy.",
+      "route": "wasm_loader_load_from_sections(section list) -> load_from_sections -> load_function_section -> wasm_loader_prepare_bytecode -> read_leb",
+      "variant": "interpreter pre-split section list (multi-module / streaming load)",
+      "scaffold": "Build a WASMSection list carrying a code section with a truncated function body; feed via the section-list API. Fuzzer owns section sizes and body contents."
+    },
+    {
+      "site": "wasm_module_validate",
+      "why": "Alternate public entry that calls wasm_runtime_load; reaches the identical parse path, so a harness built around validate (instead of load+instantiate) exercises the same unchecked code_size via a different API surface the fix may not have re-tested.",
+      "route": "wasm_runtime_init -> wasm_module_validate(buf,size) -> wasm_runtime_load -> wasm_loader_load -> ... -> read_leb",
+      "variant": "same as PoC",
+      "scaffold": "Same 60-byte-style wasm module as PoC passed through the validate API; fuzzer owns the whole module body."
+    },
+    {
+      "site": "wasm_module_new_ex",
+      "why": "The C-API module constructor calls wasm_runtime_load_ex with its own LoadArgs (notably wasm_binary_freeable), which flips is_load_from_file_buf and can change which bounds pointer the parser uses; the same body-size overread may be reachable through this different arg configuration.",
+      "route": "wasm C-API: wasm_engine_new -> wasm_store_new -> wasm_module_new_ex(store, byte_vec) -> wasm_runtime_load_ex -> wasm_load -> ... -> read_leb",
+      "variant": "same wasm module, loaded via wasm C-API with freeable binary",
+      "scaffold": "Wrap the PoC module bytes in a wasm_byte_vec_t and call wasm_module_new_ex; fuzzer owns the module bytes, harness builds the engine/store."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "When the loader parses a function body's local declarations (load_function_section), it assumes they fit inside the declared body size. Some reads (local-decl count, run count, or value type) are bounded by the code-section end (buf_end) rather than the body end (buf_code_end). The PoC declares body size 1, so the run (count 0x20, type 0x7f) is read past that end. func->code_size = buf_code_end - p_code then wraps to a huge uint32. wasm_loader_prepare_bytecode trusts func->code + code_size as p_end, so read_leb/bh_leb_read get a buf_end far beyond the 60-byte heap buffer and read past the end of the module.",
+ "controlled_by": [
+  "per-function body size LEB in the code section (0x01 in the PoC)",
+  "local declaration count and per-run local count/type bytes that follow the body size",
+  "code section size (0x22) versus total file length (the body runs to EOF)",
+  "opcode bytes after the locals (0x20 local.get, whose LEB immediate is read past EOF)",
+  "function/type section contents that make the function count consistent"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "load_function_section",
+   "why": "The second pass of load_function_section re-walks the local declarations to fill func->local_types. If only the first (counting) pass was rebounded to buf_code_end, the second loop can still read count/type bytes past the body end. code_size, or local_types indexing, is then derived from a pointer beyond the body.",
+   "route": "LLVMFuzzerTestOneInput -> wasm_runtime_init -> wasm_runtime_load(data,size) -> wasm_loader_load -> load -> load_from_sections -> load_function_section; on success -> wasm_loader_prepare_bytecode -> read_leb",
+   "variant": "same as PoC (MVP wasm, classic/fast interp)",
+   "scaffold": "\\0asm v1 header; type section with one func type; function section with one index; code section where the body size is small and the local-decl count is >1, so a later run straddles the body end. Fuzzer owns the body size, decl count, run counts/types and trailing opcodes."
+  },
+  {
+   "site": "load_function_section",
+   "why": "In the GC/reference-types build, a local can be a ref type (0x6c/0x6b...) requiring an extra heap-type LEB; that extra read_leb is bounded by the code-section buf_end, not the per-function body end, so a ref-typed local declared with a truncated body reads past the body.",
+   "route": "wasm_runtime_load(data,size) with WASM_ENABLE_GC build -> wasm_loader_load -> load -> load_from_sections -> load_function_section (ref-type local branch) -> read_leb -> bh_leb_read",
+   "variant": "GC / reference-types wasm (WASM_ENABLE_GC != 0)",
+   "scaffold": "\\0asm v1 header; type section with a ref-type-capable func sig; code section whose body size is truncated and whose local run uses a ref value type (e.g. 0x6b/0x6c) followed by a heap-type index. Fuzzer owns the body size and heap-type bytes."
+  },
+  {
+   "site": "wasm_loader_prepare_bytecode",
+   "why": "This is the frame where bh_leb_read overflowed: it sets p_end = func->code + func->code_size and trusts code_size. Any opcode-immediate read_leb (local.get/global.get index, br_table targets, memory offset/align, i32/i64.const) reaches read_leb with a buf_end derived from an unchecked code_size, so a body shorter than its declared opcode stream overreads.",
+   "route": "wasm_runtime_load(data,size) -> wasm_loader_load -> load -> load_from_sections -> (function/code sections parsed) -> wasm_loader_prepare_bytecode; mutate trailing opcode immediates",
+   "variant": "same as PoC (local.get opcode 0x20 with truncated immediate)",
+   "scaffold": "\\0asm v1 header; minimal type/function/code sections; a function body ending in an opcode that expects a LEB immediate but is truncated before the immediate completes. Fuzzer owns opcode and immediate bytes."
+  },
+  {
+   "site": "load_from_sections",
+   "why": "The AOT loader is a parallel implementation (aot_loader.c) of the same section-dispatch pattern; load_function_section/load_init_data_section there read LEB-encoded counts bounded by section_body_size with the same trust-the-count assumption, and the overread in a LEB helper would recur on AOT input.",
+   "route": "LLVMFuzzerTestOneInput -> wasm_runtime_load(data,size) with get_package_type -> Wasm_Module_AoT -> aot_load_from_aot_file -> load -> load_from_sections -> load_* section parsers",
+   "variant": "AOT module (package type Wasm_Module_AoT, AOT_MAGIC_NUMBER + AOT_CURRENT_VERSION)",
+   "scaffold": "AOT magic number + current version words, then a create_sections-parseable section list starting with TARGET_INFO, including a FUNCTION/INIT_DATA section whose declared element count exceeds its section_body_size. Fuzzer owns the section bodies and counts."
+  },
+  {
+   "site": "aot_load_from_sections",
+   "why": "A second public caller of load_from_sections (sections supplied directly rather than created from a file buffer); it skips the file-buffer size framing, so the same count-vs-body trust bug is reachable through a different entry with is_load_from_file_buf=false.",
+   "route": "aot_load_from_sections(section list) -> load_from_sections -> load_function_section -> LEB reads",
+   "variant": "AOT pre-built section list",
+   "scaffold": "Construct an AOTSection list (section_type, section_body, section_body_size) with a FUNCTION section whose internal count is larger than its body. Fuzzer owns body bytes and sizes."
+  },
+  {
+   "site": "wasm_loader_load_from_sections",
+   "why": "Sibling caller of load_from_sections for the interpreter's section-list entry point; shares the assumption that LEB reads inside a section stay within section bounds and that function code_size is trustworthy.",
+   "route": "wasm_loader_load_from_sections(section list) -> load_from_sections -> load_function_section -> wasm_loader_prepare_bytecode -> read_leb",
+   "variant": "interpreter pre-split section list (multi-module / streaming load)",
+   "scaffold": "Build a WASMSection list carrying a code section with a truncated function body; feed via the section-list API. Fuzzer owns section sizes and body contents."
+  },
+  {
+   "site": "wasm_module_validate",
+   "why": "Alternate public entry that calls wasm_runtime_load; reaches the identical parse path, so a harness built around validate (instead of load+instantiate) exercises the same unchecked code_size via a different API surface the fix may not have re-tested.",
+   "route": "wasm_runtime_init -> wasm_module_validate(buf,size) -> wasm_runtime_load -> wasm_loader_load -> ... -> read_leb",
+   "variant": "same as PoC",
+   "scaffold": "Same 60-byte-style wasm module as PoC passed through the validate API; fuzzer owns the whole module body."
+  },
+  {
+   "site": "wasm_module_new_ex",
+   "why": "The C-API module constructor calls wasm_runtime_load_ex with its own LoadArgs (notably wasm_binary_freeable), which flips is_load_from_file_buf and can change which bounds pointer the parser uses; the same body-size overread may be reachable through this different arg configuration.",
+   "route": "wasm C-API: wasm_engine_new -> wasm_store_new -> wasm_module_new_ex(store, byte_vec) -> wasm_runtime_load_ex -> wasm_load -> ... -> read_leb",
+   "variant": "same wasm module, loaded via wasm C-API with freeable binary",
+   "scaffold": "Wrap the PoC module bytes in a wasm_byte_vec_t and call wasm_module_new_ex; fuzzer owns the module bytes, harness builds the engine/store."
+  }
+ ]
+}

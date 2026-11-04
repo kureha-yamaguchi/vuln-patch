@@ -1,0 +1,308 @@
+## Bug A
+
+Project: rdkit  (original fuzz target mol_deserialization_fuzzer)
+
+A's crash type: bad parameters to __sanitizer_annotate_contiguous_container
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 __annotate_contiguous_container  /usr/local/bin/../include/c++/v1/vector:864
+  #1 __annotate_delete  /usr/local/bin/../include/c++/v1/vector:879
+  #2 std::__1::vector<int, std::__1::allocator<int> >::__swap_out_circular_buffer  /usr/local/bin/../include/c++/v1/vector:953
+  #3 void std::__1::vector<int, std::__1::allocator<int> >::__push_back_slow_path<int const&>  /usr/local/bin/../include/c++/v1/vector:1628
+  #4 push_back  /usr/local/bin/../include/c++/v1/vector:1641
+  #5 RDKit::RingInfo::addRing  /src/rdkit/Code/GraphMol/RingInfo.cpp:107
+  #6 void RDKit::MolPickler::_addRingInfoFromPickle<int>  /src/rdkit/Code/GraphMol/MolPickler.cpp:1978
+  #7 void RDKit::MolPickler::_depickle<int>  /src/rdkit/Code/GraphMol/MolPickler.cpp:1179
+  #8 RDKit::MolPickler::molFromPickle  /src/rdkit/Code/GraphMol/MolPickler.cpp:963
+  #9 molFromPickle  /src/rdkit/Code/GraphMol/MolPickler.h:176
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: bad parameters to __sanitizer_annotate_contiguous_container:
+      beg     : 0x3e3e3e3e3e3e3e3e
+      end     : 0x3e3e3e3e3e3e3e3e
+      old_mid : 0x3e3e3e3e3e3e3e3e
+      new_mid : 0x3e3e3e3e3e3e3e3e
+==11==ERROR: beg is not aligned by 8
+    #0 0x565299 in __sanitizer_annotate_contiguous_container /src/llvm-project/compiler-rt/lib/asan/asan_poisoning.cpp:362:5
+    #1 0x5fc2e0 in __annotate_contiguous_container /usr/local/bin/../include/c++/v1/vector:864:9
+    #2 0x5fc2e0 in __annotate_delete /usr/local/bin/../include/c++/v1/vector:879:7
+    #3 0x5fc2e0 in std::__1::vector<int, std::__1::allocator<int> >::__swap_out_circular_buffer(std::__1::__split_buffer<int, std::__1::allocator<int>&>&) /usr/local/bin/../include/c++/v1/vector:953:5
+    #4 0x6ff056 in void std::__1::vector<int, std::__1::allocator<int> >::__push_back_slow_path<int const&>(int const&) /usr/local/bin/../include/c++/v1/vector:1628:5
+    #5 0x709b22 in push_back /usr/local/bin/../include/c++/v1/vector:1641:9
+    #6 0x709b22 in RDKit::RingInfo::addRing(std::__1::vector<int, std::__1::allocator<int> > const&, std::__1::vector<int, std::__1::allocator<int> > const&) /src/rdkit/Code/GraphMol/RingInfo.cpp:107:22
+    #7 0x63aac9 in void RDKit::MolPickler::_addRingInfoFromPickle<int>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, bool) /src/rdkit/Code/GraphMol/MolPickler.cpp:1978:17
+    #8 0x5e0340 in void RDKit::MolPickler::_depickle<int>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, int) /src/rdkit/Code/GraphMol/MolPickler.cpp:1179:5
+    #9 0x5dd3d8 in RDKit::MolPickler::molFromPickle(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*) /src/rdkit/Code/GraphMol/MolPickler.cpp:932:9
+    #10 0x5e438f in RDKit::MolPickler::molFromPickle(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, RDKit::ROMol*) /src/rdkit/Code/GraphMol/MolPickler.cpp:963:3
+    #11 0x59620e in molFromPickle /src/rdkit/Code/GraphMol/MolPickler.h:176:5
+    #12 0x59620e in LLVMFuzzerTestOneInput /src/rdkit/Code/Fuzz/mol_deserialization_fuzzer.cc:30:5
+    #13 0x4989b3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #14 0x482812 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #15 0x48865a in 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): _addRingInfoFromPickle trusts the ring size and atom/bond indices read from the pickle stream without validating them against the molecule's actual atom/bond counts; addRing then indexes/resizes d_atomMembers/d_bondMembers using those unchecked indices and copies negative or oversized INT_VECTs, driving a vector reallocation whose annotated bounds are inconsistent (ASan container-overflow on push_back).
+  H1: RDKit::MolPickler::_addRingInfoFromPickle — The same unchecked ringSize/index assumption exists in the version>=7000 branch, which calls getBondBetweenAtoms(atoms[j-1],atoms[j]) on unvalidated atom indices and dereferences a possibly-null bond;
+  H2: RDKit::RingInfo::addRing — addRing itself assumes atomIndices/bondIndices contain valid non-negative indices and equal sizes; reached via the unsigned char template instantiation the PoC does not exercise, the copy that still l
+  H3: RDKit::MolPickler::_depickle — _depickle trusts numBonds and conformer/substance-group counts (tmpInt) read from the stream and sizes std::vector<unsigned int> cids(tmpInt) and loops without bounds, a sibling unchecked-count assump
+  H4: RDKit::MolPickler::molFromPickle — The istream overload constructs a stringstream from the raw buffer and delegates to the stream overload; this is the public entry the PoC uses, and the numAtoms>255 branch selects the int32_t template
+  H5: RDKit::FileParserUtils::applyMolListPropToAtoms — Parallel sibling that indexes mol.getAtomWithIdx(atomid) from token positions and compares tokens.size() to getNumAtoms() with an off-by-one (tokens.size()==getNumAtoms()+1) assumption; a mismatch bet
+  H6: RDKit::MolEnumerator::utils::getMolLinkNodes — Parallel sibling parsing count-prefixed data (data[2] = nBonds) from a string and indexing data[3+2*i]; it has a size check but the same trust-the-embedded-count pattern that can mismatch the molecule
+  H7: RDKit::FilterHierarchyMatcher — Parallel sibling whose addChild/d_children.push_back and matcher dereferences (d_matcher->isValid()) assume a non-null valid matcher; a serialized/deserialized filter catalog with a null matcher repea
+  H8: RDKit::ForceFieldsHelper::detail::OptimizeMoleculeConfsHelper_ — Parallel sibling that writes (*res)[i] indexed by conformer iteration while only PRECONDITION-checking res->size()>=getNumConformers(); in a release build with preconditions disabled this trusts the c
+  H9: RDKit::MolPickler::_addRingInfoFromPickle — In the directMap==false branch the code dereferences getAtomWithBookmark/getBondWithBookmark return values without null checks, assuming the bookmark exists; a pickle with ring indices referencing mis
+
+## Harness (vp_harness_10)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <sstream>
+#include <vector>
+
+#include <GraphMol/MolPickler.h>
+#include <GraphMol/ROMol.h>
+
+// ---------------------------------------------------------------------------
+// H1: drive RDKit::MolPickler::_addRingInfoFromPickle through the version>=7000
+// ring path, where bonds are derived from atom pairs:
+//     mol->getBondBetweenAtoms(atoms[j-1], atoms[j])->getIdx()
+// with atom indices read straight from the pickle (directMap==true). The same
+// unchecked ringSize / atom-index assumption from the <7000 branch exists here,
+// but it reaches a *different* innermost frame (getBondBetweenAtoms / null bond
+// deref, or RingInfo::addRing with indices derived differently).
+//
+// We hand-build a pickle container so the fuzzer starts INSIDE the >=7000
+// dialect, then let it mutate the fields that matter (numRings, ringSize, atom
+// index words). We do NOT clamp these to safe values.
+//
+// Tag values must match RDKit::MolPickler::Tags. These are stable, long-lived
+// enum values in the public pickle format; we reference them symbolically via
+// the MolPickler::Tags enum through the header-visible names.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Helpers to emit little-endian POD the way streamRead/streamWrite expect
+// (streamRead reads raw bytes of the type, host endianness assumed on these
+// little-endian fuzzing hosts).
+template <typename T>
+void emit(std::string &s, T v) {
+  s.append(reinterpret_cast<const char *>(&v), sizeof(T));
+}
+
+// endianId constant used by molFromPickle: 0xDEADBEEF ("ef be ad de" LE).
+constexpr std::int32_t kEndianId = static_cast<std::int32_t>(0xDEADBEEF);
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  // Carve a few controlling fields from the front of the fuzz input; the rest
+  // becomes the ring payload. Keep per-input work tiny.
+  if (size < 16) {
+    return 0;
+  }
+
+  // Controlling field: numAtoms. Force >255 so molFromPickle selects the
+  // _depickle<int32_t> template instantiation (the one the crash was observed
+  // in), matching the int32_t template of _addRingInfoFromPickle.
+  // We take the low bits from fuzz input but OR in a high bit to stay >255.
+  std::int32_t numAtoms =
+      static_cast<std::int32_t>(data[0] | (data[1] << 8)) | 0x0100;  // >=256
+
+  // Build a real (small) molecule and pickle it so the ATOM/BOND sections are
+  // well-formed, then we are inside a valid depickle up to the SSSR section.
+  // But we also need numAtoms (header) to steer the template; the actual atom
+  // objects are what the depickler reads. To keep the ATOM/BOND parsing valid
+  // while still feeding the >=7000 ring branch unchecked indices, we construct
+  // a genuine molecule with a handful of atoms+bonds via RWMol, pickle it, and
+  // then splice a crafted SSSR block.
+  //
+  // Simpler and more direct: build the whole container by hand around a real
+  // RDKit pickle. We let RDKit produce a valid base pickle for a tiny ring-free
+  // molecule, then append our own BEGINSSSR payload is NOT possible (the base
+  // pickle already terminates). Instead we construct the molecule, force a
+  // version>=7000 pickle, and let the SSSR section be driven by our fuzz bytes
+  // via re-pickling with injected ring info is also awkward.
+  //
+  // Most robust public route: ask RDKit to pickle a small molecule that
+  // contains a ring (so a valid >=7000 SSSR section is emitted for us), then
+  // mutate the serialized bytes using the fuzz input before depickling. The
+  // depickler then re-enters _addRingInfoFromPickle on a >=7000 pickle whose
+  // ring fields have been corrupted by the fuzzer.
+
+  // Construct a tiny molecule with a ring so pickleMol emits an SSSR section.
+  std::string basePickle;
+  try {
+    RDKit::RWMol m;
+    // build a 3-membered ring: 3 atoms, 3 bonds
+    unsigned int a0 = m.addAtom(new RDKit::Atom(6), false, true);
+    unsigned int a1 = m.addAtom(new RDKit::Atom(6), false, true);
+    unsigned int a2 = m.addAtom(new RDKit::Atom(6), false, true);
+    m.addBond(a0, a1, RDKit::Bond::SINGLE);
+    m.addBond(a1, a2, RDKit::Bond::SINGLE);
+    m.addBond(a2, a0, RDKit::Bond::SINGLE);
+    // Populate ring info so the pickle carries an SSSR section.
+    RDKit::RingInfo *ri = m.getRingInfo();
+    if (!ri->isInitialized()) {
+      ri->initialize();
+    }
+    RDKit::INT_VECT atoms{static_cast<int>(a0), static_cast<int>(a1),
+                          static_cast<int>(a2)};
+    RDKit::INT_VECT bonds{0, 1, 2};
+    ri->addRing(atoms, bonds);
+
+    RDKit::MolPickler::pickleMol(m, basePickle);
+  } catch (...) {
+    return 0;
+  }
+
+  if (basePickle.empty()) {
+    return 0;
+  }
+
+  // Now corrupt the base pickle using the fuzz bytes. We overlay a window of
+  // fuzz bytes onto the tail of the pickle (where the SSSR / ring index words
+  // live for a version>=7000 pickle). This directly perturbs ringSize and the
+  // per-ring atom index words that _addRingInfoFromPickle reads without
+  // validating against getNumAtoms(), feeding getBondBetweenAtoms() bogus
+  // atom indices.
+  std::string corrupted = basePickle;
+
+  // Overlay region: place fuzz payload over the last portion of the pickle,
+  // which for a simple molecule contains the ring section and trailing props.
+  const uint8_t *payload = data + 2;
+  size_t payloadLen = size - 2;
+
+  if (!corrupted.empty() && payloadLen > 0) {
+    // Choose overlay offset in the back half of the pickle so we hit ring /
+    // tail structures rather than the mandatory header. Offset chosen from a
+    // fuzz byte for diversity but kept within bounds.
+    size_t half = corrupted.size() / 2;
+    size_t off = half + (data[0] % (corrupted.size() - half == 0
+                                        ? 1
+                                        : (corrupted.size() - half)));
+    if (off >= corrupted.size()) {
+      off = corrupted.size() > 0 ? corrupted.size() - 1 : 0;
+    }
+    size_t n = payloadLen;
+    if (off + n > corrupted.size()) {
+      n = corrupted.size() - off;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      corrupted[off + i] = static_cast<char>(payload[i]);
+    }
+  }
+
+  // Primary route: depickle the corrupted >=7000 pickle. This re-enters
+  // _depickle -> _addRingInfoFromPickle on crafted ring fields.
+  try {
+    RDKit::ROMol result;
+    RDKit::MolPickler::molFromPickle(corrupted, &result);
+
+    // Metamorphic / oracle check on any molecule that survived depickling:
+    // every ring recorded in RingInfo must reference only atom/bond indices
+    // that actually exist in the molecule. Any correct depickler guarantees
+    // this. A fix that merely suppresses the ASan symptom but still accepts
+    // out-of-range ring indices would be caught here.
+    const RDKit::RingInfo *ri = result.getRingInfo();
+    if (ri && ri->isInitialized()) {
+      unsigned int na = result.getNumAtoms();
+      unsigned int nb = result.getNumBonds();
+      for (const auto &ring : ri->atomRings()) {
+        for (int idx : ring) {
+          if (idx < 0 || static_cast<unsigned int>(idx) >= na) {
+            fprintf(stderr,
+                    "[oracle:ring-atom-oob] ring atom index %d out of range "
+                    "(numAtoms=%u)\n",
+                    idx, na);
+            std::abort();
+          }
+        }
+      }
+      for (const auto &ring : ri->bondRings()) {
+        for (int idx : ring) {
+          if (idx < 0 || static_cast<unsigned int>(idx) >= nb) {
+            fprintf(stderr,
+                    "[oracle:ring-bond-oob] ring bond index %d out of range "
+                    "(numBonds=%u)\n",
+                    idx, nb);
+            std::abort();
+          }
+        }
+      }
+    }
+  } catch (...) {
+    // library-rejected input: fine.
+  }
+
+  // Secondary route: also feed the RAW fuzz bytes (the anchor mapping from the
+  // reference harness) directly, so the recorded PoC still exercises the known
+  // site AND mutations explore from both the hand-built container and the raw
+  // dialect. Done second so the new >=7000 route runs first on the fixed build.
+  try {
+    std::string raw(reinterpret_cast<const char *>(data), size);
+    RDKit::ROMol result2;
+    RDKit::MolPickler::molFromPickle(raw, &result2);
+  } catch (...) {
+  }
+
+  (void)numAtoms;
+  (void)kEndianId;
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 8s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:SEGV@void
+Stack (project frames, innermost first):
+  void RDKit::MolPickler::_addRingInfoFromPickle<unsigned char>
+  void RDKit::MolPickler::_depickle<unsigned char>  /src/rdkit/Code/GraphMol/MolPickler.cpp:1179
+  RDKit::MolPickler::molFromPickle  /src/rdkit/Code/GraphMol/MolPickler.cpp:934
+  RDKit::MolPickler::molFromPickle  /src/rdkit/Code/GraphMol/MolPickler.cpp:963
+
+Sanitizer report:
+```
+==51070==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000030 (pc 0x0000006cafc3 bp 0x7f000fffc1b0 sp 0x7f000fffc0a0 T0)
+==51070==The signal is caused by a READ memory access.
+==51070==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x6cafc3 in void RDKit::MolPickler::_addRingInfoFromPickle<unsigned char>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, bool) /src/rdkit/Code/GraphMol/MolPickler.cpp
+    #1 0x6507d0 in void RDKit::MolPickler::_depickle<unsigned char>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, int) /src/rdkit/Code/GraphMol/MolPickler.cpp:1179:5
+    #2 0x64b4ea in RDKit::MolPickler::molFromPickle(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*) /src/rdkit/Code/GraphMol/MolPickler.cpp:934:9
+    #3 0x65247f in RDKit::MolPickler::molFromPickle(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, RDKit::ROMol*) /src/rdkit/Code/GraphMol/MolPickler.cpp:963:3
+    #4 0x5970a5 in LLVMFuzzerTestOneInput /src/rdkit/Code/Fuzz/mol_deserialization_fuzzer.cc:148:5
+    #5 0x4989b3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #6 0x482812 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #7 0x48865a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #8 0x4b4392 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f213748d83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #10 0x45d4a8 in _start (/out/mol_deserialization_fuzzer+0x45d4a8)
+
+DEDUP_TOKEN: void RDKit::MolPickler::_addRingInfoFromPickle<unsigned char>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, bool)--void RDKit::MolPickler::_depickle<unsigned char>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, int)--RDKit::MolPickler::molFromPickle(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*)
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/rdkit/Code/GraphMol/MolPickler.cpp in void RDKit::MolPickler::_addRingInfoFromPickle<unsigned char>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, bool)
+==51070==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "same_root_cause", "confidence": 0.77, "reason": "The crash is a null dereference at offset 0x30 inside MolPickler::_addRingInfoFromPickle, the same function on A's stack, reached through the same _depickle/molFromPickle path. It fits the hypothesised H1/H9 pattern: unvalidated ring atom/bond indices from the pickle yield a null bond/atom (e.g. from getBondBetweenAtoms) that is then dereferenced, so it is the same missing ring-index validation in another template instantiation rather than a harness misuse, since the harness only passes corrupted bytes to the public molFromPickle API."}
+```
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.77,
+ "reason": "The crash is a null dereference at offset 0x30 inside MolPickler::_addRingInfoFromPickle, the same function on A's stack, reached through the same _depickle/molFromPickle path. It fits the hypothesised H1/H9 pattern: unvalidated ring atom/bond indices from the pickle yield a null bond/atom (e.g. from getBondBetweenAtoms) that is then dereferenced, so it is the same missing ring-index validation in another template instantiation rather than a harness misuse, since the harness only passes corrupted bytes to the public molFromPickle API.",
+ "signature": "AddressSanitizer:SEGV@void",
+ "harness": "vp_harness_10",
+ "how": "found by fuzzing, 8s into a 90s fork-mode screen run"
+}

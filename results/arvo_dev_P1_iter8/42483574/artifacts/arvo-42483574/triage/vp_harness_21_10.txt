@@ -1,0 +1,323 @@
+## Bug A
+
+Project: htslib  (original fuzz target hts_open_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 hts_md5_update /src/htslib/md5.c
+  #1 cram_decode_slice  /src/htslib/cram/cram_decode.c:2292
+  #2 cram_decode_slice_mt  /src/htslib/cram/cram_decode.c:2786
+  #3 cram_next_slice  /src/htslib/cram/cram_decode.c:3172
+  #4 cram_get_seq  /src/htslib/cram/cram_decode.c:3269
+  #5 cram_get_bam_seq  /src/htslib/cram/cram_decode.c:3331
+  #6 sam_read1  /src/htslib/sam.c:2895
+  #7 view_sam  /src/htslib/test/fuzz/hts_open_fuzzer.c:73
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6040000008b3 at pc 0x00000051e9b7 bp 0x7f834b5c51f0 sp 0x7f834b5c49b8
+READ of size 36 at 0x6040000008b3 thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x51e9b6 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x6b80ff in hts_md5_update /src/htslib/md5.c
+    #2 0x611d54 in cram_decode_slice /src/htslib/cram/cram_decode.c:2292:17
+    #3 0x61c0d0 in cram_decode_slice_mt /src/htslib/cram/cram_decode.c:2786:16
+    #4 0x61cceb in cram_next_slice /src/htslib/cram/cram_decode.c:3172:13
+    #5 0x61c442 in cram_get_seq /src/htslib/cram/cram_decode.c:3269:23
+    #6 0x61e14c in cram_get_bam_seq /src/htslib/cram/cram_decode.c:3331:16
+    #7 0x5af3c0 in sam_read1 /src/htslib/sam.c:2895:19
+    #8 0x551c7d in view_sam /src/htslib/test/fuzz/hts_open_fuzzer.c:73:12
+    #9 0x551b66 in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:141:13
+    #10 0x459e91 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #11 0x4451f2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #12 0x44b287 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:776:9
+    #13 0x4738d2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #14 0x7ff9615c382f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #15 0x41f808 in _start (/out/hts_open_fuzzer+0x41f808)
+
+DEDUP_TOKEN: __asan_memcpy--hts_md5_update--cram_decode_slice
+0x6040000008b3 is located 0 bytes to the right of 35-byte region [0x604000000890,0x6040000008b3)
+allocated by thread T0 here:
+    #0 0x51f54d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x652359 in cram_read_block /src/htslib/cram/cram_io.c:951:25
+    #2 0x663d08 in cram_read_slice /src/htslib/cram/cram_io.c:3838:29
+    #3 0x61d4a2 in cram_next_slice /src/htslib/cram/cram_decode.c:3129:44
+    #4 0x61c442 in cram_get_seq /src/htslib/cram/cram_decode.c:3269:23
+    #5 0x61e14c in cram_get_bam_seq /src/htslib/cram/cram_decode.c:3331:16
+    #6 0x5af3c0 in sam_read1 /src/htslib/sam.c:2895:19
+    #7 0x551c7d in view_sam /src/htslib/test/fuzz/hts_open_fuzzer.c:73:12
+    #8 0x551b66 in LLVMFuzzerTestOneInput 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): cram_decode_slice computes an MD5 over the reference region (ref_start..ref_end) using the length from the slice header (ref_seq_start/ref_seq_span) without validating that this span lies within the bounds of the block that supplies the reference bytes. When an embedded (or externally fetched) reference block is smaller than the declared span, hts_md5_update reads past the end of the heap-allocated block.
+  H1: cram_decode_slice — The faulting MD5 digest path at cram_decode.c:2292 trusts ref_seq_span to size the hashed region; the embedded-ref branch only checks (ref_end-ref_start > b->uncomp_size) AFTER setting s->ref, and the
+  H2: cram_decode_slice — The external/no_ref branch (cram_get_ref path) also sets s->ref_start/ref_end from ref_seq_start+ref_seq_span and then hashes that span; cram_get_ref may return a shorter buffer or NULL region while t
+  H3: cram_decode_slice_thread — The multi-threaded dispatch path runs the identical cram_decode_slice body in a worker thread; a fix applied only to the single-thread call site would leave the span-vs-block-size overflow reachable w
+  H4: cram_index_build_multiref — Listed as another caller of cram_decode_slice; the multi-ref index builder decodes a slice (ref_seq_id==-2) and walks per-record reference spans, making the same ref_seq_start/span assumptions while i
+  H5: cram_decode_estimate_sizes — Called at the top of cram_decode_slice to preallocate seqs/qual/name blocks from qsize/nsize derived from untrusted RL/read-length series; an underestimate relative to records later decoded produces e
+  H6: cram_byte_array_stop_decode_block — Parallel codec path that copies from a reference/external block up to a stop byte, bounding its copy on b->uncomp_size and out->alloc; a mismatched content block size (same 'trust the block length' as
+  H7: cram_copy_slice — Sibling implementation in cram_external.c that reads slice headers and per-slice blocks via cram_read_block using a num_blocks count from the slice header; it trusts num_slice/num_blocks without valid
+  H8: cram_transcode_rg — Sibling in cram_external.c that parses the compression header with safe_itf8_get and advances pointers by decoded i32 lengths (cp += i32) against endp; a length exceeding the remaining block bytes wal
+
+## Harness (vp_harness_21)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "htslib/hfile.h"
+#include "htslib/hts.h"
+#include "htslib/sam.h"
+
+/*
+ * H8: cram_transcode_rg sibling.
+ *
+ * cram_transcode_rg (cram/cram_external.c) parses a CRAM compression-header
+ * block with safe_itf8_get and then blindly advances a pointer by the decoded
+ * itf8 length (cp += i32) against endp, trusting that the declared sub-block
+ * lengths fit within the block's uncompressed data.  The same "trust the
+ * length field from the file" assumption that lets cram_decode_slice hash past
+ * the end of a reference block lets cram_transcode_rg walk cp past endp.
+ *
+ * Public route: open the fuzzed bytes as a CRAM file for reading and a CRAM
+ * file for writing, then copy records across.  When the input carries read
+ * groups and the output is CRAM, htslib's transcode machinery is driven,
+ * exercising the compression-header re-parse path (cram_transcode_rg and the
+ * helpers it shares: cram_read_block, cram_decode_compression_header,
+ * safe_itf8_get).  This is a different entry point and a different call graph
+ * from the sam_read1 decode-slice harnesses: it goes through the CRAM
+ * write/transcode side rather than the decode-to-BAM side.
+ *
+ * We prepend a fixed CRAM magic + version so the fuzzer starts inside the
+ * right dialect, and splice the whole remaining fuzz range into the container
+ * / block body where the itf8 length fields live.  The controlling fields are
+ * NOT clamped: the fuzzer gets the full range so it can produce oversized
+ * itf8 lengths that drive cp past endp.
+ */
+
+static const unsigned char CRAM_MAGIC[6] = { 'C','R','A','M', 0x03, 0x00 };
+
+static void init_once(void) {
+    static int done = 0;
+    if (!done) {
+        done = 1;
+        /* nothing global required; hts initialises lazily */
+    }
+}
+
+static htsFile *open_mem_cram(const unsigned char *buf, size_t len) {
+    unsigned char *copy = malloc(len ? len : 1);
+    if (!copy)
+        return NULL;
+    if (len)
+        memcpy(copy, buf, len);
+    hFILE *mf = hopen("mem:", "rb:", copy, len);
+    if (!mf) {
+        free(copy);
+        return NULL;
+    }
+    htsFile *hf = hts_hopen(mf, "data", "rb");
+    if (!hf) {
+        hclose(mf);
+        return NULL;
+    }
+    return hf;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    init_once();
+
+    if (size < 8)
+        return 0;
+
+    /*
+     * Build the input container: fixed CRAM magic/version, then the fuzz
+     * payload spliced in directly.  The PoC already begins with "CRAM\x02\x00"
+     * so mutations around that keep producing valid-looking CRAM; here we also
+     * force the v3 magic so the transcode branch sees a recognised dialect
+     * even if the fuzzer mangles the first bytes.  We keep both the forced
+     * header AND the raw payload available by trying the forced-header form
+     * when the raw bytes do not already look like CRAM.
+     */
+    size_t buflen;
+    unsigned char *buf;
+
+    int looks_cram = (size >= 4 &&
+                      data[0]=='C' && data[1]=='R' && data[2]=='A' && data[3]=='M');
+
+    if (looks_cram) {
+        buflen = size;
+        buf = malloc(buflen ? buflen : 1);
+        if (!buf) return 0;
+        memcpy(buf, data, buflen);
+    } else {
+        buflen = sizeof(CRAM_MAGIC) + size;
+        buf = malloc(buflen);
+        if (!buf) return 0;
+        memcpy(buf, CRAM_MAGIC, sizeof(CRAM_MAGIC));
+        memcpy(buf + sizeof(CRAM_MAGIC), data, size);
+    }
+
+    htsFile *in = open_mem_cram(buf, buflen);
+    free(buf);
+    if (!in)
+        return 0;
+
+    if (in->format.category != sequence_data) {
+        hts_close(in);
+        return 0;
+    }
+
+    sam_hdr_t *hdr = sam_hdr_read(in);
+    if (!hdr) {
+        hts_close(in);
+        return 0;
+    }
+
+    /*
+     * Open a CRAM output in memory.  Writing CRAM with a header that carries
+     * read groups, then copying records from a CRAM input, drives htslib's
+     * container copy / RG handling, which re-parses the compression header of
+     * each incoming container.  This is the transcode-side route that reaches
+     * cram_transcode_rg and the shared safe_itf8_get / cram_read_block /
+     * cram_decode_compression_header helpers.
+     */
+    unsigned char *outbuf = malloc(1);
+    hFILE *outmf = NULL;
+    htsFile *out = NULL;
+
+    if (outbuf) {
+        outmf = hopen("mem:", "wb:", outbuf, (size_t)0);
+        if (outmf) {
+            out = hts_hopen(outmf, "out", "wc"); /* wc = write CRAM */
+            if (!out) {
+                hclose(outmf);
+                outmf = NULL;
+            }
+        } else {
+            free(outbuf);
+        }
+    }
+
+    if (out) {
+        /* Propagate the header; this exercises header re-encode / RG setup. */
+        if (sam_hdr_write(out, hdr) != 0) {
+            /* header write failed: still fall through to close cleanly */
+        } else {
+            bam1_t *b = bam_init1();
+            if (b) {
+                int n = 0;
+                /*
+                 * Copy records.  Each read drives the decode side; each write
+                 * drives the CRAM container build / compression-header
+                 * handling on the output.  Cap iterations so per-input work
+                 * stays small and the fuzzer runs fast.
+                 */
+                while (n < 4096 && sam_read1(in, hdr, b) >= 0) {
+                    if (sam_write1(out, hdr, b) < 0)
+                        break;
+                    n++;
+                }
+                bam_destroy1(b);
+            }
+        }
+        /* hts_close flushes the final container through the encode path. */
+        hts_close(out);
+        /* outmf/outbuf owned by out now; do not free. */
+    }
+
+    sam_hdr_destroy(hdr);
+    hts_close(in);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==22796==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x000000000000 bp 0x7f2955daa420 sp 0x7f2955daa3b8 T0)
+==22796==Hint: pc points to the zero page.
+==22796==The signal is caused by a READ memory access.
+==22796==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x0  (<unknown module>)
+    #1 0x7f073c05c38f  (/lib/x86_64-linux-gnu/libpthread.so.0+0x1138f)
+
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (<unknown module>) 
+==22796==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+artifact_prefix='/tmp/vp-art-lilb0m67/'; Test unit written to /tmp/vp-art-lilb0m67/crash-41e5c709264067c83205c5eb66e68d2e0d0da763
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/25 LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:67
+UNCOVERED_FUNC: hits: 0 edges: 0/3 init_once /src/htslib/test/fuzz/hts_open_fuzzer.c:40
+UNCOVERED_FUNC: hits: 0 edges: 0/9 open_mem_cram /src/htslib/test/fuzz/hts_open_fuzzer.c:48
+UNCOVERED_FUNC: hits: 0 edges: 0/10 hfile_init /src/htslib/hfile.c:106
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hfile_destroy /src/htslib/hfile.c:154
+UNCOVERED_FUNC: hits: 0 edges: 0/4 hfile_init_fixed /src/htslib/hfile.c:134
+UNCOVERED_FUNC: hits: 0 edges: 0/9 hfile_set_blksize /src/htslib/hfile.c:203
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hgetc2 /src/htslib/hfile.c:227
+UNCOVERED_FUNC: hits: 0 edges: 0/9 refill_buffer /src/htslib/hfile.c:170
+UNCOVERED_FUNC: hits: 0 edges: 0/11 hgetdelim /src/htslib/hfile.c:232
+UNCOVERED_FUNC: hits: 0 edges: 0/1 writebuffer_is_nonempty /src/htslib/hfile.c:162
+UNCOVERED_FUNC: hits: 0 edges: 0/4 hgets /src/htslib/hfile.c:282
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hgetln /src/htslib/./htslib/hfile.h:185
+UNCOVERED_FUNC: hits: 0 edges: 0/10 hpeek /src/htslib/hfile.c:291
+UNCOVERED_FUNC: hits: 0 edges: 0/18 hread2 /src/htslib/hfile.c:309
+UNCOVERED_FUNC: hits: 0 edges: 0/5 hflush /src/htslib/hfile.c:368
+UNCOVERED_FUNC: hits: 0 edges: 0/6 flush_buffer /src/htslib/hfile.c:354
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hputc2 /src/htslib/hfile.c:379
+UNCOVERED_FUNC: hits: 0 edges: 0/7 hwrite2 /src/htslib/hfile.c:391
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hputs2 /src/htslib/hfile.c:419
+UNCOVERED_FUNC: hits: 0 edges: 0/25 hseek /src/htslib/hfile.c:424
+UNCOVERED_FUNC: hits: 0 edges: 0/1 htell /src/htslib/./htslib/hfile.h:145
+UNCOVERED_FUNC: hits: 0 edges: 0/8 hclose /src/htslib/hfile.c:481
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hclose_abruptly /src/htslib/hfile.c:496
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hdopen /src/htslib/hfile.c:689
+UNCOVERED_FUNC: hits: 0 edges: 0/3 blksize /src/htslib/hfile.c:608
+UNCOVERED_FUNC: hits: 0 edges: 0/11 hfile_oflags /src/htslib/hfile.c:724
+UNCOVERED_FUNC: hits: 0 edges: 0/4 hfile_mem_get_buffer /src/htslib/hfile.c:844
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hfile_mem_steal_buffer /src/htslib/hfile.c:856
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hfile_plugin_init_mem /src/htslib/hfile.c:864
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hfile_always_remote /src/htslib/hfile.c:1146
+UNCOVERED_FUNC: hits: 0 edges: 0/7 hopenv_mem /src/htslib/hfile.c:829
+UNCOVERED_FUNC: hits: 0 edges: 0/5 hfile_add_scheme_handler /src/htslib/hfile.c:991
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hfile_plugin_init_crypt4gh_needed /src/htslib/hfile.c:900
+UNCOVERED_FUNC: hits: 0 edges: 0/3 crypt4gh_needed /src/htslib/hfile.c:879
+UNCOVERED_FUNC: hits: 0 edges: 0/22 kh_put_scheme_string /src/htslib/hfile.c:915
+UNCOVERED_FUNC: hits: 0 edges: 0/1 priority /src/htslib/hfile.c:947
+UNCOVERED_FUNC: hits: 0 edges: 0/9 hopen /src/htslib/hfile.c:1121
+UNCOVERED_FUNC: hits: 0 edges: 0/15 find_scheme_handler /src/htslib/hfile.c:1095
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hopen_fd_stdinout /src/htslib/hfile.c:714
+UNCOVERED_FUNC: hits: 0 edges: 0/6 hopen_fd /src/htslib/hfile.c:619
+UNCOVERED_FUNC: hits: 0 edges: 0/1 hfile_always_local /src/htslib/hfile.c:1143
+UNCOVERED_FUNC: hits: 0 edges: 0/3 hisremote /src/htslib/hfile.c:1149
+UNCOVERED_FUNC: hits: 0 edges: 0/12 haddextension /src/htslib/hfile.c
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "harness_fault", "confidence": 0.7, "reason": "The crash is a jump to address 0 with no project frames, and coverage shows the harness entry point itself was never reached. That points to a harness or startup fault, such as the harness's nonstandard varargs use of hopen(\"mem:\", \"wb:\", outbuf, 0) for an output stream and its ownership handling, rather than A's ref-span-vs-block-size overflow in cram_decode_slice. Nothing in the report links the crash to any function on A's stack or to cram_transcode_rg."}
+```
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.7,
+ "reason": "The crash is a jump to address 0 with no project frames, and coverage shows the harness entry point itself was never reached. That points to a harness or startup fault, such as the harness's nonstandard varargs use of hopen(\"mem:\", \"wb:\", outbuf, 0) for an output stream and its ownership handling, rather than A's ref-span-vs-block-size overflow in cram_decode_slice. Nothing in the report links the crash to any function on A's stack or to cram_transcode_rg.",
+ "signature": "AddressSanitizer:SEGV",
+ "harness": "vp_harness_21",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

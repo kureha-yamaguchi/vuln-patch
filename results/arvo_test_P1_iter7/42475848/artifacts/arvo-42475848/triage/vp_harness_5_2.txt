@@ -1,0 +1,280 @@
+## Bug A
+
+Project: libarchive  (original fuzz target libarchive_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 crc32
+  #1 update_crc  /src/libarchive/libarchive/archive_read_support_format_rar5.c:2163
+  #2 push_data_ready  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3295
+  #3 push_data  /src/libarchive/libarchive/archive_read_support_format_rar5.c:710
+  #4 do_uncompress_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3434
+  #5 uncompress_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3447
+  #6 rar5_read_data  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3656
+  #7 archive_read_data  /src/libarchive/libarchive/archive_read.c:851
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: SEGV on unknown address 0x7fd184d79000 (pc 0x00000079d138 bp 0x7fac45433700 sp 0x7fac454336c0 T0)
+==13==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x79d137 in crc32 (/out/libarchive_fuzzer+0x79d137)
+    #1 0x5d4819 in update_crc /src/libarchive/libarchive/archive_read_support_format_rar5.c:2163:17
+    #2 0x5db3ba in push_data_ready /src/libarchive/libarchive/archive_read_support_format_rar5.c:3295:13
+    #3 0x5db807 in push_data /src/libarchive/libarchive/archive_read_support_format_rar5.c:710:9
+    #4 0x5d4ea8 in do_uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3434:9
+    #5 0x5d451e in uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3447:15
+    #6 0x5cdbc0 in rar5_read_data /src/libarchive/libarchive/archive_read_support_format_rar5.c:3656:11
+    #7 0x56a124 in archive_read_data /src/libarchive/libarchive/archive_read.c:851:8
+    #8 0x5657e7 in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:49:17
+    #9 0x46c9c4 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #10 0x457851 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:286:6
+    #11 0x45cefa in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:717:9
+    #12 0x487dd2 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #13 0x7fd189b1b82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #14 0x41f998 in _start (/out/libarchive_fuzzer+0x41f998)
+
+DEDUP_TOKEN: crc32--update_crc--push_data_ready
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (/out/libarchive_fuzzer+0x79d137) in crc32
+==13==ABORTING
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The RAR5 uncompressor assumes that the window/block offsets it computes (solid_offset, last_write_ptr, window_mask) stay within the allocated window buffer, so push_data/push_data_ready pass buf+solid_write_ptr and a block size to update_crc/crc32 without validating that the pointer and length lie inside the window; a crafted archive produces a solid_offset / unpacked_size / window size combination that makes crc32 read past the end of (or from a NULL/undersized) window buffer.
+  H1: update_crc — Reached via do_unstore_file (the stored/uncompressed file path) with the same (p, to_read) coming from a block whose offset/length are trusted; the stored path builds no window checks, so the same crc
+  H2: push_data_ready — Also called from run_filter, where buf/size/offset come from filter output rather than push_data; the same unchecked (d->buf,d->size) is forwarded to update_crc, so a filter that yields a bad offset/s
+  H3: do_uncompress_file — Computes max_end_pos and last_write_ptr purely from write_ptr and filter block_start without validating against window_size; push_window_data(last_write_ptr, max_end_pos) then feeds push_data the unch
+  H4: process_base_block — Calls crc32(0, p, hdr_size) over a header buffer obtained from read_ahead; the cast '(int) hdr_size' and trust that read_ahead returned hdr_size bytes mean a large/negative-cast hdr_size could drive c
+  H5: slurp_central_directory — Parallel 7zip implementation calls crc32(0, p+12, 20) and derives next_header_offset/size from the header, trusting bytes_avail covers them; the same assumption that the CRC region lies within the rea
+  H6: real_crc32 — The ZIP reader wraps crc32 with a size cast to unsigned int; callers (archive_read_format_zip_read_data) pass a length derived from entry fields, so an untrusted uncompressed length can make crc32 ove
+  H7: archive_read_format_rar_read_header — The legacy RAR (v1-4) reader computes a crc32_val over header bytes trusting the declared header size/skip, the same 'CRC region is within the available buffer' assumption that rar5 makes on the data 
+  H8: cab_read_data — Sibling *_read_data entry that computes bytes_avail and entry_bytes_remaining from header fields; equivalent trust in declared sizes vs. actually available CFDATA could feed an over-length buffer to d
+
+## Harness (vp_harness_5)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "archive.h"
+
+// In-memory reader callback, one-shot like the reference harness.
+struct Buffer {
+  const uint8_t *buf;
+  size_t len;
+};
+
+static ssize_t reader_callback(struct archive *a, void *client_data,
+                               const void **block) {
+  (void)a;
+  Buffer *buffer = reinterpret_cast<Buffer *>(client_data);
+  *block = buffer->buf;
+  ssize_t len = (ssize_t)buffer->len;
+  buffer->len = 0;
+  return len;
+}
+
+// RAR5 signature: "Rar!\x1A\x07\x01\x00"
+static const uint8_t RAR5_MAGIC[8] = {
+  0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00
+};
+
+// Append a RAR5 variable-length integer (little-endian base-128).
+static void append_varint(std::vector<uint8_t>& out, uint64_t v) {
+  for (;;) {
+    uint8_t b = (uint8_t)(v & 0x7f);
+    v >>= 7;
+    if (v) {
+      out.push_back(b | 0x80);
+    } else {
+      out.push_back(b);
+      break;
+    }
+  }
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  // We need at least a few control bytes to carve the fields that matter.
+  // Layout of carved controls:
+  //   bytes[0..3]  : crafted stored header CRC32 (fed verbatim as the
+  //                  base-block's expected CRC — crc32() over p must still
+  //                  be computed before the compare, so this does not gate us)
+  //   bytes[4..11] : the declared base-block header-size value (64-bit LE).
+  //                  The library caps raw_hdr_size at 2MB, so the interesting
+  //                  window is [1 .. 2*1024*1024]. We give libFuzzer the whole
+  //                  range and let it discover the boundary; values > 2MB are
+  //                  rejected cleanly by the library (not a crash).
+  //   byte[12]     : "truncation" selector — how much of the following payload
+  //                  actually ends up in the archive after the header-size
+  //                  field, so read_ahead() may or may not have hdr_size bytes.
+  //   rest         : raw payload bytes spliced in as the header body + stream.
+  if (size < 16)
+    return 0;
+
+  uint32_t crafted_crc =
+      (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+      ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+
+  uint64_t decl_hdr_size = 0;
+  for (int i = 0; i < 8; i++)
+    decl_hdr_size |= (uint64_t)data[4 + i] << (8 * i);
+
+  uint8_t trunc_sel = data[12];
+
+  const uint8_t *payload = data + 13;
+  size_t payload_len = size - 13;
+
+  // Build a RAR5 container in the harness so the fuzzer starts inside the
+  // right dialect. The first block after the magic is the "base block":
+  //   [u32 CRC][varint raw_hdr_size][header body ...]
+  // process_base_block() reads the u32 CRC, then reads raw_hdr_size as a
+  // varint, caps it at 2MB, computes hdr_size = raw_hdr_size + hdr_size_len,
+  // then does read_ahead(a, hdr_size, &p) and crc32(0, p, (int)hdr_size).
+  // The assumption under test: that read_ahead returned hdr_size bytes and
+  // that (int)hdr_size is a sane length for the crc32 over-read.
+  std::vector<uint8_t> archive;
+  archive.reserve(size + 32);
+
+  // RAR5 magic.
+  archive.insert(archive.end(), RAR5_MAGIC, RAR5_MAGIC + sizeof(RAR5_MAGIC));
+
+  // Base block: crafted CRC32 (little-endian u32 as read_u32 expects).
+  archive.push_back((uint8_t)(crafted_crc & 0xff));
+  archive.push_back((uint8_t)((crafted_crc >> 8) & 0xff));
+  archive.push_back((uint8_t)((crafted_crc >> 16) & 0xff));
+  archive.push_back((uint8_t)((crafted_crc >> 24) & 0xff));
+
+  // Declared header size as a RAR5 varint. Clamp only to a value that the
+  // varint encoder can emit without being absurd, but keep the whole
+  // 0..~2MB+ range exposed so the fuzzer can straddle the 2MB cap and the
+  // truncation boundary where read_ahead can't supply hdr_size bytes.
+  uint64_t enc_hdr_size = decl_hdr_size;
+  // Keep encoding bounded (avoid pathological multi-MB varint bodies that
+  // only slow the fuzzer); 0xFFFFFFFF easily exceeds the 2MB cap too.
+  if (enc_hdr_size > 0xFFFFFFFFULL)
+    enc_hdr_size = 0xFFFFFFFFULL;
+  append_varint(archive, enc_hdr_size);
+
+  // Now splice the payload as the header body. The key variant: we may NOT
+  // append enough bytes to satisfy the declared hdr_size, so read_ahead sees
+  // a short buffer. We control how many payload bytes we actually attach via
+  // trunc_sel, letting the fuzzer trade off "fully present" vs "truncated".
+  size_t attach = payload_len;
+  // trunc_sel in [0..255] scales how much of the payload we keep, so the
+  // fuzzer can shrink the real body while the declared size stays large.
+  if (payload_len > 0) {
+    // Map trunc_sel to a kept-length between 0 and payload_len.
+    attach = (size_t)(((uint64_t)trunc_sel * (uint64_t)payload_len) / 255u);
+  }
+  archive.insert(archive.end(), payload, payload + attach);
+
+  // Drive the real public API. We only parse headers here — we deliberately
+  // do NOT call archive_read_data on the resulting entries, to avoid the
+  // unrelated iconv/charset fatal-exit path in pathname handling. Reaching
+  // process_base_block -> crc32 happens entirely during
+  // archive_read_next_header for the RAR5 format.
+  struct archive *a = archive_read_new();
+  if (a == nullptr)
+    return 0;
+
+  // Enable only the RAR5 format to steer directly into process_base_block,
+  // and avoid other formats' header/charset paths. No filter_all either, so
+  // we stay in the raw RAR5 reader rather than a decompression filter.
+  archive_read_support_format_rar5(a);
+
+  Buffer buffer = { archive.data(), archive.size() };
+  if (archive_read_open(a, &buffer, nullptr, reader_callback, nullptr) ==
+      ARCHIVE_OK) {
+    struct archive_entry *entry = nullptr;
+    // A single header read is enough to run process_base_block's crc32 over
+    // the (possibly short / huge-declared) header region. We stop before any
+    // data extraction to keep clear of the charset defect.
+    int r = archive_read_next_header(a, &entry);
+    (void)r;
+  }
+
+  archive_read_free(a);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: libFuzzer:fuzz target exited@__sanitizer_print_stack_trace
+Stack (project frames, innermost first):
+  exit
+  __archive_errx  /src/libarchive/libarchive/archive_util.c:205
+  archive_entry_update_pathname_utf8  /src/libarchive/libarchive/archive_entry.c:1178
+  process_head_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:1677
+  process_base_block  /src/libarchive/libarchive/archive_read_support_format_rar5.c:2017
+  rar5_read_header  /src/libarchive/libarchive/archive_read_support_format_rar5.c:2115
+  _archive_read_next_header2  /src/libarchive/libarchive/archive_read.c:658
+  _archive_read_next_header  /src/libarchive/libarchive/archive_read.c:696
+
+Sanitizer report:
+```
+==15182== ERROR: libFuzzer: fuzz target exited
+    #0 0x53aea1 in __sanitizer_print_stack_trace /src/llvm/projects/compiler-rt/lib/asan/asan_stack.cc:86:3
+    #1 0x485c98 in fuzzer::PrintStackTrace() /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerUtil.cpp:205:5
+    #2 0x469aec in fuzzer::Fuzzer::ExitCallback() /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:251:3
+    #3 0x7f5fdeff5ff7  (/lib/x86_64-linux-gnu/libc.so.6+0x39ff7)
+    #4 0x7f5fdeff6044 in exit (/lib/x86_64-linux-gnu/libc.so.6+0x3a044)
+    #5 0x590619 in __archive_errx /src/libarchive/libarchive/archive_util.c:205:2
+    #6 0x59a39f in archive_entry_update_pathname_utf8 /src/libarchive/libarchive/archive_entry.c:1178:3
+    #7 0x572479 in process_head_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:1677:5
+    #8 0x570a4e in process_base_block /src/libarchive/libarchive/archive_read_support_format_rar5.c:2017:19
+    #9 0x56f872 in rar5_read_header /src/libarchive/libarchive/archive_read_support_format_rar5.c:2115:15
+    #10 0x56e9b0 in _archive_read_next_header2 /src/libarchive/libarchive/archive_read.c:658:7
+    #11 0x56e7a1 in _archive_read_next_header /src/libarchive/libarchive/archive_read.c:696:8
+    #12 0x564110 in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:141:13
+    #13 0x46afb4 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #14 0x46a815 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:471:3
+    #15 0x46c987 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:695:19
+    #16 0x46d7a5 in fuzzer::Fuzzer::Loop(std::Fuzzer::vector<std::Fuzzer::basic_string<char, std::Fuzzer::char_traits<char>, std::Fuzzer::allocator<char> >, fuzzer::fuzzer_allocator<std::Fuzzer::basic_string<char, std::Fuzzer::char_traits<char>, std::Fuzzer::allocator<char> > > > const&, std::Fuzzer::vector<std::Fuzzer::basic_string<char, std::Fuzzer::char_traits<char>, std::Fuzzer::allocator<char> >, fuzzer::fuzzer_allocator<std::Fuzzer::basic_string<char, std::Fuzzer::char_traits<char>, std::Fuzzer::allocator<char> > > > const&) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:840:5
+    #17 0x45b79a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:778:6
+    #18 0x4863c2 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #19 0x7f5fdefdc82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #20 0x41df88 in _start (/out/libarchive_fuzzer+0x41df88)
+
+DEDUP_TOKEN: __sanitizer_print_stack_trace--fuzzer::PrintStackTrace()--fuzzer::Fuzzer::ExitCallback()
+SUMMARY: libFuzzer: fuzz target exited
+MS: 3 InsertRepeatedBytes-InsertRepeatedBytes-ChangeBinInt-; base unit: 657700c15ab20c56bdff22aa5dfbecd75b79d5d7
+artifact_prefix='/tmp/vp-art-9ut75sgp/'; Test unit written to /tmp/vp-art-9ut75sgp/crash-d6ff5e7c5d92bbd02c4e937a073ecf286b679bde
+COVERAGE:
+COVERED_FUNC: hits: 66 edges: 9/23 LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:45
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:0
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:0
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:0
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:0
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:0
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:0
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:114
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:0
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:126
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:0
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:0
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:135
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:0
+  UNCOVERED_PC: /src/libarchive_fuzzer.cc:147
+COVERED_FUNC: hits: 65 edges: 1/1 std::__1::vector<unsigned char, std::__1::allocator<unsigned char> >::vector() /usr/local/bin/../include/c++/v1/vector:496
+COV
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.8, "reason": "The crash is a fatal exit: __archive_errx is called from archive_entry_update_pathname_utf8 while process_head_file handles the filename during header parsing. This is a pathname/charset-conversion defect in a different stage from A, whose bug is in the decompression data path (rar5_read_data → do_uncompress_file → push_data → update_crc/crc32 reading outside the window buffer). None of A's stack functions are involved, and the harness uses only the public API correctly, so this is a genuine but unrelated library bug."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.8,
+ "reason": "The crash is a fatal exit: __archive_errx is called from archive_entry_update_pathname_utf8 while process_head_file handles the filename during header parsing. This is a pathname/charset-conversion defect in a different stage from A, whose bug is in the decompression data path (rar5_read_data \u2192 do_uncompress_file \u2192 push_data \u2192 update_crc/crc32 reading outside the window buffer). None of A's stack functions are involved, and the harness uses only the public API correctly, so this is a genuine but unrelated library bug.",
+ "signature": "libFuzzer:fuzz target exited@__sanitizer_print_stack_trace",
+ "harness": "vp_harness_5",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

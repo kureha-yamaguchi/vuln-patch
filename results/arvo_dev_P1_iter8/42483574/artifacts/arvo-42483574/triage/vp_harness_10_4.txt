@@ -1,0 +1,258 @@
+## Bug A
+
+Project: htslib  (original fuzz target hts_open_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 hts_md5_update /src/htslib/md5.c
+  #1 cram_decode_slice  /src/htslib/cram/cram_decode.c:2292
+  #2 cram_decode_slice_mt  /src/htslib/cram/cram_decode.c:2786
+  #3 cram_next_slice  /src/htslib/cram/cram_decode.c:3172
+  #4 cram_get_seq  /src/htslib/cram/cram_decode.c:3269
+  #5 cram_get_bam_seq  /src/htslib/cram/cram_decode.c:3331
+  #6 sam_read1  /src/htslib/sam.c:2895
+  #7 view_sam  /src/htslib/test/fuzz/hts_open_fuzzer.c:73
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6040000008b3 at pc 0x00000051e9b7 bp 0x7f834b5c51f0 sp 0x7f834b5c49b8
+READ of size 36 at 0x6040000008b3 thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x51e9b6 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x6b80ff in hts_md5_update /src/htslib/md5.c
+    #2 0x611d54 in cram_decode_slice /src/htslib/cram/cram_decode.c:2292:17
+    #3 0x61c0d0 in cram_decode_slice_mt /src/htslib/cram/cram_decode.c:2786:16
+    #4 0x61cceb in cram_next_slice /src/htslib/cram/cram_decode.c:3172:13
+    #5 0x61c442 in cram_get_seq /src/htslib/cram/cram_decode.c:3269:23
+    #6 0x61e14c in cram_get_bam_seq /src/htslib/cram/cram_decode.c:3331:16
+    #7 0x5af3c0 in sam_read1 /src/htslib/sam.c:2895:19
+    #8 0x551c7d in view_sam /src/htslib/test/fuzz/hts_open_fuzzer.c:73:12
+    #9 0x551b66 in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:141:13
+    #10 0x459e91 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #11 0x4451f2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #12 0x44b287 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:776:9
+    #13 0x4738d2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #14 0x7ff9615c382f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #15 0x41f808 in _start (/out/hts_open_fuzzer+0x41f808)
+
+DEDUP_TOKEN: __asan_memcpy--hts_md5_update--cram_decode_slice
+0x6040000008b3 is located 0 bytes to the right of 35-byte region [0x604000000890,0x6040000008b3)
+allocated by thread T0 here:
+    #0 0x51f54d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x652359 in cram_read_block /src/htslib/cram/cram_io.c:951:25
+    #2 0x663d08 in cram_read_slice /src/htslib/cram/cram_io.c:3838:29
+    #3 0x61d4a2 in cram_next_slice /src/htslib/cram/cram_decode.c:3129:44
+    #4 0x61c442 in cram_get_seq /src/htslib/cram/cram_decode.c:3269:23
+    #5 0x61e14c in cram_get_bam_seq /src/htslib/cram/cram_decode.c:3331:16
+    #6 0x5af3c0 in sam_read1 /src/htslib/sam.c:2895:19
+    #7 0x551c7d in view_sam /src/htslib/test/fuzz/hts_open_fuzzer.c:73:12
+    #8 0x551b66 in LLVMFuzzerTestOneInput 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): cram_decode_slice computes an MD5 over the reference region (ref_start..ref_end) using the length from the slice header (ref_seq_start/ref_seq_span) without validating that this span lies within the bounds of the block that supplies the reference bytes. When an embedded (or externally fetched) reference block is smaller than the declared span, hts_md5_update reads past the end of the heap-allocated block.
+  H1: cram_decode_slice — The faulting MD5 digest path at cram_decode.c:2292 trusts ref_seq_span to size the hashed region; the embedded-ref branch only checks (ref_end-ref_start > b->uncomp_size) AFTER setting s->ref, and the
+  H2: cram_decode_slice — The external/no_ref branch (cram_get_ref path) also sets s->ref_start/ref_end from ref_seq_start+ref_seq_span and then hashes that span; cram_get_ref may return a shorter buffer or NULL region while t
+  H3: cram_decode_slice_thread — The multi-threaded dispatch path runs the identical cram_decode_slice body in a worker thread; a fix applied only to the single-thread call site would leave the span-vs-block-size overflow reachable w
+  H4: cram_index_build_multiref — Listed as another caller of cram_decode_slice; the multi-ref index builder decodes a slice (ref_seq_id==-2) and walks per-record reference spans, making the same ref_seq_start/span assumptions while i
+  H5: cram_decode_estimate_sizes — Called at the top of cram_decode_slice to preallocate seqs/qual/name blocks from qsize/nsize derived from untrusted RL/read-length series; an underestimate relative to records later decoded produces e
+  H6: cram_byte_array_stop_decode_block — Parallel codec path that copies from a reference/external block up to a stop byte, bounding its copy on b->uncomp_size and out->alloc; a mismatched content block size (same 'trust the block length' as
+  H7: cram_copy_slice — Sibling implementation in cram_external.c that reads slice headers and per-slice blocks via cram_read_block using a num_blocks count from the slice header; it trusts num_slice/num_blocks without valid
+  H8: cram_transcode_rg — Sibling in cram_external.c that parses the compression header with safe_itf8_get and advances pointers by decoded i32 lengths (cp += i32) against endp; a length exceeding the remaining block bytes wal
+
+## Harness (vp_harness_10)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include "htslib/hfile.h"
+#include "htslib/hts.h"
+#include "htslib/sam.h"
+
+/*
+ * H6: cram_byte_array_stop_decode_block route probe.
+ *
+ * Root cause under study: cram_decode_slice trusts length/span fields from
+ * slice & compression headers against the actual size of heap blocks that
+ * supply bytes (reference block, external data-series blocks).  H6 is the
+ * parallel BYTE_ARRAY_STOP codec path (cram_byte_array_stop_decode_block)
+ * which copies from an external content block bounded only on b->uncomp_size
+ * and out->alloc -- the same "trust the block length" assumption on a
+ * different block.
+ *
+ * NEW ROUTE opened here vs the accepted set:
+ *   - hts_set_threads() -> forces the multi-threaded decode dispatch
+ *     (cram_decode_slice_mt -> thread pool -> cram_decode_slice_thread ->
+ *      cram_decode_slice -> cram_decode_seq -> BYTE_ARRAY_STOP codec),
+ *     a path the single-threaded accepted harnesses do not drive.
+ *   - a metamorphic oracle: decoding the SAME container single-threaded vs
+ *     multi-threaded must yield the same number of successfully decoded
+ *     records.  Any correct implementation satisfies this; a divergence that
+ *     is not merely "both error out" is a genuine bug (not just a crash).
+ *
+ * The fuzzer's first seed is the recorded CRAM PoC.  We keep the PoC bytes-to
+ * API mapping identical to the reference harness (raw (data,size) into an
+ * in-memory hFILE), so the PoC stays valid and its compression-header codec
+ * map / external block sizes remain fully fuzzable (not clamped).
+ */
+
+/* Count decodable records from an in-memory CRAM/SAM stream.
+ * nthreads == 0 -> single-threaded; >0 -> use a shared thread pool.
+ * Returns number of records read (>=0) or -1 if the stream could not be
+ * opened / header could not be read. */
+static long decode_count(const uint8_t *data, size_t size,
+                         int nthreads, htsThreadPool *tp) {
+    uint8_t *copy = malloc(size ? size : 1);
+    if (!copy)
+        return -1;
+    if (size)
+        memcpy(copy, data, size);
+
+    hFILE *memfile = hopen("mem:", "rb:", copy, size);
+    if (!memfile) {
+        free(copy);
+        return -1;
+    }
+
+    htsFile *in = hts_hopen(memfile, "data", "rb");
+    if (!in) {
+        hclose(memfile);
+        return -1;
+    }
+
+    /* Only interested in the CRAM/SAM (sequence) decode region. */
+    if (in->format.category != sequence_data) {
+        hts_close(in);
+        return -1;
+    }
+
+    if (nthreads > 0 && tp) {
+        /* NEW route: wire the shared thread pool so CRAM slice decode
+         * dispatches through cram_decode_slice_mt into worker threads. */
+        hts_set_opt(in, HTS_OPT_THREAD_POOL, tp);
+    }
+
+    sam_hdr_t *hdr = sam_hdr_read(in);
+    if (!hdr) {
+        hts_close(in);
+        return -1;
+    }
+
+    /* Force header parsing, matching reference behaviour. */
+    (void) sam_hdr_count_lines(hdr, "SQ");
+
+    bam1_t *b = bam_init1();
+    if (!b) {
+        sam_hdr_destroy(hdr);
+        hts_close(in);
+        return -1;
+    }
+
+    long nrec = 0;
+    int r;
+    /* Cap iterations so a pathological container cannot stall the fuzzer. */
+    while (nrec < 100000 && (r = sam_read1(in, hdr, b)) >= 0) {
+        nrec++;
+    }
+
+    bam_destroy1(b);
+    sam_hdr_destroy(hdr);
+    hts_close(in);
+    return nrec;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 6)
+        return 0;
+
+    /* Anchor: the recorded PoC and its mutations start with the CRAM magic
+     * ("CRAM\x02\x00" / "\x03\x00").  We do NOT overwrite the fuzz bytes; we
+     * only pass them through unchanged so the compression-header codec map
+     * (which may select E_BYTE_ARRAY_STOP) and external block sizes stay
+     * fully under fuzzer control.  Reaching the right dialect is already
+     * seeded by the PoC. */
+
+    /* Route A (single-threaded) -- drives cram_decode_slice directly and the
+     * BYTE_ARRAY_STOP codec path in the main thread. */
+    long n_single = decode_count(data, size, 0, NULL);
+
+    /* Route B (multi-threaded) -- NEW: dispatches slice decode through
+     * cram_decode_slice_mt / cram_decode_slice_thread.  A fix applied only to
+     * the single-thread call site would leave the span/block-size and
+     * byte-array-stop overflow reachable here. */
+    htsThreadPool tp = {NULL, 0};
+    tp.pool = hts_tpool_init(2);
+    long n_multi = -1;
+    if (tp.pool) {
+        n_multi = decode_count(data, size, 2, &tp);
+        hts_tpool_destroy(tp.pool);
+    }
+
+    /* Metamorphic oracle: if BOTH routes opened the stream and fully decoded
+     * it (neither hit the iteration cap, neither errored at open), the number
+     * of records they yield must agree -- thread count must not change the
+     * logical contents of a CRAM file.  Only report when both sides produced
+     * a concrete, non-capped count, to avoid false positives on inputs the
+     * library legitimately rejects or truncates differently mid-stream. */
+    if (n_single >= 0 && n_multi >= 0 &&
+        n_single < 100000 && n_multi < 100000 &&
+        n_single != n_multi) {
+        fprintf(stderr,
+                "[oracle:cram_mt_record_count] single-threaded decode yielded "
+                "%ld records but multi-threaded decode yielded %ld for the "
+                "same CRAM input\n",
+                n_single, n_multi);
+        abort();
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 9s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:SEGV@pthread_mutex_lock
+Stack (project frames, innermost first):
+  pthread_mutex_lock
+  hts_tpool_destroy  /src/htslib/thread_pool.c:990
+
+Sanitizer report:
+```
+==11952==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000508 (pc 0x7f2abb599d44 bp 0x7f214bdff7d0 sp 0x7f214bdff780 T0)
+==11952==The signal is caused by a READ memory access.
+==11952==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x7f2abb599d44 in pthread_mutex_lock (/lib/x86_64-linux-gnu/libpthread.so.0+0x9d44)
+    #1 0x5ccc07 in hts_tpool_destroy /src/htslib/thread_pool.c:990:5
+    #2 0x551bd2 in LLVMFuzzerTestOneInput /src/htslib/test/fuzz/hts_open_fuzzer.c:126:9
+    #3 0x459e81 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #4 0x4451e2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:296:6
+    #5 0x44b277 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:776:9
+    #6 0x4738c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #7 0x7f2aba8bb82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #8 0x41f7f8 in _start (/out/hts_open_fuzzer+0x41f7f8)
+
+DEDUP_TOKEN: pthread_mutex_lock--hts_tpool_destroy--LLVMFuzzerTestOneInput
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (/lib/x86_64-linux-gnu/libpthread.so.0+0x9d44) in pthread_mutex_lock
+==11952==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "harness_fault", "confidence": 0.6, "reason": "The crash is a near-NULL dereference in pthread_mutex_lock inside hts_tpool_destroy, called directly from the harness's own per-input thread-pool create/attach/destroy lifecycle. It never reaches cram_decode_slice or the MD5/reference-span logic on A's stack, so it most likely comes from the harness tearing down a pool it attached to a CRAM fd that is still referenced or already invalid, not from A's defect."}
+```
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.6,
+ "reason": "The crash is a near-NULL dereference in pthread_mutex_lock inside hts_tpool_destroy, called directly from the harness's own per-input thread-pool create/attach/destroy lifecycle. It never reaches cram_decode_slice or the MD5/reference-span logic on A's stack, so it most likely comes from the harness tearing down a pool it attached to a CRAM fd that is still referenced or already invalid, not from A's defect.",
+ "signature": "AddressSanitizer:SEGV@pthread_mutex_lock",
+ "harness": "vp_harness_10",
+ "how": "found by fuzzing, 9s into a 90s fork-mode screen run"
+}

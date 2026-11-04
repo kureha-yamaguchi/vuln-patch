@@ -1,0 +1,115 @@
+"""Apply the pre-registered replacement policy to the frozen split.
+
+    cd src && uv run -m benchmarks.arvo_variant.effective_split \
+        --screen ../results/arvo_devval_S0_poc [--screen ...] \
+        --splits dev val [test] --out db/arvo/splits_effective.json
+
+Policy (make_split.py docstring): a pair whose prior case's PoC does not
+reproduce in the ARVO image, or whose image/build fails before any harness is
+tried, is replaced by the next reserve pair; the replacement is logged. The
+screen is the ``--region-only`` run (no LLM), whose ``vul.json`` says
+``poc_reproduced`` and ``status``. A reserve pair that has not been screened
+yet is listed under ``needs_screen`` so the caller can run it; re-running this
+script after that screen converges.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SPLITS = os.path.join(HERE, "..", "..", "db", "arvo", "splits.json")
+
+BAD_STATUSES = ("poc_did_not_reproduce", "sandbox_error", "infra_error")
+
+
+def screen_status(screen_dirs, prior: int):
+    """'ok' | 'bad:<status>' | None (not screened)."""
+    for d in screen_dirs:
+        p = os.path.join(d, str(prior), "vul.json")
+        if os.path.isfile(p):
+            with open(p) as fh:
+                v = json.load(fh)
+            st = v.get("status") or ""
+            if v.get("poc_reproduced") and not st.startswith("infra") \
+                    and st not in BAD_STATUSES:
+                return "ok"
+            return f"bad:{st or 'unknown'}"
+        # the driver's results.jsonl also records sandbox errors (no vul.json)
+        rl = os.path.join(d, "results.jsonl")
+        if os.path.isfile(rl):
+            with open(rl) as fh:
+                for line in fh:
+                    r = json.loads(line)
+                    if r.get("local_id") == prior and \
+                            r.get("vul", {}).get("status") == "sandbox_error":
+                        return "bad:sandbox_error"
+    return None
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--screen", action="append", required=True,
+                   help="results dir of a --region-only run (repeatable; "
+                        "earlier dirs win)")
+    p.add_argument("--splits", nargs="+", default=["dev", "val"])
+    p.add_argument("--splits-file", default=SPLITS)
+    p.add_argument("--out", required=True)
+    args = p.parse_args(argv)
+    with open(args.splits_file) as fh:
+        frozen = json.load(fh)
+    reserve = list(frozen["splits"]["reserve"])
+    used_reserve = set()
+    out = {"source": os.path.relpath(args.splits_file), "screens": args.screen,
+           "splits": {}, "replacements": [], "needs_screen": []}
+    for name in args.splits:
+        kept = []
+        for pair in frozen["splits"][name]:
+            st = screen_status(args.screen, pair["prior"])
+            if st is None:
+                out["needs_screen"].append({"split": name, "prior": pair["prior"]})
+                kept.append(pair)
+                continue
+            if st == "ok":
+                kept.append(pair)
+                continue
+            # replace from the reserve, in order, skipping bad/used ones
+            repl = None
+            for r in reserve:
+                if r["prior"] in used_reserve:
+                    continue
+                rst = screen_status(args.screen, r["prior"])
+                if rst is None:
+                    out["needs_screen"].append({"split": name, "prior": r["prior"],
+                                                "replacing": pair["prior"]})
+                    used_reserve.add(r["prior"])
+                    repl = r
+                    break
+                if rst == "ok":
+                    used_reserve.add(r["prior"])
+                    repl = r
+                    break
+                used_reserve.add(r["prior"])  # bad reserve: consumed, logged
+                out["replacements"].append({"split": name, "reserve_skipped": r["prior"],
+                                            "why": rst})
+            out["replacements"].append({"split": name, "dropped": pair["prior"],
+                                        "why": st,
+                                        "replacement": repl["prior"] if repl else None})
+            if repl:
+                kept.append(dict(repl, replaced=pair["prior"]))
+        out["splits"][name] = kept
+    with open(args.out, "w") as fh:
+        json.dump(out, fh, indent=1)
+    for name in args.splits:
+        print(f"{name}: {len(out['splits'][name])} pairs")
+    print(f"replacements: {len([r for r in out['replacements'] if 'dropped' in r])}, "
+          f"needs_screen: {len(out['needs_screen'])}")
+    if out["needs_screen"]:
+        print("screen these priors next:",
+              " ".join(str(x["prior"]) for x in out["needs_screen"]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

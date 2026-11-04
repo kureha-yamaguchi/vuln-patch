@@ -1,0 +1,854 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that exercises the code region a security fix touched, to discover a SIBLING bug the fix may have missed. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+The security fix under analysis (unified diff):
+```diff
+diff --git a/src/jv.c b/src/jv.c
+index 3812777358..933ed7bee1 100644
+--- a/src/jv.c
++++ b/src/jv.c
+@@ -536,7 +536,7 @@ static decContext* tsd_dec_ctx_get(pthread_key_t *key) {
+     if (key == &dec_ctx_key)
+     {
+       decContextDefault(ctx, DEC_INIT_BASE);
+-      ctx->digits = DEC_MAX_DIGITS;
++      ctx->digits = DEC_MAX_DIGITS - 1;
+       ctx->traps = 0; /*no errors*/
+     }
+     else if (key == &dec_ctx_dbl_key)
+diff --git a/tests/jq.test b/tests/jq.test
+index 246da0fcca..3ba29add24 100644
+--- a/tests/jq.test
++++ b/tests/jq.test
+@@ -556,6 +556,10 @@ null
+ null
+ 1e+17
+ 
++5E500000000>5E-5000000000
++null
++true
++
+ 25 % 7
+ null
+ 4
+
+```
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : SEGV
+  crash stack (innermost first):
+    #0 decUnitCompare  [src/decNumber/decNumber.c:6257]
+    #1 decCompare  [src/decNumber/decNumber.c:6209]
+    #2 decCompareOp  [src/decNumber/decNumber.c:6090]
+    #3 decNumberCompare  [src/decNumber/decNumber.c:858]
+    #4 jvp_number_cmp  [src/jv.c:759]
+    #5 jv_cmp  [src/jv_aux.c:568]
+    #6 constant_fold  [src/parser.y:227]
+    #7 gen_binop  [src/parser.y:266]
+    #8 yyparse /src/jq/src/parser.y
+    #9 jq_parse  [src/parser.y:1027]
+    #10 load_program  [src/linker.c:406]
+    #11 jq_compile_args  [src/execute.c:1243]
+  the recorded PoC is 25 bytes
+  its first bytes: 35 45 34 38 30 34 36 33 34 30 30 2b 39 45 2d 36 30 30 30 30 30 30 30 39 39  |5E480463400+9E-6000000099|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `decUnitCompare` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `tsd_dec_ctx_get` in src/jv.c (vulnerable version, the fix sits inside it):
+```c
+static decContext* tsd_dec_ctx_get(pthread_key_t *key) {
+#ifndef WIN32
+  pthread_once(&dec_ctx_once, jv_tsd_dec_ctx_init); // cannot fail
+#endif
+  decContext *ctx = (decContext*)pthread_getspecific(*key);
+  if (ctx) {
+    return ctx;
+  }
+
+  ctx = malloc(sizeof(decContext));
+  if (ctx) {
+    if (key == &dec_ctx_key)
+    {
+      decContextDefault(ctx, DEC_INIT_BASE);
+      ctx->digits = DEC_MAX_DIGITS;
+      ctx->traps = 0; /*no errors*/
+    }
+    else if (key == &dec_ctx_dbl_key)
+    {
+      decContextDefault(ctx, DEC_INIT_DECIMAL64);
+      // just to make sure we got this right
+      assert(ctx->digits <= DEC_NUBMER_DOUBLE_PRECISION);
+    }
+    if (pthread_setspecific(*key, ctx) != 0) {
+      fprintf(stderr, "error: cannot store thread specific data");
+      abort();
+    }
+  }
+  return ctx;
+}
+```
+
+Function `decUnitCompare` in src/decNumber/decNumber.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static Int decUnitCompare(const Unit *a, Int alength,
+                          const Unit *b, Int blength, Int exp) {
+  Unit  *acc;                      // accumulator for result
+  Unit  accbuff[SD2U(DECBUFFER*2+1)]; // local buffer
+  Unit  *allocacc=NULL;            // -> allocated acc buffer, iff allocated
+  Int   accunits, need;            // units in use or needed for acc
+  const Unit *l, *r, *u;           // work
+  Int   expunits, exprem, result;  // ..
+
+  if (exp==0) {                    // aligned; fastpath
+    if (alength>blength) return 1;
+    if (alength<blength) return -1;
+    // same number of units in both -- need unit-by-unit compare
+    l=a+alength-1;
+    r=b+alength-1;
+    for (;l>=a; l--, r--) {
+      if (*l>*r) return 1;
+      if (*l<*r) return -1;
+      }
+    return 0;                      // all units match
+    } // aligned
+
+  // Unaligned.  If one is >1 unit longer than the other, padded
+  // approximately, then can return easily
+  if (alength>blength+(Int)D2U(exp)) return 1;
+  if (alength+1<blength+(Int)D2U(exp)) return -1;
+
+  // Need to do a real subtract.  For this, a result buffer is needed
+  // even though only the sign is of interest.  Its length needs
+  // to be the larger of alength and padded blength, +2
+  need=blength+D2U(exp);                // maximum real length of B
+  if (need<alength) need=alength;
+  need+=2;
+  acc=accbuff;                          // assume use local buffer
+  if (need*sizeof(Unit)>sizeof(accbuff)) {
+    allocacc=(Unit *)malloc(need*sizeof(Unit));
+    if (allocacc==NULL) return BADINT;  // hopeless -- abandon
+    acc=allocacc;
+    }
+  // Calculate units and remainder from exponent.
+  expunits=exp/DECDPUN;
+  exprem=exp%DECDPUN;
+  // subtract [A+B*(-m)]
+  accunits=decUnitAddSub(a, alength, b, blength, expunits, acc,
+                         -(Int)powers[exprem]);
+  // [UnitAddSub result may have leading zeros, even on zero]
+  if (accunits<0) result=-1;            // negative result
+   else {                               // non-negative result
+    // check units of the result before freeing any storage
+    for (u=acc; u<acc+accunits-1 && *u==0;) u++;
+    result=(*u==0 ? 0 : +1);
+    }
+  // clean up and return the result
+  if (allocacc!=NULL) free(allocacc);   // drop any storage used
+  return result;
+  } // decUnitCompare
+```
+
+Function `decCompare` in src/decNumber/decNumber.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static Int decCompare(const decNumber *lhs, const decNumber *rhs,
+                      Flag abs) {
+  Int   result;                    // result value
+  Int   sigr;                      // rhs signum
+  Int   compare;                   // work
+
+  result=1;                                  // assume signum(lhs)
+  if (ISZERO(lhs)) result=0;
+  if (abs) {
+    if (ISZERO(rhs)) return result;          // LHS wins or both 0
+    // RHS is non-zero
+    if (result==0) return -1;                // LHS is 0; RHS wins
+    // [here, both non-zero, result=1]
+    }
+   else {                                    // signs matter
+    if (result && decNumberIsNegative(lhs)) result=-1;
+    sigr=1;                                  // compute signum(rhs)
+    if (ISZERO(rhs)) sigr=0;
+     else if (decNumberIsNegative(rhs)) sigr=-1;
+    if (result > sigr) return +1;            // L > R, return 1
+    if (result < sigr) return -1;            // L < R, return -1
+    if (result==0) return 0;                   // both 0
+    }
+
+  // signums are the same; both are non-zero
+  if ((lhs->bits | rhs->bits) & DECINF) {    // one or more infinities
+    if (decNumberIsInfinite(rhs)) {
+      if (decNumberIsInfinite(lhs)) result=0;// both infinite
+       else result=-result;                  // only rhs infinite
+      }
+    return result;
+    }
+  // must compare the coefficients, allowing for exponents
+  if (lhs->exponent>rhs->exponent) {         // LHS exponent larger
+    // swap sides, and sign
+    const decNumber *temp=lhs;
+    lhs=rhs;
+    rhs=temp;
+    result=-result;
+    }
+  compare=decUnitCompare(lhs->lsu, D2U(lhs->digits),
+                         rhs->lsu, D2U(rhs->digits),
+                         rhs->exponent-lhs->exponent);
+  if (compare!=BADINT) compare*=result;      // comparison succeeded
+  return compare;
+  } // decCompare
+```
+
+Function `decCompareOp` in src/decNumber/decNumber.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+decNumber * decCompareOp(decNumber *res, const decNumber *lhs,
+                         const decNumber *rhs, decContext *set,
+                         Flag op, uInt *status) {
+  #if DECSUBSET
+  decNumber *alloclhs=NULL;        // non-NULL if rounded lhs allocated
+  decNumber *allocrhs=NULL;        // .., rhs
+  #endif
+  Int   result=0;                  // default result value
+  uByte merged;                    // work
+
+  #if DECCHECK
+  if (decCheckOperands(res, lhs, rhs, set)) return res;
+  #endif
+
+  do {                             // protect allocated storage
+    #if DECSUBSET
+    if (!set->extended) {
+      // reduce operands and set lostDigits status, as needed
+      if (lhs->digits>set->digits) {
+        alloclhs=decRoundOperand(lhs, set, status);
+        if (alloclhs==NULL) {result=BADINT; break;}
+        lhs=alloclhs;
+        }
+      if (rhs->digits>set->digits) {
+        allocrhs=decRoundOperand(rhs, set, status);
+        if (allocrhs==NULL) {result=BADINT; break;}
+        rhs=allocrhs;
+        }
+      }
+    #endif
+    // [following code does not require input rounding]
+
+    // If total ordering then handle differing signs 'up front'
+    if (op==COMPTOTAL) {                // total ordering
+      if (decNumberIsNegative(lhs) & !decNumberIsNegative(rhs)) {
+        result=-1;
+        break;
+        }
+      if (!decNumberIsNegative(lhs) & decNumberIsNegative(rhs)) {
+        result=+1;
+        break;
+        }
+      }
+
+    // handle NaNs specially; let infinities drop through
+    // This assumes sNaN (even just one) leads to NaN.
+    merged=(lhs->bits | rhs->bits) & (DECSNAN | DECNAN);
+    if (merged) {                       // a NaN bit set
+      if (op==COMPARE);                 // result will be NaN
+       else if (op==COMPSIG)            // treat qNaN as sNaN
+        *status|=DEC_Invalid_operation | DEC_sNaN;
+       else if (op==COMPTOTAL) {        // total ordering, always finite
+        // signs are known to be the same; compute the ordering here
+        // as if the signs are both positive, then invert for negatives
+        if (!decNumberIsNaN(lhs)) result=-1;
+         else if (!decNumberIsNaN(rhs)) result=+1;
+         // here if both NaNs
+         else if (decNumberIsSNaN(lhs) && decNumberIsQNaN(rhs)) result=-1;
+         else if (decNumberIsQNaN(lhs) && decNumberIsSNaN(rhs)) result=+1;
+         else { // both NaN or both sNaN
+          // now it just depends on the payload
+          result=decUnitCompare(lhs->lsu, D2U(lhs->digits),
+                                rhs->lsu, D2U(rhs->digits), 0);
+          // [Error not possible, as these are 'aligned']
+          } // both same NaNs
+        if (decNumberIsNegative(lhs)) result=-result;
+        break;
+        } // total order
+
+       else if (merged & DECSNAN);           // sNaN -> qNaN
+       else { // here if MIN or MAX and one or two quiet NaNs
+        // min or max -- 754 rules ignore single NaN
+        if (!decNumberIsNaN(lhs) || !decNumberIsNaN(rhs)) {
+          // just one NaN; force choice to be the non-NaN operand
+          op=COMPMAX;
+          if (lhs->bits & DECNAN) result=-1; // pick rhs
+                             else result=+1; // pick lhs
+          break;
+          }
+        } // max or min
+      op=COMPNAN;                            // use special path
+      decNaNs(res, lhs, rhs, set, status);   // propagate NaN
+      break;
+      }
+    // have numbers
+    if (op==COMPMAXMAG || op==COMPMINMAG) result=decCompare(lhs, rhs, 1);
+     else result=decCompare(lhs, rhs, 0);    // sign matters
+    } while(0);                              // end protected
+
+  if (result==BADINT) *status|=DEC_Insufficient_storage; // rare
+   else {
+    if (op==COMPARE || op==COMPSIG ||op==COMPTOTAL) { // returning signum
+      if (op==COMPTOTAL && result==0) {
+        // operands are numerically equal or same NaN (and same sign,
+        // tested first); if identical, leave result 0
+        if (lhs->exponent!=rhs->exponent) {
+          if (lhs->exponent<rhs->exponent) result=
+/*...*/
+```
+
+Function `decNumberCompare` in src/decNumber/decNumber.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+decNumber * decNumberCompare(decNumber *res, const decNumber *lhs,
+                             const decNumber *rhs, decContext *set) {
+  uInt status=0;                        // accumulator
+  decCompareOp(res, lhs, rhs, set, COMPARE, &status);
+  if (status!=0) decStatus(res, status, set);
+  return res;
+  } // decNumberCompare
+```
+
+Function `jvp_number_cmp` in src/jv.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int jvp_number_cmp(jv a, jv b) {
+  assert(JVP_HAS_KIND(a, JV_KIND_NUMBER));
+  assert(JVP_HAS_KIND(b, JV_KIND_NUMBER));
+
+#ifdef USE_DECNUM
+  if (JVP_HAS_FLAGS(a, JVP_FLAGS_NUMBER_LITERAL) && JVP_HAS_FLAGS(b, JVP_FLAGS_NUMBER_LITERAL)) {
+    decNumber res;
+    decNumberCompare(&res,
+                     jvp_dec_number_ptr(a),
+                     jvp_dec_number_ptr(b),
+                     DEC_CONTEXT()
+                     );
+    if (decNumberIsZero(&res)) {
+      return 0;
+    } else if (decNumberIsNegative(&res)) {
+      return -1;
+    } else {
+      return 1;
+    }
+  }
+#endif
+  double da = jv_number_value(a), db = jv_number_value(b);
+  if (da < db) {
+    return -1;
+  } else if (da == db) {
+    return 0;
+  } else {
+    return 1;
+  }
+}
+```
+
+Function `jv_cmp` in src/jv_aux.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int jv_cmp(jv a, jv b) {
+  if (jv_get_kind(a) != jv_get_kind(b)) {
+    int r = (int)jv_get_kind(a) - (int)jv_get_kind(b);
+    jv_free(a);
+    jv_free(b);
+    return r;
+  }
+  int r = 0;
+  switch (jv_get_kind(a)) {
+  default:
+    assert(0 && "invalid kind passed to jv_cmp");
+  case JV_KIND_NULL:
+  case JV_KIND_FALSE:
+  case JV_KIND_TRUE:
+    // there's only one of each of these values
+    r = 0;
+    break;
+
+  case JV_KIND_NUMBER: {
+    if (jvp_number_is_nan(a)) {
+      r = jv_cmp(jv_null(), jv_copy(b));
+    } else if (jvp_number_is_nan(b)) {
+      r = jv_cmp(jv_copy(a), jv_null());
+    } else {
+      r = jvp_number_cmp(a, b);
+    }
+    break;
+  }
+
+  case JV_KIND_STRING: {
+    r = string_cmp(&a, &b);
+    break;
+  }
+
+  case JV_KIND_ARRAY: {
+    // Lexical ordering of arrays
+    int i = 0;
+    while (r == 0) {
+      int a_done = i >= jv_array_length(jv_copy(a));
+      int b_done = i >= jv_array_length(jv_copy(b));
+      if (a_done || b_done) {
+        r = b_done - a_done; //suddenly, logic
+        break;
+      }
+      jv xa = jv_array_get(jv_copy(a), i);
+      jv xb = jv_array_get(jv_copy(b), i);
+      r = jv_cmp(xa, xb);
+      i++;
+    }
+    break;
+  }
+
+  case JV_KIND_OBJECT: {
+    jv keys_a = jv_keys(jv_copy(a));
+    jv keys_b = jv_keys(jv_copy(b));
+    r = jv_cmp(jv_copy(keys_a), keys_b);
+    if (r == 0) {
+      jv_array_foreach(keys_a, i, key) {
+        jv xa = jv_object_get(jv_copy(a), jv_copy(key));
+        jv xb = jv_object_get(jv_copy(b), key);
+        r = jv_cmp(xa, xb);
+        if (r) break;
+      }
+    }
+    jv_free(keys_a);
+    break;
+  }
+  }
+
+  jv_free(a);
+  jv_free(b);
+  return r;
+}
+```
+
+Function `constant_fold` in src/parser.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static block constant_fold(block a, block b, int op) {
+  if (!block_is_single(a) || !block_is_const(a) ||
+      !block_is_single(b) || !block_is_const(b))
+    return gen_noop();
+  if (op == '+') {
+    if (block_const_kind(a) == JV_KIND_NULL) {
+      block_free(a);
+      return b;
+    }
+    if (block_const_kind(b) == JV_KIND_NULL) {
+      block_free(b);
+      return a;
+    }
+  }
+  if (block_const_kind(a) != block_const_kind(b))
+    return gen_noop();
+
+  jv res = jv_invalid();
+
+  if (block_const_kind(a) == JV_KIND_NUMBER) {
+    jv jv_a = block_const(a);
+    jv jv_b = block_const(b);
+
+    double na = jv_number_value(jv_a);
+    double nb = jv_number_value(jv_b);
+
+    int cmp = jv_cmp(jv_a, jv_b);
+
+    switch (op) {
+    case '+': res = jv_number(na + nb); break;
+    case '-': res = jv_number(na - nb); break;
+    case '*': res = jv_number(na * nb); break;
+    case '/':
+      if (nb == 0.0) return gen_noop();
+      res = jv_number(na / nb);
+      break;
+    case '%':
+#define is_unsafe_to_int_cast(n) (isnan(n) || (n) < INTMAX_MIN || -(n) < INTMAX_MIN)
+      if (is_unsafe_to_int_cast(na) || is_unsafe_to_int_cast(nb) || (intmax_t)nb == 0) return gen_noop();
+#undef is_unsafe_to_int_cast
+      res = jv_number((intmax_t)na % (intmax_t)nb);
+      break;
+    case EQ:  res = (cmp == 0 ? jv_true() : jv_false()); break;
+    case NEQ: res = (cmp != 0 ? jv_true() : jv_false()); break;
+    case '<': res = (cmp < 0 ? jv_true() : jv_false()); break;
+    case '>': res = (cmp > 0 ? jv_true() : jv_false()); break;
+    case LESSEQ: res = (cmp <= 0 ? jv_true() : jv_false()); break;
+    case GREATEREQ: res = (cmp >= 0 ? jv_true() : jv_false()); break;
+    default: break;
+    }
+  } else if (op == '+' && block_const_kind(a) == JV_KIND_STRING) {
+    res = jv_string_concat(block_const(a),  block_const(b));
+  } else {
+    return gen_noop();
+  }
+
+  if (jv_get_kind(res) == JV_KIND_INVALID)
+    return gen_noop();
+
+  block_free(a);
+  block_free(b);
+  return gen_const(res);
+}
+```
+
+Function `gen_binop` in src/parser.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static block gen_binop(block a, block b, int op) {
+  block folded = constant_fold(a, b, op);
+  if (!block_is_noop(folded))
+    return folded;
+
+  const char* funcname = 0;
+  switch (op) {
+  case '+': funcname = "_plus"; break;
+  case '-': funcname = "_minus"; break;
+  case '*': funcname = "_multiply"; break;
+  case '/': funcname = "_divide"; break;
+  case '%': funcname = "_mod"; break;
+  case EQ: funcname = "_equal"; break;
+  case NEQ: funcname = "_notequal"; break;
+  case '<': funcname = "_less"; break;
+  case '>': funcname = "_greater"; break;
+  case LESSEQ: funcname = "_lesseq"; break;
+  case GREATEREQ: funcname = "_greatereq"; break;
+  }
+  assert(funcname);
+
+  return gen_call(funcname, BLOCK(gen_lambda(a), gen_lambda(b)));
+}
+```
+
+Function `jq_parse` in src/parser.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int jq_parse(struct locfile* locations, block* answer) {
+  struct lexer_param scanner;
+  YY_BUFFER_STATE buf;
+  jq_yylex_init_extra(0, &scanner.lexer);
+  buf = jq_yy_scan_bytes(locations->data, locations->length, scanner.lexer);
+  int errors = 0;
+  *answer = gen_noop();
+  yyparse(answer, &errors, locations, &scanner);
+  jq_yy_delete_buffer(buf, scanner.lexer);
+  jq_yylex_destroy(scanner.lexer);
+  if (errors > 0) {
+    block_free(*answer);
+    *answer = gen_noop();
+  }
+  return errors;
+}
+```
+
+Function `load_program` in src/linker.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int load_program(jq_state *jq, struct locfile* src, block *out_block) {
+  int nerrors = 0;
+  block program;
+  struct lib_loading_state lib_state = {0,0,0};
+  nerrors = jq_parse(src, &program);
+  if (nerrors)
+    return nerrors;
+
+  if (!block_has_main(program)) {
+    jq_report_error(jq, jv_string("jq: error: Top-level program not given (try \".\")"));
+    block_free(program);
+    return 1;
+  }
+
+  char* home = getenv("HOME");
+  if (home) {    // silently ignore no $HOME
+    /* Import ~/.jq as a library named "" found in $HOME */
+    block import = gen_import_meta(gen_import("", NULL, 0),
+        gen_const(JV_OBJECT(
+            jv_string("optional"), jv_true(),
+            jv_string("search"), jv_string(home))));
+    program = BLOCK(import, program);
+  }
+
+  nerrors = process_dependencies(jq, jq_get_jq_origin(jq), jq_get_prog_origin(jq), &program, &lib_state);
+  block libs = gen_noop();
+  for (uint64_t i = 0; i < lib_state.ct; ++i) {
+    free(lib_state.names[i]);
+    if (nerrors == 0 && !block_is_const(lib_state.defs[i]))
+      libs = block_join(libs, lib_state.defs[i]);
+    else
+      block_free(lib_state.defs[i]);
+  }
+  free(lib_state.names);
+  free(lib_state.defs);
+  if (nerrors)
+    block_free(program);
+  else
+    *out_block = block_drop_unreferenced(block_join(libs, program));
+
+  return nerrors;
+}
+```
+
+Function `jq_compile_args` in src/execute.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int jq_compile_args(jq_state *jq, const char* str, jv args) {
+  jv_nomem_handler(jq->nomem_handler, jq->nomem_handler_data);
+  assert(jv_get_kind(args) == JV_KIND_ARRAY || jv_get_kind(args) == JV_KIND_OBJECT);
+  struct locfile* locations;
+  locations = locfile_init(jq, "<top-level>", str, strlen(str));
+  block program;
+  jq_reset(jq);
+  if (jq->bc) {
+    bytecode_free(jq->bc);
+    jq->bc = 0;
+  }
+  int nerrors = load_program(jq, locations, &program);
+  if (nerrors == 0) {
+    nerrors = builtins_bind(jq, &program);
+    if (nerrors == 0) {
+      nerrors = block_compile(program, &jq->bc, locations, args = args2obj(args));
+    }
+  } else
+    jv_free(args);
+  if (nerrors)
+    jq_report_error(jq, jv_string_fmt("jq: %d compile %s", nerrors, nerrors > 1 ? "errors" : "error"));
+  if (jq->bc)
+    jq->bc = optimize(jq->bc);
+  locfile_free(locations);
+  return jq->bc != NULL;
+}
+```
+
+Function `jq_compile` in src/execute.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int jq_compile(jq_state *jq, const char* str) {
+  return jq_compile_args(jq, str, jv_object());
+}
+```
+
+The include block of jq/tests/jq_fuzz_compile.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "jq.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (jq/tests/jq_fuzz_compile.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "jq.h"
+
+int LLVMFuzzerTestOneInput(uint8_t *data, size_t size) {
+  // Creat null-terminated string
+  char *null_terminated = (char *)malloc(size + 1);
+  memcpy(null_terminated, (char *)data, size);
+  null_terminated[size] = '\0';
+
+  // Fuzzer entrypoint
+  jq_state *jq = NULL;
+  jq = jq_init();
+  if (jq != NULL) {
+    jq_compile(jq, null_terminated);
+  }
+  jq_teardown(&jq);
+
+  // Free the null-terminated string
+  free(null_terminated);
+
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- decNumber * decCompareOp(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set, Flag op, uInt *status)  [crash-frame, src/decNumber/decNumber.c:6004, no existing target reaches it]
+- decNumber * decNumberCompare(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [crash-frame, src/decNumber/decNumber.c:855, no existing target reaches it]
+- int jvp_number_cmp(jv a, jv b)  [crash-frame, src/jv.c:752, no existing target reaches it]
+- int jv_cmp(jv a, jv b)  [crash-frame, src/jv_aux.c:544, no existing target reaches it]
+- yyparse /src/jq/src/parser.y  [crash-frame, no existing target reaches it]
+- int jq_parse(struct locfile* locations, block* answer)  [crash-frame, src/parser.c:4369, no existing target reaches it]
+- int load_program(jq_state *jq, struct locfile* src, block *out_block)  [crash-frame, src/linker.c:402, no existing target reaches it]
+- int jq_compile_args(jq_state *jq, const char* str, jv args)  [crash-frame, src/execute.c:1232, no existing target reaches it]
+- int jq_compile(jq_state *jq, const char* str)  [crash-frame, src/execute.c:1259, no existing target reaches it]
+- static Int decUnitCompare(const Unit *a, Int alength, const Unit *b, Int blength, Int exp)  [crash-frame, src/decNumber/decNumber.c:6233, internal linkage — reach it, do not call it, no existing target reaches it]
+- static Int decCompare(const decNumber *lhs, const decNumber *rhs, Flag abs)  [crash-frame, src/decNumber/decNumber.c:6169, internal linkage — reach it, do not call it, no existing target reaches it]
+- static block constant_fold(block a, block b, int op)  [crash-frame, src/parser.c:468, internal linkage — reach it, do not call it, no existing target reaches it]
+- static block gen_binop(block a, block b, int op)  [crash-frame, src/parser.c:532, internal linkage — reach it, do not call it, no existing target reaches it]
+- static decContext* tsd_dec_ctx_get(pthread_key_t *key)  [touched, src/jv.c:525, internal linkage — reach it, do not call it, no existing target reaches it]
+- decNumber * decNumberNextToward(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:1734, no existing target reaches it]
+- decNumber * decExpOp(decNumber *res, const decNumber *rhs, decContext *set, uInt *status)  [route-in, src/decNumber/decNumber.c:5227, no existing target reaches it]
+- decNumber * decNumberCompareTotal(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:896, no existing target reaches it]
+- decNumber * decNumberCompareSignal(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:875, no existing target reaches it]
+- decNumber * decNumberMaxMag(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:1557, no existing target reaches it]
+- decNumber * decNumberMinMag(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:1603, no existing target reaches it]
+- decNumber * decNumberCompareTotalMag(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:917, no existing target reaches it]
+- int yyparse (block* answer, int* errors, struct locfile* locations, struct lexer_param* lexer_param_ptr)  [route-in, src/parser.c:2417, no existing target reaches it]
+- int jq_parse_library(struct locfile* locations, block* answer)  [route-in, src/parser.c:4386, no existing target reaches it]
+- int main(int argc, char* argv[])  [route-in, src/main.c:307, no existing target reaches it]
+- static int jvp_number_equal(jv a, jv b)  [route-in, src/jv.c:783, internal linkage — reach it, do not call it, no existing target reaches it]
+- static jv order_cmp(jv input, jv a, jv b, enum cmp_op op)  [route-in, src/builtin.c:441, internal linkage — reach it, do not call it, no existing target reaches it]
+- static jv minmax_by(jv values, jv keys, int is_min)  [route-in, src/builtin.c:1041, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int sort_cmp(const void* pa, const void* pb)  [route-in, src/jv_aux.c:625, internal linkage — reach it, do not call it, no existing target reaches it]
+- static block gen_update(block object, block val, int optype)  [route-in, src/parser.c:569, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void run_jq_tests(jv lib_dirs, int verbose, FILE *testdata, int skip, int take)  [route-in, src/jq_test.c:76, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void *test_pthread_run(void *ptr)  [route-in, src/jq_test.c:281, internal linkage — reach it, do not call it, no existing target reaches it]
+- double jv_number_value(jv j)  [depth 1, src/jv.c:710, no existing target reaches it]
+- jv_kind jv_get_kind(jv x)  [depth 1, src/jv.c:98, no existing target reaches it]
+- void jv_free(jv j)  [depth 1, src/jv.c:1885, no existing target reaches it]
+- int jvp_number_is_nan(jv n)  [depth 1, src/jv.c:740, no existing target reaches it]
+- jv jv_null()  [depth 1, src/jv.c:130, no existing target reaches it]
+- jv jv_copy(jv j)  [depth 1, src/jv.c:1878, no existing target reaches it]
+- int jv_array_length(jv j)  [depth 1, src/jv.c:976, no existing target reaches it]
+- jv jv_array_get(jv j, int idx)  [depth 1, src/jv.c:983, no existing target reaches it]
+- jv jv_keys(jv x)  [depth 1, src/jv_aux.c:514, no existing target reaches it]
+- jv jv_object_get(jv object, jv key)  [depth 1, src/jv.c:1757, no existing target reaches it]
+- int block_is_single(block b)  [depth 1, src/compile.c:103, no existing target reaches it]
+- int block_is_const(block b)  [depth 1, src/compile.c:171, no existing target reaches it]
+- block gen_noop()  [depth 1, src/compile.c:132, no existing target reaches it]
+- jv_kind block_const_kind(block b)  [depth 1, src/compile.c:175, no existing target reaches it]
+- void block_free(block b)  [depth 1, src/compile.c:1387, no existing target reaches it]
+- jv jv_invalid()  [depth 1, src/jv.c:160, no existing target reaches it]
+- jv block_const(block b)  [depth 1, src/compile.c:180, no existing target reaches it]
+- jv jv_number(double x)  [depth 1, src/jv.c:685, no existing target reaches it]
+- jv jv_true()  [depth 1, src/jv.c:122, no existing target reaches it]
+- jv jv_false()  [depth 1, src/jv.c:126, no existing target reaches it]
+- jv jv_string_concat(jv a, jv b)  [depth 1, src/jv.c:1435, no existing target reaches it]
+- block gen_const(jv constant)  [depth 1, src/compile.c:147, no existing target reaches it]
+- int block_is_noop(block b)  [depth 1, src/compile.c:137, no existing target reaches it]
+- block gen_call(const char* name, block args)  [depth 1, src/compile.c:577, no existing target reaches it]
+- block gen_lambda(block body)  [depth 1, src/compile.c:573, no existing target reaches it]
+- int block_has_main(block top)  [depth 1, src/compile.c:916, no existing target reaches it]
+- void jq_report_error(jq_state *jq, jv value)  [depth 1, src/execute.c:327, no existing target reaches it]
+- jv jv_string(const char* str)  [depth 1, src/jv.c:1262, no existing target reaches it]
+- block gen_import_meta(block import, block metadata)  [depth 1, src/compile.c:534, no existing target reaches it]
+</root_cause_reachable>
+(+168 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- static block constant_fold(block a, block b, int op)  [crash-frame, src/parser.c:468, internal linkage — reach it, do not call it, no existing target reaches it]
+- static Int decCompare(const decNumber *lhs, const decNumber *rhs, Flag abs)  [crash-frame, src/decNumber/decNumber.c:6169, internal linkage — reach it, do not call it, no existing target reaches it]
+- decNumber * decCompareOp(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set, Flag op, uInt *status)  [crash-frame, src/decNumber/decNumber.c:6004, no existing target reaches it]
+- decNumber * decNumberCompare(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [crash-frame, src/decNumber/decNumber.c:855, no existing target reaches it]
+- static Int decUnitCompare(const Unit *a, Int alength, const Unit *b, Int blength, Int exp)  [crash-frame, src/decNumber/decNumber.c:6233, internal linkage — reach it, do not call it, no existing target reaches it]
+- static block gen_binop(block a, block b, int op)  [crash-frame, src/parser.c:532, internal linkage — reach it, do not call it, no existing target reaches it]
+- int jq_compile(jq_state *jq, const char* str)  [crash-frame, src/execute.c:1259, no existing target reaches it]
+- int jq_compile_args(jq_state *jq, const char* str, jv args)  [crash-frame, src/execute.c:1232, no existing target reaches it]
+- int jq_parse(struct locfile* locations, block* answer)  [crash-frame, src/parser.c:4369, no existing target reaches it]
+- int jv_cmp(jv a, jv b)  [crash-frame, src/jv_aux.c:544, no existing target reaches it]
+- int jvp_number_cmp(jv a, jv b)  [crash-frame, src/jv.c:752, no existing target reaches it]
+- int load_program(jq_state *jq, struct locfile* src, block *out_block)  [crash-frame, src/linker.c:402, no existing target reaches it]
+- yyparse /src/jq/src/parser.y  [crash-frame, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:SEGV@decUnitCompare
+Uncovered functions to steer toward:
+- static decContext* tsd_dec_ctx_get(pthread_key_t *key)  [touched, src/jv.c:525, internal linkage — reach it, do not call it, no existing target reaches it]
+- decNumber * decNumberNextToward(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:1734, no existing target reaches it]
+- decNumber * decExpOp(decNumber *res, const decNumber *rhs, decContext *set, uInt *status)  [route-in, src/decNumber/decNumber.c:5227, no existing target reaches it]
+- decNumber * decNumberCompareTotal(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:896, no existing target reaches it]
+- decNumber * decNumberCompareSignal(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:875, no existing target reaches it]
+- decNumber * decNumberMaxMag(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:1557, no existing target reaches it]
+- decNumber * decNumberMinMag(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:1603, no existing target reaches it]
+- decNumber * decNumberCompareTotalMag(decNumber *res, const decNumber *lhs, const decNumber *rhs, decContext *set)  [route-in, src/decNumber/decNumber.c:917, no existing target reaches it]
+- int yyparse (block* answer, int* errors, struct locfile* locations, struct lexer_param* lexer_param_ptr)  [route-in, src/parser.c:2417, no existing target reaches it]
+- int jq_parse_library(struct locfile* locations, block* answer)  [route-in, src/parser.c:4386, no existing target reaches it]
+- int main(int argc, char* argv[])  [route-in, src/main.c:307, no existing target reaches it]
+- static int jvp_number_equal(jv a, jv b)  [route-in, src/jv.c:783, internal linkage — reach it, do not call it, no existing target reaches it]
+- static jv order_cmp(jv input, jv a, jv b, enum cmp_op op)  [route-in, src/builtin.c:441, internal linkage — reach it, do not call it, no existing target reaches it]
+- static jv minmax_by(jv values, jv keys, int is_min)  [route-in, src/builtin.c:1041, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int sort_cmp(const void* pa, const void* pb)  [route-in, src/jv_aux.c:625, internal linkage — reach it, do not call it, no existing target reaches it]
+- static block gen_update(block object, block val, int optype)  [route-in, src/parser.c:569, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void run_jq_tests(jv lib_dirs, int verbose, FILE *testdata, int skip, int take)  [route-in, src/jq_test.c:76, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void *test_pthread_run(void *ptr)  [route-in, src/jq_test.c:281, internal linkage — reach it, do not call it, no existing target reaches it]
+- double jv_number_value(jv j)  [depth 1, src/jv.c:710, no existing target reaches it]
+- jv_kind jv_get_kind(jv x)  [depth 1, src/jv.c:98, no existing target reaches it]
+- void jv_free(jv j)  [depth 1, src/jv.c:1885, no existing target reaches it]
+- int jvp_number_is_nan(jv n)  [depth 1, src/jv.c:740, no existing target reaches it]
+- jv jv_null()  [depth 1, src/jv.c:130, no existing target reaches it]
+- jv jv_copy(jv j)  [depth 1, src/jv.c:1878, no existing target reaches it]
+- int jv_array_length(jv j)  [depth 1, src/jv.c:976, no existing target reaches it]
+- jv jv_array_get(jv j, int idx)  [depth 1, src/jv.c:983, no existing target reaches it]
+- jv jv_keys(jv x)  [depth 1, src/jv_aux.c:514, no existing target reaches it]
+- jv jv_object_get(jv object, jv key)  [depth 1, src/jv.c:1757, no existing target reaches it]
+- int block_is_single(block b)  [depth 1, src/compile.c:103, no existing target reaches it]
+- int block_is_const(block b)  [depth 1, src/compile.c:171, no existing target reaches it]
+- block gen_noop()  [depth 1, src/compile.c:132, no existing target reaches it]
+- jv_kind block_const_kind(block b)  [depth 1, src/compile.c:175, no existing target reaches it]
+- void block_free(block b)  [depth 1, src/compile.c:1387, no existing target reaches it]
+- jv jv_invalid()  [depth 1, src/jv.c:160, no existing target reaches it]
+- jv block_const(block b)  [depth 1, src/compile.c:180, no existing target reaches it]
+- jv jv_number(double x)  [depth 1, src/jv.c:685, no existing target reaches it]
+- jv jv_true()  [depth 1, src/jv.c:122, no existing target reaches it]
+- jv jv_false()  [depth 1, src/jv.c:126, no existing target reaches it]
+- jv jv_string_concat(jv a, jv b)  [depth 1, src/jv.c:1435, no existing target reaches it]
+- block gen_const(jv constant)  [depth 1, src/compile.c:147, no existing target reaches it]
+- int block_is_noop(block b)  [depth 1, src/compile.c:137, no existing target reaches it]
+- block gen_call(const char* name, block args)  [depth 1, src/compile.c:577, no existing target reaches it]
+- block gen_lambda(block body)  [depth 1, src/compile.c:573, no existing target reaches it]
+- int block_has_main(block top)  [depth 1, src/compile.c:916, no existing target reaches it]
+- void jq_report_error(jq_state *jq, jv value)  [depth 1, src/execute.c:327, no existing target reaches it]
+- jv jv_string(const char* str)  [depth 1, src/jv.c:1262, no existing target reaches it]
+- block gen_import_meta(block import, block metadata)  [depth 1, src/compile.c:534, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- decCompareOp:
+    called by: decNumberCompare, decNumberCompareTotal, decNumberCompareSignal, decNumberMaxMag, decNumberMinMag, decNumberCompareTotalMag
+- decNumberCompare:
+    called by: jvp_number_cmp
+- jvp_number_cmp:
+    called by: jvp_number_equal, jv_cmp
+- jv_cmp:
+    called by: order_cmp, minmax_by, jv_cmp, sort_cmp, constant_fold
+- yyparse /src/jq/src/parser.y:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- jq_parse:
+    called by: load_program, jq_parse_library
+- load_program:
+    called by: jq_compile_args
+- jq_compile_args:
+    called by: jq_compile, main
+- jq_compile:
+    called by: run_jq_tests, test_pthread_run
+- decUnitCompare:
+    called by: decCompare, decCompareOp
+- decCompare:
+    called by: decNumberNextToward, decCompareOp, decExpOp
+- constant_fold:
+    called by: gen_binop
+No existing target reaches decCompareOp, decNumberCompare, jvp_number_cmp, jv_cmp, yyparse /src/jq/src/parser.y, jq_parse. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as jq_fuzz_compile.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: jq_compile, tsd_dec_ctx_get, jq_init, jq_teardown, decUnitCompare. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.

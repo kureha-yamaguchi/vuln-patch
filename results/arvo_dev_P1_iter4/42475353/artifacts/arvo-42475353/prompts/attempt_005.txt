@@ -1,0 +1,1317 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : negative-size-param
+  crash stack (innermost first):
+    #0 r_buf_read  [libr/util/buf.c:418]
+    #1 bin_pe_get_certificate  [libr/../libr/bin/p/../format/pe/pe.c:2484]
+    #2 bin_pe_init  [libr/../libr/bin/p/../format/pe/pe.c:2517]
+    #3 Pe32_r_bin_pe_new_buf  [libr/../libr/bin/p/../format/pe/pe.c:3600]
+    #4 load_buffer  [libr/../libr/bin/p/bin_pe.inc:42]
+    #5 r_bin_object_new  [libr/bin/obj.c:181]
+    #6 r_bin_file_new_from_bytes  [libr/bin/bfile.c:465]
+    #7 r_bin_open_io  [libr/bin/bin.c:414]
+    #8 cmd_open_bin  [libr/core/./cmd_open.c:252]
+    #9 cmd_open  [libr/core/./cmd_open.c:1342]
+    #10 r_cmd_call  [libr/core/cmd_api.c:244]
+    #11 r_core_cmd_subst_i  [libr/core/cmd.c:3221]
+  the memory involved was allocated/freed at:
+    #0 bin_pe_get_certificate  [libr/../libr/bin/p/../format/pe/pe.c:2474]
+    #1 bin_pe_init  [libr/../libr/bin/p/../format/pe/pe.c:2517]
+    #2 Pe32_r_bin_pe_new_buf  [libr/../libr/bin/p/../format/pe/pe.c:3600]
+    #3 load_buffer  [libr/../libr/bin/p/bin_pe.inc:42]
+    #4 r_bin_object_new  [libr/bin/obj.c:181]
+    #5 r_bin_file_new_from_bytes  [libr/bin/bfile.c:465]
+  the recorded PoC is 293 bytes
+  its first bytes: 4d 5a 00 00 00 45 4c 46 01 01 01 73 77 69 66 74 5f 6f 6e 63 65 28 00 03 01 00 63 5f 5f 66 73 74 72 69 6e 2a 70 61 01 00 00 00 00 05 35 00 1f f8 09 00 28 00 50 4c 18 00 06 00 3b 02 34 00 00 00  |MZ...ELF...swift_once(....c__fstrin*pa......5.....(.PL....;.4...|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `r_buf_read` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : bin_pe_get_certificate trusts the SECURITY data-directory Size field read from the PE file: it only checks vaddr/size against bin->size but then calls r_buf_read_at with (size - 8) as the length; when Size is less than 8 the subtraction wraps to a huge/negative value that is passed to r_buf_read as the size_t len, producing a negative-size memset/read. The code assumes the certificate Size is always at least 8.
+  controlled by: PE_IMAGE_DIRECTORY_ENTRY_SECURITY.Size in the optional header data directory; PE_IMAGE_DIRECTORY_ENTRY_SECURITY.VirtualAddress; bin->size (file size); the len argument passed down to r_buf_read / buf_read
+  sibling hypotheses (other sites that make the same assumption):
+    H1. bin_pe_get_certificate [PE32 (same as PoC: MZ header with 32-bit optional header, nonzero SECURITY data directory Size < 8)] — This is the faulting site; the certificate Size field is read from the file and `size - 8` underflows when Size < 8, and the allocation calloc(1,size) plus the r_buf_read_at length are both unchecked for the minimal-header case. Reaching it through a different public entry point than cmd_open_bin (e.g. r_bin_open) still passes the same unvalidated Size.
+    H2. bin_pe_get_certificate [PE32+ (optional header magic 0x20b, 64-bit)] — The same function compiled for the PE32+ (64-bit) variant via the Pe64_ template instantiation reads the identical data_directory Size field and performs the identical `size - 8` subtraction; the fix site is the same source but a different instantiation reached through the PE32+ branch of bin_pe_init.
+    H3. r_bin_object_new [any format whose plugin uses load_bytes, with a non-zero load offset] — This function also derives an allocation/read length from untrusted sizes: it computes `ut64 bsz = bytes_sz - offset` and passes `sz` to malloc and r_buf_read_at in the load_bytes path; if offset > bytes_sz the subtraction underflows and sz is attacker-influenced, so an unchecked negative/huge size reaches r_buf_read_at just like the certificate path.
+    H4. r_bin_open_io [same as PoC (PE) but exercising the opt->sz clamping path] — It computes buffer sizes from fd_size and opt->sz and reads into a calloc'd buffer with asz; when opt->sz is clamped/zeroed inconsistently the read length and allocation can diverge, and the same unvalidated size flows into r_buf / fd_read_at. It is the direct caller feeding the untrusted sz into the PE path.
+    H5. buf_read [PE32 with corrupted section/import/export size fields (same container, different field)] — buf_read is the inner primitive r_buf_read calls with the already-underflowed len; any caller passing a size derived from an untrusted length (not just the PE certificate path) hits the same negative-size handling. r_buf_read_at (used throughout PE parsing) funnels here, so other PE sub-parsers that compute read lengths from file fields are siblings.
+    H6. Pe32_r_bin_pe_new_buf [same as PoC (PE32) via buffer API instead of file/IO API] — This is the PE plugin entry point that drives bin_pe_init and therefore all the size-trusting sub-parsers; reaching it with a fully attacker-controlled RBuffer but through the direct buffer API (rather than the IO/file path) is a distinct fix-relevant route because it bypasses r_bin_open_io's sz clamping, so the raw buffer size is whatever the harness supplies.
+
+THIS HARNESS IS ASSIGNED H4: r_bin_open_io.
+  route: RBin API: construct RBinOptions with a crafted sz/offset and call r_bin_open_io directly (public via r_bin_open), with the PoC bytes installed as the fd's backing buffer.
+  variant: same as PoC (PE) but exercising the opt->sz clamping path
+  scaffold: Set up RIO file-backed buffer with PoC bytes; RBinOptions.sz set to values near UT32_MAX / 0 to exercise the clamp; fuzzer owns opt.sz, opt.offset, opt.loadaddr.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `r_buf_read` in libr/util/buf.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_API int r_buf_read(RBuffer *b, ut8 *buf, size_t len) {
+	r_return_val_if_fail (b && buf, -1);
+	int r = buf_read (b, buf, len);
+	if (r >= 0 && r < len) {
+		memset (buf + r, b->Oxff_priv, len - r);
+	}
+	return r;
+}
+```
+
+Function `bin_pe_get_certificate` in libr/bin/format/pe/pe.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void bin_pe_get_certificate(struct PE_ (r_bin_pe_obj_t) * bin) {
+	ut64 size, vaddr;
+	ut8 *data = NULL;
+	int len;
+	if (!bin || !bin->nt_headers) {
+		return;
+	}
+	bin->cms = NULL;
+	size = bin->data_directory[PE_IMAGE_DIRECTORY_ENTRY_SECURITY].Size;
+	vaddr = bin->data_directory[PE_IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress;
+	if (size == 0) {
+		return;
+	}
+	data = calloc (1, size);
+	if (!data) {
+		return;
+	}
+	if (vaddr > bin->size || vaddr + size > bin->size) {
+		bprintf ("vaddr greater than the file\n");
+		free (data);
+		return;
+	}
+	//skipping useless header..
+	len = r_buf_read_at (bin->b, vaddr + 8, data, size - 8);
+	if (len < 1) {
+		R_FREE (data);
+		return;
+	}
+	bin->cms = r_pkcs7_parse_cms (data, size);
+	bin->is_signed = bin->cms != NULL;
+	R_FREE (data);
+}
+```
+
+Function `bin_pe_init` in libr/bin/format/pe/pe.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int bin_pe_init(struct PE_(r_bin_pe_obj_t)* bin) {
+	bin->dos_header = NULL;
+	bin->nt_headers = NULL;
+	bin->section_header = NULL;
+	bin->export_directory = NULL;
+	bin->import_directory = NULL;
+	bin->resource_directory = NULL;
+	bin->delay_import_directory = NULL;
+	bin->optional_header = NULL;
+	bin->data_directory = NULL;
+	bin->big_endian = 0;
+	if (!bin_pe_init_hdr (bin)) {
+		eprintf ("Warning: File is not PE\n");
+		return false;
+	}
+	if (!bin_pe_init_sections (bin)) {
+		eprintf ("Warning: Cannot initialize sections\n");
+		return false;
+	}
+	bin->sections = PE_(r_bin_pe_get_sections) (bin);
+	bin_pe_init_imports (bin);
+	bin_pe_init_exports (bin);
+	bin_pe_init_resource (bin);
+	bin_pe_get_certificate(bin);
+
+	bin->big_endian = PE_(r_bin_pe_is_big_endian) (bin);
+
+	bin_pe_init_tls (bin);
+	bin_pe_init_clr_hdr (bin);
+	bin_pe_init_metadata_hdr (bin);
+	bin_pe_init_overlay (bin);
+	PE_(bin_pe_parse_resource) (bin);
+	bin->relocs = NULL;
+	return true;
+}
+```
+
+Function `load_buffer` in libr/bin/p/bin_any.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void *load_buffer(RBinFile *bf, RBuffer *buf, ut64 loadaddr, Sdb *sdb) {
+	return r_buf_ref (buf);
+}
+```
+
+Function `r_bin_object_new` in libr/bin/obj.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_IPI RBinObject *r_bin_object_new(RBinFile *binfile, RBinPlugin *plugin, ut64 baseaddr, ut64 loadaddr, ut64 offset, ut64 sz) {
+	r_return_val_if_fail (binfile && plugin, NULL);
+
+	ut64 bytes_sz = r_buf_size (binfile->buf);
+	Sdb *sdb = binfile->sdb;
+	RBinObject *o = R_NEW0 (RBinObject);
+	if (!o) {
+		return NULL;
+	}
+	o->obj_size = (bytes_sz >= sz + offset)? sz: 0;
+	o->boffset = offset;
+	o->strings_db = ht_up_new0 ();
+	o->regstate = NULL;
+	if (!r_id_pool_grab_id (binfile->rbin->ids->pool, &o->id)) {
+		free (o);
+		eprintf ("Cannot grab an id\n");
+		return NULL;
+	}
+	o->kv = sdb_new0 ();
+	o->baddr = baseaddr;
+	o->baddr_shift = 0;
+	o->plugin = plugin;
+	o->loadaddr = loadaddr != UT64_MAX ? loadaddr : 0;
+
+	if (plugin && plugin->load_buffer) {
+		o->bin_obj = plugin->load_buffer (binfile, binfile->buf, loadaddr, sdb); // bytes + offset, sz, loadaddr, sdb);
+		if (!o->bin_obj) {
+			bprintf ("Error in r_bin_object_new: load_bytes failed for %s plugin\n", plugin->name);
+			sdb_free (o->kv);
+			free (o);
+			return NULL;
+		}
+	} else if (plugin && plugin->load_bytes && (bytes_sz >= sz + offset)) {
+		R_LOG_WARN ("Plugin %s should implement load_buffer method instead of load_bytes.\n", plugin->name);
+		// XXX more checking will be needed here
+		// only use LoadBytes if buffer offset != 0
+		// if (offset != 0 && bytes && plugin && plugin->load_bytes && (bytes_sz
+		// >= sz + offset) ) {
+		ut64 bsz = bytes_sz - offset;
+		if (sz < bsz) {
+			bsz = sz;
+		}
+		ut8 *bytes = malloc (sz);
+		if (!bytes) {
+			eprintf ("Cannot allocate %" PFMT64u " bytes\n", sz);
+			free (o);
+			return NULL;
+		}
+		r_buf_read_at (binfile->buf, offset, bytes, sz);
+		if (!plugin->load_bytes (binfile, &o->bin_obj, bytes, sz,
+					 loadaddr, sdb)) {
+			bprintf ("Error in r_bin_object_new: load_bytes failed for %s plugin\n", plugin->name);
+			sdb_free (o->kv);
+			free (bytes);
+			free (o);
+			return NULL;
+		}
+		free (bytes);
+	} else if (plugin->load) {
+		R_LOG_WARN ("Plugin %s should implement load_buffer method instead of load.\n", plugin->name);
+		// XXX - haha, this is a hack.
+		// switching out the current object for the new
+		// one to be processed
+		RBinObject *old_o = binfile->o;
+		binfile->o = o;
+		if (plugin->load (binfile)) {
+			binfile->sdb_info = o->kv;
+			// mark as do not walk
+			sdb_ns_set (binfile->sdb, "info", o->kv);
+		} else {
+			binfile->o = old_o;
+		}
+		o->obj_size = sz;
+	} else {
+		R_LOG_WARN ("Plugin %s should implement load_buffer method.\n", plugin->name);
+		sdb_free (o->kv);
+		free (o);
+		return NULL;
+	}
+
+	// XXX - object size cant be set here and needs to be set where where
+	// the object is created from. The reason for this is to prevent
+	// mis-reporting when the file is loaded from impartial bytes or is
+	// extracted from a set of bytes in the file
+	r_bin_object_set_items (binfile, o);
+	file_object_add (binfile, o);
+
+	return o;
+}
+```
+
+Function `r_bin_file_new_from_bytes` in libr/bin/bfile.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_IPI RBinFile *r_bin_file_new_from_bytes(RBin *bin, const char *file, const ut8 *bytes, ut64 sz, ut64 file_sz, int rawstr, ut64 baseaddr, ut64 loadaddr, int fd, const char *pluginname, ut64 offset) {
+	r_return_val_if_fail (sz != UT64_MAX, NULL);
+
+	RBinPlugin *plugin = get_plugin (bin, pluginname, bytes, sz);
+	RBinFile *bf = file_create_append (bin, file, bytes, sz, file_sz, rawstr, fd, NULL, true);
+	if (!bf) {
+		return NULL;
+	}
+
+	RBinObject *o = r_bin_object_new (bf, plugin, baseaddr, loadaddr, 0, r_buf_size (bf->buf));
+	if (!o) {
+		r_list_delete_data (bin->binfiles, bf);
+		return NULL;
+	}
+	// size is set here because the reported size of the object depends on
+	// if loaded from xtr plugin or partially read
+	if (!o->size) {
+		o->size = file_sz;
+	}
+	return bf;
+}
+```
+
+Function `r_bin_open_io` in libr/bin/bin.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_API bool r_bin_open_io(RBin *bin, RBinOptions *opt) {
+	r_return_val_if_fail (bin && opt && bin->iob.io, false);
+	r_return_val_if_fail (opt->fd >= 0 && (st64)opt->sz >= 0, false);
+
+	RIOBind *iob = &(bin->iob);
+	RIO *io = iob? iob->io: NULL;
+	RListIter *it;
+	ut8 *buf_bytes = NULL;
+	RBinXtrPlugin *xtr;
+	ut64 file_sz = UT64_MAX;
+	RBinFile *binfile = NULL;
+	int tfd = -1;
+
+	bool is_debugger = iob->fd_is_dbg (io, opt->fd);
+	const char *fname = iob->fd_get_name (io, opt->fd);
+
+	bin->rawstr = opt->rawstr;
+	if (opt->loadaddr == UT64_MAX) {
+		opt->loadaddr = 0;
+	}
+	file_sz = iob->fd_size (io, opt->fd);
+	// file_sz = UT64_MAX happens when attaching to frida:// and other non-debugger io plugins which results in double opening
+	if (is_debugger && file_sz == UT64_MAX) {
+		tfd = iob->fd_open (io, fname, R_PERM_R, 0644);
+		if (tfd >= 1) {
+			file_sz = iob->fd_size (io, tfd);
+		}
+	}
+	if (!opt->sz) {
+		opt->sz = file_sz;
+	}
+	// check if blockdevice?
+	if (opt->sz >= UT32_MAX) {
+		opt->sz = 1024 * 32;
+	}
+
+	bin->file = fname;
+	opt->sz = R_MIN (file_sz, opt->sz);
+	if (!r_list_length (bin->binfiles)) {
+		if (is_debugger) {
+			//use the temporal RIODesc to read the content of the file instead
+			//from the memory
+			if (tfd >= 0) {
+				buf_bytes = calloc (1, opt->sz + 1);
+				if (buf_bytes) {
+					iob->fd_read_at (io, tfd, 0, buf_bytes, opt->sz);
+				}
+				// iob->fd_close (io, tfd);
+			}
+		}
+	}
+	// this thing works for 2GB ELF core from vbox
+	if (!buf_bytes) {
+		const unsigned int asz = opt->sz? (unsigned int)opt->sz: 1;
+		buf_bytes = calloc (1, asz);
+		if (!buf_bytes) {
+			eprintf ("Cannot allocate %u bytes.\n", asz);
+			return false;
+		}
+		ut64 seekaddr = is_debugger? opt->baseaddr: opt->loadaddr;
+		if (!iob->fd_read_at (io, opt->fd, seekaddr, buf_bytes, asz)) {
+			opt->sz = 0LL;
+		}
+	}
+	if (bin->use_xtr && !opt->pluginname && (st64)opt->sz > 0) {
+		// XXX - for the time being this is fine, but we may want to
+		// change the name to something like
+		// <xtr_name>:<bin_type_name>
+		r_list_foreach (bin->binxtrs, it, xtr) {
+			if (xtr->check_bytes (buf_bytes, opt->sz)) {
+				if (xtr->extract_from_bytes || xtr->extractall_from_bytes) {
+					if (is_debugger && opt->sz != file_sz) {
+						R_FREE (buf_bytes);
+						if (tfd < 0) {
+							tfd = iob->fd_open (io, fname, R_PERM_R, 0);
+						}
+						opt->sz = iob->fd_size (io, tfd);
+						if (opt->sz != UT64_MAX) {
+							buf_bytes = calloc (1, opt->sz + 1);
+							if (buf_bytes) {
+								(void)iob->fd_read_at (io, tfd, 0, buf_bytes, opt->sz);
+							}
+						}
+						// DOUBLECLOSE UAF : iob->fd_close (io, tfd);
+						tfd = -1; // marking it closed
+					} else if (opt->sz != file_sz) {
+						(void)iob->read_at (io, 0LL, buf_bytes, opt->sz);
+					}
+					binfile = r_bin_file_xtr_load_bytes (bin, xtr,
+						fname, buf_bytes, opt->sz, file_sz,
+						opt->baseaddr, opt->loadaddr, opt->xtr_idx,
+						opt->fd, bin->rawstr);
+				}
+			}
+		}
+	}
+	if (!binfile) {
+		binfile = r_bin_file_new_from_bytes (
+			bin, fname, buf_bytes, opt->sz, file_sz, bin->rawstr,
+			opt->baseaddr, opt->loadaddr, opt->fd, opt->pluginname, opt->offset);
+	} else {
+		free (buf_bytes);
+	}
+
+	if (!binfile || !r_bin_file_set_cur_binfile (bin, binfile)) {
+		return false;
+	}
+
+	r_id_storage_set (bin->ids, bin->cur, binfile->id);
+	return true;
+}
+```
+
+Function `cmd_open_bin` in libr/core/cmd_open.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void cmd_open_bin(RCore *core, const char *input) {
+	const char *value = NULL;
+	ut32 binfile_num = -1, binobj_num = -1;
+
+	switch (input[1]) {
+	case 'L': // "obL"
+		r_core_cmd0 (core, "iL");
+		break;
+	case '\0': // "ob"
+	case 'q': // "obj"
+	case 'j': // "obj"
+	case '*': // "ob*"
+		r_core_bin_list (core, input[1]);
+		break;
+	case 'a': // "oba"
+		if ('?' == input[2]) {
+			r_core_cmd_help (core, help_msg_oa);
+			break;
+		}
+		if (input[2] && input[3]) {
+			char *arg = strdup (input + 3);
+			char *filename = strchr (arg, ' ');
+			if (filename && *filename && (filename[1] == '/' || filename[1] == '.')) {
+				int saved_fd = r_io_fd_get_current (core->io);
+				RIODesc *desc = r_io_open (core->io, filename + 1, R_PERM_R, 0);
+				if (desc) {
+					*filename = 0;
+					ut64 addr = r_num_math (core->num, arg);
+					RBinOptions opt;
+					r_bin_options_init (&opt, desc->fd, addr, 0, core->bin->rawstr);
+					r_bin_open_io (core->bin, &opt);
+					r_io_desc_close (desc);
+					r_core_cmd0 (core, ".is*");
+					r_io_use_fd (core->io, saved_fd);
+				} else {
+					eprintf ("Cannot open %s\n", filename + 1);
+				}
+			} else if (filename && *filename) {
+				ut64 baddr = r_num_math (core->num, filename);
+				ut64 addr = r_num_math (core->num, input + 2); // mapaddr
+				int fd = r_io_fd_get_current (core->io);
+				RIODesc *desc = r_io_desc_get (core->io, fd);
+				if (desc) {
+					RBinOptions opt;
+					opt.offset = addr;
+					opt.baseaddr = baddr;
+					opt.loadaddr = addr;
+					opt.sz = 1024*1024*1;
+					r_bin_options_init (&opt, desc->fd, baddr, addr, core->bin->rawstr);
+					r_bin_open_io (core->bin, &opt);
+					r_core_cmd0 (core, ".is*");
+				} else {
+					eprintf ("No file to load bin from?\n");
+				}
+			} else {
+				ut64 addr = r_num_math (core->num, input + 2);
+				int fd = r_io_fd_get_current (core->io);
+				RIODesc *desc = r_io_desc_get (core->io, fd);
+				if (desc) {
+					RBinOptions opt;
+					opt.offset = addr;
+					opt.baseaddr = addr;
+					opt.loadaddr = addr;
+					opt.sz = 1024*1024*1;
+					r_bin_options_init (&opt, desc->fd, addr, addr, core->bin->rawstr);
+					r_bin_open_io (core->bin, &opt);
+					r_core_cmd0 (core, ".is*");
+				} else {
+					eprintf ("No file to load bin from?\n");
+				}
+			}
+			free (arg);
+		} else {
+			RList *files = r_id_storage_list (core->io->files);
+			RIODesc *desc;
+			RListIter *iter;
+			r_list_foreach (files, iter, desc) {
+				RBinOptions opt;
+				r_bin_options_init (&opt, desc->fd, core->offset, 0, core->bin->rawstr);
+				r_bin_open_io (core->bin, &opt);
+				r_core_cmd0 (core, ".ies*");
+				break;
+			}
+			r_list_free (files);
+		}
+		break;
+	case 'b': // "obb"
+		{
+			ut32 fd;
+			if (input[2] && input[3]) {
+				value = *(input + 3) ? input + 3 : NULL;
+			} else {
+				value = NULL;
+			}
+			if (!value) {
+				eprintf ("Invalid fd number.");
+				break;
+			}
+			fd = *value && r_is_valid_input_num_value (core->num, value)? r_get_input_num_value (core->num, value): UT32_MAX;
+			RBinFile *bf = r_bin_file_find_by_fd (core->bin, fd);
+			if (!bf) {
+				eprintf ("Invalid fd number.");
+				break;
+			}
+			r_core_bin_raise (core, bf->id, -1);
+	} break;
+	case ' ': // "ob "
+	{
+		ut32 fd;
+		int n;
+		const char *tmp;
+		char *v;
+		v = input[2] ? strdup (input + 2) : NULL;
+		if (!v) {
+			eprintf ("Invalid arguments");
+			break;
+		}
+		n = r_str_word_set0 (v);
+		if (n < 1 || n > 2) {
+			eprintf ("Invalid arguments\n");
+			eprintf ("usage: ob fd obj\n");
+			free (v);
+			break;
+		}
+		tmp = r_str_word_get0 (v, 0);
+		fd = *v && r_is_valid_input_num_value (core->num, tmp)
+			? r_get_input_num_value (core->num, tmp): UT32_MAX;
+		if (n == 2) {
+			tmp = r_str_word_get0 (v, 1);
+			binobj_num = *v && r_is_valid_input_num_value (core->num, tmp)
+				? r_get_input_num_value (core->num, tmp): UT32_MAX;
+		} else {
+			RBinFile *bf = r_bin_file_find_by_object_id (core->bin, fd);
+			binfile_num = fd;
+			binobj_num = bf? bf->id: UT32_MAX;
+		}
+		r_core_bin_raise (core, binfile_num, binobj_num);
+		free (v);
+		break;
+	}
+	case 'r': // "obr"
+		r_core_bin_r
+/*...*/
+```
+
+Function `cmd_open` in libr/core/cmd_open.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int cmd_open(void *data, const char *input) {
+	RCore *core = (RCore*)data;
+	int perms = R_PERM_R;
+	ut64 baddr = r_config_get_i (core->config, "bin.baddr");
+	ut64 addr = 0LL;
+	int argc, fd = -1;
+	RCoreFile *file;
+	RIODesc *desc;
+	bool silence = false;
+	bool write = false;
+	const char *ptr = NULL;
+	char **argv = NULL;
+
+	switch (*input) {
+	case 'a':
+		switch (input[1]) {
+		case '*': // "oa*"
+			{
+				RListIter *iter;
+				RBinFile *bf = NULL;
+				r_list_foreach (core->bin->binfiles, iter, bf) {
+					if (bf && bf->o && bf->o->info) {
+						eprintf ("oa %s %d %s\n", bf->o->info->arch, bf->o->info->bits, bf->file);
+					}
+				}
+				return 1;
+			}
+		case '?': // "oa?"
+		case ' ': // "oa "
+			{
+				int i;
+				char *ptr = strdup (input+2);
+				const char *arch = NULL;
+				ut16 bits = 0;
+				const char *filename = NULL;
+				i = r_str_word_set0 (ptr);
+				if (i < 2) {
+					eprintf ("Missing argument\n");
+					free (ptr);
+					return 0;
+				}
+				if (i == 3) {
+					filename = r_str_word_get0 (ptr, 2);
+				}
+				bits = r_num_math (core->num, r_str_word_get0 (ptr, 1));
+				arch = r_str_word_get0 (ptr, 0);
+				r_core_bin_set_arch_bits (core, filename, arch, bits);
+				RBinFile *file = r_bin_file_find_by_name (core->bin, filename);
+				if (!file) {
+					eprintf ("Cannot find file %s\n", filename);
+					free (ptr);
+					return 0;
+				}
+				if (file->o && file->o->info) {
+					file->o->info->arch = strdup(arch);
+					file->o->info->bits = bits;
+					r_core_bin_set_env (core, file);
+				}
+				free (ptr);
+				return 1;
+			}
+		break;
+		default:
+			eprintf ("Usage: oa[-][arch] [bits] [filename]\n");
+			return 0;
+	}
+	case 'n': // "on"
+		if (input[1] == '*') {
+			r_core_file_list (core, 'n');
+			return 0;
+		} else if (input[1] == '+') { // "on+"
+			write = true;
+			perms |= R_PERM_W;
+			if (input[2] != ' ') {
+				eprintf ("Usage: on+ file [addr] [rwx]\n");
+				return 0;
+			}
+			ptr = input + 3;
+		} else if (input[1] == 's') { // "ons"
+			silence = true;
+			if (input[2] == '+') { // "ons+"
+				write = true;
+				perms |= R_PERM_W;
+				if (input[3] != ' ') {
+					eprintf ("Usage: ons+ file [addr] [rwx]\n");
+					return 0;
+				}
+				ptr = input + 4;
+			} else if (input[2] == ' ') {
+				ptr = input + 3;
+			} else {
+				eprintf ("Usage: ons file [addr] [rwx]\n");
+				return 0;
+			}
+		} else if (input[1] == ' ') {
+			ptr = input + 2;
+		} else {
+			eprintf ("Usage: on file [addr] [rwx]\n");
+			return 0;
+		}
+		argv = r_str_argv (ptr, &argc);
+		if (!argc) {
+			if (write) {
+				if (silence) eprintf ("Usage: ons+ file [addr] [rwx]\n");
+				else eprintf ("Usage: on+ file [addr] [rwx]\n");
+			} else {
+				if (silence) eprintf ("Usage: ons file [addr] [rwx]\n");
+				else eprintf ("Usage: on file [addr] [rwx]\n");
+			}
+			r_str_argv_free (argv);
+			return 0;
+		} else {
+			ptr = argv[0];
+		}
+		if (argc == 2) {
+			if (r_num_is_valid_input (core->num, argv[1])) {
+				addr = r_num_math (core->num, argv[1]);
+			} else {
+				perms = r_str_rwx (argv[1]);
+			}
+		}
+		if (argc == 3) {
+			addr = r_num_math (core->num, argv[1]);
+			perms = r_str_rwx (argv[2]);
+		}
+		if ((desc = r_io_open_at (core->io, ptr, perms, 0644, addr))) {
+			fd = desc->fd;
+		}
+		r_str_argv_free (argv);
+		if (!silence) {
+			eprintf ("%d\n", fd);
+		}
+		r_core_block_read (core);
+		return 0;
+#if 1
+	// XXX projects use the of command, but i think we should deprecate it... keeping it for now
+	case 'f': // "of"
+		if ((input[1] == 's') && (input[2] == ' ')) {
+			silence = true;
+			ptr = input + 3;
+		} else if (input[1] == ' ') {
+			ptr = input + 2;
+		} else {
+			eprintf ("wrong\n");
+			return 0;
+		}
+		argv = r_str_argv (ptr, &argc);
+		if (argc == 0) {
+			eprintf ("wrong\n");
+			r_str_argv_free (argv);
+			return 0;
+		} else if (argc == 2) {
+			perms = r_str_rwx (argv[1]);
+		}
+		fd = r_io_fd_open (core->io, argv[0], perms, 0);
+		if (!silence) {
+			eprintf ("%d\n", fd);
+		}
+		r_str_argv_free (argv);
+		return 0;
+#else
+		{
+			if ((input[1] == 's') && (input[2] == ' ')) {
+				silence = true;
+				input++;
+			}
+		
+/*...*/
+```
+
+Function `r_cmd_call` in libr/core/cmd_api.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_API int r_cmd_call(RCmd *cmd, const char *input) {
+	struct r_cmd_item_t *c;
+	int ret = -1;
+	RListIter *iter;
+	RCorePlugin *cp;
+	r_return_val_if_fail (cmd && input, -1);
+	if (!*input) {
+		if (cmd->nullcallback) {
+			ret = cmd->nullcallback (cmd->data);
+		}
+	} else {
+		char *nstr = NULL;
+		const char *ji = r_cmd_alias_get (cmd, input, 1);
+		if (ji) {
+			if (*ji == '$') {
+				r_cons_strcat (ji + 1);
+				return true;
+			} else {
+				nstr = r_str_newf ("=!%s", input);
+				input = nstr;
+			}
+		}
+		r_list_foreach (cmd->plist, iter, cp) {
+			if (cp->call (cmd->data, input)) {
+				free (nstr);
+				return true;
+			}
+		}
+		if (!*input) {
+			free (nstr);
+			return -1;
+		}
+		c = cmd->cmds[((ut8)input[0]) & 0xff];
+		if (c && c->callback) {
+			const char *inp = (*input)? input + 1: "";
+			ret = c->callback (cmd->data, inp);
+		} else {
+			ret = -1;
+		}
+		free (nstr);
+	}
+	return ret;
+}
+```
+
+Function `r_core_cmd_subst` in libr/core/cmd.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int r_core_cmd_subst(RCore *core, char *cmd) {
+	ut64 rep = strtoull (cmd, NULL, 10);
+	int ret = 0, orep;
+	char *cmt, *colon = NULL, *icmd = NULL;
+	bool tmpseek = false;
+	bool original_tmpseek = core->tmpseek;
+
+	if (r_str_startswith (cmd, "GET /cmd/")) {
+		memmove (cmd, cmd + 9, strlen (cmd + 9) + 1);
+		char *http = strstr (cmd, "HTTP");
+		if (http) {
+			*http = 0;
+			http--;
+			if (*http == ' ') {
+				*http = 0;
+			}
+		}
+		return r_core_cmd0 (core, cmd);
+	}
+
+	/* must store a local orig_offset because there can be
+	 * nested call of this function */
+	ut64 orig_offset = core->offset;
+	icmd = strdup (cmd);
+
+	if (core->max_cmd_depth - core->cmd_depth == 1) {
+		core->prompt_offset = core->offset;
+	}
+	cmd = r_str_trim_head_tail (icmd);
+	// lines starting with # are ignored (never reach cmd_hash()), except #! and #?
+	if (!*cmd) {
+		if (core->cmdrepeat > 0) {
+			r_core_cmd_repeat (core, true);
+			ret = r_core_cmd_nullcallback (core);
+		}
+		goto beach;
+	}
+	if (!icmd || (cmd[0] == '#' && cmd[1] != '!' && cmd[1] != '?')) {
+		goto beach;
+	}
+	cmt = *icmd ? (char *)r_str_firstbut (icmd, '#', "\""): NULL;
+	if (cmt && (cmt[1] == ' ' || cmt[1] == '\t')) {
+		*cmt = 0;
+	}
+	if (*cmd != '"') {
+		if (!strchr (cmd, '\'')) { // allow | awk '{foo;bar}' // ignore ; if there's a single quote
+			if ((colon = strchr (cmd, ';'))) {
+				*colon = 0;
+			}
+		}
+	} else {
+		colon = NULL;
+	}
+	if (rep > 0) {
+		while (IS_DIGIT (*cmd)) {
+			cmd++;
+		}
+		// do not repeat null cmd
+		if (!*cmd) {
+			goto beach;
+		}
+	}
+	if (rep < 1) {
+		rep = 1;
+	}
+	// XXX if output is a pipe then we dont want to be interactive
+	if (rep > 1 && r_sandbox_enable (0)) {
+		eprintf ("Command repeat sugar disabled in sandbox mode (%s)\n", cmd);
+		goto beach;
+	} else {
+		if (rep > INTERACTIVE_MAX_REP) {
+			if (r_cons_is_interactive ()) {
+				if (!r_cons_yesno ('n', "Are you sure to repeat this %"PFMT64d" times? (y/N)", rep)) {
+					goto beach;
+				}
+			}
+		}
+	}
+	// TODO: store in core->cmdtimes to speedup ?
+	const char *cmdrep = core->cmdtimes ? core->cmdtimes: "";
+	orep = rep;
+
+	int ocur_enabled = core->print && core->print->cur_enabled;
+	while (rep-- && *cmd) {
+		if (core->print) {
+			core->print->cur_enabled = false;
+			if (ocur_enabled && core->seltab >= 0) {
+				if (core->seltab == core->curtab) {
+					core->print->cur_enabled = true;
+				}
+			}
+		}
+		char *cr = strdup (cmdrep);
+		core->break_loop = false;
+		ret = r_core_cmd_subst_i (core, cmd, colon, (rep == orep - 1) ? &tmpseek : NULL);
+		if (ret && *cmd == 'q') {
+			free (cr);
+			goto beach;
+		}
+		if (core->break_loop) {
+			free (cr);
+			break;
+		}
+		if (cr && *cr && orep > 1) {
+			// XXX: do not flush here, we need r_cons_push () and r_cons_pop()
+			r_cons_flush ();
+			// XXX: we must import register flags in C
+			(void)r_core_cmd0 (core, ".dr*");
+			(void)r_core_cmd0 (core, cr);
+		}
+		free (cr);
+	}
+	if (tmpseek) {
+		r_core_seek (core, orig_offset, 1);
+		core->tmpseek = original_tmpseek;
+	}
+	if (core->print) {
+		core->print->cur_enabled = ocur_enabled;
+	}
+	if (colon && colon[1]) {
+		for (++colon; *colon == ';'; colon++) {
+			;
+		}
+		r_core_cmd_subst (core, colon);
+	} else {
+		if (!*icmd) {
+			r_core_cmd_nullcallback (core);
+		}
+	}
+beach:
+	free (icmd);
+	return ret;
+}
+```
+
+Function `r_core_cmd` in libr/core/cmd.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_API int r_core_cmd(RCore *core, const char *cstr, int log) {
+	char *cmd, *ocmd, *ptr, *rcmd;
+	int ret = false, i;
+
+	if (core->cmdfilter) {
+		const char *invalid_chars = ";|>`@";
+		for (i = 0; invalid_chars[i]; i++) {
+			if (strchr (cstr, invalid_chars[i])) {
+				ret = true;
+				goto beach;
+			}
+		}
+		if (strncmp (cstr, core->cmdfilter, strlen (core->cmdfilter))) {
+			ret = true;
+			goto beach;
+		}
+	}
+	if (core->cmdremote) {
+		if (*cstr != '=' && *cstr != 'q' && strncmp (cstr, "!=", 2)) {
+			char *res = r_io_system (core->io, cstr);
+			if (res) {
+				r_cons_printf ("%s\n", res);
+				free (res);
+			}
+			goto beach; // false
+		}
+	}
+
+	if (!cstr || (*cstr == '|' && cstr[1] != '?')) {
+		// raw comment syntax
+		goto beach; // false;
+	}
+	if (!strncmp (cstr, "/*", 2)) {
+		if (r_sandbox_enable (0)) {
+			eprintf ("This command is disabled in sandbox mode\n");
+			goto beach; // false
+		}
+		core->incomment = true;
+	} else if (!strncmp (cstr, "*/", 2)) {
+		core->incomment = false;
+		goto beach; // false
+	}
+	if (core->incomment) {
+		goto beach; // false
+	}
+	if (log && (*cstr && (*cstr != '.' || !strncmp (cstr, ".(", 2)))) {
+		free (core->lastcmd);
+		core->lastcmd = strdup (cstr);
+	}
+
+	ocmd = cmd = malloc (strlen (cstr) + 4096);
+	if (!ocmd) {
+		goto beach;
+	}
+	r_str_cpy (cmd, cstr);
+	if (log) {
+		r_line_hist_add (cstr);
+	}
+
+	if (core->cmd_depth < 1) {
+		eprintf ("r_core_cmd: That was too deep (%s)...\n", cmd);
+		free (ocmd);
+		R_FREE (core->oobi);
+		core->oobi_len = 0;
+		goto beach;
+	}
+	core->cmd_depth--;
+	for (rcmd = cmd;;) {
+		ptr = strchr (rcmd, '\n');
+		if (ptr) {
+			*ptr = '\0';
+		}
+		ret = r_core_cmd_subst (core, rcmd);
+		if (ret == -1) {
+			eprintf ("|ERROR| Invalid command '%s' (0x%02x)\n", rcmd, *rcmd);
+			break;
+		}
+		if (!ptr) {
+			break;
+		}
+		rcmd = ptr + 1;
+	}
+	/* run pending analysis commands */
+	run_pending_anal (core);
+	core->cmd_depth++;
+	free (ocmd);
+	R_FREE (core->oobi);
+	core->oobi_len = 0;
+	return ret;
+beach:
+	if (r_list_empty (core->tasks)) {
+		r_th_lock_leave (core->lock);
+	} else {
+		RListIter *iter;
+		RCoreTask *task;
+		r_list_foreach (core->tasks, iter, task) {
+			r_th_pause (task->thread, false);
+		}
+	}
+	/* run pending analysis commands */
+	run_pending_anal (core);
+	return ret;
+}
+```
+
+The include block of radare2-regressions/fuzz/targets/ia_fuzz.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdio.h>
+#include <r_core.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (radare2-regressions/fuzz/targets/ia_fuzz.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+#include <stdio.h>
+#include <r_core.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {
+	RCore *r;
+	char path[128];
+
+	r = r_core_new();
+
+	r_core_cmdf(r, "o malloc://%d", Size);
+	r_io_write_at(r->io, 0, Data, Size);
+
+	r_core_cmd0(r, "oba 0");
+	r_core_cmd0(r, "ia");
+
+	r_core_free(r);
+	return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- R_API int r_buf_read(RBuffer *b, ut8 *buf, size_t len)  [crash-frame, libr/util/buf.c:414, no existing target reaches it]
+- Pe32_r_bin_pe_new_buf  [crash-frame, no existing target reaches it]
+- R_IPI RBinObject *r_bin_object_new(RBinFile *binfile, RBinPlugin *plugin, ut64 baseaddr, ut64 loadaddr, ut64 offset, ut64 sz)  [crash-frame, libr/bin/obj.c:156, no existing target reaches it]
+- R_IPI RBinFile *r_bin_file_new_from_bytes(RBin *bin, const char *file, const ut8 *bytes, ut64 sz, ut64 file_sz, int rawstr, ut64 baseaddr, ut64 loadaddr, int fd, const char *pluginname, ut64 offset)  [crash-frame, libr/bin/bfile.c:456, no existing target reaches it]
+- R_API bool r_bin_open_io(RBin *bin, RBinOptions *opt)  [crash-frame, libr/bin/bin.c:317, no existing target reaches it]
+- R_API int r_cmd_call(RCmd *cmd, const char *input)  [crash-frame, libr/core/cmd_api.c:209, no existing target reaches it]
+- r_core_cmd_subst_i  [crash-frame, no existing target reaches it]
+- R_API int r_core_cmd(RCore *core, const char *cstr, int log)  [crash-frame, libr/core/cmd.c:3973, no existing target reaches it]
+- static void bin_pe_get_certificate(struct PE_ (r_bin_pe_obj_t) * bin)  [crash-frame, libr/bin/format/pe/pe.c:2461, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int bin_pe_init(struct PE_(r_bin_pe_obj_t)* bin)  [crash-frame, libr/bin/format/pe/pe.c:2494, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void *load_buffer(RBinFile *bf, RBuffer *buf, ut64 loadaddr, Sdb *sdb)  [crash-frame, libr/bin/p/bin_any.c:55, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cmd_open_bin(RCore *core, const char *input)  [crash-frame, libr/core/cmd_open.c:187, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int cmd_open(void *data, const char *input)  [crash-frame, libr/core/cmd_open.c:982, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int r_core_cmd_subst(RCore *core, char *cmd)  [crash-frame, libr/core/cmd.c:2027, internal linkage — reach it, do not call it, no existing target reaches it]
+- R_API bool r_bin_file_object_new_from_xtr_data(RBin *bin, RBinFile *bf, ut64 baseaddr, ut64 loadaddr, RBinXtrData *data)  [route-in, libr/bin/bfile.c:402, no existing target reaches it]
+- R_API bool r_bin_open(RBin *bin, const char *file, RBinOptions *opt)  [route-in, libr/bin/bin.c:207, no existing target reaches it]
+- R_API int r_bin_reload(RBin *bin, int fd, ut64 baseaddr)  [route-in, libr/bin/bin.c:229, no existing target reaches it]
+- R_API int r_cmd_call_long(RCmd *cmd, const char *input)  [route-in, libr/core/cmd_api.c:253, no existing target reaches it]
+- R_API char *r_core_cmd_str_pipe(RCore *core, const char *cmd)  [route-in, libr/core/cmd.c:4219, no existing target reaches it]
+- R_API int r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int is_interactive)  [route-in, libr/core/agraph.c:4003, no existing target reaches it]
+- R_API bool r_core_bin_load(RCore *r, const char *filenameuri, ut64 baddr)  [route-in, libr/core/cfile.c:518, no existing target reaches it]
+- static ut8 read_byte(RBuffer *b)  [route-in, libr/anal/flirt.c:358, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_header(RBuffer *buf, idasig_v5_t *header)  [route-in, libr/anal/flirt.c:1223, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_v6_v7_header(RBuffer *buf, idasig_v6_v7_t *header)  [route-in, libr/anal/flirt.c:1264, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_v8_v9_header(RBuffer *buf, idasig_v8_v9_t *header)  [route-in, libr/anal/flirt.c:1272, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_v10_header(RBuffer *buf, idasig_v10_t *header)  [route-in, libr/anal/flirt.c:1280, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RFlirtNode *flirt_parse(const RAnal *anal, RBuffer *flirt_buf)  [route-in, libr/anal/flirt.c:1288, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int r_core_file_do_load_for_io_plugin(RCore *r, ut64 baseaddr, ut64 loadaddr)  [route-in, libr/core/cfile.c:395, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cmd_search_bin(RCore *core, RInterval itv)  [route-in, libr/core/cmd_search.c:253, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int cmd_seek(void *data, const char *input)  [route-in, libr/core/cmd_seek.c:292, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void graph_single_step_in(RCore *core, RAGraph *g)  [route-in, libr/core/agraph.c:3921, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void graph_single_step_over(RCore *core, RAGraph *g)  [route-in, libr/core/agraph.c:3939, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void graph_breakpoint(RCore *core)  [route-in, libr/core/agraph.c:3956, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void graph_continue(RCore *core)  [route-in, libr/core/agraph.c:3960, internal linkage — reach it, do not call it, no existing target reaches it]
+- R_API int r_buf_read_at(RBuffer *b, ut64 addr, ut8 *buf, int len)  [depth 1, libr/util/buf.c:555, no existing target reaches it]
+- R_API RCMS *r_pkcs7_parse_cms(const ut8 *buffer, ut32 length)  [depth 1, libr/util/pkcs7.c:307, no existing target reaches it]
+- R_API RBuffer *r_buf_ref(RBuffer *b)  [depth 1, libr/util/buf.c:611, no existing target reaches it]
+- R_API ut64 r_buf_size(RBuffer *b)  [depth 1, libr/util/buf.c:188, no existing target reaches it]
+- R_API bool r_id_pool_grab_id(RIDPool* pool, ut32* grabber)  [depth 1, libr/util/idpool.c:34, no existing target reaches it]
+- SDB_API Sdb* sdb_new0(void)  [depth 1, shlr/sdb/src/sdb.c:51, no existing target reaches it]
+- SDB_API bool sdb_free(Sdb* s)  [depth 1, shlr/sdb/src/sdb.c:216, no existing target reaches it]
+- SDB_API int sdb_ns_set (Sdb *s, const char *name, Sdb *r)  [depth 1, shlr/sdb/src/ns.c:147, no existing target reaches it]
+- R_API int r_bin_object_set_items(RBinFile *binfile, RBinObject *o)  [depth 1, libr/bin/obj.c:291, no existing target reaches it]
+- R_API bool r_list_delete_data(RList *list, void *ptr)  [depth 1, libr/util/list.c:88, no existing target reaches it]
+- R_API int r_list_length(const RList *list)  [depth 1, libr/util/list.c:60, no existing target reaches it]
+- R_IPI RBinFile *r_bin_file_xtr_load_bytes(RBin *bin, RBinXtrPlugin *xtr, const char *filename, const ut8 *bytes, ut64 sz, ut64 file_sz, ut64 baseaddr, ut64 loadaddr, int idx, int fd, int rawstr)  [depth 1, libr/bin/bfile.c:701, no existing target reaches it]
+- R_API bool r_bin_file_set_cur_binfile(RBin *bin, RBinFile *bf)  [depth 1, libr/bin/bfile.c:643, no existing target reaches it]
+- R_API bool r_id_storage_set(RIDStorage* storage, void* data, ut32 id)  [depth 1, libr/util/idpool.c:128, no existing target reaches it]
+- R_API int r_core_cmd0(RCore *core, const char *cmd)  [depth 1, libr/core/cmd.c:4209, no existing target reaches it]
+- R_API int r_core_bin_list(RCore *core, int mode)  [depth 1, libr/core/cbin.c:3806, no existing target reaches it]
+- R_API void r_core_cmd_help(const RCore *core, const char *help[])  [depth 1, libr/core/cmd.c:300, no existing target reaches it]
+- R_API RIODesc* r_io_open(RIO* io, const char* uri, int perm, int mode)  [depth 1, libr/io/io.c:145, no existing target reaches it]
+- R_API ut64 r_num_math(RNum *num, const char *str)  [depth 1, libr/util/unum.c:407, no existing target reaches it]
+- R_API void r_bin_options_init(RBinOptions *opt, int fd, ut64 baseaddr, ut64 loadaddr, int rawstr)  [depth 1, libr/bin/bin.c:110, no existing target reaches it]
+- R_API bool r_io_desc_close(RIODesc *desc)  [depth 1, libr/io/desc.c:147, no existing target reaches it]
+- R_API bool r_io_use_fd(RIO* io, int fd)  [depth 1, libr/io/fd.c:116, no existing target reaches it]
+- R_API RIODesc* r_io_desc_get(RIO* io, int fd)  [depth 1, libr/io/desc.c:90, no existing target reaches it]
+- R_API RList *r_id_storage_list(RIDStorage *s)  [depth 1, libr/util/idpool.c:230, no existing target reaches it]
+- R_API void r_list_free(RList *list)  [depth 1, libr/util/list.c:81, no existing target reaches it]
+- R_API int r_is_valid_input_num_value(RNum *num, const char *input_value)  [depth 1, libr/util/unum.c:683, no existing target reaches it]
+</root_cause_reachable>
+(+172 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- Pe32_r_bin_pe_new_buf  [crash-frame, no existing target reaches it]
+- static ut64 baddr(RBinFile *bf)  [depth 2, libr/bin/p/bin_any.c:64, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void bin_pe_get_certificate(struct PE_ (r_bin_pe_obj_t) * bin)  [crash-frame, libr/bin/format/pe/pe.c:2461, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int bin_pe_init(struct PE_(r_bin_pe_obj_t)* bin)  [crash-frame, libr/bin/format/pe/pe.c:2494, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int bin_pe_init_clr_hdr(struct PE_(r_bin_pe_obj_t)* bin)  [depth 1, libr/bin/format/pe/pe.c:1045, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int bin_pe_init_exports(struct PE_(r_bin_pe_obj_t)* bin)  [depth 1, libr/bin/format/pe/pe.c:1191, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int bin_pe_init_hdr(struct PE_(r_bin_pe_obj_t)* bin)  [depth 1, libr/bin/format/pe/pe.c:517, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int bin_pe_init_imports(struct PE_(r_bin_pe_obj_t)* bin)  [depth 1, libr/bin/format/pe/pe.c:1074, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int bin_pe_init_metadata_hdr(struct PE_(r_bin_pe_obj_t)* bin)  [depth 1, libr/bin/format/pe/pe.c:914, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int bin_pe_init_overlay(struct PE_(r_bin_pe_obj_t)* bin)  [depth 1, libr/bin/format/pe/pe.c:1035, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int bin_pe_init_resource(struct PE_(r_bin_pe_obj_t)* bin)  [depth 1, libr/bin/format/pe/pe.c:1225, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int bin_pe_init_tls(struct PE_(r_bin_pe_obj_t)* bin)  [depth 1, libr/bin/format/pe/pe.c:1283, internal linkage — reach it, do not call it, no existing target reaches it]
+- static PE_DWord bin_pe_rva_to_paddr(RBinPEObj* bin, PE_DWord rva)  [depth 2, libr/bin/format/pe/pe.c:323, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RBinAddr *binsym(RBinFile *bf, int sym)  [depth 2, libr/bin/p/bin_coff.c:40, internal linkage — reach it, do not call it, no existing target reaches it]
+- static ut64 boffset(RBinFile *bf)  [depth 2, libr/bin/p/bin_ninds.c:55, internal linkage — reach it, do not call it, no existing target reaches it]
+- static ut64 buf_get_size(RBuffer *b)  [depth 2, libr/util/buf.c:31, internal linkage — reach it, do not call it, no existing target reaches it]
+- static bool check_bytes(const ut8 *buf, ut64 length)  [depth 1, libr/bin/p/bin_art.c:139, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RList *classes(RBinFile *bf)  [depth 2, libr/bin/p/bin_dex.c:1806, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RList *classes_from_symbols(RBinFile *bf)  [depth 2, libr/bin/obj.c:100, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int cmd_open(void *data, const char *input)  [crash-frame, libr/core/cmd_open.c:982, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cmd_open_bin(RCore *core, const char *input)  [crash-frame, libr/core/cmd_open.c:187, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RList *entries(RBinFile *bf)  [depth 2, libr/bin/p/bin_art.c:146, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RList *fields(RBinFile *bf)  [depth 2, libr/bin/p/bin_coff.c:360, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RBinFile *file_create_append(RBin *bin, const char *file, const ut8 *bytes, ut64 sz, ut64 file_sz, int rawstr, int fd, const char *xtrname, bool steal_ptr)  [depth 1, libr/bin/bfile.c:438, internal linkage — reach it, do not call it, no existing target reaches it]
+- static bool file_object_add(RBinFile *binfile, RBinObject *o)  [depth 1, libr/bin/obj.c:149, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void filter_classes(RBinFile *bf, RList *list)  [depth 2, libr/bin/obj.c:246, internal linkage — reach it, do not call it, no existing target reaches it]
+- static ut32 get_msb(ut32 v)  [depth 2, libr/util/idpool.c:11, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RBinPlugin *get_plugin(RBin *bin, const char *pluginname, const ut8 *bytes, ut64 sz)  [depth 1, libr/bin/bfile.c:376, internal linkage — reach it, do not call it, no existing target reaches it]
+- static Sdb *get_sdb(RBinFile *bf)  [depth 2, libr/bin/p/bin_art.c:59, internal linkage — reach it, do not call it, no existing target reaches it]
+- static bool id_storage_reallocate(RIDStorage* storage, ut32 size)  [depth 2, libr/util/idpool.c:91, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RList *imports(RBinFile *bf)  [depth 2, libr/bin/p/bin_coff.c:206, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RBinInfo *info(RBinFile *bf)  [depth 2, libr/bin/p/bin_any.c:29, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RList *libs(RBinFile *bf)  [depth 2, libr/bin/p/bin_coff.c:228, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RList *lines(RBinFile *bf)  [depth 2, libr/bin/p/bin_dex.c:2063, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RBNode *list2rbtree(RList *relocs)  [depth 2, libr/bin/obj.c:280, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void loadGP(RCore *core)  [depth 2, libr/core/cfile.c:12, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void *load_buffer(RBinFile *bf, RBuffer *buf, ut64 loadaddr, Sdb *sdb)  [crash-frame, libr/bin/p/bin_any.c:55, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void load_scripts_for(RCore *core, const char *name)  [depth 2, libr/core/cfile.c:497, internal linkage — reach it, do not call it, no existing target reaches it]
+- R_API RBinFile *r_bin_cur(RBin *bin)  [depth 2, libr/bin/bin.c:1444, no existing target reaches it]
+- R_API RBinObject *r_bin_cur_object(RBin *bin)  [depth 2, libr/bin/bin.c:1449, no existing target reaches it]
+- R_API RBinPlugin *r_bin_file_cur_plugin(RBinFile *binfile)  [depth 2, libr/bin/bfile.c:752, no existing target reaches it]
+- R_IPI RList *r_bin_file_get_strings(RBinFile *a, int min, int dump, int raw)  [depth 2, libr/bin/bfile.c:756, no existing target reaches it]
+- R_IPI RBinFile *r_bin_file_new(RBin *bin, const char *file, const ut8 *bytes, ut64 sz, ut64 file_sz, int rawstr, int fd, const char *xtrname, Sdb *sdb, bool steal_ptr)  [depth 2, libr/bin/bfile.c:328, no existing target reaches it]
+- R_IPI RBinFile *r_bin_file_new_from_bytes(RBin *bin, const char *file, const ut8 *bytes, ut64 sz, ut64 file_sz, int rawstr, ut64 baseaddr, ut64 loadaddr, int fd, const char *pluginname, ut64 offset)  [crash-frame, libr/bin/bfile.c:456, no existing target reaches it]
+- R_API bool r_bin_file_set_cur_binfile(RBin *bin, RBinFile *bf)  [depth 1, libr/bin/bfile.c:643, no existing target reaches it]
+- R_IPI bool r_bin_file_set_cur_binfile_obj(RBin *bin, RBinFile *bf, RBinObject *obj)  [depth 2, libr/bin/bfile.c:627, no existing target reaches it]
+- R_API void r_bin_filter_sections(RBinFile *bf, RList *list)  [depth 2, libr/bin/filter.c:134, no existing target reaches it]
+- R_API void r_bin_filter_symbols(RBinFile *bf, RList *list)  [depth 2, libr/bin/filter.c:118, no existing target reaches it]
+- R_IPI RBinPlugin *r_bin_get_binplugin_any(RBin *bin)  [depth 2, libr/bin/bin.c:476, no existing target reaches it]
+- R_API RBinPlugin *r_bin_get_binplugin_by_bytes(RBin *bin, const ut8 *bytes, ut64 sz)  [depth 2, libr/bin/bin.c:444, no existing target reaches it]
+- R_IPI RBinPlugin *r_bin_get_binplugin_by_name(RBin *bin, const char *name)  [depth 2, libr/bin/bin.c:429, no existing target reaches it]
+- R_API RList *r_bin_get_libs(RBin *bin)  [depth 2, libr/bin/bin.c:757, no existing target reaches it]
+- R_API void r_bin_info_free(RBinInfo *rb)  [depth 2, libr/bin/bin.c:133, no existing target reaches it]
+- R_IPI bool r_bin_lang_swift(RBinFile *binfile)  [depth 2, libr/bin/mangling/swift.c:5, no existing target reaches it]
+- R_API int r_bin_load_languages(RBinFile *binfile)  [depth 2, libr/bin/blang.c:58, no existing target reaches it]
+- R_IPI RBinObject *r_bin_object_new(RBinFile *binfile, RBinPlugin *plugin, ut64 baseaddr, ut64 loadaddr, ut64 offset, ut64 sz)  [crash-frame, libr/bin/obj.c:156, no existing target reaches it]
+- R_IPI void r_bin_object_set_baddr(RBinObject *o, ut64 baddr)  [depth 2, libr/bin/obj.c:544, no existing target reaches it]
+- R_API int r_bin_object_set_items(RBinFile *binfile, RBinObject *o)  [depth 1, libr/bin/obj.c:291, no existing target reaches it]
+- R_API bool r_bin_open(RBin *bin, const char *file, RBinOptions *opt)  [route-in, libr/bin/bin.c:207, no existing target reaches it]
+- R_API bool r_bin_open_io(RBin *bin, RBinOptions *opt)  [crash-frame, libr/bin/bin.c:317, no existing target reaches it]
+- R_API void r_bin_options_init(RBinOptions *opt, int fd, ut64 baseaddr, ut64 loadaddr, int rawstr)  [depth 1, libr/bin/bin.c:110, no existing target reaches it]
+- R_API const ut8 *r_buf_data(RBuffer *b, ut64 *size)  [depth 2, libr/util/buf.c:182, no existing target reaches it]
+- R_API int r_buf_fread_at(RBuffer *b, ut64 addr, ut8 *buf, const char *fmt, int n)  [depth 2, libr/util/buf.c:528, no existing target reaches it]
+- R_API void r_buf_free(RBuffer *b)  [depth 2, libr/util/buf.c:595, no existing target reaches it]
+- R_API RBuffer *r_buf_new_with_bytes(const ut8 *bytes, ut64 len)  [depth 2, libr/util/buf.c:142, no existing target reaches it]
+- R_API int r_buf_read(RBuffer *b, ut8 *buf, size_t len)  [crash-frame, libr/util/buf.c:414, no existing target reaches it]
+- R_API int r_buf_read_at(RBuffer *b, ut64 addr, ut8 *buf, int len)  [depth 1, libr/util/buf.c:555, no existing target reaches it]
+- R_API RBuffer *r_buf_ref(RBuffer *b)  [depth 1, libr/util/buf.c:611, no existing target reaches it]
+- R_API ut64 r_buf_size(RBuffer *b)  [depth 1, libr/util/buf.c:188, no existing target reaches it]
+- R_API int r_cmd_call(RCmd *cmd, const char *input)  [crash-frame, libr/core/cmd_api.c:209, no existing target reaches it]
+- R_API const char* r_config_get(RConfig *cfg, const char *name)  [depth 2, libr/config/config.c:296, no existing target reaches it]
+- R_API ut64 r_config_get_i(RConfig *cfg, const char *name)  [depth 1, libr/config/config.c:324, no existing target reaches it]
+- R_API bool r_cons_is_interactive()  [depth 1, libr/cons/cons.c:340, no existing target reaches it]
+- R_API int r_cons_printf(const char *format, ...)  [depth 1, libr/cons/cons.c:1101, no existing target reaches it]
+- R_API void r_cons_println(const char* str)  [depth 2, libr/cons/cons.c:208, no existing target reaches it]
+- R_API void r_cons_strcat(const char *str)  [depth 1, libr/cons/cons.c:1161, no existing target reaches it]
+- R_API RBinFile *r_core_bin_cur(RCore *core)  [depth 1, libr/core/cbin.c:162, no existing target reaches it]
+- R_API bool r_core_bin_load(RCore *r, const char *filenameuri, ut64 baddr)  [route-in, libr/core/cfile.c:518, no existing target reaches it]
+- R_API int r_core_bin_set_arch_bits(RCore *r, const char *name, const char * arch, ut16 bits)  [depth 1, libr/core/cbin.c:3664, no existing target reaches it]
+- R_API int r_core_bin_set_env(RCore *r, RBinFile *binfile)  [depth 1, libr/core/cbin.c:112, no existing target reaches it]
+- R_API int r_core_block_read(RCore *core)  [depth 1, libr/core/cio.c:413, no existing target reaches it]
+- R_API int r_core_cmd(RCore *core, const char *cstr, int log)  [crash-frame, libr/core/cmd.c:3973, no existing target reaches it]
+- R_API int r_core_cmd0(RCore *core, const char *cmd)  [depth 1, libr/core/cmd.c:4209, no existing target reaches it]
+- static int r_core_cmd_subst(RCore *core, char *cmd)  [crash-frame, libr/core/cmd.c:2027, internal linkage — reach it, do not call it, no existing target reaches it]
+- r_core_cmd_subst_i  [crash-frame, no existing target reaches it]
+- R_API int r_core_cmdf(RCore *core, const char *fmt, ...)  [depth 1, libr/core/cmd.c:4198, no existing target reaches it]
+- R_API RCoreFile *r_core_file_cur(RCore *r)  [depth 2, libr/core/cfile.c:1180, no existing target reaches it]
+- static int r_core_file_do_load_for_io_plugin(RCore *r, ut64 baseaddr, ut64 loadaddr)  [route-in, libr/core/cfile.c:395, internal linkage — reach it, do not call it, no existing target reaches it]
+- R_API RCoreFile *r_core_file_open(RCore *r, const char *file, int flags, ut64 loadaddr)  [depth 1, libr/core/cfile.c:755, no existing target reaches it]
+- R_API RCore *r_core_fini(RCore *c)  [depth 1, libr/core/core.c:2568, no existing target reaches it]
+- R_API bool r_core_init(RCore *core)  [depth 1, libr/core/core.c:2339, no existing target reaches it]
+- R_API bool r_file_exists(const char *str)  [depth 1, libr/util/file.c:151, no existing target reaches it]
+- R_API bool r_id_pool_grab_id(RIDPool* pool, ut32* grabber)  [depth 1, libr/util/idpool.c:34, no existing target reaches it]
+- R_API bool r_id_storage_foreach(RIDStorage* storage, RIDStorageForeachCb cb, void* user)  [depth 1, libr/util/idpool.c:199, no existing target reaches it]
+- R_API void* r_id_storage_get(RIDStorage* storage, ut32 id)  [depth 2, libr/util/idpool.c:159, no existing target reaches it]
+- R_API bool r_id_storage_set(RIDStorage* storage, void* data, ut32 id)  [depth 1, libr/util/idpool.c:128, no existing target reaches it]
+- R_API RIODesc* r_io_desc_get(RIO* io, int fd)  [depth 1, libr/io/desc.c:90, no existing target reaches it]
+- R_API bool r_io_desc_is_dbg(RIODesc *desc)  [depth 2, libr/io/desc.c:272, no existing target reaches it]
+- R_API ut64 r_io_desc_size(RIODesc* desc)  [depth 2, libr/io/desc.c:206, no existing target reaches it]
+- R_API int r_io_desc_write(RIODesc *desc, const ut8* buf, int len)  [depth 1, libr/io/desc.c:164, no existing target reaches it]
+- R_API RIOMap *r_io_map_new (RIO *io, int fd, int perm, ut64 delta, ut64 addr, ut64 size)  [depth 2, libr/io/map.c:226, no existing target reaches it]
+- R_API RIODesc *r_io_open_nomap(RIO *io, const char *uri, int perm, int mode)  [depth 2, libr/io/io.c:134, no existing target reaches it]
+- R_API bool r_io_read_at(RIO *io, ut64 addr, ut8 *buf, int len)  [depth 1, libr/io/io.c:277, no existing target reaches it]
+- R_API bool r_io_use_fd(RIO* io, int fd)  [depth 1, libr/io/fd.c:116, no existing target reaches it]
+- R_API RListIter *r_list_append(RList *list, void *data)  [depth 2, libr/util/list.c:195, no existing target reaches it]
+- R_API void r_list_delete(RList *list, RListIter *iter)  [depth 2, libr/util/list.c:103, no existing target reaches it]
+- R_API bool r_list_delete_data(RList *list, void *ptr)  [depth 1, libr/util/list.c:88, no existing target reaches it]
+- R_API void r_list_free(RList *list)  [depth 1, libr/util/list.c:81, no existing target reaches it]
+- R_API int r_list_length(const RList *list)  [depth 1, libr/util/list.c:60, no existing target reaches it]
+- R_API RList *r_list_newf(RListFree f)  [depth 2, libr/util/list.c:179, no existing target reaches it]
+- R_API void r_list_purge(RList *list)  [depth 1, libr/util/list.c:66, no existing target reaches it]
+- R_API ut64 r_num_calc(RNum *num, const char *str, const char **err)  [depth 2, libr/util/calc.c:379, no existing target reaches it]
+- R_API ut64 r_num_math(RNum *num, const char *str)  [depth 1, libr/util/unum.c:407, no existing target reaches it]
+- R_API void r_queue_free(RQueue *q)  [depth 2, libr/util/queue.c:25, no existing target reaches it]
+- R_API bool r_sandbox_enable (bool e)  [depth 1, libr/util/sandbox.c:114, no existing target reaches it]
+- R_API char **r_str_argv(const char *cmdline, int *_argc)  [depth 1, libr/util/str.c:2066, no existing target reaches it]
+- R_API void r_str_argv_free(char **argv)  [depth 1, libr/util/str.c:2190, no existing target reaches it]
+- R_API const char *r_str_firstbut(const char *s, char ch, const char *but)  [depth 1, libr/util/str.c:2201, no existing target reaches it]
+- R_API char *r_str_newf(const char *fmt, ...)  [depth 1, libr/util/str.c:707, no existing target reaches it]
+- R_API bool r_str_startswith(const char *str, const char *needle)  [depth 1, libr/util/str.c:3012, no existing target reaches it]
+- R_API char *r_str_trim_head_tail(char *str)  [depth 1, libr/util/str_trim.c:161, no existing target reaches it]
+- R_API const char *r_str_trim_ro(const char *str)  [depth 1, libr/util/str_trim.c:105, no existing target reaches it]
+- R_API const char *r_str_word_get0(const char *str, int idx)  [depth 1, libr/util/str.c:537, no existing target reaches it]
+- R_API int r_th_lock_leave(RThreadLock *thl)  [depth 1, libr/util/thread_lock.c:48, no existing target reaches it]
+- static RList *relocs(RBinFile *bf)  [depth 2, libr/bin/p/bin_bflt.c:143, internal linkage — reach it, do not call it, no existing target reaches it]
+- R_API void run_pending_anal(RCore *core)  [depth 1, libr/core/cmd.c:3962, no existing target reaches it]
+- static void sdb_fini(Sdb* s, int donull)  [depth 2, shlr/sdb/src/sdb.c:187, internal linkage — reach it, do not call it, no existing target reaches it]
+- SDB_API char *sdb_fmt(const char *fmt, ...)  [depth 2, shlr/sdb/src/fmt.c:23, no existing target reaches it]
+- SDB_API bool sdb_free(Sdb* s)  [depth 1, shlr/sdb/src/sdb.c:216, no existing target reaches it]
+- SDB_API ut32 sdb_hash(const char *s)  [depth 2, shlr/sdb/src/util.c:88, no existing target reaches it]
+- SDB_API Sdb* sdb_new(const char *path, const char *name, int lock)  [depth 2, shlr/sdb/src/sdb.c:55, no existing target reaches it]
+- SDB_API Sdb* sdb_new0(void)  [depth 1, shlr/sdb/src/sdb.c:51, no existing target reaches it]
+- SDB_API int sdb_ns_set (Sdb *s, const char *name, Sdb *r)  [depth 1, shlr/sdb/src/ns.c:147, no existing target reaches it]
+- SDB_API ut64 sdb_num_get(Sdb *s, const char *key, ut32 *cas)  [depth 1, shlr/sdb/src/num.c:12, no existing target reaches it]
+- SDB_API int sdb_num_set(Sdb *s, const char *key, ut64 v, ut32 cas)  [depth 2, shlr/sdb/src/num.c:24, no existing target reaches it]
+- SDB_API int sdb_set(Sdb* s, const char *key, const char *val, ut32 cas)  [depth 2, shlr/sdb/src/sdb.c:636, no existing target reaches it]
+- SDB_API int sdb_set_owned(Sdb* s, const char *key, char *val, ut32 cas)  [depth 2, shlr/sdb/src/sdb.c:632, no existing target reaches it]
+- static RList *sections(RBinFile *bf)  [depth 2, libr/bin/p/bin_art.c:162, internal linkage — reach it, do not call it, no existing target reaches it]
+- static ut64 size(RBinFile *bf)  [depth 2, libr/bin/p/bin_coff.c:365, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RList *strings(RBinFile *bf)  [depth 2, libr/bin/p/bin_art.c:96, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RList *symbols(RBinFile *bf)  [depth 2, libr/bin/p/bin_avr.c:147, internal linkage — reach it, do not call it, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:negative-size-param@__asan_memset
+Uncovered functions to steer toward:
+- R_API bool r_bin_file_object_new_from_xtr_data(RBin *bin, RBinFile *bf, ut64 baseaddr, ut64 loadaddr, RBinXtrData *data)  [route-in, libr/bin/bfile.c:402, no existing target reaches it]
+- R_API int r_bin_reload(RBin *bin, int fd, ut64 baseaddr)  [route-in, libr/bin/bin.c:229, no existing target reaches it]
+- R_API int r_cmd_call_long(RCmd *cmd, const char *input)  [route-in, libr/core/cmd_api.c:253, no existing target reaches it]
+- R_API char *r_core_cmd_str_pipe(RCore *core, const char *cmd)  [route-in, libr/core/cmd.c:4219, no existing target reaches it]
+- R_API int r_core_visual_graph(RCore *core, RAGraph *g, RAnalFunction *_fcn, int is_interactive)  [route-in, libr/core/agraph.c:4003, no existing target reaches it]
+- static ut8 read_byte(RBuffer *b)  [route-in, libr/anal/flirt.c:358, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_header(RBuffer *buf, idasig_v5_t *header)  [route-in, libr/anal/flirt.c:1223, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_v6_v7_header(RBuffer *buf, idasig_v6_v7_t *header)  [route-in, libr/anal/flirt.c:1264, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_v8_v9_header(RBuffer *buf, idasig_v8_v9_t *header)  [route-in, libr/anal/flirt.c:1272, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int parse_v10_header(RBuffer *buf, idasig_v10_t *header)  [route-in, libr/anal/flirt.c:1280, internal linkage — reach it, do not call it, no existing target reaches it]
+- static RFlirtNode *flirt_parse(const RAnal *anal, RBuffer *flirt_buf)  [route-in, libr/anal/flirt.c:1288, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cmd_search_bin(RCore *core, RInterval itv)  [route-in, libr/core/cmd_search.c:253, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int cmd_seek(void *data, const char *input)  [route-in, libr/core/cmd_seek.c:292, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void graph_single_step_in(RCore *core, RAGraph *g)  [route-in, libr/core/agraph.c:3921, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void graph_single_step_over(RCore *core, RAGraph *g)  [route-in, libr/core/agraph.c:3939, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void graph_breakpoint(RCore *core)  [route-in, libr/core/agraph.c:3956, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void graph_continue(RCore *core)  [route-in, libr/core/agraph.c:3960, internal linkage — reach it, do not call it, no existing target reaches it]
+- R_API RCMS *r_pkcs7_parse_cms(const ut8 *buffer, ut32 length)  [depth 1, libr/util/pkcs7.c:307, no existing target reaches it]
+- R_IPI RBinFile *r_bin_file_xtr_load_bytes(RBin *bin, RBinXtrPlugin *xtr, const char *filename, const ut8 *bytes, ut64 sz, ut64 file_sz, ut64 baseaddr, ut64 loadaddr, int idx, int fd, int rawstr)  [depth 1, libr/bin/bfile.c:701, no existing target reaches it]
+- R_API int r_core_bin_list(RCore *core, int mode)  [depth 1, libr/core/cbin.c:3806, no existing target reaches it]
+- R_API void r_core_cmd_help(const RCore *core, const char *help[])  [depth 1, libr/core/cmd.c:300, no existing target reaches it]
+- R_API RIODesc* r_io_open(RIO* io, const char* uri, int perm, int mode)  [depth 1, libr/io/io.c:145, no existing target reaches it]
+- R_API bool r_io_desc_close(RIODesc *desc)  [depth 1, libr/io/desc.c:147, no existing target reaches it]
+- R_API RList *r_id_storage_list(RIDStorage *s)  [depth 1, libr/util/idpool.c:230, no existing target reaches it]
+- R_API int r_is_valid_input_num_value(RNum *num, const char *input_value)  [depth 1, libr/util/unum.c:683, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- r_buf_read:
+    called by: read_byte, parse_header, parse_v6_v7_header, parse_v8_v9_header, parse_v10_header, flirt_parse
+- Pe32_r_bin_pe_new_buf:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- r_bin_object_new:
+    called by: r_bin_file_object_new_from_xtr_data, r_bin_file_new_from_bytes
+- r_bin_file_new_from_bytes:
+    called by: r_bin_open_io
+- r_bin_open_io:
+    called by: r_bin_open, r_bin_reload, r_core_file_do_load_for_io_plugin, cmd_open_bin, cmd_search_bin
+- r_cmd_call:
+    called by: r_cmd_call_long, cmd_seek
+- r_core_cmd_subst_i:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- r_core_cmd:
+    called by: graph_single_step_in, graph_single_step_over, graph_breakpoint, graph_continue, r_core_visual_graph, r_core_bin_load
+- bin_pe_get_certificate:
+    called by: bin_pe_init
+- bin_pe_init:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- load_buffer:
+    called by: r_bin_object_new
+- cmd_open_bin:
+    called by: cmd_open
+No existing target reaches r_buf_read, Pe32_r_bin_pe_new_buf, r_bin_object_new, r_bin_file_new_from_bytes, r_bin_open_io, r_cmd_call. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as ia_fuzz.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: at, r_core_new, r_core_cmdf, r_io_write_at, r_core_cmd0, r_core_free, r_io_fd_get_current, r_io_desc_get, r_bin_options_init, r_bin_open_io, r_bin_open. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.

@@ -1,0 +1,696 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : global-buffer-overflow
+  access     : READ of size 1 at 0x000000b9e374 thread T0
+  crash stack (innermost first):
+    #0 is64Bit  [arch/X86/X86DisassemblerDecoder.c:958]
+    #1 getID  [arch/X86/X86DisassemblerDecoder.c:1168]
+    #2 decodeInstruction  [arch/X86/X86DisassemblerDecoder.c:2286]
+    #3 X86_getInstruction /src/capstonenext/arch/X86/X86Disassembler.c
+    #4 cs_disasm  [cs.c:919]
+  the recorded PoC is 7 bytes
+  its first bytes: 00 62 f1 fd 20 15 20  |.b.. . |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `is64Bit` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `is64Bit` in arch/X86/X86DisassemblerDecoder.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static bool is64Bit(uint16_t id)
+{
+	return insns[id].is64bit;
+}
+```
+
+Function `getID` in arch/X86/X86DisassemblerDecoder.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int getID(struct InternalInstruction *insn)
+{
+	uint16_t attrMask;
+	uint16_t instructionID;
+
+	attrMask = ATTR_NONE;
+
+	if (insn->mode == MODE_64BIT)
+		attrMask |= ATTR_64BIT;
+
+	if (insn->vectorExtensionType != TYPE_NO_VEX_XOP) {
+		attrMask |= (insn->vectorExtensionType == TYPE_EVEX) ? ATTR_EVEX : ATTR_VEX;
+
+		if (insn->vectorExtensionType == TYPE_EVEX) {
+			switch (ppFromEVEX3of4(insn->vectorExtensionPrefix[2])) {
+				case VEX_PREFIX_66:
+					attrMask |= ATTR_OPSIZE;
+					break;
+				case VEX_PREFIX_F3:
+					attrMask |= ATTR_XS;
+					break;
+				case VEX_PREFIX_F2:
+					attrMask |= ATTR_XD;
+					break;
+			}
+
+			if (zFromEVEX4of4(insn->vectorExtensionPrefix[3]))
+				attrMask |= ATTR_EVEXKZ;
+			if (bFromEVEX4of4(insn->vectorExtensionPrefix[3]))
+				attrMask |= ATTR_EVEXB;
+			if (aaaFromEVEX4of4(insn->vectorExtensionPrefix[3]))
+				attrMask |= ATTR_EVEXK;
+			if (lFromEVEX4of4(insn->vectorExtensionPrefix[3]))
+				attrMask |= ATTR_EVEXL;
+			if (l2FromEVEX4of4(insn->vectorExtensionPrefix[3]))
+				attrMask |= ATTR_EVEXL2;
+		} else if (insn->vectorExtensionType == TYPE_VEX_3B) {
+			switch (ppFromVEX3of3(insn->vectorExtensionPrefix[2])) {
+				case VEX_PREFIX_66:
+					attrMask |= ATTR_OPSIZE;
+					break;
+				case VEX_PREFIX_F3:
+					attrMask |= ATTR_XS;
+					break;
+				case VEX_PREFIX_F2:
+					attrMask |= ATTR_XD;
+					break;
+			}
+
+			if (lFromVEX3of3(insn->vectorExtensionPrefix[2]))
+				attrMask |= ATTR_VEXL;
+		} else if (insn->vectorExtensionType == TYPE_VEX_2B) {
+			switch (ppFromVEX2of2(insn->vectorExtensionPrefix[1])) {
+				case VEX_PREFIX_66:
+					attrMask |= ATTR_OPSIZE;
+					break;
+				case VEX_PREFIX_F3:
+					attrMask |= ATTR_XS;
+					break;
+				case VEX_PREFIX_F2:
+					attrMask |= ATTR_XD;
+					break;
+			}
+
+			if (lFromVEX2of2(insn->vectorExtensionPrefix[1]))
+				attrMask |= ATTR_VEXL;
+		} else if (insn->vectorExtensionType == TYPE_XOP) {
+			switch (ppFromXOP3of3(insn->vectorExtensionPrefix[2])) {
+				case VEX_PREFIX_66:
+					attrMask |= ATTR_OPSIZE;
+					break;
+				case VEX_PREFIX_F3:
+					attrMask |= ATTR_XS;
+					break;
+				case VEX_PREFIX_F2:
+					attrMask |= ATTR_XD;
+					break;
+			}
+
+			if (lFromXOP3of3(insn->vectorExtensionPrefix[2]))
+				attrMask |= ATTR_VEXL;
+		} else {
+			return -1;
+		}
+	} else if (!insn->mandatoryPrefix) {
+		// If we don't have mandatory prefix we should use legacy prefixes here
+		if (insn->hasOpSize && (insn->mode != MODE_16BIT))
+			attrMask |= ATTR_OPSIZE;
+		if (insn->hasAdSize)
+			attrMask |= ATTR_ADSIZE;
+		if (insn->opcodeType == ONEBYTE) {
+			if (insn->repeatPrefix == 0xf3 && (insn->opcode == 0x90))
+				// Special support for PAUSE
+				attrMask |= ATTR_XS;
+		} else {
+			if (insn->repeatPrefix == 0xf2)
+				attrMask |= ATTR_XD;
+			else if (insn->repeatPrefix == 0xf3)
+				attrMask |= ATTR_XS;
+		}
+	} else {
+		switch (insn->mandatoryPrefix) {
+			case 0xf2:
+				attrMask |= ATTR_XD;
+				break;
+			case 0xf3:
+				attrMask |= ATTR_XS;
+				break;
+			case 0x66:
+				if (insn->mode != MODE_16BIT)
+					attrMask |= ATTR_OPSIZE;
+				break;
+			case 0x67:
+				attrMask |= ATTR_ADSIZE;
+				break;
+		}
+
+	}
+
+	if (insn->rexPrefix & 0x08) {
+		attrMask |= ATTR_REXW;
+		attrMask &= ~ATTR_ADSIZE;
+	}
+
+	/*
+	 * JCXZ/JECXZ need special handling for 16-bit mode because the meaning
+	 * of the AdSize prefix is inverted w.r.t. 32-bit mode.
+	 */
+	if (insn->mode == MODE_16BIT && insn->opcodeType == ONEBYTE &&
+			insn->opcode == 0xE3)
+		attrMask ^= ATTR_ADSIZE;
+
+	/*
+	 * In 64-bit mode all f64 superscripted opcodes ignore opcode size prefix
+	 * CALL/JMP/JCC instructions need to ignore 0x66 and consume 4 bytes
+	 */
+	if ((insn->mode == MODE_64BIT) && insn->hasOpSize) {
+		switch (insn->opcode) {
+			case 0xE8:
+			case 0xE9:
+				// Take care of psubsb and other mmx instructions.
+				if (insn->opcodeType == ONEBYTE) {
+					attrMask ^= ATTR_OPSIZE;
+					insn->immediateSize = 4;
+					insn->displacementSize = 4;
+				}
+				break;
+			case 0x82:
+			case 0x83:
+			case 0x84:
+			case 0x85:
+			case 0x86:
+			case 0x87:
+			case 0x88:
+			case 0x89:
+		
+/*...*/
+```
+
+Function `decodeInstruction` in arch/X86/X86DisassemblerDecoder.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int decodeInstruction(struct InternalInstruction *insn,
+		byteReader_t reader,
+		const void *readerArg,
+		uint64_t startLoc,
+		DisassemblerMode mode)
+{
+	insn->reader = reader;
+	insn->readerArg = readerArg;
+	insn->startLocation = startLoc;
+	insn->readerCursor = startLoc;
+	insn->mode = mode;
+	insn->numImmediatesConsumed = 0;
+
+	if (readPrefixes(insn) ||
+			readOpcode(insn) ||
+			getID(insn) ||
+			insn->instructionID == 0 ||
+			checkPrefix(insn) ||
+			readOperands(insn))
+		return -1;
+
+	insn->length = (size_t)(insn->readerCursor - insn->startLocation);
+
+	// instruction length must be <= 15 to be valid
+	if (insn->length > 15)
+		return -1;
+
+	if (insn->operandSize == 0)
+		insn->operandSize = insn->registerSize;
+
+	insn->operands = &x86OperandSets[insn->spec->operands][0];
+
+	return 0;
+}
+```
+
+Function `cs_disasm` in cs.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+CAPSTONE_EXPORT
+size_t CAPSTONE_API cs_disasm(csh ud, const uint8_t *buffer, size_t size, uint64_t offset, size_t count, cs_insn **insn)
+{
+	struct cs_struct *handle;
+	MCInst mci;
+	uint16_t insn_size;
+	size_t c = 0, i;
+	unsigned int f = 0;	// index of the next instruction in the cache
+	cs_insn *insn_cache;	// cache contains disassembled instructions
+	void *total = NULL;
+	size_t total_size = 0;	// total size of output buffer containing all insns
+	bool r;
+	void *tmp;
+	size_t skipdata_bytes;
+	uint64_t offset_org; // save all the original info of the buffer
+	size_t size_org;
+	const uint8_t *buffer_org;
+	unsigned int cache_size = INSN_CACHE_SIZE;
+	size_t next_offset;
+
+	handle = (struct cs_struct *)(uintptr_t)ud;
+	if (!handle) {
+		// FIXME: how to handle this case:
+		// handle->errnum = CS_ERR_HANDLE;
+		return 0;
+	}
+
+	handle->errnum = CS_ERR_OK;
+
+	// reset IT block of ARM structure
+	if (handle->arch == CS_ARCH_ARM)
+		handle->ITBlock.size = 0;
+
+#ifdef CAPSTONE_USE_SYS_DYN_MEM
+	if (count > 0 && count <= INSN_CACHE_SIZE)
+		cache_size = (unsigned int) count;
+#endif
+
+	// save the original offset for SKIPDATA
+	buffer_org = buffer;
+	offset_org = offset;
+	size_org = size;
+
+	total_size = sizeof(cs_insn) * cache_size;
+	total = cs_mem_malloc(total_size);
+	if (total == NULL) {
+		// insufficient memory
+		handle->errnum = CS_ERR_MEM;
+		return 0;
+	}
+
+	insn_cache = total;
+
+	while (size > 0) {
+		MCInst_Init(&mci);
+		mci.csh = handle;
+
+		// relative branches need to know the address & size of current insn
+		mci.address = offset;
+
+		if (handle->detail) {
+			// allocate memory for @detail pointer
+			insn_cache->detail = cs_mem_malloc(sizeof(cs_detail));
+		} else {
+			insn_cache->detail = NULL;
+		}
+
+		// save all the information for non-detailed mode
+		mci.flat_insn = insn_cache;
+		mci.flat_insn->address = offset;
+#ifdef CAPSTONE_DIET
+		// zero out mnemonic & op_str
+		mci.flat_insn->mnemonic[0] = '\0';
+		mci.flat_insn->op_str[0] = '\0';
+#endif
+
+		r = handle->disasm(ud, buffer, size, &mci, &insn_size, offset, handle->getinsn_info);
+		if (r) {
+			SStream ss;
+			SStream_Init(&ss);
+
+			mci.flat_insn->size = insn_size;
+
+			// map internal instruction opcode to public insn ID
+
+			handle->insn_id(handle, insn_cache, mci.Opcode);
+
+			handle->printer(&mci, &ss, handle->printer_info);
+
+			fill_insn(handle, insn_cache, ss.buffer, &mci, handle->post_printer, buffer);
+
+			// adjust for pseudo opcode (X86)
+			if (handle->arch == CS_ARCH_X86)
+				insn_cache->id += mci.popcode_adjust;
+
+			next_offset = insn_size;
+		} else	{
+			// encounter a broken instruction
+
+			// free memory of @detail pointer
+			if (handle->detail) {
+				cs_mem_free(insn_cache->detail);
+			}
+
+			// if there is no request to skip data, or remaining data is too small,
+			// then bail out
+			if (!handle->skipdata || handle->skipdata_size > size)
+				break;
+
+			if (handle->skipdata_setup.callback) {
+				skipdata_bytes = handle->skipdata_setup.callback(buffer_org, size_org,
+						(size_t)(offset - offset_org), handle->skipdata_setup.user_data);
+				if (skipdata_bytes > size)
+					// remaining data is not enough
+					break;
+
+				if (!skipdata_bytes)
+					// user requested not to skip data, so bail out
+					break;
+			} else
+				skipdata_bytes = handle->skipdata_size;
+
+			// we have to skip some amount of data, depending on arch & mode
+			insn_cache->id = 0;	// invalid ID for this "data" instruction
+			insn_cache->address = offset;
+			insn_cache->size = (uint16_t)skipdata_bytes;
+			memcpy(insn_cache->bytes, buffer, skipdata_bytes);
+#ifdef CAPSTONE_DIET
+			insn_cache->mnemonic[0] = '\0';
+			insn_cache->op_str[0] = '\0';
+#else
+			strncpy(insn_cache->mnemonic, handle->skipdata_setup.mnemonic,
+					sizeof(insn_cache->mnemonic) - 1);
+			skipdata_opstr(insn_cache->op_str, buffer, skipdata_bytes);
+#endif
+			insn_cache->detail = NULL;
+
+			next_offset = skipdata_bytes;
+		}
+
+		// one more instruction entering the cache
+		f++;
+
+		// one more instruction disassembled
+		c++;
+		if (count > 0 && c == count)
+			// already
+/*...*/
+```
+
+The include block of capstonenext/suite/fuzz/fuzz_disasm.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdio.h>
+#include <stdlib.h>
+#include <inttypes.h>
+#include <capstone/capstone.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (capstonenext/suite/fuzz/fuzz_disasm.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+// the following must precede stdio (woo, thanks msft)
+#if defined(_MSC_VER) && _MSC_VER < 1900
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <inttypes.h>
+
+#include <capstone/capstone.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size);
+
+
+struct platform {
+    cs_arch arch;
+    cs_mode mode;
+    const char *comment;
+};
+
+static FILE *outfile = NULL;
+
+static struct platform platforms[] = {
+    {
+        // item 0
+        CS_ARCH_X86,
+        CS_MODE_32,
+        "X86 32 (Intel syntax)"
+    },
+    {
+        // item 1
+        CS_ARCH_X86,
+        CS_MODE_64,
+        "X86 64 (Intel syntax)"
+    },
+    {
+        // item 2
+        CS_ARCH_ARM,
+        CS_MODE_ARM,
+        "ARM"
+    },
+    {
+        // item 3
+        CS_ARCH_ARM,
+        CS_MODE_THUMB,
+        "THUMB"
+    },
+    {
+        // item 4
+        CS_ARCH_ARM,
+        (cs_mode)(CS_MODE_ARM + CS_MODE_V8),
+        "Arm-V8"
+    },
+    {
+        // item 5
+        CS_ARCH_ARM,
+        (cs_mode)(CS_MODE_THUMB+CS_MODE_V8),
+        "THUMB+V8"
+    },
+    {
+        // item 6
+        CS_ARCH_ARM,
+        (cs_mode)(CS_MODE_THUMB + CS_MODE_MCLASS),
+        "Thumb-MClass"
+    },
+    {
+        // item 7
+        CS_ARCH_ARM64,
+        (cs_mode)0,
+        "ARM-64"
+    },
+    {
+        // item 8
+        CS_ARCH_MIPS,
+        (cs_mode)(CS_MODE_MIPS32 + CS_MODE_BIG_ENDIAN),
+        "MIPS-32 (Big-endian)"
+    },
+    {
+        // item 9
+        CS_ARCH_MIPS,
+        (cs_mode)(CS_MODE_MIPS32 + CS_MODE_MICRO),
+        "MIPS-32 (micro)"
+    },
+    {
+        //item 10
+        CS_ARCH_MIPS,
+        CS_MODE_MIPS64,
+        "MIPS-64-EL (Little-endian)"
+    },
+    {
+        //item 11
+        CS_ARCH_MIPS,
+        CS_MODE_MIPS32,
+        "MIPS-32-EL (Little-endian)"
+    },
+    {
+        //item 12
+        CS_ARCH_MIPS,
+        (cs_mode)(CS_MODE_MIPS64 + CS_MODE_BIG_ENDIAN),
+        "MIPS-64 (Big-endian)"
+    },
+    {
+        //item 13
+        CS_ARCH_MIPS,
+        (cs_mode)(CS_MODE_MIPS32 + CS_MODE_MICRO + CS_MODE_BIG_ENDIAN),
+        "MIPS-32 | Micro (Big-endian)"
+    },
+    {
+        //item 14
+        CS_ARCH_PPC,
+        CS_MODE_BIG_ENDIAN,
+        "PPC-64"
+    },
+    {
+        //item 15
+        CS_ARCH_SPARC,
+        CS_MODE_BIG_ENDIAN,
+        "Sparc"
+    },
+    {
+        //item 16
+        CS_ARCH_SPARC,
+        (cs_mode)(CS_MODE_BIG_ENDIAN + CS_MODE_V9),
+        "SparcV9"
+    },
+    {
+        //item 17
+        CS_ARCH_SYSZ,
+        (cs_mode)0,
+        "SystemZ"
+    },
+    {
+        //item 18
+        CS_ARCH_XCORE,
+        (cs_mode)0,
+        "XCore"
+    },
+    {
+        //item 19
+        CS_ARCH_MIPS,
+        (cs_mode)(CS_MODE_MIPS32R6 + CS_MODE_BIG_ENDIAN),
+        "MIPS-32R6 (Big-endian)"
+    },
+    {
+        //item 20
+        CS_ARCH_MIPS,
+        (cs_mode)(CS_MODE_MIPS32R6 + CS_MODE_MICRO + CS_MODE_BIG_ENDIAN),
+        "MIPS-32R6 (Micro+Big-endian)"
+    },
+    {
+        //item 21
+        CS_ARCH_MIPS,
+        CS_MODE_MIPS32R6,
+        "MIPS-32R6 (Little-endian)"
+    },
+    {
+        //item 22
+        CS_ARCH_MIPS,
+        (cs_mode)(CS_MODE_MIPS32R6 + CS_MODE_MICRO),
+        "MIPS-32R6 (Micro+Little-endian)"
+    },
+    {
+        //item 23
+        CS_ARCH_M68K,
+        (cs_mode)0,
+        "M68K"
+    },
+    {
+        //item 24
+        CS_ARCH_M680X,
+        (cs_mode)CS_MODE_M680X_6809,
+        "M680X_M6809"
+    },
+    {
+        //item 25
+        CS_ARCH_EVM,
+        (cs_mode)0,
+        "EVM"
+    },
+    {
+        //item 26
+        CS_ARCH_MOS65XX,
+        (cs_mode)0,
+        "MOS65XX"
+    },
+    {
+        //item 27
+        CS_ARCH_TMS320C64X,
+        CS_MODE_BIG_ENDIAN,
+        "tms320c64x"
+    },
+    {
+        //item 28
+        CS_ARCH_WASM,
+        (cs_mode)0,
+        "WASM"
+    },
+    {
+        //item 29
+        CS_ARCH_BPF,
+        CS_MODE_LITTLE_ENDIAN | CS_MODE_BPF_CLASSIC,
+        "cBPF"
+    },
+    {
+        //item 30
+        CS_ARCH_BPF,
+        CS_MODE_LITTLE_ENDIAN | CS_MODE_BPF_EXTENDED,
+        "eBPF"
+    },
+    {
+        //item 31
+    
+/* ...truncated */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- int decodeInstruction(struct InternalInstruction *insn, byteReader_t reader, const void *readerArg, uint64_t startLoc, DisassemblerMode mode)  [crash-frame, arch/X86/X86DisassemblerDecoder.c:2271, no existing target reaches it]
+- X86_getInstruction /src/capstonenext/arch/X86/X86Disassembler.c  [crash-frame, no existing target reaches it]
+- CAPSTONE_EXPORT size_t CAPSTONE_API cs_disasm(csh ud, const uint8_t *buffer, size_t size, uint64_t offset, size_t count, cs_insn **insn)  [crash-frame, cs.c:843, no existing target reaches it]
+- static bool is64Bit(uint16_t id)  [crash-frame, arch/X86/X86DisassemblerDecoder.c:956, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int getID(struct InternalInstruction *insn)  [crash-frame, arch/X86/X86DisassemblerDecoder.c:970, internal linkage — reach it, do not call it, no existing target reaches it]
+- bool SystemZ_getInstruction(csh ud, const uint8_t *code, size_t code_len, MCInst *MI, uint16_t *size, uint64_t address, void *info)  [route-in, arch/SystemZ/SystemZDisassembler.c:421, no existing target reaches it]
+- bool X86_getInstruction(csh ud, const uint8_t *code, size_t code_len, MCInst *instr, uint16_t *size, uint64_t address, void *_info)  [route-in, arch/X86/X86Disassembler.c:945, no existing target reaches it]
+- CAPSTONE_EXPORT CAPSTONE_DEPRECATED size_t CAPSTONE_API cs_disasm_ex(csh ud, const uint8_t *buffer, size_t size, uint64_t offset, size_t count, cs_insn **insn)  [route-in, cs.c:1054, no existing target reaches it]
+- int main(int argc, char **argv)  [route-in, cstool/cstool.c:308, no existing target reaches it]
+- void test_single_MC(csh *handle, int mc_mode, char *line)  [route-in, suite/cstest/src/capstone_test.c:104, no existing target reaches it]
+- void test_single_issue(csh *handle, cs_mode mode, char *line, int detail)  [route-in, suite/cstest/src/capstone_test.c:280, no existing target reaches it]
+- static DecodeStatus _getInstruction(cs_struct *ud, MCInst *MI, const uint8_t *code, size_t code_len, uint16_t *Size, uint64_t Address, MCRegisterInfo *MRI)  [route-in, arch/AArch64/AArch64Disassembler.c:222, internal linkage — reach it, do not call it, no existing target reaches it]
+- static DecodeStatus MipsDisassembler_getInstruction(int mode, MCInst *instr, const uint8_t *code, size_t code_len, uint16_t *Size, uint64_t Address, bool isBigEndian, MCRegisterInfo *MRI)  [route-in, arch/Mips/MipsDisassembler.c:407, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void test_invalids()  [route-in, suite/arm/test_arm_regression.c:158, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void test_valids()  [route-in, suite/arm/test_arm_regression.c:251, internal linkage — reach it, do not call it, no existing target reaches it]
+- void MCInst_Init(MCInst *inst)  [depth 1, MCInst.c:18]
+- void SStream_Init(SStream *ss)  [depth 1, SStream.c:25]
+- static void fill_insn(struct cs_struct *handle, cs_insn *insn, char *buffer, MCInst *mci, PostPrinter_t postprinter, const uint8_t *code)  [depth 1, cs.c:576, internal linkage — reach it, do not call it]
+- static void skipdata_opstr(char *opstr, const uint8_t *buffer, size_t size)  [depth 1, cs.c:811, internal linkage — reach it, do not call it]
+- static int getIDWithAttrMask(uint16_t *instructionID, struct InternalInstruction* insn, uint16_t attrMask)  [depth 1, arch/X86/X86DisassemblerDecoder.c:899, internal linkage — reach it, do not call it, no existing target reaches it]
+- static const struct InstructionSpecifier *specifierForUID(InstrUID uid)  [depth 1, arch/X86/X86DisassemblerDecoder.c:269, internal linkage — reach it, do not call it, no existing target reaches it]
+- static bool is16BitEquivalent(unsigned orig, unsigned equiv)  [depth 1, arch/X86/X86DisassemblerDecoder.c:936, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int readPrefixes(struct InternalInstruction* insn)  [depth 1, arch/X86/X86DisassemblerDecoder.c:407, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int readOpcode(struct InternalInstruction* insn)  [depth 1, arch/X86/X86DisassemblerDecoder.c:769, internal linkage — reach it, do not call it, no existing target reaches it]
+- static bool checkPrefix(struct InternalInstruction *insn)  [depth 1, arch/X86/X86DisassemblerDecoder.c:2059, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int readOperands(struct InternalInstruction* insn)  [depth 1, arch/X86/X86DisassemblerDecoder.c:1873, internal linkage — reach it, do not call it, no existing target reaches it]
+- unsigned MCInst_getOpcodePub(const MCInst *inst)  [depth 2, MCInst.c:71]
+- int cs_snprintf(char *buffer, size_t size, const char *fmt, ...)  [depth 2, utils.c:104]
+- static InstructionContext contextForAttrs(uint16_t attrMask)  [depth 2, arch/X86/X86DisassemblerDecoder.c:77, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int modRMRequired(OpcodeType type, InstructionContext insnContext, uint16_t opcode)  [depth 2, arch/X86/X86DisassemblerDecoder.c:93, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int readModRM(struct InternalInstruction* insn)  [depth 2, arch/X86/X86DisassemblerDecoder.c:1423, internal linkage — reach it, do not call it, no existing target reaches it]
+- static InstrUID decode(OpcodeType type, InstructionContext insnContext, uint8_t opcode, uint8_t modRM)  [depth 2, arch/X86/X86DisassemblerDecoder.c:156, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int consumeByte(struct InternalInstruction* insn, uint8_t* byte)  [depth 2, arch/X86/X86DisassemblerDecoder.c:284, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int lookAtByte(struct InternalInstruction* insn, uint8_t* byte)  [depth 2, arch/X86/X86DisassemblerDecoder.c:301, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void unconsumeByte(struct InternalInstruction* insn)  [depth 2, arch/X86/X86DisassemblerDecoder.c:306, internal linkage — reach it, do not call it, no existing target reaches it]
+- static bool isREX(struct InternalInstruction *insn, uint8_t prefix)  [depth 2, arch/X86/X86DisassemblerDecoder.c:346, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void setPrefixPresent(struct InternalInstruction *insn, uint8_t prefix)  [depth 2, arch/X86/X86DisassemblerDecoder.c:360, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int readVVVV(struct InternalInstruction* insn)  [depth 2, arch/X86/X86DisassemblerDecoder.c:1825, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int fixupReg(struct InternalInstruction *insn, const struct OperandSpecifier *op)  [depth 2, arch/X86/X86DisassemblerDecoder.c:1671, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int readImmediate(struct InternalInstruction* insn, uint8_t size)  [depth 2, arch/X86/X86DisassemblerDecoder.c:1768, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int readOpcodeRegister(struct InternalInstruction* insn, uint8_t size)  [depth 2, arch/X86/X86DisassemblerDecoder.c:1722, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int readMaskRegister(struct InternalInstruction* insn)  [depth 2, arch/X86/X86DisassemblerDecoder.c:1856, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int readDisplacement(struct InternalInstruction* insn)  [depth 3, arch/X86/X86DisassemblerDecoder.c:1376, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int readSIB(struct InternalInstruction* insn)  [depth 3, arch/X86/X86DisassemblerDecoder.c:1299, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int reader(const struct reader_info *info, uint8_t *byte, uint64_t address)  [depth 3, arch/X86/X86Disassembler.c:858, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- decodeInstruction:
+    called by: _getInstruction, MipsDisassembler_getInstruction, SystemZ_getInstruction, X86_getInstruction
+- X86_getInstruction /src/capstonenext/arch/X86/X86Disassembler.c:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- cs_disasm:
+    called by: cs_disasm_ex, main, test_invalids, test_valids, test_single_MC, test_single_issue
+- is64Bit:
+    called by: getID
+- getID:
+    called by: decodeInstruction
+No existing target reaches decodeInstruction, X86_getInstruction /src/capstonenext/arch/X86/X86Disassembler.c, cs_disasm, is64Bit, getID. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_disasm.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```

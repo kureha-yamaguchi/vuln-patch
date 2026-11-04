@@ -1,0 +1,274 @@
+## Bug A
+
+Project: kamailio  (original fuzz target fuzz_parse_msg)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 strncmp  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:480
+  #1 find_sdp_line_delimiter  /src/kamailio/src/core/parser/sdp/sdp_helpr_funcs.c:794
+  #2 parse_mixed_content  /src/kamailio/src/core/parser/sdp/sdp.c:636
+  #3 parse_sdp  /src/kamailio/src/core/parser/sdp/sdp.c:783
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6040000000f5 at pc 0x0000004ba24d bp 0x7f3fdc629430 sp 0x7f3fdc628bd0
+READ of size 1 at 0x6040000000f5 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x4ba24c in strncmp /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:480:3
+    #1 0x8670f5 in find_sdp_line_delimiter /src/kamailio/src/core/parser/sdp/sdp_helpr_funcs.c:794:11
+    #2 0x838aca in parse_mixed_content /src/kamailio/src/core/parser/sdp/sdp.c:636:8
+    #3 0x82b860 in parse_sdp /src/kamailio/src/core/parser/sdp/sdp.c:783:11
+    #4 0x56c0d8 in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:24:5
+    #5 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #6 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #7 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #8 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f59fb7e40b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #10 0x41fa3d in _start (/out/fuzz_parse_msg+0x41fa3d)
+
+DEDUP_TOKEN: strncmp--find_sdp_line_delimiter--parse_mixed_content
+0x6040000000f5 is located 0 bytes to the right of 37-byte region [0x6040000000d0,0x6040000000f5)
+allocated by thread T0 here:
+    #0 0x521efd in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x43a0a7 in operator new(unsigned long) (/out/fuzz_parse_msg+0x43a0a7)
+    #2 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #3 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #4 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7f59fb7e40b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+
+DEDUP_TOKEN: malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:480:3 in strncmp
+Shadow bytes around the buggy address:
+  0x0c087fff7fc0: 00 00 00 00 00 00 00 0
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): find_sdp_line_delimiter assumes at least delimiter.len readable bytes follow every '--' that ser_memmem finds. It calls strncmp(cp1+2, delimiter.s, delimiter.len) without checking that plimit-(cp1+2) >= delimiter.len, and the body is a raw, non-NUL-terminated slice of the message buffer. When the multipart body ends in '--' (the PoC's last two bytes), the comparison runs past the end of the buffer. The skip arithmetic in the same function (cp = cp1+2+delimiter.len) and in parse_mixed_content (eat_line(d1p+delimiter.len+2, ...)) make the same unchecked assumption that the delimiter plus 2 bytes always fit.
+  H1: find_next_sdp_line_delimiter — parse_mixed_content also calls find_next_sdp_line_delimiter on the same body with the same delimiter; the diff names find_sdp_line_delimiter but its sibling almost certainly contains the identical unb
+  H2: parse_mixed_content — eat_line(d1p + delimiter.len + 2, d2p - d1p - delimiter.len - 2) assumes delimiter.len+2 bytes exist after the delimiter line start; if the boundary line is at the very end, the pointer and the negati
+  H3: extract_body — The call graph lists extract_body as another caller of find_sdp_line_delimiter; it reaches the same helper with a body slice and delimiter, so the same end-of-buffer strncmp overrun applies through a 
+  H4: sdp_keep_codecs_by_name — sdpops module calls parse_sdp on an attacker-controlled msg; a multipart/mixed Content-Type with a boundary and a body ending in '--' routes into parse_mixed_content -> find_sdp_line_delimiter, hittin
+  H5: sca_call_is_held — sca module calls parse_sdp on the incoming message; with a multipart/mixed body it reaches the same vulnerable delimiter scan. A separate public entry means an incomplete fix at one call site leaves t
+  H6: ki_is_audio_on_hold — textops ki_is_audio_on_hold calls parse_sdp on arbitrary msg, reaching the multipart parser; also contains its own strncmp on sdp_stream->media which assumes media.len bytes are readable, a parallel u
+  H7: rtpengine_manage — rtpengine_manage calls parse_sdp(msg) for INVITE/ACK/etc when FL_SDP_BODY unset; a multipart/mixed body routes into the same delimiter scan via a widely-reachable module config function untouched by t
+  H8: rtpproxy_manage — rtpproxy_manage mirrors rtpengine_manage: it calls parse_sdp(msg) on SDP-carrying methods, so the same multipart overrun is reachable through this parallel module implementation the fix did not touch.
+  H9: first_invite_msg — mohqueue first_invite_msg calls parse_sdp(pmsg) when FL_SDP_BODY unset; a crafted multipart/mixed body reaches the same vulnerable scan via a module callback path not covered by the SDP fuzz target.
+  H10: qos_dialog_created_CB — qos module callback calls parse_sdp(msg) on INVITE requests; same multipart body triggers find_sdp_line_delimiter overrun through a dialog-callback path in a sibling file the fix did not touch.
+
+## Harness (vp_harness_10)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../parser/sdp/sdp.h"
+#include "../parser/parse_uri.c"
+#include "../parser/parse_hname2.h"
+#include "../parser/contact/parse_contact.h"
+#include "../parser/parse_refer_to.h"
+#include "../parser/parse_ppi_pai.h"
+#include "../parser/parse_privacy.h"
+#include "../parser/parse_diversion.h"
+
+/* Declarations for SDP line/field helpers that are NOT called by any
+ * accepted harness. These live in src/core/parser/sdp/sdp_helpr_funcs.c
+ * and are declared in the project's SDP helper header, reached through
+ * the sdp.h include chain. They all operate on a raw str body slice and
+ * rely on body->len bounding the readable memory -- the same root-cause
+ * assumption that find_sdp_line_delimiter violates. */
+char *find_sdp_line(char *p, char *plimit, char linechar);
+char *find_next_sdp_line(char *p, char *plimit, char linechar, char *defptr);
+char *find_first_sdp_line(char *pstart, char *plimit, char linechar, char *defptr);
+int extract_mediaip(str *body, str *mediaip, int *pf, char *line);
+int extract_media_attr(str *body, str *mediamedia, str *mediaport,
+		str *mediatransport, str *mediapayload, int *is_rtp);
+int extract_sess_version(str *oline, str *sess_version);
+int extract_bwidth(str *body, str *bwtype, str *bwwitdth);
+int extract_ptime(str *body, str *ptime);
+int extract_rtcp(str *body, str *rtcp);
+int extract_sendrecv_mode(str *body, str *sendrecv_mode, int *is_on_hold);
+
+int LLVMFuzzerInitialize(int *argc, char ***argv) {
+	ksr_hname_init_index();
+	return 0;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+	if(size < 2)
+		return 0;
+
+	/* Keep the PoC bytes-to-API mapping: the raw fuzz bytes become the
+	 * body slice, exactly as parse_sdp would hand a non-NUL-terminated
+	 * message-buffer slice to the SDP line/field helpers. We carve the
+	 * body WITHOUT a trailing NUL into a heap buffer so ASan has a hard
+	 * redzone immediately after body.len bytes -- this is what exposes
+	 * any helper that reads past body->len (the same assumption as the
+	 * terminal '--' overrun in find_sdp_line_delimiter). */
+	char *buf = (char *)malloc(size);
+	if(!buf)
+		return 0;
+	memcpy(buf, data, size);
+
+	str body;
+	body.s = buf;
+	body.len = (int)size;
+
+	char *plimit = buf + size;
+
+	/* Route 1: line scanning helpers over the raw slice. These walk from
+	 * p to plimit looking for linechar; a body whose contents push the
+	 * scan to the final byte with no terminator exercises the same
+	 * end-of-buffer read as the delimiter scan, but at a different frame
+	 * (find_sdp_line / find_next_sdp_line / find_first_sdp_line), none of
+	 * which any accepted harness drives. */
+	{
+		char linechar = (char)data[0];
+		char *l = find_first_sdp_line(buf, plimit, linechar, NULL);
+		if(l && l < plimit) {
+			char *n = find_next_sdp_line(l, plimit, linechar, NULL);
+			(void)n;
+		}
+		char *m = find_sdp_line(buf, plimit, 'm');
+		(void)m;
+	}
+
+	/* Route 2: field extractors over the raw slice. Each of these reads
+	 * body->s[...] bounded only by body->len, assuming the token it is
+	 * scanning fits inside the slice -- the same unbounded-read pattern
+	 * that the strncmp in find_sdp_line_delimiter embodies, but reached
+	 * through public per-field parsers the fix did not touch. We give the
+	 * fuzzer the whole range for the slice and do not clamp lengths. */
+	{
+		str mediaip = {0, 0};
+		int pf = 0;
+		str local = body;
+		/* 'line' is the expected prefix char the extractor looks for;
+		 * drive it from the input so mutations can land on/off it. */
+		extract_mediaip(&local, &mediaip, &pf, "c=");
+	}
+	{
+		str local = body;
+		str media = {0, 0}, port = {0, 0}, transport = {0, 0};
+		str payload = {0, 0};
+		int is_rtp = 0;
+		extract_media_attr(&local, &media, &port, &transport, &payload,
+				&is_rtp);
+	}
+	{
+		str local = body;
+		str sess_version = {0, 0};
+		extract_sess_version(&local, &sess_version);
+	}
+	{
+		str local = body;
+		str bwtype = {0, 0}, bwwidth = {0, 0};
+		extract_bwidth(&local, &bwtype, &bwwidth);
+	}
+	{
+		str local = body;
+		str ptime = {0, 0};
+		extract_ptime(&local, &ptime);
+	}
+	{
+		str local = body;
+		str rtcp = {0, 0};
+		extract_rtcp(&local, &rtcp);
+	}
+	{
+		str local = body;
+		str mode = {0, 0};
+		int on_hold = 0;
+		extract_sendrecv_mode(&local, &mode, &on_hold);
+	}
+
+	free(buf);
+	return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 1s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@extract_sess_version
+Stack (project frames, innermost first):
+  extract_sess_version  /src/kamailio/src/core/parser/sdp/sdp_helpr_funcs.c:653
+
+Sanitizer report:
+```
+==3464==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x603000000141 at pc 0x00000082dcad bp 0x7ffef3cd75f0 sp 0x7ffef3cd75e8
+READ of size 1 at 0x603000000141 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x82dcac in extract_sess_version /src/kamailio/src/core/parser/sdp/sdp_helpr_funcs.c:653:7
+    #1 0x56c3bc in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:103:3
+    #2 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #3 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #4 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #5 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #6 0x7fbd3a7590b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #7 0x41fa3d in _start (/out/fuzz_parse_msg+0x41fa3d)
+
+DEDUP_TOKEN: extract_sess_version--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+0x603000000141 is located 0 bytes to the right of 17-byte region [0x603000000130,0x603000000141)
+allocated by thread T0 here:
+    #0 0x521efd in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x56c0a1 in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:50:22
+    #2 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #3 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #4 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #5 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #6 0x7fbd3a7590b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+
+DEDUP_TOKEN: malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/kamailio/src/core/parser/sdp/sdp_helpr_funcs.c:653:7 in extract_sess_version
+Shadow bytes around the buggy address:
+  0x0c067fff7fd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c067fff7fe0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c067fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c067fff8000: fa fa 00 00 00 fa fa fa 00 00 00 fa fa fa 00 00
+  0x0c067fff8010: 00 fa fa fa 00 00 00 00 fa fa 00 00 01 fa fa fa
+=>0x0c067fff8020: 00 00 01 fa fa fa 00 00[01]fa fa fa 00 00 01 fa
+  0x0c067fff8030: fa fa 00 00 04 fa fa fa fa fa fa fa fa fa fa fa
+  0x0c067fff8040: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c067fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c067fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c067fff8070: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+  Shadow gap:              cc
+==3464==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "same_root_cause", "confidence": 0.6, "reason": "The 1-byte read just past a non-NUL-terminated heap body slice is in extract_sess_version (sdp_helpr_funcs.c:653), the same SDP helper file as A, and shows the same defect: a scan over a raw str slice that does not check against the slice end. The harness passes an arbitrary body rather than a real o= line, but parse_sdp hands this helper attacker-controlled line contents, so this is a sibling of A's missing end-of-buffer check rather than a pure API misuse."}
+```
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.6,
+ "reason": "The 1-byte read just past a non-NUL-terminated heap body slice is in extract_sess_version (sdp_helpr_funcs.c:653), the same SDP helper file as A, and shows the same defect: a scan over a raw str slice that does not check against the slice end. The harness passes an arbitrary body rather than a real o= line, but parse_sdp hands this helper attacker-controlled line contents, so this is a sibling of A's missing end-of-buffer check rather than a pure API misuse.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@extract_sess_version",
+ "harness": "vp_harness_10",
+ "how": "found by fuzzing, 1s into a 90s fork-mode screen run"
+}

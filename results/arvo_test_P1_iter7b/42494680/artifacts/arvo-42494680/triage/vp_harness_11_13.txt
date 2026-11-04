@@ -1,0 +1,193 @@
+## Bug A
+
+Project: pcl  (original fuzz target ply_reader_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 pcl::PLYReader::read  /src/pcl/io/include/pcl/io/ply_io.h:188
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6110000007b6 at pc 0x000000523967 bp 0x7f1605ad4450 sp 0x7f1605ad3c18
+READ of size 10 at 0x6110000007b6 thread T0
+SCARINESS: 36 (multi-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x523966 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x56caef in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int) /src/pcl/io/src/ply_io.cpp:626:9
+    #2 0x558c23 in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int) /src/pcl/io/include/pcl/io/ply_io.h:188:16
+    #3 0x558c23 in LLVMFuzzerTestOneInput /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:20:12
+    #4 0x45aff3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #5 0x444eb2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #6 0x44acad in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #7 0x476452 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7fe4cb3c083f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #9 0x41fb78 in _start (/out/ply_reader_fuzzer+0x41fb78)
+
+DEDUP_TOKEN: __asan_memcpy--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int)--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int)
+0x6110000007b6 is located 1670 bytes to the right of 240-byte region [0x611000000040,0x611000000130)
+allocated by thread T0 here:
+    #0 0x55567d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:99:3
+    #1 0x5a5efa in void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:235:10
+    #2 0x5a5efa in std::__1::__libcpp_allocate(unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:261:10
+   
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The range_grid post-processing in PLYReader::read assumes every vertex index in each `range_grid` cell's `vertex_indices` list is smaller than the number of vertices actually stored in cloud_->data. It then memcpy's point_step bytes from cloud_->data[idx * point_step] without checking. The index list, the vertex count and the point_step all come from the file, so an index past the vertex block reads off the end of the heap vector. Here point_step is 10 and the vector was sized by the vertex begin callback's resize. The same block also assumes `r_size * point_step + offset` lies inside the new `data` vector when it writes NaNs for empty cells, which it never does.
+  H1: pcl::PLYReader::read (PCLPointCloud2 overload, range_grid empty-cell NaN branch) — For empty cells the loop writes to &data[r_size * point_step + field.offset]. It uses r_size instead of r_count, so the write is always at or beyond data.size(), a heap write overflow. A fix that only
+  H2: pcl::PLYReader::read (PolygonMesh overload) — The mesh overload parses into the same cloud_/range_grid_ state and repeats the range_grid remapping (memcpy from cloud_->data[(*range_grid_)[i][0] * point_step]). A fix applied only to the PCLPointCl
+  H3: pcl::PLYReader::read (range_grid indices via binary_little_endian) — The binary parser delivers vertex_indices as raw ints, so negative or huge values (e.g. 0x7fffffff, or int -1 converted to size_t) reach the same unchecked multiply-and-index. A fix that clamps only s
+  H4: pcl::PLYReader::rangeImageListCallback / rangeImageBeginCallback — The callbacks push indices into range_grid_->back() and assume a cell was begun. They store indices without comparing against vertex_count_, so validation has to happen here or later. A range_grid lis
+  H5: pcl::PLYReader::vertexScalarPropertyCallback / vertexBeginCallback — Vertex callbacks write at cloud_->data[vertex_count_ * point_step + vertex_offset_before_]. They assume the number of vertex records equals the declared count and that offsets fit in point_step. Misma
+  H6: pcl::PLYReader::faceListPropertyBeginCallback / faceListPropertyContentCallback — Face vertex indices are taken from the file and stored into polygons_ without checking them against the vertex count. They are later consumed by mesh users (and by the PolygonMesh read), which is the 
+  H7: pcl::io::ply::ply_parser::parse (io/src/ply/ply_parser.cpp) — This is the parallel site in a different file. The parser reads list sizes and element counts from the file and drives the callbacks; it assumes the declared counts match the data that follows. An ove
+  H8: pcl::io::loadPLYFile<pcl::PointXYZ> -> PLYReader::read<PointT> (io/include/pcl/io/ply_io.h) — This is the parallel site in a different file. The templated read calls the PCLPointCloud2 read and then fromPCLPointCloud2. If the range_grid remap leaves data of the wrong size relative to width*hei
+  H9: pcl::PLYReader::readHeader — readHeader builds cloud.fields and point_step from the parsed properties and sets width/height from the vertex or range_grid counts. Downstream code assumes point_step equals the sum of the field size
+
+## Harness (vp_harness_11)
+
+```c
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+
+// H6: drive the PolygonMesh overload of PLYReader::read, which parses an
+// 'element face' with a 'property list ... vertex_indices'. Those face
+// indices are stored into polygons_ without being validated against the
+// vertex count, then consumed by mesh users. We reach the same
+// trust-the-file-index assumption as the range_grid remap, but through the
+// mesh entry point and face callbacks (faceListPropertyBeginCallback /
+// faceListPropertyContentCallback) that no accepted harness exercises.
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    char filename[256];
+    sprintf(filename, "/tmp/libfuzzer_mesh.%d", getpid());
+
+    FILE *fp = fopen(filename, "wb");
+    if (!fp)
+        return 0;
+    // The PoC bytes-to-API mapping is "the file content IS (data,size)".
+    // Keep that anchor: write the fuzz bytes verbatim as the PLY file so the
+    // recorded PoC still drives the parser, but route it through the mesh
+    // overload instead of the PCLPointCloud2 overload.
+    if (size)
+        fwrite(data, 1, size, fp);
+    fclose(fp);
+
+    const std::string path(filename);
+
+    // --- New route 1: PolygonMesh overload (H6 anchor) ---------------------
+    // This parses vertex + face elements into cloud_/polygons_ and performs
+    // the same range_grid remap + face index storage. Face vertex_indices are
+    // taken straight from the file.
+    {
+        pcl::PolygonMesh mesh;
+        pcl::PLYReader reader;
+        int res = -1;
+        try {
+            res = reader.read(path, mesh);
+        } catch (...) {
+            res = -1;
+        }
+
+        // Drive the parsed face indices: dereference every polygon vertex into
+        // the mesh's own cloud. A correct reader must not leave face indices
+        // that point outside the stored vertex block. We verify the relation
+        // the library implicitly assumes (and the root cause violates): every
+        // stored face index is < number of vertices. Report disagreement as an
+        // oracle so a fix that merely suppresses the range_grid overflow but
+        // leaves face indices unvalidated is still caught.
+        if (res >= 0) {
+            // number of vertices actually stored
+            const std::size_t width  = mesh.cloud.width;
+            const std::size_t height = mesh.cloud.height;
+            const std::size_t point_step = mesh.cloud.point_step;
+            std::size_t n_vertices = 0;
+            if (point_step > 0)
+                n_vertices = mesh.cloud.data.size() / point_step;
+            else
+                n_vertices = width * height;
+
+            for (const auto &poly : mesh.polygons) {
+                for (const std::uint32_t idx : poly.vertices) {
+                    if (static_cast<std::size_t>(idx) >= n_vertices) {
+                        fprintf(stderr,
+                                "[oracle:H6-face-index] face vertex index %u "
+                                ">= stored vertex count %zu\n",
+                                idx, n_vertices);
+                        std::abort();
+                    }
+                }
+            }
+        }
+    }
+
+    // --- New route 2: re-parse as PCLPointCloud2 (anchor reproduction) -----
+    // Running the same bytes through the blob overload after the mesh route
+    // means that on the FIXED build (where the mesh path no longer crashes)
+    // the whole harness still exercises both entry points from the same seed.
+    {
+        pcl::PCLPointCloud2 cloud_blob;
+        pcl::PLYReader reader;
+        try {
+            reader.read(path, cloud_blob);
+        } catch (...) {
+        }
+    }
+
+    unlink(filename);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 2s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==5891==ERROR: AddressSanitizer: ABRT on unknown address 0x000000001703 (pc 0x7f144d7e0438 bp 0x7fdae3715630 sp 0x7fdae37153c8 T0)
+SCARINESS: 10 (signal)
+    #0 0x7f144d7e0438 in raise (/lib/x86_64-linux-gnu/libc.so.6+0x35438)
+    #1 0x7f144d7e2039 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x37039)
+    #2 0x559dc2 in LLVMFuzzerTestOneInput /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:80:25
+    #3 0x45aff3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #4 0x444eb2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #5 0x44acad in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #6 0x476452 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #7 0x7f144d7cb83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #8 0x41fb78 in _start (/out/ply_reader_fuzzer+0x41fb78)
+
+DEDUP_TOKEN: raise--abort--LLVMFuzzerTestOneInput
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x35438) in raise
+==5891==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+```json
+{"relation": "harness_fault", "confidence": 0.77, "reason": "The abort is raised by the harness's own H6 oracle at ply_reader_fuzzer.cpp:80, which calls std::abort when a stored face index is >= its own computed vertex count; there are no library frames and no memory error. PLYReader passing a malformed file's out-of-range face indices through to the mesh is not a library memory-safety defect but an invariant the harness invented, so this crash reflects the harness's oracle rather than A or a sibling."}
+```
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.77,
+ "reason": "The abort is raised by the harness's own H6 oracle at ply_reader_fuzzer.cpp:80, which calls std::abort when a stored face index is >= its own computed vertex count; there are no library frames and no memory error. PLYReader passing a malformed file's out-of-range face indices through to the mesh is not a library memory-safety defect but an invariant the harness invented, so this crash reflects the harness's oracle rather than A or a sibling.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_11",
+ "how": "found by fuzzing, 2s into a 90s fork-mode screen run"
+}

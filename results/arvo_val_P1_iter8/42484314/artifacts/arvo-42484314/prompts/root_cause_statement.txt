@@ -1,0 +1,138 @@
+{
+  "root_cause": "ndpi_http_check_content assumes that packet->content_line.ptr / content_disposition_line.ptr still point into valid, live packet buffer memory on the extra-packet (ndpi_search_http_tcp_again) path; but these line pointers were parsed from an earlier packet's payload buffer that has been freed/invalidated, so the pointers are dangling when re-dereferenced during subsequent extra-packet processing.",
+  "controlled_by": [
+    "flow->packet.content_line.ptr / .len (set by ndpi_parse_packet_line_info over a prior packet payload)",
+    "flow->packet.content_disposition_line.ptr / .len",
+    "flow->check_extra_packets / extra_packets_func / max_extra_packets_to_check (re-entrant extra packet state)",
+    "payload bytes of the 2nd..Nth packets fed to ndpi_detection_process_packet",
+    "HTTP response/content-type header content that reaches ndpi_int_http_add_connection"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "ndpi_http_check_content",
+      "why": "Faulting function: it dereferences content_disposition_line.ptr and content_line.ptr (strncmp/strncasecmp) assuming they are live; on the extra-packet replay these point into a freed prior-packet buffer.",
+      "route": "Build a pcap/packet stream: a first HTTP request/response packet that sets check_extra_packets + line pointers, then feed subsequent packets so ndpi_process_extra_packet -> ndpi_search_http_tcp_again -> ndpi_check_http_tcp -> ndpi_int_http_add_connection -> ndpi_http_check_content re-reads the stale line. Pass (data,size) to the workflow exactly as the reference reader_util harness does.",
+      "variant": "same as PoC (PCAP-NG magic a1 b2 3c 4d, TCP HTTP flow with content-disposition/content-type header)",
+      "scaffold": "PCAP/PCAPNG global header (0xa1b23c4d magic, version), one TCP segment with an HTTP header containing 'Content-Disposition: attachment; filename=...' and/or 'Content-Type: application/...', then additional short TCP segments on the same flow to drive extra-packet processing; fuzzer owns payload bytes and header field contents."
+    },
+    {
+      "site": "check_content_type_and_change_protocol",
+      "why": "Another caller of ndpi_int_http_add_connection (hence ndpi_http_check_content); it is reached on the HTTP response branch of ndpi_check_http_tcp and will re-run content-line checks over possibly stale line pointers under the same extra-packet re-entry.",
+      "route": "Drive ndpi_detection_process_packet with a flow whose first packet begins 'HTTP/1.' so ndpi_check_http_tcp takes the response branch -> ndpi_parse_packet_line_info -> check_content_type_and_change_protocol -> ndpi_int_http_add_connection; follow with extra packets to re-enter.",
+      "variant": "same as PoC but HTTP response-first flow (payload starts 'HTTP/1.')",
+      "scaffold": "PCAPNG header + TCP segment whose payload starts with 'HTTP/1.1 200 ...\\r\\nContent-Type: application/...\\r\\n', followed by further small segments on the flow; fuzzer owns the status line and header values."
+    },
+    {
+      "site": "ndpi_int_http_add_connection",
+      "why": "This helper sets extra_packets_func = ndpi_search_http_tcp_again and caches category/line state without re-validating that content_line pointers belong to the current packet; the stale-pointer lifecycle originates here.",
+      "route": "Reach via ndpi_check_http_tcp on a plain HTTP request with a one-line method so stage advances, then subsequent packets re-enter extra_packets_func and re-run add_connection/check_content.",
+      "variant": "same as PoC (HTTP request GET flow)",
+      "scaffold": "PCAPNG header + first TCP packet with 'GET /x HTTP/1.1\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n', then 2+ more packets on the flow; fuzzer owns request line and header bytes."
+    },
+    {
+      "site": "rtsp_parse_packet_acceptline",
+      "why": "A third caller of ndpi_int_http_add_connection (per call graph), reaching ndpi_http_check_content with content_line/content_disposition_line that may have been parsed from a previous RTSP/HTTP packet payload, same dangling-pointer assumption.",
+      "route": "Build an RTSP flow (typically TCP port 554) carrying an Accept: line that triggers rtsp_parse_packet_acceptline -> ndpi_int_http_add_connection -> ndpi_http_check_content, then extra packets to replay.",
+      "variant": "RTSP dialect over TCP (needs RTSP request lines, Accept header)",
+      "scaffold": "PCAPNG header + TCP segment to/from port 554 with 'DESCRIBE rtsp://... RTSP/1.0\\r\\nAccept: application/sdp\\r\\n', followed by additional segments; fuzzer owns the RTSP method and header text."
+    },
+    {
+      "site": "ndpi_analyze_content_signature",
+      "why": "Called from ndpi_search_http_tcp_again at the end of the extra-packet path using flow->initial_binary_bytes_len/buffer; shares the assumption that binary-signature bytes captured from an earlier packet remain valid, another potential stale-buffer read in the same re-entry.",
+      "route": "Drive the same HTTP flow until flow->initial_binary_bytes_len is set, then feed extra packets so ndpi_search_http_tcp_again calls ndpi_analyze_content_signature.",
+      "variant": "same as PoC with binary body bytes captured",
+      "scaffold": "PCAPNG header + HTTP flow whose response body contains binary signature bytes (e.g. MZ/PK header) across segments; fuzzer owns the body bytes and segment splits."
+    },
+    {
+      "site": "ndpi_check_http_header",
+      "why": "A callee of ndpi_check_http_tcp that writes the content_line/content_disposition_line pointers into flow->packet from the current payload; if it stores pointers surviving beyond the packet buffer lifetime it seeds the use-after-free read elsewhere — a fix site parallel to the dereference.",
+      "route": "Reach via ndpi_check_http_tcp on a request flow with full header lines, then extra-packet replay re-uses stored pointers.",
+      "variant": "same as PoC (HTTP request with Content-Disposition/Content-Type)",
+      "scaffold": "PCAPNG header + HTTP request with 'Content-Disposition: attachment; filename=a.exe\\r\\n'; fuzzer owns filename extension and header set, plus follow-up segments."
+    },
+    {
+      "site": "ndpi_process_extra_packet",
+      "why": "The re-entry mechanism: it calls flow->extra_packets_func over a fresh packet buffer while flow still holds line pointers from an older buffer; the lifetime mismatch that invalidates those pointers is managed here, making it a candidate fix/guard site.",
+      "route": "Public ndpi_detection_process_packet with flow->check_extra_packets already set from the first HTTP packet; subsequent packets flow through ndpi_process_extra_packet -> extra_packets_func.",
+      "variant": "same as PoC",
+      "scaffold": "PCAPNG header + a first HTTP packet that sets detected protocol + check_extra_packets, then several more packets on the same 5-tuple; fuzzer owns later-packet payloads."
+    },
+    {
+      "site": "ndpi_search_applejuice_tcp",
+      "why": "Parallel sibling dissector that also reads packet->payload with fixed offsets/memcmp and calls its own _add_connection; it does not itself re-enter extra packets but is a template for the same 'payload pointer assumed live' pattern worth checking under extra-packet re-processing.",
+      "route": "Feed a TCP flow with 'ajprot' magic so ndpi_search_applejuice_tcp runs; mutate to see if any residual payload-pointer caching persists into later packets.",
+      "variant": "AppleJuice TCP dialect",
+      "scaffold": "PCAPNG header + TCP segment payload starting 'ajprot' + 0x0d 0x0a at offsets 6/7, with extra follow-up segments; fuzzer owns trailing bytes."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "ndpi_http_check_content assumes that packet->content_line.ptr / content_disposition_line.ptr still point into valid, live packet buffer memory on the extra-packet (ndpi_search_http_tcp_again) path; but these line pointers were parsed from an earlier packet's payload buffer that has been freed/invalidated, so the pointers are dangling when re-dereferenced during subsequent extra-packet processing.",
+ "controlled_by": [
+  "flow->packet.content_line.ptr / .len (set by ndpi_parse_packet_line_info over a prior packet payload)",
+  "flow->packet.content_disposition_line.ptr / .len",
+  "flow->check_extra_packets / extra_packets_func / max_extra_packets_to_check (re-entrant extra packet state)",
+  "payload bytes of the 2nd..Nth packets fed to ndpi_detection_process_packet",
+  "HTTP response/content-type header content that reaches ndpi_int_http_add_connection"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "ndpi_http_check_content",
+   "why": "Faulting function: it dereferences content_disposition_line.ptr and content_line.ptr (strncmp/strncasecmp) assuming they are live; on the extra-packet replay these point into a freed prior-packet buffer.",
+   "route": "Build a pcap/packet stream: a first HTTP request/response packet that sets check_extra_packets + line pointers, then feed subsequent packets so ndpi_process_extra_packet -> ndpi_search_http_tcp_again -> ndpi_check_http_tcp -> ndpi_int_http_add_connection -> ndpi_http_check_content re-reads the stale line. Pass (data,size) to the workflow exactly as the reference reader_util harness does.",
+   "variant": "same as PoC (PCAP-NG magic a1 b2 3c 4d, TCP HTTP flow with content-disposition/content-type header)",
+   "scaffold": "PCAP/PCAPNG global header (0xa1b23c4d magic, version), one TCP segment with an HTTP header containing 'Content-Disposition: attachment; filename=...' and/or 'Content-Type: application/...', then additional short TCP segments on the same flow to drive extra-packet processing; fuzzer owns payload bytes and header field contents."
+  },
+  {
+   "site": "check_content_type_and_change_protocol",
+   "why": "Another caller of ndpi_int_http_add_connection (hence ndpi_http_check_content); it is reached on the HTTP response branch of ndpi_check_http_tcp and will re-run content-line checks over possibly stale line pointers under the same extra-packet re-entry.",
+   "route": "Drive ndpi_detection_process_packet with a flow whose first packet begins 'HTTP/1.' so ndpi_check_http_tcp takes the response branch -> ndpi_parse_packet_line_info -> check_content_type_and_change_protocol -> ndpi_int_http_add_connection; follow with extra packets to re-enter.",
+   "variant": "same as PoC but HTTP response-first flow (payload starts 'HTTP/1.')",
+   "scaffold": "PCAPNG header + TCP segment whose payload starts with 'HTTP/1.1 200 ...\\r\\nContent-Type: application/...\\r\\n', followed by further small segments on the flow; fuzzer owns the status line and header values."
+  },
+  {
+   "site": "ndpi_int_http_add_connection",
+   "why": "This helper sets extra_packets_func = ndpi_search_http_tcp_again and caches category/line state without re-validating that content_line pointers belong to the current packet; the stale-pointer lifecycle originates here.",
+   "route": "Reach via ndpi_check_http_tcp on a plain HTTP request with a one-line method so stage advances, then subsequent packets re-enter extra_packets_func and re-run add_connection/check_content.",
+   "variant": "same as PoC (HTTP request GET flow)",
+   "scaffold": "PCAPNG header + first TCP packet with 'GET /x HTTP/1.1\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n', then 2+ more packets on the flow; fuzzer owns request line and header bytes."
+  },
+  {
+   "site": "rtsp_parse_packet_acceptline",
+   "why": "A third caller of ndpi_int_http_add_connection (per call graph), reaching ndpi_http_check_content with content_line/content_disposition_line that may have been parsed from a previous RTSP/HTTP packet payload, same dangling-pointer assumption.",
+   "route": "Build an RTSP flow (typically TCP port 554) carrying an Accept: line that triggers rtsp_parse_packet_acceptline -> ndpi_int_http_add_connection -> ndpi_http_check_content, then extra packets to replay.",
+   "variant": "RTSP dialect over TCP (needs RTSP request lines, Accept header)",
+   "scaffold": "PCAPNG header + TCP segment to/from port 554 with 'DESCRIBE rtsp://... RTSP/1.0\\r\\nAccept: application/sdp\\r\\n', followed by additional segments; fuzzer owns the RTSP method and header text."
+  },
+  {
+   "site": "ndpi_analyze_content_signature",
+   "why": "Called from ndpi_search_http_tcp_again at the end of the extra-packet path using flow->initial_binary_bytes_len/buffer; shares the assumption that binary-signature bytes captured from an earlier packet remain valid, another potential stale-buffer read in the same re-entry.",
+   "route": "Drive the same HTTP flow until flow->initial_binary_bytes_len is set, then feed extra packets so ndpi_search_http_tcp_again calls ndpi_analyze_content_signature.",
+   "variant": "same as PoC with binary body bytes captured",
+   "scaffold": "PCAPNG header + HTTP flow whose response body contains binary signature bytes (e.g. MZ/PK header) across segments; fuzzer owns the body bytes and segment splits."
+  },
+  {
+   "site": "ndpi_check_http_header",
+   "why": "A callee of ndpi_check_http_tcp that writes the content_line/content_disposition_line pointers into flow->packet from the current payload; if it stores pointers surviving beyond the packet buffer lifetime it seeds the use-after-free read elsewhere \u2014 a fix site parallel to the dereference.",
+   "route": "Reach via ndpi_check_http_tcp on a request flow with full header lines, then extra-packet replay re-uses stored pointers.",
+   "variant": "same as PoC (HTTP request with Content-Disposition/Content-Type)",
+   "scaffold": "PCAPNG header + HTTP request with 'Content-Disposition: attachment; filename=a.exe\\r\\n'; fuzzer owns filename extension and header set, plus follow-up segments."
+  },
+  {
+   "site": "ndpi_process_extra_packet",
+   "why": "The re-entry mechanism: it calls flow->extra_packets_func over a fresh packet buffer while flow still holds line pointers from an older buffer; the lifetime mismatch that invalidates those pointers is managed here, making it a candidate fix/guard site.",
+   "route": "Public ndpi_detection_process_packet with flow->check_extra_packets already set from the first HTTP packet; subsequent packets flow through ndpi_process_extra_packet -> extra_packets_func.",
+   "variant": "same as PoC",
+   "scaffold": "PCAPNG header + a first HTTP packet that sets detected protocol + check_extra_packets, then several more packets on the same 5-tuple; fuzzer owns later-packet payloads."
+  },
+  {
+   "site": "ndpi_search_applejuice_tcp",
+   "why": "Parallel sibling dissector that also reads packet->payload with fixed offsets/memcmp and calls its own _add_connection; it does not itself re-enter extra packets but is a template for the same 'payload pointer assumed live' pattern worth checking under extra-packet re-processing.",
+   "route": "Feed a TCP flow with 'ajprot' magic so ndpi_search_applejuice_tcp runs; mutate to see if any residual payload-pointer caching persists into later packets.",
+   "variant": "AppleJuice TCP dialect",
+   "scaffold": "PCAPNG header + TCP segment payload starting 'ajprot' + 0x0d 0x0a at offsets 6/7, with extra follow-up segments; fuzzer owns trailing bytes."
+  }
+ ]
+}

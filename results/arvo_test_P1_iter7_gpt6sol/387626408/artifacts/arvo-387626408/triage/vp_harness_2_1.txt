@@ -1,0 +1,429 @@
+## Bug A
+
+Project: opencv  (original fuzz target core_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 cv::PngDecoder::readHeader  /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:335
+  #1 cv::imdecode_  /src/opencv/modules/imgcodecs/src/loadsave.cpp:1042
+  #2 cv::imdecode  /src/opencv/modules/imgcodecs/src/loadsave.cpp:1121
+  #3 GetCVImage  /src/core_fuzzer.cc:30
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x50200000073b at pc 0x557120a412b4 bp 0x7f4974adef70 sp 0x7f4974adef68
+READ of size 2 at 0x50200000073b thread T0
+SCARINESS: 14 (2-byte-read-heap-buffer-overflow)
+    #0 0x557120a412b3 in cv::PngDecoder::readHeader() /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:335:39
+    #1 0x5571209e0cfb in cv::imdecode_(cv::Mat const&, int, cv::Mat&) /src/opencv/modules/imgcodecs/src/loadsave.cpp:1042:22
+    #2 0x5571209e02dc in cv::imdecode(cv::_InputArray const&, int) /src/opencv/modules/imgcodecs/src/loadsave.cpp:1121:10
+    #3 0x5571209d2f01 in GetCVImage /src/core_fuzzer.cc:30:23
+    #4 0x5571209d2f01 in LLVMFuzzerTestOneInput /src/core_fuzzer.cc:83:26
+    #5 0x5571208873a0 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #6 0x557120872615 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #7 0x5571208780af in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #8 0x5571208a3352 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f0a35acd082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #10 0x55712086a7fd in _start (/out/core_fuzzer+0x6667fd)
+
+DEDUP_TOKEN: cv::PngDecoder::readHeader()--cv::imdecode_(cv::Mat const&, int, cv::Mat&)--cv::imdecode(cv::_InputArray const&, int)
+0x50200000073b is located 0 bytes after 11-byte region [0x502000000730,0x50200000073b)
+allocated by thread T0 here:
+    #0 0x5571209d064d in operator new[](unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:89:3
+    #1 0x557120a417c1 in cv::PngDecoder::read_chunk(cv::Chunk&) /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:676:19
+    #2 0x557120a3ffa1 in cv::PngDecoder::readHeader() /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:291:26
+    #3 0x5571209e0cfb in cv::imdecode_(cv::Mat const&, int, cv::Mat&) /src/opencv/modules/imgcodecs/src/loadsave.cpp:1042:22
+    #4 0x5571209e02dc in cv::imdecode(cv::_InputArray const&, int) /src/opencv/modules/imgcodecs/src/loadsave.cpp:1121:10
+    #5 0x5571209d2f01 in GetCVImage /src/core_fuzzer.cc:30:23
+    #6 0x5571209d2f01 in LLVMFuzzerTestOneInput /src/core_fuzzer.cc:83:26
+    #7 0x5571208873a0 in fuzzer:
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The PNG header parser assumes that a chunk identified as bKGD contains enough payload for its fixed-offset background-color read, without checking the chunk length. The PoC supplies a one-byte bKGD payload, so the parser reads beyond the storage allocated for that chunk.
+  H1: cv::PngDecoder::readHeader — The separate fcTL branch reads fields through chunk.p[33] based on chunk type alone, without checking that the chunk contains the required 26 payload bytes.
+  H2: cv::copyToMatImpl — It reads size.width samples from every decoded component pointer without a visible check that each component plane contains that many samples. A subsampled or otherwise smaller component could violate
+  H3: cv::AvifDecoder::readData — It validates the destination against stored header dimensions, then calls nextPage() and copies the decoded image without visibly rechecking that image's dimensions against the destination. A later fr
+
+## Harness (vp_harness_2)
+
+```c
+#include <cstddef>
+#include <cstdint>
+#include <opencv2/opencv.hpp>
+#include <fuzzer/FuzzedDataProvider.h>
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+using Bytes = std::vector<uchar>;
+
+void Put16(Bytes& out, uint16_t value) {
+  out.push_back(static_cast<uchar>(value >> 8));
+  out.push_back(static_cast<uchar>(value));
+}
+
+void Put32(Bytes& out, uint32_t value) {
+  out.push_back(static_cast<uchar>(value >> 24));
+  out.push_back(static_cast<uchar>(value >> 16));
+  out.push_back(static_cast<uchar>(value >> 8));
+  out.push_back(static_cast<uchar>(value));
+}
+
+uint32_t Read32(const Bytes& bytes, size_t pos) {
+  return (uint32_t(bytes[pos]) << 24) | (uint32_t(bytes[pos + 1]) << 16) |
+         (uint32_t(bytes[pos + 2]) << 8) | uint32_t(bytes[pos + 3]);
+}
+
+Bytes Box(const char type[5], const Bytes& contents) {
+  Bytes out;
+  Put32(out, static_cast<uint32_t>(contents.size() + 8));
+  out.insert(out.end(), type, type + 4);
+  out.insert(out.end(), contents.begin(), contents.end());
+  return out;
+}
+
+void AddBox(Bytes& parent, const char type[5], const Bytes& contents) {
+  Bytes box = Box(type, contents);
+  parent.insert(parent.end(), box.begin(), box.end());
+}
+
+void Matrix(Bytes& out) {
+  const uint32_t values[] = {
+      0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000};
+  for (uint32_t value : values) Put32(out, value);
+}
+
+// Obtain actual AV1 samples and codec configuration from OpenCV's encoder;
+// the animated BMFF container below is assembled by this harness.
+bool ExtractMdat(const Bytes& encoded, Bytes& sample) {
+  for (size_t pos = 0; pos + 8 <= encoded.size();) {
+    uint32_t length = Read32(encoded, pos);
+    if (length < 8 || length > encoded.size() - pos) return false;
+    if (std::memcmp(encoded.data() + pos + 4, "mdat", 4) == 0) {
+      sample.assign(encoded.begin() + pos + 8,
+                    encoded.begin() + pos + length);
+      return !sample.empty();
+    }
+    pos += length;
+  }
+  return false;
+}
+
+bool ExtractAv1C(const Bytes& encoded, Bytes& config) {
+  for (size_t pos = 4; pos + 4 <= encoded.size(); ++pos) {
+    if (std::memcmp(encoded.data() + pos, "av1C", 4) != 0) continue;
+    uint32_t length = Read32(encoded, pos - 4);
+    if (length < 12 || length > encoded.size() - (pos - 4)) continue;
+    config.assign(encoded.begin() + pos + 4,
+                  encoded.begin() + pos - 4 + length);
+    return true;
+  }
+  return false;
+}
+
+Bytes MakeMoov(const Bytes& config, uint32_t first_size,
+               uint32_t second_size, uint32_t sample_offset) {
+  Bytes moov, mvhd;
+  Put32(mvhd, 0);  // version and flags
+  Put32(mvhd, 0);  // creation
+  Put32(mvhd, 0);  // modification
+  Put32(mvhd, 1000);
+  Put32(mvhd, 2000);
+  Put32(mvhd, 0x00010000);
+  Put16(mvhd, 0x0100);
+  Put16(mvhd, 0);
+  Put32(mvhd, 0);
+  Put32(mvhd, 0);
+  Matrix(mvhd);
+  for (int i = 0; i < 6; ++i) Put32(mvhd, 0);
+  Put32(mvhd, 2);
+  AddBox(moov, "mvhd", mvhd);
+
+  Bytes trak, tkhd;
+  Put32(tkhd, 7);  // enabled, in movie, in preview
+  Put32(tkhd, 0);
+  Put32(tkhd, 0);
+  Put32(tkhd, 1);
+  Put32(tkhd, 0);
+  Put32(tkhd, 2000);
+  Put32(tkhd, 0);
+  Put32(tkhd, 0);
+  Put16(tkhd, 0);
+  Put16(tkhd, 0);
+  Put16(tkhd, 0);
+  Put16(tkhd, 0);
+  Matrix(tkhd);
+  Put32(tkhd, 2 << 16);
+  Put32(tkhd, 2 << 16);
+  AddBox(trak, "tkhd", tkhd);
+
+  Bytes mdia, mdhd;
+  Put32(mdhd, 0);
+  Put32(mdhd, 0);
+  Put32(mdhd, 0);
+  Put32(mdhd, 1000);
+  Put32(mdhd, 2000);
+  Put16(mdhd, 0x55c4);  // "und"
+  Put16(mdhd, 0);
+  AddBox(mdia, "mdhd", mdhd);
+
+  Bytes hdlr;
+  Put32(hdlr, 0);
+  Put32(hdlr, 0);
+  hdlr.insert(hdlr.end(), {'p', 'i', 'c', 't'});
+  Put32(hdlr, 0);
+  Put32(hdlr, 0);
+  Put32(hdlr, 0);
+  hdlr.push_back(0);
+  AddBox(mdia, "hdlr", hdlr);
+
+  Bytes minf, vmhd;
+  Put32(vmhd, 1);
+  Put16(vmhd, 0);
+  Put16(vmhd, 0);
+  Put16(vmhd, 0);
+  Put16(vmhd, 0);
+  AddBox(minf, "vmhd", vmhd);
+
+  Bytes dinf, dref;
+  Put32(dref, 0);
+  Put32(dref, 1);
+  Bytes url;
+  Put32(url, 1);  // self-contained data reference
+  AddBox(dref, "url ", url);
+  AddBox(dinf, "dref", dref);
+  AddBox(minf, "dinf", dinf);
+
+  Bytes stbl, stsd, av01;
+  Put32(stsd, 0);
+  Put32(stsd, 1);
+  av01.insert(av01.end(), 6, 0);
+  Put16(av01, 1);  // data-reference index
+  for (int i = 0; i < 4; ++i) Put32(av01, 0);
+  Put16(av01, 2);  // sample-description dimensions describe frame one
+  Put16(av01, 2);
+  Put32(av01, 0x00480000);
+  Put32(av01, 0x00480000);
+  Put32(av01, 0);
+  Put16(av01, 1);
+  av01.insert(av01.end(), 32, 0);
+  Put16(av01, 24);
+  Put16(av01, 0xffff);
+  AddBox(av01, "av1C", config);
+
+  Bytes colr;
+  colr.insert(colr.end(), {'n', 'c', 'l', 'x'});
+  Put16(colr, 1);
+  Put16(colr, 13);
+  Put16(colr, 1);
+  colr.push_back(0x80);
+  AddBox(av01, "colr", colr);
+  AddBox(stsd, "av01", av01);
+  AddBox(stbl, "stsd", stsd);
+
+  Bytes stts;
+  Put32(stts, 0);
+  Put32(stts, 1);
+  Put32(stts, 2);
+  Put32(stts, 1000);
+  AddBox(stbl, "stts", stts);
+
+  Bytes stsc;
+  Put32(stsc, 0);
+  Put32(stsc, 1);
+  Put32(stsc, 1);
+  Put32(stsc, 2);
+  Put32(stsc, 1);
+  AddBox(stbl, "stsc", stsc);
+
+  Bytes stsz;
+  Put32(stsz, 0);
+  Put32(stsz, 0);
+  Put32(stsz, 2);
+  Put32(stsz, first_size);
+  Put32(stsz, second_size);
+  AddBox(stbl, "stsz", stsz);
+
+  Bytes stco;
+  Put32(stco, 0);
+  Put32(stco, 1);
+  Put32(stco, sample_offset);
+  AddBox(stbl, "stco", stco);
+
+  Bytes stss;
+  Put32(stss, 0);
+  Put32(stss, 2);
+  Put32(stss, 1);
+  Put32(stss, 2);
+  AddBox(stbl, "stss", stss);
+
+  AddBox(minf, "stbl", stbl);
+  AddBox(mdia, "minf", minf);
+  AddBox(trak, "mdia", mdia);
+  AddBox(moov, "trak", trak);
+  return Box("moov", moov);
+}
+
+Bytes MakeSequence(const Bytes& config, const Bytes& first,
+                   const Bytes& second) {
+  Bytes ftyp;
+  ftyp.insert(ftyp.end(), {'a', 'v', 'i', 's'});
+  Put32(ftyp, 0);
+  ftyp.insert(ftyp.end(), {'a', 'v', 'i', 's', 'a', 'v', 'i', 'f',
+                           'm', 'i', 'f', '1', 'm', 'i', 'a', 'f'});
+  Bytes file = Box("ftyp", ftyp);
+
+  Bytes moov = MakeMoov(config, static_cast<uint32_t>(first.size()),
+                        static_cast<uint32_t>(second.size()), 0);
+  uint32_t offset = static_cast<uint32_t>(file.size() + moov.size() + 8);
+  moov = MakeMoov(config, static_cast<uint32_t>(first.size()),
+                  static_cast<uint32_t>(second.size()), offset);
+  file.insert(file.end(), moov.begin(), moov.end());
+
+  Bytes mdat = first;
+  mdat.insert(mdat.end(), second.begin(), second.end());
+  AddBox(file, "mdat", mdat);
+  return file;
+}
+
+struct FirstFrame {
+  Bytes sample;
+  Bytes config;
+};
+
+const FirstFrame& EncodedFirstFrame() {
+  static const FirstFrame first = [] {
+    FirstFrame result;
+    try {
+      cv::Mat image(2, 2, CV_8UC3, cv::Scalar(20, 90, 170));
+      Bytes encoded;
+      if (cv::imencode(".avif", image, encoded)) {
+        ExtractMdat(encoded, result.sample);
+        ExtractAv1C(encoded, result.config);
+      }
+    } catch (const cv::Exception&) {
+    }
+    return result;
+  }();
+  return first;
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  if (size == 0) return 0;
+
+  // The first two fuzz bytes select the second frame's *coded* dimensions.
+  // Neither dimension is reduced to a small set of supposedly safe values.
+  const int width = 1 + data[0];
+  const int height = 1 + (size > 1 ? data[1] : 0);
+  const uchar blue = size > 2 ? data[2] : 0;
+  const uchar green = size > 3 ? data[3] : 0;
+  const uchar red = size > 4 ? data[4] : 0;
+
+  const FirstFrame& first = EncodedFirstFrame();
+  if (!first.sample.empty() && !first.config.empty()) {
+    try {
+      cv::Mat later(height, width, CV_8UC3,
+                    cv::Scalar(blue, green, red));
+      Bytes encoded, second;
+      if (cv::imencode(".avif", later, encoded) &&
+          ExtractMdat(encoded, second)) {
+        // Also allow mutations of the later frame's encoded sample, while
+        // leaving the recorded PNG seed's generated sample intact.
+        if (size > 6 && (data[5] & 1) && !second.empty())
+          second.back() ^= data[6];
+
+        Bytes sequence = MakeSequence(first.config, first.sample, second);
+        std::vector<cv::Mat> frames;
+        cv::imdecodemulti(sequence, cv::IMREAD_UNCHANGED, frames);
+      }
+    } catch (const cv::Exception&) {
+    }
+  }
+
+  // Preserve the recorded input as image bytes for the original API route.
+  // The animated-AVIF route above runs first, even on the crashing seed.
+  const std::string image_string(reinterpret_cast<const char*>(data), size);
+  std::vector<uchar> raw_data(image_string.size());
+  const char* ptr = image_string.data();
+  std::copy(ptr, ptr + image_string.size(), raw_data.data());
+  try {
+    cv::Mat image = cv::imdecode(raw_data, cv::IMREAD_UNCHANGED);
+  } catch (const cv::Exception&) {
+  }
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 6s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@__asan_memcpy
+Stack (project frames, innermost first):
+  cv::PngDecoder::read_from_io  /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:661
+  cv::PngDecoder::read_chunk  /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:669
+  cv::PngDecoder::readHeader  /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:282
+  cv::imdecode_  /src/opencv/modules/imgcodecs/src/loadsave.cpp:1042
+  cv::imdecode  /src/opencv/modules/imgcodecs/src/loadsave.cpp:1121
+
+Sanitizer report:
+```
+==10987==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x50200000029b at pc 0x562e24a76022 bp 0x7ffded776e10 sp 0x7ffded7765d0
+READ of size 4 at 0x50200000029b thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x562e24a76021 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:63:3
+    #1 0x562e24b2bb37 in cv::PngDecoder::read_from_io(void*, unsigned long, unsigned long) /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:661:5
+    #2 0x562e24b2b1f7 in cv::PngDecoder::read_chunk(cv::Chunk&) /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:669:9
+    #3 0x562e24b29af1 in cv::PngDecoder::readHeader() /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:282:26
+    #4 0x562e24acb35b in cv::imdecode_(cv::Mat const&, int, cv::Mat&) /src/opencv/modules/imgcodecs/src/loadsave.cpp:1042:22
+    #5 0x562e24aca93c in cv::imdecode(cv::_InputArray const&, int) /src/opencv/modules/imgcodecs/src/loadsave.cpp:1121:10
+    #6 0x562e24ab881a in LLVMFuzzerTestOneInput /src/core_fuzzer.cc:307:21
+    #7 0x562e2496c360 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #8 0x562e249575d5 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #9 0x562e2495d06f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #10 0x562e24988312 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7f03e9dfa082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #12 0x562e2494f7bd in _start (/out/core_fuzzer+0x5aa7bd)
+
+DEDUP_TOKEN: __asan_memcpy--cv::PngDecoder::read_from_io(void*, unsigned long, unsigned long)--cv::PngDecoder::read_chunk(cv::Chunk&)
+0x50200000029b is located 0 bytes after 11-byte region [0x502000000290,0x50200000029b)
+allocated by thread T0 here:
+    #0 0x562e24ab54fd in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:86:3
+    #1 0x562e24ab9272 in __libcpp_operator_new<unsigned long> /usr/local/bin/../include/c++/v1/new:271:10
+    #2 0x562e24ab9272 in __libcpp_allocate /usr/local/bin/../include/c++/v1/new:295:10
+    #3 0x562e24ab9272 in allocate /usr/local/bin/../include/c++/v1/__memory/allocator.h:125:32
+    #4 0x562e24ab9272 in __allocate_at_least<std::__1::allocator<unsigned char> > /usr/local/bin/../include/c++/v1/__memory/allocate_at_least.h:55:19
+    #5 0x562e24ab9272 in __vallocate /usr/local/bin/../include/c++/v1/vector:741:25
+    #6 0x562e24ab9272 in std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::vector(unsigned long) /usr/local/bin/../include/c++/v1/vector:1121:5
+    #7 0x562e24ab871e in LLVMFuzzerTestOneInput /src/core_fuzzer.cc:303:22
+    #8 0x562e2496c360 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #9 0x562e249575d5 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #10 0x562e2495d06f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #11 0x562e24988312 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7f03e9dfa082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+
+DEDUP_TOKEN: operator new(unsigned long)--__libcpp_operator_new<unsigned long>--__libcpp_allocate
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/opencv/modules/imgcodecs/src/grfmt_png.cpp:661:5 in cv::PngDecoder::read_from_io(void*, unsigned long, unsigned long)
+Shadow bytes around the buggy address:
+  0x502000000000: fa fa 00 00 fa f
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"sibling_in_region","confidence":0.98,"reason":"The PNG decoder’s read_chunk/read_from_io path copies past the end of the 11-byte input buffer. Unlike A’s fixed-offset read past an undersized bKGD chunk payload, this is a missing input-bounds check while reading the chunk itself."}
+
+---- parsed ----
+{
+ "relation": "sibling_in_region",
+ "confidence": 0.98,
+ "reason": "The PNG decoder\u2019s read_chunk/read_from_io path copies past the end of the 11-byte input buffer. Unlike A\u2019s fixed-offset read past an undersized bKGD chunk payload, this is a missing input-bounds check while reading the chunk itself.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@__asan_memcpy",
+ "harness": "vp_harness_2",
+ "how": "found by fuzzing, 6s into a 90s fork-mode screen run"
+}

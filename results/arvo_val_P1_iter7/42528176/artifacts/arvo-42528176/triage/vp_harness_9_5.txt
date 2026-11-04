@@ -1,0 +1,289 @@
+## Bug A
+
+Project: mongoose  (original fuzz target fuzz)
+
+A's crash type: negative-size-param
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 deliver_chunked_chunks  /src/mongoose/src/http.c:998
+  #1 http_cb  /src/mongoose/src/http.c:1062
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: negative-size-param: (size=-2)
+SCARINESS: 10 (negative-size-param)
+    #0 0x52e6ec in __asan_memmove /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:30:3
+    #1 0x58a4fb in deliver_chunked_chunks /src/mongoose/src/http.c:998:5
+    #2 0x58a4fb in http_cb(mg_connection*, int, void*, void*) /src/mongoose/src/http.c:1062:9
+    #3 0x5af7b3 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:112:5
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x429582 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x42ee2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f8a3aa2c082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #9 0x41f74d in _start (/out/fuzz+0x41f74d)
+
+DEDUP_TOKEN: __asan_memmove--deliver_chunked_chunks--http_cb(mg_connection*, int, void*, void*)
+0x61d0000000b1 is located 49 bytes inside of 2048-byte region [0x61d000000080,0x61d000000880)
+allocated by thread T0 here:
+    #0 0x52f18e in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:77:3
+    #1 0x5792c4 in mg_iobuf_resize /src/mongoose/src/iobuf.c:29:15
+    #2 0x5af684 in mg_iobuf_add /src/mongoose/src/iobuf.c:55:3
+    #3 0x5af684 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:111:5
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x429582 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x42ee2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f8a3aa2c082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+
+DEDUP_TOKEN: __interceptor_calloc--mg_iobuf_resize--mg_iobuf_add
+SUMMARY: AddressSanitizer: negat
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): deliver_chunked_chunks assumes `processed` (recovered from c->pfn_data) is <= len and that the chunk framing from getchunk yields non-negative lengths, so that `len - ofs` and the memmove size `dl` stay non-negative; a malformed chunked body makes `len - ofs` or `hlen + processed`/`del` underflow to a huge size_t, which is then passed as a size parameter (negative-size-param).
+  H1: deliver_chunked_chunks — The faulting frame itself; the fix did not change it. The arithmetic `len - ofs`, `hlen + processed`, and memmove size `dl` underflow when getchunk reports a declared chunk size larger than the buffer
+  H2: deliver_normal_chunks — Parallel helper reached from the same http_cb branch for non-chunked bodies; it performs the same `c->recv.len - hlen` subtraction and body length arithmetic and makes the same assumption that hlen <=
+  H3: getchunk — The chunk-size parser hands back pl/dl that deliver_chunked_chunks trusts without bounding against the remaining buffer; a hex size that overflows size_t or exceeds len is the direct source of the neg
+  H4: http_cb — In the MG_EV_CLOSE path it computes hm.body.len = hm.message.len - (hm.body.ptr - hm.message.ptr), assuming body.ptr is within the message; a parse where body.ptr precedes or exceeds message bounds un
+  H5: mg_iobuf_del — Called with `hlen + processed, del` where both operands are attacker-influenced; if processed wraps past recv.len or del underflows, mg_iobuf_del receives a length/offset that exceeds the buffer, the 
+  H6: mg_iobuf_resize — Underlying allocator that received the memory in the crash report; if deliver_chunked_chunks' memmove or subsequent mg_iobuf_add grows the buffer with an underflowed size, resize is asked for a near-S
+  H7: mg_is_chunked — Gatekeeper that decides the chunked path; it assumes Transfer-Encoding matching is well-formed. Case/whitespace variants (PoC uses 'TransfEr-Encoding:chuNked') show it is lenient, so many malformed he
+
+## Harness (vp_harness_9)
+
+```c
+#define MG_ENABLE_SOCKET 0
+#define MG_ENABLE_LOG 0
+#define MG_ENABLE_LINES 1
+#define MG_ENABLE_TCPIP 1
+
+#include "mongoose.c"
+
+#include "driver_mock.c"
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *, size_t);
+#else
+int LLVMFuzzerTestOneInput(const uint8_t *, size_t);
+#endif
+
+/* User handler: exercise the MSG delivery path too, but keep it light. */
+static void ev_handler(struct mg_connection *c, int ev, void *ev_data,
+                       void *fn_data) {
+  if (ev == MG_EV_HTTP_CHUNK) {
+    struct mg_http_message *hm = (struct mg_http_message *) ev_data;
+    /* touch the chunk so the delivered slice is observed */
+    if (hm->chunk.ptr != NULL && hm->chunk.len > 0)
+      (void) mg_crc32(0, hm->chunk.ptr, hm->chunk.len);
+  } else if (ev == MG_EV_HTTP_MSG) {
+    struct mg_http_message *hm = (struct mg_http_message *) ev_data;
+    (void) mg_crc32(0, hm->body.ptr, hm->body.len);
+  }
+  (void) c;
+  (void) fn_data;
+}
+
+/*
+ * H5: mg_iobuf_del via chunked multi-read re-entry.
+ *
+ * We build a chunked HTTP request container in the harness and deliver its
+ * bytes to http_cb across MULTIPLE MG_EV_READ iterations. Splitting the
+ * delivery leaves c->pfn_data carrying a stale `processed` mark between
+ * reads. On the next read, deliver_chunked_chunks recovers that `processed`
+ * from pfn_data and computes mg_iobuf_del(&c->recv, hlen + processed, del).
+ * If `processed` (from a prior read) is inconsistent with the now-buffered
+ * len, or `del` underflows, mg_iobuf_del receives offset/length past the
+ * buffer -- the same unchecked-size assumption as the crash.
+ *
+ * The fuzzer owns:
+ *   - the split points (how many bytes each read delivers)
+ *   - the entire chunk-size / chunk-data payload (carved from the input)
+ * We only pin the header prefix that steers flow into the chunked path.
+ */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  mg_log_set(MG_LL_NONE);
+
+  if (size < 4) return 0;
+
+  /* Carve control bytes. */
+  uint8_t nreads = (uint8_t) (data[0] % 6u) + 1u;  /* 1..6 delivery chunks */
+  const uint8_t *payload = data + 1;
+  size_t plen = size - 1;
+
+  /* Fixed container: a chunked HTTP request header. We keep the header
+   * well-formed enough that mg_http_parse yields hlen>0 and mg_is_chunked
+   * returns true, then splice the fuzz bytes as the chunk body region. */
+  static const char hdr[] =
+      "POST /x HTTP/1.1\r\n"
+      "Transfer-Encoding: chunked\r\n"
+      "\r\n";
+  size_t hdrlen = sizeof(hdr) - 1;
+
+  /* Build the full request buffer in memory: header + fuzzed chunk body. */
+  size_t total = hdrlen + plen;
+  char *msg = (char *) malloc(total);
+  if (msg == NULL) return 0;
+  memcpy(msg, hdr, hdrlen);
+  memcpy(msg + hdrlen, payload, plen);
+
+  /* Bare mgr; no TCP/IP interface, no socket -- we drive http_cb directly. */
+  struct mg_mgr mgr;
+  mg_mgr_init(&mgr);
+
+  /* Allocate a connection owned by the mgr. Avoid mg_http_connect (needs a
+   * configured interface). mg_mkpipe needs sockets; instead synthesise a
+   * connection via the allocator the stack uses. */
+  struct mg_connection *c =
+      (struct mg_connection *) calloc(1, sizeof(*c) + mgr.extraconnsize);
+  if (c == NULL) {
+    mg_mgr_free(&mgr);
+    free(msg);
+    return 0;
+  }
+  c->mgr = &mgr;
+  c->id = ++mgr.nextid;
+  c->is_client = 1;
+  c->fd = (void *) (size_t) -1;  /* no real fd */
+  c->fn = ev_handler;
+  c->pfn = (mg_event_handler_t) http_cb;  /* install HTTP protocol layer */
+  c->pfn_data = NULL;
+  /* link into mgr list so mg_call/handlers find a sane connection */
+  c->next = mgr.conns;
+  mgr.conns = c;
+
+  /* Deliver the buffer across `nreads` MG_EV_READ iterations.
+   * Each iteration appends a slice to c->recv (as the real reader would via
+   * mg_iobuf_add), then invokes the protocol handler, so pfn_data (the
+   * `processed` mark) accumulates across reads exactly like fragmented
+   * network delivery. */
+  size_t pos = 0;
+  for (uint8_t i = 0; i < nreads; i++) {
+    /* Compute this slice's size. Spread remaining bytes across remaining
+     * reads; last read flushes the rest. */
+    size_t remaining = total - pos;
+    size_t reads_left = (size_t) (nreads - i);
+    size_t slice;
+    if (reads_left <= 1) {
+      slice = remaining;
+    } else {
+      /* derive split size from payload bytes so the fuzzer controls it */
+      uint8_t sb = (pos < plen) ? payload[pos % plen] : (uint8_t) (i + 1);
+      slice = (size_t) sb + 1;
+      if (slice > remaining) slice = remaining;
+    }
+    if (slice == 0 && remaining > 0) slice = remaining;
+
+    if (slice > 0) {
+      /* append this slice to the receive buffer */
+      mg_iobuf_add(&c->recv, c->recv.len, msg + pos, slice);
+      pos += slice;
+    }
+
+    /* Drive the HTTP protocol handler: this reaches http_cb ->
+     * mg_is_chunked -> deliver_chunked_chunks -> getchunk / mg_iobuf_del
+     * with the accumulated pfn_data mark. */
+    if (c->recv.buf != NULL) {
+      c->pfn(c, MG_EV_READ, NULL, NULL);
+    }
+
+    /* If the handler errored and torn down recv, stop. */
+    if (pos >= total) break;
+  }
+
+  /* Final MG_EV_CLOSE delivery: exercises the close branch (body.len
+   * recomputation) against whatever residual buffer / pfn_data state
+   * remains, re-entering deliver_chunked_chunks one more time. */
+  if (c->recv.buf != NULL && c->recv.len > 0) {
+    c->pfn(c, MG_EV_CLOSE, NULL, NULL);
+  }
+
+  /* Teardown: free the recv buffer we drove, unlink and free the
+   * connection ourselves (we allocated it, the mgr never owned an fd for
+   * it). Do NOT call mg_mgr_free's poll path against a fake connection. */
+  mgr.conns = c->next;  /* unlink */
+  mg_iobuf_free(&c->recv);
+  mg_iobuf_free(&c->send);
+  free(c);
+
+  mg_mgr_free(&mgr);
+  free(msg);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@getchunk
+Stack (project frames, innermost first):
+  getchunk  /src/mongoose/src/http.c:966
+  deliver_chunked_chunks  /src/mongoose/src/http.c:996
+  http_cb  /src/mongoose/src/http.c:1062
+
+Sanitizer report:
+```
+==652==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x607000002ed0 at pc 0x00000058b39b bp 0x7ff9e5f07090 sp 0x7ff9e5f07088
+READ of size 1 at 0x607000002ed0 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x58b39a in getchunk /src/mongoose/src/http.c:966:7
+    #1 0x58b39a in deliver_chunked_chunks /src/mongoose/src/http.c:996:19
+    #2 0x58b39a in http_cb(mg_connection*, int, void*, void*) /src/mongoose/src/http.c:1062:9
+    #3 0x5af2b5 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:138:7
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x43d60a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #6 0x43ecd9 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:757:19
+    #7 0x43f9a5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:895:5
+    #8 0x42ed0f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #9 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f79ac5c8082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #11 0x41f74d in _start (/out/fuzz+0x41f74d)
+
+DEDUP_TOKEN: getchunk--deliver_chunked_chunks--http_cb(mg_connection*, int, void*, void*)
+0x607000002ed0 is located 0 bytes to the right of 80-byte region [0x607000002e80,0x607000002ed0)
+allocated by thread T0 here:
+    #0 0x52f18e in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:77:3
+    #1 0x5792c4 in mg_iobuf_resize /src/mongoose/src/iobuf.c:29:15
+    #2 0x5af0f1 in mg_iobuf_add /src/mongoose/src/iobuf.c:55:3
+    #3 0x5af0f1 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:130:7
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x43d60a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #6 0x43ecd9 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:757:19
+    #7 0x43f9a5 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:895:5
+    #8 0x42ed0f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #9 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f79ac5c8082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+
+DEDUP_TOKEN: __interceptor_calloc--mg_iobuf_resize--mg_iobuf_add
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/mongoose/src/http.c:966:7 in getchunk
+Shadow bytes around the buggy address:
+  0x0c0e7fff8580: fd fd fd fd fd fd fa fa fa fa fd fd fd fd fd fd
+  0x0c0e7fff8590: fd fd fd fa fa fa fa fa fd fd fd fd fd fd fd fd
+  0x0c0e7fff85a0: fd fa fa fa fa fa fd fd fd fd fd fd fd fd fd fd
+  0x0c0e7fff85b0: fa fa fa fa fd fd fd fd fd fd fd fd fd fd fa fa
+  0x0c0e7fff85c0: fa fa 00 00 00 00 00 00 00 00 00 00 fa fa fa fa
+=>0x0c0e7fff85d0: 00 00 00 00 00 00 00 00 00 00[fa]fa fa fa fa fa
+  0x0c0e7fff85e0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0e7fff85f0: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0e7fff8600: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0e7fff8610: fa fa fa fa fa fa fa fa fa fa fa
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.85, "reason": "The crash is in getchunk (H3), the chunk-size parser that deliver_chunked_chunks trusts without bounding against the remaining buffer—the same unchecked chunk-length assumption behind A, reached through the identical http_cb -> deliver_chunked_chunks chunked path with the same data flow."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.85,
+ "reason": "The crash is in getchunk (H3), the chunk-size parser that deliver_chunked_chunks trusts without bounding against the remaining buffer\u2014the same unchecked chunk-length assumption behind A, reached through the identical http_cb -> deliver_chunked_chunks chunked path with the same data flow.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@getchunk",
+ "harness": "vp_harness_9",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

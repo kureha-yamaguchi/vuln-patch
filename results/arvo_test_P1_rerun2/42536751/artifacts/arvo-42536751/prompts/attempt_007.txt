@@ -1,0 +1,1102 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x2b0405f82ad0 thread T0
+  crash stack (innermost first):
+    #0 gf_hevc_compute_ref_list  [src/media_tools/av_parsers.c:7540]
+    #1 gf_hevc_parse_nalu_bs  [src/media_tools/av_parsers.c:9110]
+    #2 gf_inspect_dump_nalu_internal  [src/filters/inspect.c:867]
+    #3 inspect_dump_packet  [src/filters/inspect.c:3641]
+    #4 inspect_process  [src/filters/inspect.c:5124]
+    #5 gf_filter_process_task  [src/filter_core/filter.c:3171]
+    #6 gf_fs_thread_proc  [src/filter_core/filter_session.c:2156]
+    #7 gf_fs_run  [src/filter_core/filter_session.c:2463]
+  the memory involved was allocated/freed at:
+    #0 inspect_dump_pid  [src/filters/inspect.c:4442]
+    #1 inspect_process  [src/filters/inspect.c:5098]
+    #2 gf_filter_process_task  [src/filter_core/filter.c:3171]
+    #3 gf_fs_thread_proc  [src/filter_core/filter_session.c:2156]
+    #4 gf_fs_run  [src/filter_core/filter_session.c:2463]
+  the recorded PoC is 3828 bytes
+  its first bytes: 68 74 04 7a 00 33 5e 54 47 3c 4d 50 44 0b 77 0e 3a 00 00 01 00 7f 03 00 01 00 00 00 80 47 77 42 3c 00 01 01 3e be 3c 3a 3a 22 10 86 7f 1c 71 c2 3c 21 17 0a ff ff ff ff ff ff ff ff ff ff ff ff  |ht.z.3^TG<MPD.w.:............GwB<...>.<::"....q.<!..............|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `gf_hevc_compute_ref_list` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `gf_hevc_compute_ref_list` in src/media_tools/av_parsers.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void gf_hevc_compute_ref_list(HEVCState *hevc, HEVCSliceInfo *si)
+{
+	u32 i;
+	HEVC_ReferencePictureSets *rps = si->st_rps;
+
+	if (si->slice_type == GF_HEVC_SLICE_TYPE_I)
+		return;
+
+	if (!rps) return;
+	if (si->nb_lt_ref_pics) {
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODING, ("[HEVC] Long-term picture not yet supported for refPicList parsing\n"));
+		si->nb_reference_pocs = 0;
+		return;
+	}
+
+	u32 nb_poc_st_curr0=0;
+	s32 poc_st_curr0[16];
+	u32 nb_poc_st_curr1=0;
+	s32 poc_st_curr1[16];
+	u32 nb_poc_lt_curr=0;
+	s32 poc_lt_curr[16];
+	for (i=0; i < rps->num_negative_pics; i++) {
+		if (!rps->used_by_curr_pic[i]) continue;
+		poc_st_curr0[nb_poc_st_curr0] = si->poc + rps->delta_poc[i];
+		nb_poc_st_curr0++;
+	}
+
+	for (; i < rps->num_negative_pics+rps->num_positive_pics; i++) {
+		if (!rps->used_by_curr_pic[i]) continue;
+		poc_st_curr1[nb_poc_st_curr1] = si->poc + rps->delta_poc[i];
+		nb_poc_st_curr1++;
+	}
+	//todo long term and multi layer
+	u32 num_long_term_pictures = 0;
+	u32 num_interlayer_ref_idx = 0;
+	for (i = rps->num_negative_pics + rps->num_positive_pics + num_long_term_pictures - 1; i >rps->num_negative_pics + rps->num_positive_pics-1 ; i--) {
+		if (!rps->used_by_curr_pic[i]) continue;
+		poc_lt_curr[nb_poc_lt_curr] = 0; //todo, get LT from SH
+		nb_poc_lt_curr++;
+    }
+	//compute deps
+	u32 num_poc_total = nb_poc_st_curr0 + nb_poc_st_curr1 + nb_poc_lt_curr + num_interlayer_ref_idx;
+	//build L0
+	s32 ref_pocs_l0[32];
+	u32 nb_poc_l0 = 0;
+	for (i=0; i<nb_poc_st_curr0; i++, nb_poc_l0++) {
+		ref_pocs_l0[nb_poc_l0] = poc_st_curr0[i];
+	}
+	for ( i=0; i<nb_poc_st_curr1; i++, nb_poc_l0++) {
+		ref_pocs_l0[nb_poc_l0] = poc_st_curr1[i];
+	}
+	for (i=0; i<nb_poc_lt_curr;  i++, nb_poc_l0++) {
+		ref_pocs_l0[nb_poc_l0] = poc_lt_curr[i];
+	}
+	assert(nb_poc_l0 == num_poc_total);
+
+	//no need to compute L1, same IDs as in L0
+	s32 ref_pocs_l1[32];
+	u32 nb_poc_l1 = 0;
+	if (si->slice_type == GF_HEVC_SLICE_TYPE_B) {
+		for ( i=0; i<nb_poc_st_curr1; i++, nb_poc_l1++) {
+			ref_pocs_l1[nb_poc_l1] = poc_st_curr1[i];
+		}
+		for ( i=0; i<nb_poc_st_curr0; i++, nb_poc_l1++) {
+			ref_pocs_l1[nb_poc_l1] = poc_st_curr0[i];
+		}
+		for ( i=0; i<nb_poc_lt_curr;  i++, nb_poc_l1++) {
+			ref_pocs_l1[nb_poc_l1] = poc_lt_curr[i];
+		}
+		assert(nb_poc_l1 == num_poc_total);
+	}
+    for (i=0; i<si->num_ref_idx_l0_active; i++) {
+		u32 idx = rps->modif_flag_l0 ? rps->modif_idx_l0[i] : (i%num_poc_total);
+		gf_hevc_push_ref_poc(si, ref_pocs_l0[idx]);
+    }
+    for (i=0; i<si->num_ref_idx_l1_active; i++) {
+		u32 idx = rps->modif_flag_l1 ? rps->modif_idx_l1[i] : (i%num_poc_total);
+		gf_hevc_push_ref_poc(si, ref_pocs_l1[idx]);
+    }
+}
+```
+
+Function `gf_hevc_parse_nalu_bs` in src/media_tools/av_parsers.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+GF_EXPORT
+s32 gf_hevc_parse_nalu_bs(GF_BitStream *bs, HEVCState *hevc, u8 *nal_unit_type, u8 *temporal_id, u8 *layer_id)
+{
+	Bool is_slice = GF_FALSE;
+	s32 ret = -1;
+	HEVCSliceInfo n_state;
+
+	gf_bs_enable_emulation_byte_removal(bs, GF_TRUE);
+	if (gf_bs_available(bs)<2) return -1;
+
+	gf_bs_mark_overflow(bs, GF_TRUE);
+
+	memcpy(&n_state, &hevc->s_info, sizeof(HEVCSliceInfo));
+	if (!hevc_parse_nal_header(bs, nal_unit_type, temporal_id, layer_id)) return -1;
+
+	n_state.nal_unit_type = *nal_unit_type;
+
+	switch (n_state.nal_unit_type) {
+	case GF_HEVC_NALU_ACCESS_UNIT:
+	case GF_HEVC_NALU_END_OF_SEQ:
+	case GF_HEVC_NALU_END_OF_STREAM:
+		ret = 1;
+		break;
+
+		/*slice_segment_layer_rbsp*/
+	case GF_HEVC_NALU_SLICE_TRAIL_N:
+	case GF_HEVC_NALU_SLICE_TRAIL_R:
+	case GF_HEVC_NALU_SLICE_TSA_N:
+	case GF_HEVC_NALU_SLICE_TSA_R:
+	case GF_HEVC_NALU_SLICE_STSA_N:
+	case GF_HEVC_NALU_SLICE_STSA_R:
+	case GF_HEVC_NALU_SLICE_BLA_W_LP:
+	case GF_HEVC_NALU_SLICE_BLA_W_DLP:
+	case GF_HEVC_NALU_SLICE_BLA_N_LP:
+	case GF_HEVC_NALU_SLICE_IDR_W_DLP:
+	case GF_HEVC_NALU_SLICE_IDR_N_LP:
+	case GF_HEVC_NALU_SLICE_CRA:
+	case GF_HEVC_NALU_SLICE_RADL_N:
+	case GF_HEVC_NALU_SLICE_RADL_R:
+	case GF_HEVC_NALU_SLICE_RASL_N:
+	case GF_HEVC_NALU_SLICE_RASL_R:
+		is_slice = GF_TRUE;
+		/* slice - read the info and compare.*/
+		ret = hevc_parse_slice_segment(bs, hevc, &n_state);
+		if (ret < 0) return ret;
+
+		hevc_compute_poc(&n_state);
+		if (hevc->full_slice_header_parse)
+			gf_hevc_compute_ref_list(hevc, &n_state);
+
+		ret = 0;
+
+		if (hevc->s_info.poc != n_state.poc) {
+			ret = 1;
+			break;
+		}
+		if (n_state.first_slice_segment_in_pic_flag) {
+			if (!(*layer_id) || (n_state.prev_layer_id_plus1 && ((*layer_id) <= n_state.prev_layer_id_plus1 - 1))) {
+				ret = 1;
+				break;
+			}
+		}
+		break;
+	case GF_HEVC_NALU_SEQ_PARAM:
+		hevc->last_parsed_sps_id = gf_hevc_read_sps_bs_internal(bs, hevc, *layer_id, NULL);
+		ret = (hevc->last_parsed_sps_id>=0) ? 0 : -1;
+		break;
+	case GF_HEVC_NALU_PIC_PARAM:
+		hevc->last_parsed_pps_id = gf_hevc_read_pps_bs_internal(bs, hevc);
+		ret = (hevc->last_parsed_pps_id>=0) ? 0 : -1;
+		break;
+	case GF_HEVC_NALU_VID_PARAM:
+		hevc->last_parsed_vps_id = gf_hevc_read_vps_bs_internal(bs, hevc, GF_FALSE);
+		ret = (hevc->last_parsed_vps_id>=0) ? 0 : -1;
+		break;
+	default:
+		ret = 0;
+		break;
+	}
+
+	if (gf_bs_is_overflow(bs))
+		ret = -1;
+
+	/* save _prev values */
+	if ((ret>0) && hevc->s_info.sps) {
+		n_state.frame_num_offset_prev = hevc->s_info.frame_num_offset;
+		n_state.frame_num_prev = hevc->s_info.frame_num;
+
+		n_state.poc_lsb_prev = hevc->s_info.poc_lsb;
+		n_state.poc_msb_prev = hevc->s_info.poc_msb;
+		if (is_slice)
+			n_state.prev_layer_id_plus1 = *layer_id + 1;
+	}
+	if (is_slice) hevc_compute_poc(&n_state);
+	memcpy(&hevc->s_info, &n_state, sizeof(HEVCSliceInfo));
+
+	return ret;
+}
+```
+
+Function `gf_inspect_dump_nalu_internal` in src/filters/inspect.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void gf_inspect_dump_nalu_internal(FILE *dump, u8 *ptr, u32 ptr_size, Bool is_svc, HEVCState *hevc, AVCState *avc, VVCState *vvc, u32 nalh_size, Bool dump_crc, Bool is_encrypted, u32 full_bs_dump, PidCtx *pctx)
+{
+	s32 res = 0;
+	u8 type, nal_ref_idc;
+	u8 dependency_id, quality_id, temporal_id;
+	u8 track_ref_index;
+	s8 sample_offset;
+	u32 data_offset, data_size;
+	Bool full_parse = GF_FALSE;
+	s32 idx;
+	InspectLogCbk lcbk;
+	GF_BitStream *bs = NULL;
+	const char *nal_name;
+
+	if (full_bs_dump<INSPECT_ANALYZE_BS) {
+		if (!gf_sys_is_test_mode() && full_bs_dump)
+			full_parse = GF_TRUE;
+		full_bs_dump = 0;
+	} else {
+		lcbk.dump = dump;
+		lcbk.dump_bits = full_bs_dump==INSPECT_ANALYZE_BS_BITS ? GF_TRUE : GF_FALSE;
+	}
+
+	if (!ptr_size) {
+		inspect_printf(dump, "error=\"invalid nal size 0\"/>\n");
+		return;
+	}
+
+	if (dump_crc) inspect_printf(dump, "crc=\"%u\" ", gf_crc_32(ptr, ptr_size) );
+
+	if (hevc) {
+		if (ptr_size<=1) {
+			inspect_printf(dump, "error=\"invalid nal size 1\"/>\n");
+			return;
+		}
+
+		if (full_bs_dump) {
+			if (pctx) {
+				if (!pctx->bs)
+					pctx->bs = gf_bs_new(ptr, ptr_size, GF_BITSTREAM_READ);
+				else
+					gf_bs_reassign_buffer(pctx->bs, ptr, ptr_size);
+				bs = pctx->bs;
+			} else {
+				bs = gf_bs_new(ptr, ptr_size, GF_BITSTREAM_READ);
+			}
+			gf_bs_set_logger(bs, regular_bs_log, &lcbk);
+			hevc->full_slice_header_parse = GF_TRUE;
+			res = gf_hevc_parse_nalu_bs(bs, hevc, &type, &temporal_id, &quality_id);
+		} else {
+			bs = NULL;
+			if (full_parse)
+				hevc->full_slice_header_parse = GF_TRUE;
+			res = gf_hevc_parse_nalu(ptr, ptr_size, hevc, &type, &temporal_id, &quality_id);
+			inspect_printf(dump, "code=\"%d\"", type);
+		}
+
+		if (res==-1) {
+			inspect_printf(dump, " status=\"error parsing\"", type);
+		}
+		inspect_printf(dump, " type=\"", type);
+		nal_name = get_hevc_nal_name(type);
+		if (nal_name)
+			gf_fputs(nal_name, dump);
+		else
+			inspect_printf(dump, "UNKNOWN (parsing return %d)", res);
+
+		//specific dump
+		switch (type) {
+		case GF_HEVC_NALU_VID_PARAM:
+			if (full_bs_dump) break;
+			idx = gf_hevc_read_vps(ptr, ptr_size, hevc);
+			if (idx<0) inspect_printf(dump, "\" vps_id=\"PARSING FAILURE");
+			else inspect_printf(dump, "\" vps_id=\"%d", idx);
+			break;
+		case GF_HEVC_NALU_SEQ_PARAM:
+			if (full_bs_dump) break;
+			idx = gf_hevc_read_sps(ptr, ptr_size, hevc);
+			if (idx<0) {
+				inspect_printf(dump, "\" sps_id=\"PARSING FAILURE");
+				break;
+			}
+			{
+			HEVC_SPS *sps= &hevc->sps[idx];
+			inspect_printf(dump, "\" sps_id=\"%d", idx);
+
+			inspect_printf(dump, "\" aspect_ratio_info_present_flag=\"%d", sps->aspect_ratio_info_present_flag);
+			inspect_printf(dump, "\" bit_depth_chroma=\"%d", sps->bit_depth_chroma);
+			inspect_printf(dump, "\" bit_depth_luma=\"%d", sps->bit_depth_luma);
+			inspect_printf(dump, "\" chroma_format_idc=\"%d", sps->chroma_format_idc);
+			inspect_printf(dump, "\" colour_description_present_flag=\"%d", sps->colour_description_present_flag);
+			inspect_printf(dump, "\" colour_primaries=\"%d", sps->colour_primaries);
+			inspect_printf(dump, "\" cw_flag=\"%d", sps->cw_flag);
+			if (sps->cw_flag) {
+				inspect_printf(dump, "\" cw_bottom=\"%d", sps->cw_bottom);
+				inspect_printf(dump, "\" cw_top=\"%d", sps->cw_top);
+				inspect_printf(dump, "\" cw_left=\"%d", sps->cw_left);
+				inspect_printf(dump, "\" cw_right=\"%d", sps->cw_right);
+			}
+			inspect_printf(dump, "\" height=\"%d", sps->height);
+			inspect_printf(dump, "\" width=\"%d", sps->width);
+			inspect_printf(dump, "\" log2_max_pic_order_cnt_lsb=\"%d", sps->log2_max_pic_order_cnt_lsb);
+			inspect_printf(dump, "\" long_term_ref_pics_present_flag=\"%d", sps->long_term_ref_pics_present_flag);
+			inspect_printf(dump, "\" matrix_coeffs=\"%d", sps->matrix_coeffs);
+			inspect_printf(dump, "\" max_CU_depth=\"%d", sps->max_CU_depth);
+			inspect_printf(dump, "\" max_CU_width=\"%d", sps->max_CU_width);
+			inspect_printf(dump, "\" max_CU_height=\"%d", sps->max_CU_height);
+			inspect_printf(dump, "\" num_long_term_ref_pic_sps=\"%d", sps->num_lon
+/*...*/
+```
+
+Function `inspect_dump_packet` in src/filters/inspect.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void inspect_dump_packet(GF_InspectCtx *ctx, FILE *dump, GF_FilterPacket *pck, u32 pid_idx, u64 pck_num, PidCtx *pctx)
+{
+	u32 idx=0, size, sap;
+	u64 ts;
+	u8 dflags = 0;
+	GF_FilterClockType ck_type;
+	GF_FilterFrameInterface *fifce=NULL;
+	Bool start, end;
+	u8 *data;
+
+	if (!ctx->dump_log && !dump) return;
+
+	if (!ctx->deep && !ctx->fmt) return;
+	if (!ctx->full) {
+		inspect_dump_packet_as_info(ctx, dump, pck, pid_idx, pck_num, pctx);
+		return;
+	}
+
+	data = (u8 *) gf_filter_pck_get_data(pck, &size);
+	gf_filter_pck_get_framing(pck, &start, &end);
+
+	ck_type = ctx->pcr ? gf_filter_pck_get_clock_type(pck) : 0;
+	if (!size && !ck_type) {
+		fifce = gf_filter_pck_get_frame_interface(pck);
+	}
+
+	if (ctx->xml) {
+		inspect_printf(dump, "<Packet number=\""LLU"\"", pck_num);
+		if (ctx->interleave)
+			inspect_printf(dump, " PID=\"%d\"", pid_idx);
+	} else {
+		inspect_printf(dump, "PID %d PCK "LLU" - ", pid_idx, pck_num);
+	}
+	if (ck_type) {
+		ts = gf_filter_pck_get_cts(pck);
+		if (ctx->xml) {
+			if (ts==GF_FILTER_NO_TS) inspect_printf(dump, " PCR=\"N/A\"");
+			else inspect_printf(dump, " PCR=\""LLU"\" ", ts );
+			if (ck_type!=GF_FILTER_CLOCK_PCR) inspect_printf(dump, " discontinuity=\"true\"");
+			inspect_printf(dump, "/>\n");
+		} else {
+			if (ts==GF_FILTER_NO_TS) inspect_printf(dump, " PCR N/A");
+			else inspect_printf(dump, " PCR%s "LLU"\n", (ck_type==GF_FILTER_CLOCK_PCR) ? "" : " discontinuity", ts );
+		}
+		return;
+	}
+	if (ctx->xml) {
+		if (fifce) inspect_printf(dump, " framing=\"interface\"");
+		else if (start && end) inspect_printf(dump, " framing=\"complete\"");
+		else if (start) inspect_printf(dump, " framing=\"start\"");
+		else if (end) inspect_printf(dump, " framing=\"end\"");
+		else inspect_printf(dump, " framing=\"continuation\"");
+	} else {
+		if (fifce) inspect_printf(dump, "interface");
+		else if (start && end) inspect_printf(dump, "full frame");
+		else if (start) inspect_printf(dump, "frame start");
+		else if (end) inspect_printf(dump, "frame end");
+		else inspect_printf(dump, "frame continuation");
+	}
+	ts = gf_filter_pck_get_dts(pck);
+	if (ts==GF_FILTER_NO_TS) DUMP_ATT_STR("dts", "N/A")
+	else DUMP_ATT_LLU("dts", ts )
+
+	ts = gf_filter_pck_get_cts(pck);
+	if (ts==GF_FILTER_NO_TS) DUMP_ATT_STR("cts", "N/A")
+	else DUMP_ATT_LLU("cts", ts )
+
+	DUMP_ATT_U("dur", gf_filter_pck_get_duration(pck) )
+	sap = gf_filter_pck_get_sap(pck);
+	if (sap==GF_FILTER_SAP_4_PROL) {
+		DUMP_ATT_STR(sap, "4 (prol)");
+	} else {
+		DUMP_ATT_U("sap", gf_filter_pck_get_sap(pck) )
+	}
+	DUMP_ATT_D("ilace", gf_filter_pck_get_interlaced(pck) )
+	DUMP_ATT_D("corr", gf_filter_pck_get_corrupted(pck) )
+	DUMP_ATT_D("seek", gf_filter_pck_get_seek_flag(pck) )
+
+	ts = gf_filter_pck_get_byte_offset(pck);
+	if (ts==GF_FILTER_NO_BO) DUMP_ATT_STR("bo", "N/A")
+	else DUMP_ATT_LLU("bo", ts )
+
+	DUMP_ATT_U("roll", gf_filter_pck_get_roll_info(pck) )
+	DUMP_ATT_U("crypt", gf_filter_pck_get_crypt_flags(pck) )
+	DUMP_ATT_U("vers", gf_filter_pck_get_carousel_version(pck) )
+
+	if (!fifce) {
+		DUMP_ATT_U("size", size )
+	}
+	dflags = gf_filter_pck_get_dependency_flags(pck);
+	DUMP_ATT_U("lp", (dflags>>6) & 0x3 )
+	DUMP_ATT_U("depo", (dflags>>4) & 0x3 )
+	DUMP_ATT_U("depf", (dflags>>2) & 0x3 )
+	DUMP_ATT_U("red", (dflags) & 0x3 )
+
+	if (!data) size = 0;
+	if (ctx->dump_data) {
+		u32 i;
+		DUMP_ATT_STR("data", "")
+		for (i=0; i<size; i++) {
+			inspect_printf(dump, "%02X", (unsigned char) data[i]);
+		}
+		if (ctx->xml) inspect_printf(dump, "\"");
+	} else if (fifce) {
+		u32 i;
+		char *name = fifce->get_gl_texture ? "Interface_GLTexID" : "Interface_NumPlanes";
+		if (ctx->xml) {
+			inspect_printf(dump, " %s=\"", name);
+		} else {
+			inspect_printf(dump, " %s ", name);
+		}
+		for (i=0; i<4; i++) {
+			if (fifce->get_gl_texture) {
+				GF_Matrix mx;
+				gf_mx_init(mx);
+				u32 gl_tex_format, gl_tex_id;
+				if (fifce->get_gl_texture(fifce, i, &gl_tex_format, &gl_tex_id, &mx) != GF_OK)
+					break;
+				if (i) inspect_printf(dump, ",");
+				inspect_printf(dump, "%d", gl_tex_id);
+			} else {
+				u32 stride;
+				const u8 *p
+/*...*/
+```
+
+Function `inspect_process` in src/filters/inspect.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static GF_Err inspect_process(GF_Filter *filter)
+{
+	u32 i, count, nb_done=0, nb_hdr_done=0;
+	GF_InspectCtx *ctx = (GF_InspectCtx *) gf_filter_get_udta(filter);
+
+	count = gf_list_count(ctx->src_pids);
+
+	if (ctx->args_updated) {
+		ctx->args_updated = GF_FALSE;
+		for (i=0; i<count; i++) {
+			PidCtx *pctx = gf_list_get(ctx->src_pids, i);
+			if (!pctx->src_pid) continue;
+			switch (ctx->mode) {
+			case INSPECT_MODE_PCK:
+			case INSPECT_MODE_REFRAME:
+				gf_filter_pid_set_framing_mode(pctx->src_pid, GF_TRUE);
+				break;
+			default:
+				gf_filter_pid_set_framing_mode(pctx->src_pid, GF_FALSE);
+				break;
+			}
+			gf_filter_pid_set_clock_mode(pctx->src_pid, ctx->pcr);
+		}
+		if (ctx->is_prober || ctx->deep || ctx->fmt) {
+			ctx->dump_pck = GF_TRUE;
+		} else {
+			ctx->dump_pck = GF_FALSE;
+		}
+	}
+
+	for (i=0; i<count; i++) {
+		PidCtx *pctx = gf_list_get(ctx->src_pids, i);
+		GF_FilterPacket *pck = NULL;
+		pck = pctx->src_pid ? gf_filter_pid_get_packet(pctx->src_pid) : NULL;
+
+		if (pctx->init_pid_config_done)
+			nb_hdr_done++;
+
+		if (!pck) {
+			if (pctx->src_pid && !gf_filter_pid_is_eos(pctx->src_pid))
+				continue;
+			else
+				ctx->has_seen_eos = GF_TRUE;
+		}
+		if (pctx->aborted)
+			continue;
+
+		if (!pctx->buffer_done || ctx->rbuffer) {
+			u64 dur=0;
+			if (pck && !ctx->has_seen_eos && !gf_filter_pid_eos_received(pctx->src_pid)) {
+				dur = gf_filter_pid_query_buffer_duration(pctx->src_pid, GF_FALSE);
+				if (!pctx->buffer_done) {
+					if ((dur < ctx->buffer * 1000)) {
+						GF_LOG(GF_LOG_DEBUG, GF_LOG_MEDIA, ("[Inspect] PID %d buffering buffer %u ms %.02f %%\n", pctx->idx, (u32) (dur/1000), dur*1.0/(ctx->buffer * 10.0)));
+						continue;
+					}
+				} else if (ctx->rbuffer && (dur < ctx->rbuffer * 1000)) {
+					pctx->buffer_done = GF_FALSE;
+					pctx->buf_start_time = gf_sys_clock();
+					GF_LOG(GF_LOG_INFO, GF_LOG_MEDIA, ("[Inspect] PID %d rebuffering buffer %u ms less than rebuffer %u\n", pctx->idx, (u32) (dur/1000), ctx->rbuffer));
+					continue;
+				}
+			}
+			if (!pctx->buffer_done) {
+				if (!dur) {
+					dur = gf_filter_pid_query_buffer_duration(pctx->src_pid, GF_FALSE);
+					GF_LOG(GF_LOG_INFO, GF_LOG_MEDIA, ("[Inspect] PID %d buffering aborted after %u ms - level %u ms %.02f %%\n", pctx->idx, gf_sys_clock() - pctx->buf_start_time, (u32) (dur/1000), dur*1.0/(ctx->buffer * 10.0)));
+				} else {
+					GF_LOG(GF_LOG_INFO, GF_LOG_MEDIA, ("[Inspect] PID %d buffering done in %u ms - level %u ms %.02f %%\n", pctx->idx, gf_sys_clock() - pctx->buf_start_time, (u32) (dur/1000), dur*1.0/(ctx->buffer * 10.0)));
+				}
+				pctx->buffer_done = GF_TRUE;
+			}
+		}
+
+		if (pctx->dump_pid) {
+			inspect_dump_pid(ctx, pctx->tmp, pctx->src_pid, pctx->idx, pctx->init_pid_config_done ? GF_FALSE : GF_TRUE, GF_FALSE, pctx->pck_for_config, (pctx->dump_pid==2) ? GF_TRUE : GF_FALSE, pctx);
+			pctx->dump_pid = 0;
+			pctx->init_pid_config_done = 1;
+			pctx->pck_for_config=0;
+
+			if (!ctx->hdr_done) {
+				ctx->hdr_done=GF_TRUE;
+				//dump header on main output file, not on pid one!
+				if (ctx->hdr && ctx->fmt && !ctx->xml)
+					inspect_dump_packet_fmt(filter, ctx, ctx->dump, NULL, 0, 0);
+			}
+		}
+		if (!pck) continue;
+
+		pctx->pck_for_config++;
+		pctx->pck_num++;
+
+		if (ctx->stats) {
+			inspect_stats_packet(ctx, pctx, pck);
+		} else if (ctx->dump_pck) {
+			if (ctx->is_prober) {
+				nb_done++;
+			} else {
+				if (ctx->fmt) {
+					inspect_dump_packet_fmt(filter, ctx, pctx->tmp, pck, pctx, pctx->pck_num);
+				} else {
+					inspect_dump_packet(ctx, pctx->tmp, pck, pctx->idx, pctx->pck_num, pctx);
+				}
+			}
+		}
+
+		if (ctx->dur.num && ctx->dur.den) {
+			u64 timescale = gf_filter_pck_get_timescale(pck);
+			u64 ts = gf_filter_pck_get_dts(pck);
+			u64 dur = gf_filter_pck_get_duration(pck);
+			if (ts == GF_FILTER_NO_TS) ts = gf_filter_pck_get_cts(pck);
+
+			if (!pctx->init_ts) pctx->init_ts = ts+1;
+			else if (gf_timestamp_greater_or_equal(ts + dur - pctx->init_ts + 1, timescale, ctx->dur.num, ctx->dur.den)) {
+				GF_FilterEvent evt;
+				GF_FEVT_INIT(evt, GF_FEVT_STOP, pctx->src
+/*...*/
+```
+
+Function `gf_filter_process_task` in src/filter_core/filter.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void gf_filter_process_task(GF_FSTask *task)
+{
+	GF_Err e;
+	Bool skip_block_mode = GF_FALSE;
+	GF_Filter *filter = task->filter;
+	Bool force_block_state_check=GF_FALSE;
+	gf_assert(task->filter);
+	gf_assert(filter->freg);
+	gf_assert(filter->freg->process);
+	task->can_swap = 1;
+
+	filter->schedule_next_time = 0;
+
+	if (filter->disabled) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s is disabled, cancelling process\n", filter->name));
+		gf_mx_p(task->filter->tasks_mx);
+		task->filter->process_task_queued = 0;
+		gf_mx_v(task->filter->tasks_mx);
+		return;
+	}
+
+	if (filter->out_pid_connection_pending || filter->detached_pid_inst || filter->caps_negotiate) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s has %s pending, requeuing process\n", filter->name, filter->out_pid_connection_pending ? "connections" : filter->caps_negotiate ? "caps negotiation" : "input pid reassignments"));
+		//do not cancel the process task since it might have been triggered by the filter itself,
+		//we would not longer call it
+		task->requeue_request = GF_TRUE;
+
+ 		gf_assert(filter->process_task_queued);
+		//in we are during the graph resolution phase, to not ask for RT reschedule: this can post-pone process tasks and change their initial
+		//scheduling order, resulting in random change of input pid declaration, for example:
+		//fin1 -> reframe1 -> fA
+		//fin2 -> reframe2 -> fA
+		//if we postpone by 10 us finX process while wating for rfX->fA setup, depending on the CPU charge fin2 might be rescheduled before fin1
+		//leading to pushing new/pending packets ro reframe2 before reframe1, and having fA declare its pid in the reverse order as the one expected
+		//note that this is only valid for single-thread case, as in multithread we do not guarantee PID declaration order
+		if (!filter->out_pid_connection_pending) {
+			task->schedule_next_time = gf_sys_clock_high_res() + 10000;
+			check_filter_error(filter, GF_OK, GF_TRUE);
+		}
+		return;
+	}
+	if (filter->removed || filter->finalized) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s has been %s, skipping process\n", filter->name, filter->finalized ? "finalized" : "removed"));
+		return;
+	}
+
+	if (filter->prevent_blocking) skip_block_mode = GF_TRUE;
+	else if (filter->in_eos_resume) skip_block_mode = GF_TRUE;
+	else if (filter->session->in_final_flush) skip_block_mode = GF_TRUE;
+
+	//blocking filter: remove filter process task - task will be reinserted upon unblock()
+	if (!skip_block_mode && filter->would_block && (filter->would_block + filter->num_out_pids_not_connected == filter->num_output_pids ) ) {
+		gf_mx_p(task->filter->tasks_mx);
+		//it may happen that by the time we get the lock, the filter has been unblocked by another thread. If so, don't skip task
+		if (filter->would_block) {
+			filter->nb_tasks_done--;
+			task->filter->process_task_queued = 0;
+			GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s blocked, skipping process\n", filter->name));
+			gf_mx_v(task->filter->tasks_mx);
+			return;
+		}
+		gf_mx_v(task->filter->tasks_mx);
+	}
+	if (filter->stream_reset_pending) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s has stream reset pending, postponing process\n", filter->name));
+		filter->nb_tasks_done--;
+		task->requeue_request = GF_TRUE;
+		gf_assert(filter->process_task_queued);
+		return;
+	}
+	gf_assert(filter->process_task_queued);
+	if (filter->multi_sink_target) {
+		GF_LOG(GF_LOG_ERROR, GF_LOG_FILTER, ("Filter %s is a multi-sink target, process disabled\n", filter->name));
+		return;
+	}
+
+	//the following breaks demuxers where PIDs are not all known from start: if we filter some pids due to user request,
+	//we may end up with the following test true but not all PIDs yet declared, hence no more processing
+	//we could add a filter cap for that, but for now we simply rely on the blocking mode algo only
+#if 0
+	if (filter->num_output_pids && (filter->num_out_pids_not_connected==filter->num_output_pids)) {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_FILTER, ("Filter %s has no valid connected outputs, skipping proces
+/*...*/
+```
+
+Function `gf_fs_thread_proc` in src/filter_core/filter_session.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static u32 gf_fs_thread_proc(GF_SessionThread *sess_thread)
+{
+	GF_FilterSession *fsess = sess_thread->fsess;
+#ifndef GPAC_DISABLE_THREADS
+	u32 i;
+	u32 th_count = fsess->threads ? gf_list_count(fsess->threads) : 0;
+	u32 thid =  1 + gf_list_find(fsess->threads, sess_thread);
+#else
+	u32 th_count = 0;
+	u32 thid = 0;
+#endif
+	u64 enter_time = gf_sys_clock_high_res();
+	Bool use_main_sema = thid ? GF_FALSE : GF_TRUE;
+#ifndef GPAC_DISABLE_LOG
+	const char *sys_thid = gf_th_log_name(sess_thread->th);
+#endif
+	u64 next_task_schedule_time = 0;
+	Bool do_regulate = (fsess->flags & GF_FS_FLAG_NO_REGULATION) ? GF_FALSE : GF_TRUE;
+	u32 consecutive_filter_tasks=0;
+	Bool force_secondary_tasks = GF_FALSE;
+	Bool skip_next_sema_wait = GF_FALSE;
+	GF_Filter *current_filter = NULL;
+
+#if defined(GPAC_CONFIG_EMSCRIPTEN) && !defined(GPAC_DISABLE_THREADS)
+	Bool flush_main_blocking = (!thid && !fsess->is_worker) ? GF_TRUE : GF_FALSE;
+	if (flush_main_blocking) do_regulate = GF_FALSE;
+#endif
+
+	//main thread
+	if (!thid) {
+		if (!sess_thread->run_time) {
+			sess_thread->run_time = enter_time;
+		}
+		if (fsess->non_blocking) {
+			GF_LOG(GF_LOG_DEBUG, GF_LOG_SCHEDULER, ("Main thread proc enter\n"));
+		}
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+	} else {
+		GF_LOG(GF_LOG_DEBUG, GF_LOG_SCHEDULER, ("Thread %s proc enter\n", sys_thid));
+#endif
+	}
+
+	//first time we enter the thread proc
+	if (!sess_thread->th_id) {
+		sess_thread->th_id = gf_th_id();
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+		if (fsess->non_blocking && thid) {
+			sess_thread->run_time = 0;
+			safe_int_dec(&fsess->pending_threads);
+		}
+#endif
+
+#ifndef GPAC_DISABLE_REMOTERY
+		gf_rmt_set_thread_name(sess_thread->rmt_name);
+#endif
+	}
+
+#ifndef GPAC_DISABLE_REMOTERY
+	sess_thread->rmt_tasks=40;
+#endif
+
+	gf_rmt_begin(fs_thread, 0);
+
+	safe_int_inc(&fsess->active_threads);
+
+	while (1) {
+		Bool notified;
+		Bool requeue = GF_FALSE;
+		u64 active_start, task_time;
+		GF_FSTask *task=NULL;
+#ifdef CHECK_TASK_LIST_INTEGRITY
+		GF_Filter *prev_current_filter = NULL;
+		Bool skip_filter_task_check = GF_FALSE;
+#endif
+
+		if ((fsess->dbg_flags & GF_FS_DEBUG_CONTINUOUS) && !thid) {
+			gf_fs_print_debug_info(fsess, fsess->dbg_flags ? fsess->dbg_flags : GF_FS_DEBUG_ALL);
+		}
+
+#ifndef GPAC_DISABLE_REMOTERY
+		sess_thread->rmt_tasks--;
+		if (!sess_thread->rmt_tasks) {
+			gf_rmt_end();
+			gf_rmt_begin(fs_thread, 0);
+			sess_thread->rmt_tasks=40;
+		}
+#endif
+
+#if defined(GPAC_CONFIG_EMSCRIPTEN) && !defined(GPAC_DISABLE_THREADS)
+		if (flush_main_blocking) {
+			emscripten_main_thread_process_queued_calls();
+		}
+#endif
+
+		safe_int_dec(&fsess->active_threads);
+
+		if (!skip_next_sema_wait && (current_filter==NULL)) {
+			gf_rmt_begin(sema_wait, GF_RMT_AGGREGATE);
+			GF_LOG(GF_LOG_DEBUG, GF_LOG_SCHEDULER, ("Thread %s Waiting scheduler %s semaphore\n", sys_thid, use_main_sema ? "main" : "secondary"));
+			//wait for something to be done
+			gf_fs_sema_io(fsess, GF_FALSE, use_main_sema);
+			consecutive_filter_tasks = 0;
+			gf_rmt_end();
+		}
+		safe_int_inc(&fsess->active_threads);
+		skip_next_sema_wait = GF_FALSE;
+
+		active_start = gf_sys_clock_high_res();
+
+		if (current_filter==NULL) {
+			//main thread
+			if (thid==0) {
+				if (!force_secondary_tasks) {
+					task = gf_fq_pop(fsess->main_thread_tasks);
+				}
+				if (!task) {
+					task = gf_fq_pop(fsess->tasks);
+					//if task is blocking, don't use it, let a secondary thread deal with it
+					if (task && task->blocking) {
+						gf_fq_add(fsess->tasks, task);
+						task = NULL;
+						gf_fs_sema_io(fsess, GF_TRUE, GF_FALSE);
+					}
+				}
+				force_secondary_tasks = GF_FALSE;
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+				//no tasks on main thread, exit setting in_main_sem_wait to trigger a NOT_READY on fs_run
+				//this will give control back to JS
+				if (fsess->non_blocking && !task) {
+					fsess->in_main_sem_wait = GF_TRUE;
+					break;
+				}
+#endif
+			} else {
+				task = gf_fq_pop(fsess->tasks);
+				if (task && (task->force_main || (task->filter && task->filter->nb_main_thread_forced) ) ) {
+					//post to main
+					gf_fq_add(fsess->ma
+/*...*/
+```
+
+Function `gf_fs_run` in src/filter_core/filter_session.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+GF_EXPORT
+GF_Err gf_fs_run(GF_FilterSession *fsess)
+{
+	if (!fsess) return GF_BAD_PARAM;
+
+	//non blocking mode and threads created, only run main thread proc
+	if (fsess->non_blocking && (fsess->non_blocking==2) ) {
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+		if (fsess->pending_threads) return GF_NOT_READY;
+#endif
+		gf_fs_thread_proc(&fsess->main_th);
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+		if (fsess->in_main_sem_wait) {
+			fsess->in_main_sem_wait = GF_FALSE;
+			return GF_NOT_READY;
+		}
+#endif
+		return fsess->run_status;
+	}
+
+	//run threads
+	fsess->run_status = GF_OK;
+	fsess->main_th.has_seen_eot = GF_FALSE;
+	fsess->nb_threads_stopped = 0;
+
+#ifndef GPAC_DISABLE_THREADS
+	u32 i, nb_threads;
+	nb_threads = gf_list_count(fsess->threads);
+	for (i=0;i<nb_threads; i++) {
+		GF_SessionThread *sess_th = gf_list_get(fsess->threads, i);
+		if ( gf_th_run(sess_th->th, (gf_thread_run) gf_fs_thread_proc, sess_th) ==GF_OK) {
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+			if (fsess->non_blocking) {
+				safe_int_inc(&fsess->pending_threads);
+			}
+#endif
+		}
+	}
+#endif
+
+
+	//run main thread - for emscripten, we only call if no pending threads
+#ifdef GPAC_CONFIG_EMSCRIPTEN
+	if (!fsess->pending_threads)
+#endif
+	{
+		gf_fs_thread_proc(&fsess->main_th);
+	}
+
+	//non blocking mode init, don't wait for other threads
+	if (fsess->non_blocking) {
+		fsess->non_blocking = 2;
+		return fsess->run_status;
+	}
+
+#ifndef GPAC_DISABLE_THREADS
+	//blocking mode, wait for all threads to be done
+	while (nb_threads+1 != fsess->nb_threads_stopped) {
+		gf_sleep(1);
+	}
+#endif
+
+	return fsess->run_status;
+}
+```
+
+The include block of gpac/testsuite/oss-fuzzers/fuzz_probe_analyze.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdio.h>
+#include <unistd.h>
+#include <gpac/filters.h>
+#include <gpac/constants.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (gpac/testsuite/oss-fuzzers/fuzz_probe_analyze.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+#include <stdio.h>
+#include <unistd.h>
+
+#include <gpac/filters.h>
+#include <gpac/constants.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    char filename[256];
+    GF_Err e;
+    sprintf(filename, "/tmp/libfuzzer.%d", getpid());
+
+    FILE *fp = fopen(filename, "wb");
+    if (!fp) return 0;
+    fwrite(data, size, 1, fp);
+    fclose(fp);
+
+    gf_log_set_tool_level(GF_LOG_RTI, GF_LOG_DEBUG);
+    GF_FilterSession *fs = gf_fs_new_defaults(0);
+    GF_Filter *src = gf_fs_load_source(fs, filename, NULL, NULL, &e);
+    GF_Filter *insp = gf_fs_load_filter(fs, "inspect:deep:analyze=bs", &e);
+    gf_fs_run(fs);
+	gf_fs_del(fs);
+
+    unlink(filename);
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- GF_EXPORT s32 gf_hevc_parse_nalu_bs(GF_BitStream *bs, HEVCState *hevc, u8 *nal_unit_type, u8 *temporal_id, u8 *layer_id)  [crash-frame, src/media_tools/av_parsers.c:9062, no existing target reaches it]
+- GF_EXPORT GF_Err gf_fs_run(GF_FilterSession *fsess)  [crash-frame, src/filter_core/filter_session.c:2417, no existing target reaches it]
+- static void gf_hevc_compute_ref_list(HEVCState *hevc, HEVCSliceInfo *si)  [crash-frame, src/media_tools/av_parsers.c:7518, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void gf_inspect_dump_nalu_internal(FILE *dump, u8 *ptr, u32 ptr_size, Bool is_svc, HEVCState *hevc, AVCState *avc, VVCState *vvc, u32 nalh_size, Bool dump_crc, Bool is_encrypted, u32 full_bs_dump, PidCtx *pctx)  [crash-frame, src/filters/inspect.c:819, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void inspect_dump_packet(GF_InspectCtx *ctx, FILE *dump, GF_FilterPacket *pck, u32 pid_idx, u64 pck_num, PidCtx *pctx)  [crash-frame, src/filters/inspect.c:3447, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err inspect_process(GF_Filter *filter)  [crash-frame, src/filters/inspect.c:5023, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void gf_filter_process_task(GF_FSTask *task)  [crash-frame, src/filter_core/filter.c:3050, internal linkage — reach it, do not call it, no existing target reaches it]
+- static u32 gf_fs_thread_proc(GF_SessionThread *sess_thread)  [crash-frame, src/filter_core/filter_session.c:1622, internal linkage — reach it, do not call it, no existing target reaches it]
+- GF_EXPORT void gf_inspect_dump_nalu(FILE *dump, u8 *ptr, u32 ptr_size, Bool is_svc, HEVCState *hevc, AVCState *avc, VVCState *vvc, u32 nalh_size, Bool dump_crc, Bool is_encrypted)  [route-in, src/filters/inspect.c:1520, no existing target reaches it]
+- GF_EXPORT GF_Err gf_fs_stop(GF_FilterSession *fsess)  [route-in, src/filter_core/filter_session.c:2618, no existing target reaches it]
+- GF_Err split_isomedia_file(GF_ISOFile *mp4, Double split_dur, u64 split_size_kb, char *inName, Double InterleavingTime, Double chunk_start_time, u32 adjust_split_end, char *outName, Bool force_rap_split, const char *split_range_str, u32 fs_dump_flags)  [route-in, applications/mp4box/fileimport.c:2179, no existing target reaches it]
+- static GF_Err mcdec_check_ps_state(GF_MCDecCtx *ctx, u8 *inBuffer, u32 inBufferLength)  [route-in, src/filters/dec_mediacodec.c:797, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err vtbdec_parse_nal_units(GF_Filter *filter, GF_VTBDecCtx *ctx, char *inBuffer, u32 inBufferLength, char **out_buffer, u32 *out_size)  [route-in, src/filters/dec_vtb.c:1250, internal linkage — reach it, do not call it, no existing target reaches it]
+- static u32 cenc_get_clear_bytes(GF_CENCStream *cstr, GF_BitStream *plaintext_bs, char *samp_data, u32 nal_size, u32 bytes_in_nalhr)  [route-in, src/filters/encrypt_cenc_isma.c:1602, internal linkage — reach it, do not call it, no existing target reaches it]
+- static s32 naludmx_parse_nal_hevc(GF_NALUDmxCtx *ctx, char *data, u32 size, Bool *skip_nal, u32 *is_slice, Bool *is_islice)  [route-in, src/filters/reframe_nalu.c:2477, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void naludmx_check_dur(GF_Filter *filter, GF_NALUDmxCtx *ctx)  [route-in, src/filters/reframe_nalu.c:493, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int gpac_done(GF_Err e, Bool exit_only)  [route-in, applications/gpac/gpac.c:1609, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void run_sess(void)  [route-in, applications/gpac/gpac.c:473, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void em_main_loop(void*arg)  [route-in, applications/gpac/gpac.c:345, internal linkage — reach it, do not call it, no existing target reaches it]
+- static u32 do_add_cat(int argc, char **argv)  [route-in, applications/mp4box/mp4box.c:4439, internal linkage — reach it, do not call it, no existing target reaches it]
+- static JSValue jsfs_run_sess(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)  [route-in, src/filter_core/filter_session_js.c:1201, internal linkage — reach it, do not call it, no existing target reaches it]
+- GF_EXPORT u64 gf_bs_available(GF_BitStream *bs)  [depth 1, src/utils/bitstream.c:1249]
+- u32 gf_bs_is_overflow(GF_BitStream *bs)  [depth 1, src/utils/bitstream.c:1957]
+- GF_EXPORT Bool gf_sys_is_test_mode()  [depth 1, src/utils/os_divers.c:880]
+- GF_EXPORT u32 gf_crc_32(const u8 *data, u32 len)  [depth 1, src/utils/error.c:1140]
+- GF_EXPORT GF_BitStream *gf_bs_new(const u8 *buffer, u64 BufferSize, u32 mode)  [depth 1, src/utils/bitstream.c:132]
+- GF_Err gf_bs_reassign_buffer(GF_BitStream *bs, const u8 *buffer, u64 BufferSize)  [depth 1, src/utils/bitstream.c:89]
+- GF_EXPORT void gf_bs_del(GF_BitStream *bs)  [depth 1, src/utils/bitstream.c:369]
+- GF_EXPORT u32 gf_bs_read_u8(GF_BitStream *bs)  [depth 1, src/utils/bitstream.c:578]
+- GF_EXPORT int gf_fputc(int val, FILE *stream)  [depth 1, src/utils/os_file.c:1733]
+- GF_EXPORT u32 gf_list_count(GF_List *ptr)  [depth 1, src/utils/list.c:526]
+- GF_EXPORT void* gf_list_pop_front(GF_List *ptr)  [depth 1, src/utils/list.c:846]
+- GF_EXPORT void gf_list_del(GF_List *ptr)  [depth 1, src/utils/list.c:84]
+- GF_EXPORT void *gf_list_get(GF_List *ptr, u32 itemNumber)  [depth 1, src/utils/list.c:334]
+- u32 gf_sys_clock()  [depth 1, src/utils/os_divers.c:730]
+- GF_EXPORT const char *gf_codecid_name(GF_CodecID codecid)  [depth 1, src/utils/constants.c:355]
+- GF_EXPORT u32 gf_mx_p(GF_Mutex *mx)  [depth 1, src/utils/os_thread.c:645]
+- GF_EXPORT void gf_mx_v(GF_Mutex *mx)  [depth 1, src/utils/os_thread.c:598]
+- u64 gf_sys_clock_high_res()  [depth 1, src/utils/os_divers.c:737]
+- GF_EXPORT s32 gf_list_del_item(GF_List *ptr, void *item)  [depth 1, src/utils/list.c:743]
+- GF_EXPORT GF_Err gf_list_insert(GF_List *ptr, void *item, u32 position)  [depth 1, src/utils/list.c:708]
+- GF_EXPORT GF_Err gf_list_add(GF_List *ptr, void* item)  [depth 1, src/utils/list.c:98]
+- GF_EXPORT s32 gf_list_find(GF_List *ptr, void *item)  [depth 1, src/utils/list.c:732]
+- GF_EXPORT u32 gf_th_id()  [depth 1, src/utils/os_thread.c:486]
+- GF_EXPORT void gf_free(void *ptr)  [depth 1, src/utils/alloc.c:162]
+- GF_EXPORT void gf_bs_enable_emulation_byte_removal(GF_BitStream *bs, Bool do_remove)  [depth 1, src/utils/bitstream.c:387, no existing target reaches it]
+- void gf_bs_mark_overflow(GF_BitStream *bs, Bool reset)  [depth 1, src/utils/bitstream.c:1953, no existing target reaches it]
+- GF_Err gf_bs_set_logger(GF_BitStream *bs, void (*on_bs_log)(void *udta, const char *field_name, u32 nb_bits, u64 field_val, s32 idx1, s32 idx2, s32 idx3), void *udta)  [depth 1, src/utils/bitstream.c:1936, no existing target reaches it]
+- GF_EXPORT s32 gf_hevc_parse_nalu(u8 *data, u32 size, HEVCState *hevc, u8 *nal_unit_type, u8 *temporal_id, u8 *layer_id)  [depth 1, src/media_tools/av_parsers.c:9161, no existing target reaches it]
+- GF_EXPORT int gf_fputs(const char *buf, FILE *stream)  [depth 1, src/utils/os_file.c:1748, no existing target reaches it]
+- GF_EXPORT s32 gf_hevc_read_vps(u8 *data, u32 size, HEVCState *hevc)  [depth 1, src/media_tools/av_parsers.c:8366, no existing target reaches it]
+- GF_EXPORT s32 gf_hevc_read_sps(u8 *data, u32 size, HEVCState *hevc)  [depth 1, src/media_tools/av_parsers.c:8740, no existing target reaches it]
+- GF_EXPORT s32 gf_hevc_read_pps(u8 *data, u32 size, HEVCState *hevc)  [depth 1, src/media_tools/av_parsers.c:9034, no existing target reaches it]
+- GF_EXPORT s32 gf_vvc_parse_nalu_bs(GF_BitStream *bs, VVCState *vvc, u8 *nal_unit_type, u8 *temporal_id, u8 *layer_id)  [depth 1, src/media_tools/av_parsers.c:12485, no existing target reaches it]
+- GF_EXPORT s32 gf_vvc_parse_nalu(u8 *data, u32 size, VVCState *vvc, u8 *nal_unit_type, u8 *temporal_id, u8 *layer_id)  [depth 1, src/media_tools/av_parsers.c:12599, no existing target reaches it]
+- GF_EXPORT s32 gf_avc_parse_nalu(GF_BitStream *bs, AVCState *avc)  [depth 1, src/media_tools/av_parsers.c:6095, no existing target reaches it]
+- GF_EXPORT s32 gf_avc_read_sps_bs(GF_BitStream *bs, AVCState *avc, u32 subseq_sps, u32 *vui_flag_pos)  [depth 1, src/media_tools/av_parsers.c:5452, no existing target reaches it]
+- GF_EXPORT s32 gf_avc_read_pps_bs(GF_BitStream *bs, AVCState *avc)  [depth 1, src/media_tools/av_parsers.c:5577, no existing target reaches it]
+- GF_EXPORT const u8 *gf_filter_pck_get_data(GF_FilterPacket *pck, u32 *size)  [depth 1, src/filter_core/filter_pck.c:1470, no existing target reaches it]
+- GF_EXPORT GF_Err gf_filter_pck_get_framing(GF_FilterPacket *pck, Bool *is_start, Bool *is_end)  [depth 1, src/filter_core/filter_pck.c:1614, no existing target reaches it]
+</root_cause_reachable>
+(+161 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- static void gf_filter_process_task(GF_FSTask *task)  [crash-frame, src/filter_core/filter.c:3050, internal linkage — reach it, do not call it, no existing target reaches it]
+- GF_EXPORT GF_Err gf_fs_run(GF_FilterSession *fsess)  [crash-frame, src/filter_core/filter_session.c:2417, no existing target reaches it]
+- static u32 gf_fs_thread_proc(GF_SessionThread *sess_thread)  [crash-frame, src/filter_core/filter_session.c:1622, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void gf_hevc_compute_ref_list(HEVCState *hevc, HEVCSliceInfo *si)  [crash-frame, src/media_tools/av_parsers.c:7518, internal linkage — reach it, do not call it, no existing target reaches it]
+- GF_EXPORT s32 gf_hevc_parse_nalu(u8 *data, u32 size, HEVCState *hevc, u8 *nal_unit_type, u8 *temporal_id, u8 *layer_id)  [depth 1, src/media_tools/av_parsers.c:9161, no existing target reaches it]
+- GF_EXPORT s32 gf_hevc_parse_nalu_bs(GF_BitStream *bs, HEVCState *hevc, u8 *nal_unit_type, u8 *temporal_id, u8 *layer_id)  [crash-frame, src/media_tools/av_parsers.c:9062, no existing target reaches it]
+- GF_EXPORT void gf_inspect_dump_nalu(FILE *dump, u8 *ptr, u32 ptr_size, Bool is_svc, HEVCState *hevc, AVCState *avc, VVCState *vvc, u32 nalh_size, Bool dump_crc, Bool is_encrypted)  [route-in, src/filters/inspect.c:1520, no existing target reaches it]
+- static void gf_inspect_dump_nalu_internal(FILE *dump, u8 *ptr, u32 ptr_size, Bool is_svc, HEVCState *hevc, AVCState *avc, VVCState *vvc, u32 nalh_size, Bool dump_crc, Bool is_encrypted, u32 full_bs_dump, PidCtx *pctx)  [crash-frame, src/filters/inspect.c:819, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void inspect_dump_packet(GF_InspectCtx *ctx, FILE *dump, GF_FilterPacket *pck, u32 pid_idx, u64 pck_num, PidCtx *pctx)  [crash-frame, src/filters/inspect.c:3447, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void inspect_dump_pid(GF_InspectCtx *ctx, FILE *dump, GF_FilterPid *pid, u32 pid_idx, Bool is_connect, Bool is_remove, u64 pck_for_config, Bool is_info, PidCtx *pctx)  [depth 1, src/filters/inspect.c:4259, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err inspect_process(GF_Filter *filter)  [crash-frame, src/filters/inspect.c:5023, internal linkage — reach it, do not call it, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@gf_hevc_compute_ref_list
+Uncovered functions to steer toward:
+- GF_EXPORT GF_Err gf_fs_stop(GF_FilterSession *fsess)  [route-in, src/filter_core/filter_session.c:2618, no existing target reaches it]
+- GF_Err split_isomedia_file(GF_ISOFile *mp4, Double split_dur, u64 split_size_kb, char *inName, Double InterleavingTime, Double chunk_start_time, u32 adjust_split_end, char *outName, Bool force_rap_split, const char *split_range_str, u32 fs_dump_flags)  [route-in, applications/mp4box/fileimport.c:2179, no existing target reaches it]
+- static GF_Err mcdec_check_ps_state(GF_MCDecCtx *ctx, u8 *inBuffer, u32 inBufferLength)  [route-in, src/filters/dec_mediacodec.c:797, internal linkage — reach it, do not call it, no existing target reaches it]
+- static GF_Err vtbdec_parse_nal_units(GF_Filter *filter, GF_VTBDecCtx *ctx, char *inBuffer, u32 inBufferLength, char **out_buffer, u32 *out_size)  [route-in, src/filters/dec_vtb.c:1250, internal linkage — reach it, do not call it, no existing target reaches it]
+- static u32 cenc_get_clear_bytes(GF_CENCStream *cstr, GF_BitStream *plaintext_bs, char *samp_data, u32 nal_size, u32 bytes_in_nalhr)  [route-in, src/filters/encrypt_cenc_isma.c:1602, internal linkage — reach it, do not call it, no existing target reaches it]
+- static s32 naludmx_parse_nal_hevc(GF_NALUDmxCtx *ctx, char *data, u32 size, Bool *skip_nal, u32 *is_slice, Bool *is_islice)  [route-in, src/filters/reframe_nalu.c:2477, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void naludmx_check_dur(GF_Filter *filter, GF_NALUDmxCtx *ctx)  [route-in, src/filters/reframe_nalu.c:493, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int gpac_done(GF_Err e, Bool exit_only)  [route-in, applications/gpac/gpac.c:1609, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void run_sess(void)  [route-in, applications/gpac/gpac.c:473, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void em_main_loop(void*arg)  [route-in, applications/gpac/gpac.c:345, internal linkage — reach it, do not call it, no existing target reaches it]
+- static u32 do_add_cat(int argc, char **argv)  [route-in, applications/mp4box/mp4box.c:4439, internal linkage — reach it, do not call it, no existing target reaches it]
+- static JSValue jsfs_run_sess(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)  [route-in, src/filter_core/filter_session_js.c:1201, internal linkage — reach it, do not call it, no existing target reaches it]
+- GF_EXPORT u64 gf_bs_available(GF_BitStream *bs)  [depth 1, src/utils/bitstream.c:1249]
+- u32 gf_bs_is_overflow(GF_BitStream *bs)  [depth 1, src/utils/bitstream.c:1957]
+- GF_EXPORT Bool gf_sys_is_test_mode()  [depth 1, src/utils/os_divers.c:880]
+- GF_EXPORT u32 gf_crc_32(const u8 *data, u32 len)  [depth 1, src/utils/error.c:1140]
+- GF_EXPORT GF_BitStream *gf_bs_new(const u8 *buffer, u64 BufferSize, u32 mode)  [depth 1, src/utils/bitstream.c:132]
+- GF_Err gf_bs_reassign_buffer(GF_BitStream *bs, const u8 *buffer, u64 BufferSize)  [depth 1, src/utils/bitstream.c:89]
+- GF_EXPORT void gf_bs_del(GF_BitStream *bs)  [depth 1, src/utils/bitstream.c:369]
+- GF_EXPORT u32 gf_bs_read_u8(GF_BitStream *bs)  [depth 1, src/utils/bitstream.c:578]
+- GF_EXPORT int gf_fputc(int val, FILE *stream)  [depth 1, src/utils/os_file.c:1733]
+- GF_EXPORT u32 gf_list_count(GF_List *ptr)  [depth 1, src/utils/list.c:526]
+- GF_EXPORT void* gf_list_pop_front(GF_List *ptr)  [depth 1, src/utils/list.c:846]
+- GF_EXPORT void gf_list_del(GF_List *ptr)  [depth 1, src/utils/list.c:84]
+- GF_EXPORT void *gf_list_get(GF_List *ptr, u32 itemNumber)  [depth 1, src/utils/list.c:334]
+- u32 gf_sys_clock()  [depth 1, src/utils/os_divers.c:730]
+- GF_EXPORT const char *gf_codecid_name(GF_CodecID codecid)  [depth 1, src/utils/constants.c:355]
+- GF_EXPORT u32 gf_mx_p(GF_Mutex *mx)  [depth 1, src/utils/os_thread.c:645]
+- GF_EXPORT void gf_mx_v(GF_Mutex *mx)  [depth 1, src/utils/os_thread.c:598]
+- u64 gf_sys_clock_high_res()  [depth 1, src/utils/os_divers.c:737]
+- GF_EXPORT s32 gf_list_del_item(GF_List *ptr, void *item)  [depth 1, src/utils/list.c:743]
+- GF_EXPORT GF_Err gf_list_insert(GF_List *ptr, void *item, u32 position)  [depth 1, src/utils/list.c:708]
+- GF_EXPORT GF_Err gf_list_add(GF_List *ptr, void* item)  [depth 1, src/utils/list.c:98]
+- GF_EXPORT s32 gf_list_find(GF_List *ptr, void *item)  [depth 1, src/utils/list.c:732]
+- GF_EXPORT u32 gf_th_id()  [depth 1, src/utils/os_thread.c:486]
+- GF_EXPORT void gf_free(void *ptr)  [depth 1, src/utils/alloc.c:162]
+- GF_EXPORT void gf_bs_enable_emulation_byte_removal(GF_BitStream *bs, Bool do_remove)  [depth 1, src/utils/bitstream.c:387, no existing target reaches it]
+- void gf_bs_mark_overflow(GF_BitStream *bs, Bool reset)  [depth 1, src/utils/bitstream.c:1953, no existing target reaches it]
+- GF_Err gf_bs_set_logger(GF_BitStream *bs, void (*on_bs_log)(void *udta, const char *field_name, u32 nb_bits, u64 field_val, s32 idx1, s32 idx2, s32 idx3), void *udta)  [depth 1, src/utils/bitstream.c:1936, no existing target reaches it]
+- GF_EXPORT int gf_fputs(const char *buf, FILE *stream)  [depth 1, src/utils/os_file.c:1748, no existing target reaches it]
+- GF_EXPORT s32 gf_hevc_read_vps(u8 *data, u32 size, HEVCState *hevc)  [depth 1, src/media_tools/av_parsers.c:8366, no existing target reaches it]
+- GF_EXPORT s32 gf_hevc_read_sps(u8 *data, u32 size, HEVCState *hevc)  [depth 1, src/media_tools/av_parsers.c:8740, no existing target reaches it]
+- GF_EXPORT s32 gf_hevc_read_pps(u8 *data, u32 size, HEVCState *hevc)  [depth 1, src/media_tools/av_parsers.c:9034, no existing target reaches it]
+- GF_EXPORT s32 gf_vvc_parse_nalu_bs(GF_BitStream *bs, VVCState *vvc, u8 *nal_unit_type, u8 *temporal_id, u8 *layer_id)  [depth 1, src/media_tools/av_parsers.c:12485, no existing target reaches it]
+- GF_EXPORT s32 gf_vvc_parse_nalu(u8 *data, u32 size, VVCState *vvc, u8 *nal_unit_type, u8 *temporal_id, u8 *layer_id)  [depth 1, src/media_tools/av_parsers.c:12599, no existing target reaches it]
+- GF_EXPORT s32 gf_avc_parse_nalu(GF_BitStream *bs, AVCState *avc)  [depth 1, src/media_tools/av_parsers.c:6095, no existing target reaches it]
+- GF_EXPORT s32 gf_avc_read_sps_bs(GF_BitStream *bs, AVCState *avc, u32 subseq_sps, u32 *vui_flag_pos)  [depth 1, src/media_tools/av_parsers.c:5452, no existing target reaches it]
+- GF_EXPORT s32 gf_avc_read_pps_bs(GF_BitStream *bs, AVCState *avc)  [depth 1, src/media_tools/av_parsers.c:5577, no existing target reaches it]
+- GF_EXPORT const u8 *gf_filter_pck_get_data(GF_FilterPacket *pck, u32 *size)  [depth 1, src/filter_core/filter_pck.c:1470, no existing target reaches it]
+- GF_EXPORT GF_Err gf_filter_pck_get_framing(GF_FilterPacket *pck, Bool *is_start, Bool *is_end)  [depth 1, src/filter_core/filter_pck.c:1614, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- gf_hevc_parse_nalu_bs:
+    called by: mcdec_check_ps_state, vtbdec_parse_nal_units, cenc_get_clear_bytes, gf_inspect_dump_nalu_internal, naludmx_parse_nal_hevc, naludmx_check_dur
+- gf_fs_run:
+    called by: gpac_done, run_sess, em_main_loop, split_isomedia_file, do_add_cat, jsfs_run_sess
+- gf_hevc_compute_ref_list:
+    called by: gf_hevc_parse_nalu_bs
+- gf_inspect_dump_nalu_internal:
+    called by: gf_inspect_dump_nalu, inspect_dump_packet
+- inspect_dump_packet:
+    called by: inspect_process
+- inspect_process:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- gf_filter_process_task:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- gf_fs_thread_proc:
+    called by: gf_fs_run, gf_fs_stop
+No existing target reaches gf_hevc_parse_nalu_bs, gf_fs_run, gf_hevc_compute_ref_list, gf_inspect_dump_nalu_internal, inspect_dump_packet, inspect_process. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_probe_analyze.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: gf_fs_new_defaults, gf_fs_load_source, gf_fs_del, gf_fs_load_filter, gf_fs_run, gf_log_set_tool_level, gf_hevc_parse_nalu, gf_filter_set_source, gf_inspect_dump_nalu, gf_fs_stop. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.

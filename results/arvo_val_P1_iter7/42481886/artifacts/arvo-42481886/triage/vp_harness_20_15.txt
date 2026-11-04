@@ -1,0 +1,291 @@
+## Bug A
+
+Project: ndpi  (original fuzz target fuzz_process_packet)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 get16  /src/ndpi/src/lib/protocols/dns.c:40
+  #1 search_valid_dns  /src/ndpi/src/lib/protocols/dns.c:171
+  #2 ndpi_search_dns  /src/ndpi/src/lib/protocols/dns.c:257
+  #3 check_ndpi_tcp_flow_func  /src/ndpi/src/lib/ndpi_main.c:4117
+  #4 ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4879
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x604000000218 at pc 0x00000059fb57 bp 0x7fc4eebb7260 sp 0x7fc4eebb7258
+READ of size 2 at 0x604000000218 thread T0
+SCARINESS: 24 (2-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x59fb56 in get16 /src/ndpi/src/lib/protocols/dns.c:40:17
+    #1 0x59edae in search_valid_dns /src/ndpi/src/lib/protocols/dns.c:171:15
+    #2 0x59d449 in ndpi_search_dns /src/ndpi/src/lib/protocols/dns.c:257:19
+    #3 0x564795 in check_ndpi_tcp_flow_func /src/ndpi/src/lib/ndpi_main.c:4117:2
+    #4 0x56a384 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4879:3
+    #5 0x55453a in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:24:3
+    #6 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #7 0x45b605 in fuzzer::Fuzzer::TryDetectingAMemoryLeak(unsigned char const*, unsigned long, bool) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:632:3
+    #8 0x444b49 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:293:6
+    #9 0x44a7ee in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #10 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #11 0x7fad920f682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #12 0x41dfa8 in _start (/out/fuzz_process_packet+0x41dfa8)
+
+DEDUP_TOKEN: get16--search_valid_dns--ndpi_search_dns
+Address 0x604000000218 is a wild pointer.
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/ndpi/src/lib/protocols/dns.c:40:17 in get16
+Shadow bytes around the buggy address:
+  0x0c087fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c087fff8000: fa fa 00 00 00 00 00 00 fa fa 00 00 00 00 00 00
+  0x0c087fff8010: fa fa 00 00 00 00 00 06 fa fa fd fd fd fd fd fd
+  0x0c087fff8020: fa fa 00 00 00 00 00 05 fa fa 00 00 00 00 01 fa
+  0x0c087fff8030: fa fa 00 00 00 00 07 fa fa fa 00 00 00 00 00 06
+=>0x0c087fff8040: fa fa fa[fa]fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8070: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c087fff8090: fa fa fa fa fa
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): search_valid_dns() assumes that once it has walked to a name terminator (query path) or skipped a name with getNameLength() (answer path), at least two more bytes of payload remain. It then calls get16(), which reads payload[x..x+1] with no `x+2 <= payload_packet_len` check. A DNS question whose name ends with '\0' in the last byte, or one byte before the end, makes get16 read past the heap-allocated packet copy. In the PoC this is DNS-over-TCP from source port 53, where payload_offset is 2.
+  H1: search_valid_dns — Same function, different branch: the DNS-reply path (QR=1) reaches get16 for rsp_type and data_len after advancing x past a name and `x += 4`, guarded only by partial bounds (`x+6`, `x+12`) that do no
+  H2: ndpi_search_dns — Same file: after search_valid_dns returns, ndpi_search_dns walks flow->packet.payload[off] to extract host_server_name; the inner loop reads payload[off++] with a bound that is checked before the incr
+  H3: search_valid_dns — Same query branch as the PoC but reached via the LLMNR port (d_port==5355) rather than 53; the same unguarded get16 fires, and a fix that special-cased port 53 would miss the 5355 route.
+  H4: ndpi_search_afp — Parallel dissector reached through the same check_ndpi_tcp_flow_func callback table; it casts packet->payload to struct afpHeader and reads multiple get_u_int16/32 at fixed offsets guarded only by `pa
+  H5: ndpi_search_bgp — Parallel dissector in the same callback table that indexes packet->payload[18] and get_u_int64_t at offsets 0,8,16 guarded by `payload_packet_len > 18`; `>18` guarantees index 18 but a short-circuit o
+  H6: ndpi_search_amqp — Parallel dissector: casts payload to struct amqp_header and reads length/class_id/method at fixed offsets guarded only by `payload_packet_len > sizeof(amqp_header)`; the `(length+8) >= payload_packet_
+  H7: ndpi_search_ciscovpn — Parallel dissector in the same callback table that dereferences packet->payload[0..4] with no payload_packet_len guard at all before reading up to offset 4 — any short or empty payload that reaches th
+  H8: ndpi_search_bittorrent — Parallel dissector reached via the callback table that reads payload[0],[1],[12..15],[17],[18] under a `payload_packet_len >= 23` gate in one branch but other branches (uTP v0/v1) read fixed offsets; 
+
+## Harness (vp_harness_20)
+
+```c
+#include "ndpi_api.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * H7: ndpi_search_ciscovpn sibling.
+ *
+ * Root cause under study: dissectors reached through the
+ * check_ndpi_tcp_flow_func callback table dereference packet->payload[0..N]
+ * at fixed offsets with partial or missing length checks. The DNS crash is
+ * the unguarded get16 in search_valid_dns; ciscovpn.c reads payload[0..4]
+ * with NO payload_packet_len guard at all before comparing up to offset 4.
+ *
+ * This harness builds a minimal IPv4 + TCP packet whose destination port is
+ * one of the CiscoVPN trigger ports (443/80/8008/8009) or 10000, splices the
+ * fuzzer's bytes into the short TCP payload, and drives it through the real
+ * public API ndpi_detection_process_packet so that the ciscovpn dissector is
+ * reached with a payload of 1..4 bytes -- shorter than the fixed offsets it
+ * reads.
+ *
+ * To avoid re-finding unrelated sibling dissectors (e.g. ndpi_search_fix on
+ * port 53-adjacent / arbitrary ports) we constrain the destination port to
+ * the set that selects the CiscoVPN branch, and keep the payload small so the
+ * relevant fixed-offset read is exercised.
+ */
+
+static struct ndpi_detection_module_struct *ndpi_info_mod = NULL;
+static struct ndpi_id_struct *src = NULL;
+static struct ndpi_id_struct *dst = NULL;
+
+/* minimal IPv4 header (20 bytes, no options) */
+struct ip_hdr {
+  uint8_t  ver_ihl;
+  uint8_t  tos;
+  uint16_t tot_len;
+  uint16_t id;
+  uint16_t frag_off;
+  uint8_t  ttl;
+  uint8_t  protocol;
+  uint16_t check;
+  uint32_t saddr;
+  uint32_t daddr;
+};
+
+/* minimal TCP header (20 bytes, no options) */
+struct tcp_hdr {
+  uint16_t source;
+  uint16_t dest;
+  uint32_t seq;
+  uint32_t ack_seq;
+  uint8_t  off_rsv;   /* data offset << 4 */
+  uint8_t  flags;
+  uint16_t window;
+  uint16_t check;
+  uint16_t urg_ptr;
+};
+
+static const uint16_t cisco_ports[] = { 443, 80, 8009, 8008, 10000 };
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (ndpi_info_mod == NULL) {
+    ndpi_info_mod = ndpi_init_detection_module(ndpi_no_prefs);
+    if (ndpi_info_mod == NULL) return 0;
+    NDPI_PROTOCOL_BITMASK all;
+    NDPI_BITMASK_SET_ALL(all);
+    ndpi_set_protocol_detection_bitmask2(ndpi_info_mod, &all);
+    src = ndpi_malloc(SIZEOF_ID_STRUCT);
+    dst = ndpi_malloc(SIZEOF_ID_STRUCT);
+    if (src == NULL || dst == NULL) return 0;
+  }
+
+  /* Need at least a couple of control bytes. */
+  if (size < 2)
+    return 0;
+
+  /*
+   * Carve control fields, giving the fuzzer the whole range of the
+   * CiscoVPN-relevant knobs:
+   *   - data[0] selects the destination trigger port
+   *   - data[1] low bits select the payload length (1..4), the exact window
+   *     where ciscovpn.c reads past a short payload
+   * The remaining bytes become the TCP payload content (payload[0..N]),
+   * which the fuzzer owns so it can discover the 0x17 01 00 00 /
+   * 0x17 03 03 00 .. signatures the dissector compares against.
+   */
+  uint8_t ctrl_port = data[0];
+  uint8_t ctrl_len  = data[1];
+
+  uint16_t dport = cisco_ports[ctrl_port % (sizeof(cisco_ports)/sizeof(cisco_ports[0]))];
+  uint16_t sport = 54321;
+  /* For the 10000 branch both source and dest must be 10000. */
+  if (dport == 10000)
+    sport = 10000;
+
+  /* payload length 1..4 bytes -- shorter than the dissector's fixed reads */
+  size_t avail = size - 2;
+  size_t paylen = (size_t)(ctrl_len & 0x3) + 1;  /* 1..4 */
+  if (paylen > avail)
+    paylen = avail;
+  if (paylen == 0)
+    return 0;
+
+  size_t iphlen  = sizeof(struct ip_hdr);   /* 20 */
+  size_t tcphlen = sizeof(struct tcp_hdr);  /* 20 */
+  size_t total   = iphlen + tcphlen + paylen;
+
+  uint8_t *pkt = (uint8_t *)malloc(total);
+  if (pkt == NULL)
+    return 0;
+  memset(pkt, 0, total);
+
+  struct ip_hdr *ip = (struct ip_hdr *)pkt;
+  ip->ver_ihl  = 0x45;              /* IPv4, IHL=5 (20 bytes) */
+  ip->tos      = 0;
+  ip->tot_len  = htons((uint16_t)total);
+  ip->id       = 0;
+  ip->frag_off = 0;
+  ip->ttl      = 64;
+  ip->protocol = 6;                 /* TCP */
+  ip->check    = 0;
+  ip->saddr    = htonl(0x0a000001);
+  ip->daddr    = htonl(0x0a000002);
+
+  struct tcp_hdr *tcp = (struct tcp_hdr *)(pkt + iphlen);
+  tcp->source  = htons(sport);
+  tcp->dest    = htons(dport);
+  tcp->seq     = 0;
+  tcp->ack_seq = 0;
+  tcp->off_rsv = (uint8_t)((tcphlen / 4) << 4);  /* data offset = 5 */
+  tcp->flags   = 0x18;             /* PSH|ACK */
+  tcp->window  = htons(65535);
+  tcp->check   = 0;
+  tcp->urg_ptr = 0;
+
+  /* Splice fuzzer-owned payload bytes into payload[0..paylen-1]. */
+  memcpy(pkt + iphlen + tcphlen, data + 2, paylen);
+
+  struct ndpi_flow_struct *ndpi_flow = ndpi_flow_malloc(SIZEOF_FLOW_STRUCT);
+  if (ndpi_flow == NULL) {
+    free(pkt);
+    return 0;
+  }
+  memset(ndpi_flow, 0, SIZEOF_FLOW_STRUCT);
+  memset(src, 0, SIZEOF_ID_STRUCT);
+  memset(dst, 0, SIZEOF_ID_STRUCT);
+
+  ndpi_detection_process_packet(ndpi_info_mod, ndpi_flow, pkt,
+                                (unsigned short)total, 0, src, dst);
+
+  ndpi_free_flow(ndpi_flow);
+  free(pkt);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@ndpi_search_ciscovpn
+Stack (project frames, innermost first):
+  ndpi_search_ciscovpn  /src/ndpi/src/lib/protocols/ciscovpn.c:68
+  check_ndpi_tcp_flow_func  /src/ndpi/src/lib/ndpi_main.c:4117
+  ndpi_detection_process_packet  /src/ndpi/src/lib/ndpi_main.c:4879
+
+Sanitizer report:
+```
+==31872==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6040000428f9 at pc 0x0000005e9b63 bp 0x7fee56efc2d0 sp 0x7fee56efc2c8
+READ of size 1 at 0x6040000428f9 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x5e9b62 in ndpi_search_ciscovpn /src/ndpi/src/lib/protocols/ciscovpn.c:68:12
+    #1 0x564c45 in check_ndpi_tcp_flow_func /src/ndpi/src/lib/ndpi_main.c:4117:2
+    #2 0x56a834 in ndpi_detection_process_packet /src/ndpi/src/lib/ndpi_main.c:4879:3
+    #3 0x55483f in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:151:3
+    #4 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #5 0x459735 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #6 0x45bad7 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:698:19
+    #7 0x45c865 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:830:5
+    #8 0x44a8e8 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #9 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #10 0x7fe295a0582f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #11 0x41dfa8 in _start (/out/fuzz_process_packet+0x41dfa8)
+
+DEDUP_TOKEN: ndpi_search_ciscovpn--check_ndpi_tcp_flow_func--ndpi_detection_process_packet
+0x6040000428f9 is located 0 bytes to the right of 41-byte region [0x6040000428d0,0x6040000428f9)
+allocated by thread T0 here:
+    #0 0x521bad in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x55453d in LLVMFuzzerTestOneInput /src/ndpi/fuzz/fuzz_process_packet.c:111:29
+    #2 0x45a011 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #3 0x459735 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #4 0x45bad7 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:698:19
+    #5 0x45c865 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:830:5
+    #6 0x44a8e8 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #7 0x474712 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #8 0x7fe295a0582f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: malloc--LLVMFuzzerTestOneInput--fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/ndpi/src/lib/protocols/ciscovpn.c:68:12 in ndpi_search_ciscovpn
+Shadow bytes around the buggy address:
+  0x0c08800004c0: fa fa fd fd fd fd fd fd fa fa fd fd fd fd fd fd
+  0x0c08800004d0: fa fa fd fd fd fd fd fd fa fa fd fd fd fd fd fd
+  0x0c08800004e0: fa fa fd fd fd fd fd fd fa fa fd fd fd fd fd fd
+  0x0c08800004f0: fa fa fd fd fd fd fd fd fa fa fd fd fd fd fd fd
+  0x0c0880000500: fa fa fd fd fd fd fd fd fa fa fd fd fd fd fd fd
+=>0x0c0880000510: fa fa fd fd fd fd fd fd fa fa 00 00 00 00 00[01]
+  0x0c0880000520: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0880000530: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0880000540: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0880000550: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c0880000560: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte 
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.6, "reason": "The crash is a short-payload overread in ndpi_search_ciscovpn (ciscovpn.c:68). That is a different protocol dissector with its own missing length check, sharing only the generic check_ndpi_tcp_flow_func dispatcher with A's DNS get16/search_valid_dns overread, so a DNS fix could never cover it. The harness builds a valid IPv4/TCP packet with a 1–4 byte payload and passes its real length, so this is a genuine library bug, not harness misuse."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.6,
+ "reason": "The crash is a short-payload overread in ndpi_search_ciscovpn (ciscovpn.c:68). That is a different protocol dissector with its own missing length check, sharing only the generic check_ndpi_tcp_flow_func dispatcher with A's DNS get16/search_valid_dns overread, so a DNS fix could never cover it. The harness builds a valid IPv4/TCP packet with a 1\u20134 byte payload and passes its real length, so this is a genuine library bug, not harness misuse.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@ndpi_search_ciscovpn",
+ "harness": "vp_harness_20",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

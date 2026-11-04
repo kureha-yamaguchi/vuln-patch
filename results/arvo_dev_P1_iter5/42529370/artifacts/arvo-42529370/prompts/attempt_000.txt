@@ -1,0 +1,440 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 10 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 8406 at 0x615000000770 thread T0
+  crash stack (innermost first):
+    #0 memcpy  [/usr/include/x86_64-linux-gnu/bits/string_fortified.h:34]
+    #1 decode_preR13_entities  [src/decode.c:6898]
+    #2 decode_preR13  [src/decode_r11.c:728]
+    #3 dwg_decode  [src/decode.c:218]
+  the recorded PoC is 496 bytes
+  its first bytes: 41 43 31 30 30 36 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 01 00 00 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff  |AC1006               ...                  ......................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `memcpy` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `decode_preR13_entities` in src/decode.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int
+decode_preR13_entities (BITCODE_RL start, BITCODE_RL end,
+                        unsigned num_entities, BITCODE_RL size,
+                        Bit_Chain *restrict dat, Dwg_Data *restrict dwg,
+                        const EntitySectionIndexR11 entity_section)
+{
+  int error = 0;
+  BITCODE_BL num = dwg->num_objects;
+  BITCODE_RL real_start = start;
+  size_t oldpos;
+  BITCODE_RLL hdr_handle = 0;
+  const char *entities_section[]
+      = { "entities", "blocks entities", "extras entities" };
+  Dwg_Object *hdr = NULL;
+  Dwg_Object_BLOCK_HEADER *_hdr = NULL;
+  BITCODE_BL block_idx = 0, hdr_index = 0;
+
+  LOG_TRACE ("\n%s: (" FORMAT_RLx "-" FORMAT_RLx " (%u), size " FORMAT_RL
+             ")\n",
+             entities_section[entity_section], start, end, num_entities, size);
+  LOG_INFO ("==========================================\n");
+  if (entity_section != BLOCKS_SECTION_INDEX)
+    {
+      hdr = dwg_model_space_object (dwg);
+      if (hdr && hdr->fixedtype == DWG_TYPE_BLOCK_HEADER)
+        {
+          hdr_index = hdr->index;
+          _hdr = hdr->tio.object->tio.BLOCK_HEADER;
+          _hdr->block_offset_r11 = (BITCODE_RL)-1;
+          if (!hdr->handle.value)
+            hdr->handle.value = dwg_next_handle (dwg);
+          hdr_handle = hdr->handle.value;
+          LOG_TRACE ("owned by BLOCK %s (" FORMAT_RLLx ")\n", _hdr->name,
+                     hdr_handle);
+        }
+    }
+  // TODO search current offset in block_offset_r11 in BLOCK_HEADER's
+
+  // with sentinel in case of R11
+  SINCE (R_11)
+    real_start -= 16;
+
+  // report unknown data before entites block
+  if (start != end && real_start > 0 && (BITCODE_RL)dat->byte != real_start)
+    {
+      LOG_WARN ("\n@0x%zx => start 0x%x", dat->byte, real_start);
+      if ((BITCODE_RL)dat->byte < real_start)
+        {
+          if (real_start > dat->size)
+            {
+              UNKNOWN_UNTIL (dat->size);
+            }
+          else
+            {
+              UNKNOWN_UNTIL (real_start);
+            }
+        }
+    }
+
+  SINCE (R_11)
+  {
+    switch (entity_section)
+      {
+      case ENTITIES_SECTION_INDEX:
+        DECODE_PRER13_SENTINEL (DWG_SENTINEL_R11_ENTITIES_BEGIN);
+        break;
+      case BLOCKS_SECTION_INDEX:
+        DECODE_PRER13_SENTINEL (DWG_SENTINEL_R11_BLOCK_ENTITIES_BEGIN);
+        break;
+      case EXTRAS_SECTION_INDEX:
+        DECODE_PRER13_SENTINEL (DWG_SENTINEL_R11_EXTRA_ENTITIES_BEGIN);
+        break;
+      default:
+        LOG_ERROR ("Internal error: Illegal entity_section %d 0-2\n",
+                   (int)entity_section);
+        return DWG_ERR_INTERNALERROR;
+      }
+  }
+
+  if (end > start && start == dat->byte)
+    {
+      oldpos = dat->byte;
+      dat->bit = 0;
+      while (dat->byte < oldpos + size)
+        {
+          Dwg_Object *obj;
+          Dwg_Object_Type_r11 abstype;
+          BITCODE_RC pline_flag;
+
+          if (!num)
+            dwg->object
+                = (Dwg_Object *)calloc (REFS_PER_REALLOC, sizeof (Dwg_Object));
+          else if (num >= dwg->num_alloced_objects)
+            {
+              while (num >= dwg->num_alloced_objects)
+                dwg->num_alloced_objects *= 2;
+              dwg->object = (Dwg_Object *)realloc (
+                  dwg->object, dwg->num_alloced_objects * sizeof (Dwg_Object));
+              LOG_TRACE ("REALLOC dwg->object vector to %u\n",
+                         dwg->num_alloced_objects)
+              dwg->dirty_refs = 1;
+            }
+          if (!dwg->object)
+            {
+              LOG_ERROR ("Out of memory");
+              return DWG_ERR_OUTOFMEM;
+            }
+          obj = &dwg->object[num];
+          memset (obj, 0, sizeof (Dwg_Object));
+          dwg->num_objects++;
+          obj->index = num;
+          obj->parent = dwg;
+          obj->address = dat->byte;
+          obj->supertype = DWG_SUPERTYPE_ENTITY;
+
+          LOG_HANDLE ("@offset 0x%zx\n", dat->byte - start);
+          PRE (R_2_0b)
+          {
+            obj->type = bit_read_RS (dat);
+            LOG_TRACE ("type: " FORMAT_RS " [RS]\n
+/*...*/
+```
+
+Function `decode_preR13` in src/decode_r11.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+EXPORT int
+decode_preR13 (Bit_Chain *restrict dat, Dwg_Data *restrict dwg)
+{
+  BITCODE_RL num_entities;
+  BITCODE_RL blocks_start = 0, blocks_end = 0, blocks_size = 0;
+  BITCODE_RL extras_start = 0, extras_end = 0, extras_size = 0;
+  BITCODE_RS rs2;
+  Dwg_Object *obj = NULL;
+  int error = 0;
+  Bit_Chain dat_save = *dat;
+
+  loglevel = dat->opts & DWG_OPTS_LOGLEVEL;
+  {
+    int i;
+    Dwg_Header *_obj = (Dwg_Header *)&dwg->header;
+    Bit_Chain *hdl_dat = dat;
+    BITCODE_BL vcount;
+    dat->byte = 0x06;
+    // clang-format off
+    #include "header.spec"
+    // clang-format on
+  }
+  LOG_TRACE ("@0x%zx\n", dat->byte); // 0x14
+  SINCE (R_2_0b)
+  {
+    // Block entities
+    blocks_start = dwg->header.blocks_start;
+    blocks_size = dwg->header.blocks_size;
+    if (blocks_size > 0xffffff)
+      {
+        blocks_size &= 0xffffff;
+        LOG_TRACE ("blocks_size => " FORMAT_RLx "\n", blocks_size);
+      }
+    blocks_end = blocks_start + blocks_size;
+    // Extra entities
+    extras_start = dwg->header.extras_start;
+    extras_size = dwg->header.extras_size;
+    if (extras_size > 0xffffff)
+      {
+        extras_size &= 0xffffff;
+        LOG_TRACE ("extras_size => " FORMAT_RLx "\n", extras_size);
+      }
+    extras_end = extras_start + extras_size;
+  }
+
+  // setup all the new control objects
+  error |= dwg_add_Document (dwg, 0);
+  if (error >= DWG_ERR_CRITICAL)
+    return error;
+
+  SINCE (R_2_0b)
+  {
+    dwg->header.section[0].number = 0;
+    dwg->header.section[0].type = (Dwg_Section_Type)SECTION_HEADER_R11;
+    strcpy (dwg->header.section[0].name, "HEADER");
+
+    // The 5 tables (num_sections always 5): 3 RS + 1 RL address
+    LOG_INFO ("==========================================\n")
+    dat_save = *dat;
+    error |= decode_preR13_section_hdr ("BLOCK", SECTION_BLOCK, dat, dwg);
+    if (error >= DWG_ERR_CRITICAL)
+      return error;
+    error |= decode_preR13_section_hdr ("LAYER", SECTION_LAYER, dat, dwg);
+    if (error >= DWG_ERR_CRITICAL)
+      return error;
+    error |= decode_preR13_section_hdr ("STYLE", SECTION_STYLE, dat, dwg);
+    if (error >= DWG_ERR_CRITICAL)
+      return error;
+    error |= decode_preR13_section_hdr ("LTYPE", SECTION_LTYPE, dat, dwg);
+    if (error >= DWG_ERR_CRITICAL)
+      return error;
+    error |= decode_preR13_section_hdr ("VIEW", SECTION_VIEW, dat, dwg);
+    if (error >= DWG_ERR_CRITICAL)
+      return error;
+  }
+  LOG_TRACE ("@0x%zx\n", dat->byte); // 0x5e
+  if (dat->size < 0x1f0)             // AC1.50 0x1f9 74 vars
+    {
+      LOG_ERROR ("DWG too small %zu", (size_t)dat->size)
+      return DWG_ERR_INVALIDDWG;
+    }
+
+  LOG_TRACE ("==========================================\n")
+  error |= decode_preR13_header_variables (dat, dwg);
+  LOG_TRACE ("@0x%zx\n", dat->byte);
+  if (error >= DWG_ERR_CRITICAL)
+    return error;
+  if (dat->byte + 2 >= dat->size)
+    {
+      LOG_ERROR ("post HEADER overflow")
+      return error | DWG_ERR_CRITICAL;
+    }
+  SINCE (R_11)
+  {
+    // crc16 + DWG_SENTINEL_R11_ENTITIES_BEGIN
+    BITCODE_RS crc, crcc;
+    crcc = bit_calc_CRC (0xC0C1, &dat->chain[0], dat->byte); // from 0 to now
+    crc = bit_read_RS (dat);
+    LOG_TRACE ("crc: %04X [RSx] from 0-0x%zx\n", crc, dat->byte - 2);
+    if (crc != crcc)
+      {
+        LOG_ERROR ("Header CRC mismatch %04X <=> %04X", crc, crcc);
+        error |= DWG_ERR_WRONGCRC;
+      }
+  }
+
+  PRE (R_10)
+  num_entities = dwg->header_vars.numentities;
+  else num_entities = 0;
+  PRE (R_2_0b)
+  {
+    dwg->header.entities_start = dat->byte & 0xFFFFFFFF;
+    dwg->header.entities_end = dwg->header_vars.dwg_size;
+  }
+
+  // entities
+  error |= decode_preR13_entities (
+      dwg->header.entities_start, dwg->header.entities_end, num_entities,
+      dwg->header.entities_end - dwg->header.entities_start, dat, dwg,
+      ENTITIES_SECTION_INDEX);
+  if (error >= DWG_ERR_CRITICAL)
+    return error;
+
+  PRE (R_2_0b)
+  {
+    // this has usually some slack at the end.
+    return error;
+  }
+
+  error |= decode_preR13_section (SECTION_BLOCK, dat, dwg);
+  if (error >= DWG
+/*...*/
+```
+
+Function `dwg_decode` in src/decode.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+EXPORT int
+dwg_decode (Bit_Chain *restrict dat, Dwg_Data *restrict dwg)
+{
+  char magic[8];
+
+  dwg->num_object_refs = 0;
+  // dwg->num_layers = 0; // see now dwg->layer_control->num_entries
+  dwg->num_entities = 0;
+  dwg->num_objects = 0;
+  dwg->num_classes = 0;
+  dwg->thumbnail.size = 0;
+  dwg->thumbnail.chain = NULL;
+  dwg->header.num_sections = 0;
+  dwg->header.section_infohdr.num_desc = 0;
+  dwg->dwg_class = NULL;
+  dwg->object_ref = NULL;
+  dwg->object = NULL;
+  dwg->object_map = hash_new (dat->size / 1000);
+  if (!dwg->object_map)
+    {
+      // whatever, we are obviously on a tiny system
+      dwg->object_map = hash_new (1024);
+      if (!dwg->object_map)
+        {
+          LOG_ERROR ("Out of memory");
+          return DWG_ERR_OUTOFMEM;
+        }
+    }
+  dwg->dirty_refs = 1;
+
+  // memset (&dwg->header, 0, sizeof (dwg->header)); // no, needed for magic
+  memset (&dwg->header_vars, 0, sizeof (dwg->header_vars));
+  memset (&dwg->summaryinfo, 0, sizeof (dwg->summaryinfo));
+  memset (&dwg->r2004_header, 0, sizeof (dwg->r2004_header));
+  memset (&dwg->auxheader, 0, sizeof (dwg->auxheader));
+  memset (&dwg->secondheader, 0, sizeof (dwg->secondheader));
+
+  if (dwg->opts)
+    {
+      loglevel = dwg->opts & DWG_OPTS_LOGLEVEL;
+      dat->opts = dwg->opts;
+    }
+
+#ifdef USE_TRACING
+  /* Before starting, set the logging level, but only do so once.  */
+  if (!env_var_checked_p)
+    {
+      char *probe = getenv ("LIBREDWG_TRACE");
+      if (probe)
+        loglevel = atoi (probe);
+      env_var_checked_p = true;
+    }
+#endif /* USE_TRACING */
+
+  /* Version */
+  dat->byte = 0;
+  dat->bit = 0;
+  if (!dat->chain
+      || dat->size < 58) // saw the smallest r2.10 DWG with 1095 bytes
+    {
+      LOG_ERROR ("dwg too small: %zu bytes", dat->size);
+      return DWG_ERR_INVALIDDWG;
+    }
+  strncpy (magic, (const char *)dat->chain, 6);
+  if (memcmp (dat->chain, "AC103-4", 7) == 0)
+    {
+      magic[6] = '4';
+      magic[7] = '\0';
+    }
+  else
+    magic[6] = '\0';
+
+  dwg->header.from_version = dwg_version_hdr_type (magic);
+  if (!dwg->header.from_version)
+    {
+      if (strncmp (magic, "AC", 2)) // let's ignore MC0.0 for now
+        {
+          LOG_ERROR ("Invalid DWG, magic: %s", magic);
+        }
+      else
+        {
+          LOG_ERROR ("Invalid or unimplemented DWG version code %s", magic);
+        }
+      return DWG_ERR_INVALIDDWG;
+    }
+  dat->from_version = dwg->header.from_version;
+  if (!dwg->header.version) // target version not set
+    {
+      dat->version = dwg->header.version = dat->from_version;
+    }
+  LOG_INFO ("This file's version code is: %s (%s)\n", magic,
+            dwg_version_type (dat->from_version))
+
+  PRE (R_13b1)
+  {
+    Dwg_Object *ctrl;
+    int error = decode_preR13 (dat, dwg);
+    if (error <= DWG_ERR_CRITICAL)
+      {
+        ctrl = &dwg->object[0];
+        dwg->block_control = *ctrl->tio.object->tio.BLOCK_CONTROL;
+      }
+    return error;
+  }
+  VERSIONS (R_13b1, R_2000)
+  {
+    return decode_R13_R2000 (dat, dwg);
+  }
+  VERSION (R_2004)
+  {
+    return decode_R2004 (dat, dwg);
+  }
+  VERSION (R_2007)
+  {
+    return decode_R2007 (dat, dwg);
+  }
+  SINCE (R_2010)
+  {
+    read_r2007_init (dwg); // sets loglevel only for now
+    return decode_R2004 (dat, dwg);
+  }
+
+  // This line should not be reached
+  LOG_ERROR ("LibreDWG does not support this DWG version: %s (%s).", magic,
+             dwg_version_type (dat->from_version))
+  return DWG_ERR_INVALIDDWG;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- memcpy:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- decode_preR13_entities:
+    called by: decode_preR13
+- decode_preR13:
+    called by: dwg_decode
+- dwg_decode:
+    called by: dwg_read_file
+No existing target reaches memcpy, decode_preR13_entities, decode_preR13, dwg_decode. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

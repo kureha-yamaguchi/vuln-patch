@@ -1,0 +1,110 @@
+{
+  "root_cause": "search_valid_dns and its get16 helper assume the DNS payload is long enough to hold the next 2-byte field at offset x, but x is advanced based on untrusted packet contents (null-terminator scan, name lengths, record counts from the header) without re-checking that x+2 stays within payload_packet_len before the 16-bit read in get16.",
+  "controlled_by": [
+    "flow->packet.payload bytes (DNS message body)",
+    "flow->packet.payload_packet_len (derived from IP/transport header lengths in the PoC)",
+    "dns_header->flags (query vs response branch select)",
+    "dns_header->num_queries / num_answers / authority_rrs / additional_rrs (loop bounds)",
+    "position of the first '\\0' label terminator in the payload"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "get16 (via search_valid_dns query branch)",
+      "why": "The query path advances x past the label '\\0' then calls get16 with no check that x+2 <= payload_packet_len; the terminator can be the last byte so get16 reads 2 bytes past the buffer. This is the exact PoC path and the fix did not change get16.",
+      "route": "Drive ndpi_detection_process_packet (public API) with an IPv4+TCP packet whose port is 53 and whose DNS payload has flags==0x0000 (query), num_queries in 1..NDPI_MAX_DNS_REQUESTS, num_answers==0, authority_rrs==0, and a '\\0' near the end of the payload.",
+      "variant": "same as PoC (TCP DNS, payload_offset=2, query)",
+      "scaffold": "Build 20-byte IPv4 header (proto=6 TCP), 20-byte TCP header with src or dst port 53, then 2-byte TCP-DNS length prefix, then a 12-byte ndpi_dns_packet_header with flags=0x0000/num_queries=1/others=0, then label bytes ending in 0x00 right at the packet end; let fuzzer own the DNS body bytes and lengths."
+    },
+    {
+      "site": "get16 (via search_valid_dns response branch, rsp_type read)",
+      "why": "The reply branch skips a name (name-length scan or getNameLength) then calls get16 for rsp_type after only checking x+6 < len for the name, not that x+2 is valid for the type read when name consumption pushes x near the end.",
+      "route": "ndpi_detection_process_packet with a UDP or TCP DNS response: flags==0x8000, num_queries>0, num_answers>0 so the answer loop runs and reaches get16 for rsp_type.",
+      "variant": "DNS response (reply branch), UDP payload_offset=0 or TCP",
+      "scaffold": "IPv4+UDP header with port 53 (payload_offset=0 skips the 2-byte prefix), 12-byte DNS header flags=0x8000 num_queries=1 num_answers=1, a query name '\\0' then a short/truncated answer section; fuzzer owns answer bytes and counts."
+    },
+    {
+      "site": "get16 (via search_valid_dns response branch, data_len read)",
+      "why": "After reading rsp_type, the code checks x+12 <= len then does x+=6 and calls get16 for data_len; the +12 guard is computed before the +6 and type read advanced x, and subsequent memcpy uses data_len without the same guard being re-validated across the re-entrant answer loop.",
+      "route": "Same response path as above but with num_answers>0 and a well-formed enough name so execution passes the rsp_type get16 and reaches the data_len get16 / memcpy into rsp_addr.",
+      "variant": "DNS response, A/AAAA/CNAME record",
+      "scaffold": "IPv4+UDP port 53, DNS header flags=0x8000 num_answers=1, query name, answer with rsp_type 0x1 and data_len=4 (A) or 0x1c/16 (AAAA); fuzzer owns rsp_type and data_len to overflow the memcpy or the get16 read."
+    },
+    {
+      "site": "ndpi_search_dns (host_server_name extraction loop)",
+      "why": "After search_valid_dns returns, ndpi_search_dns re-walks the payload from off=header+offset reading label-length prefixed data; it checks off+cl >= len for each label but reads flow->packet.payload[off] bytes in the inner loop driven by cl taken from the packet, a parallel unchecked-length assumption on the same buffer.",
+      "route": "ndpi_detection_process_packet with a valid DNS query that passes search_valid_dns (is_query path), then the host-name extraction loop runs on attacker-controlled label lengths.",
+      "variant": "same as PoC (TCP/UDP DNS query)",
+      "scaffold": "IPv4+UDP or TCP DNS query, valid 12-byte header flags=0x0000 num_queries=1, followed by label-length bytes with crafted cl values near payload end; fuzzer owns the label bytes."
+    },
+    {
+      "site": "search_valid_dns (initial memcpy of dns_header)",
+      "why": "search_valid_dns memcpy's sizeof(ndpi_dns_packet_header) from payload[payload_offset]; ndpi_search_dns guards payload_packet_len > header+offset, but reaching this via other entry points or the LLMNR d_port==5355 path shares the same assumption that the full header is present.",
+      "route": "ndpi_detection_process_packet with dst port 5355 (LLMNR) over UDP, payload length just above the guard boundary.",
+      "variant": "LLMNR (d_port 5355) UDP variant",
+      "scaffold": "IPv4+UDP header with dest port 5355, payload length = sizeof(header)+1; fuzzer owns payload bytes and length to probe boundary reads."
+    },
+    {
+      "site": "search_dns_again",
+      "why": "search_dns_again is the registered extra-packets callback that re-invokes ndpi_search_dns on follow-up packets; the same get16 overflow is reachable on the second packet through the check_extra_packets path, a different entry route the fix may not have hardened.",
+      "route": "Call ndpi_detection_process_packet twice on the same flow: first a valid DNS query that sets flow->check_extra_packets=1 and extra_packets_func=search_dns_again, then a second crafted DNS packet that re-enters ndpi_search_dns via ndpi_process_extra_packet.",
+      "variant": "extra-packet / re-entrant DNS path (requires two packets)",
+      "scaffold": "Harness splits fuzz input into two packets (or loops ndpi_detection_process_packet on persistent flow state); packet 1 is a minimal valid DNS query, packet 2 is the truncated-payload DNS message the fuzzer mutates."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "search_valid_dns and its get16 helper assume the DNS payload is long enough to hold the next 2-byte field at offset x, but x is advanced based on untrusted packet contents (null-terminator scan, name lengths, record counts from the header) without re-checking that x+2 stays within payload_packet_len before the 16-bit read in get16.",
+ "controlled_by": [
+  "flow->packet.payload bytes (DNS message body)",
+  "flow->packet.payload_packet_len (derived from IP/transport header lengths in the PoC)",
+  "dns_header->flags (query vs response branch select)",
+  "dns_header->num_queries / num_answers / authority_rrs / additional_rrs (loop bounds)",
+  "position of the first '\\0' label terminator in the payload"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "get16 (via search_valid_dns query branch)",
+   "why": "The query path advances x past the label '\\0' then calls get16 with no check that x+2 <= payload_packet_len; the terminator can be the last byte so get16 reads 2 bytes past the buffer. This is the exact PoC path and the fix did not change get16.",
+   "route": "Drive ndpi_detection_process_packet (public API) with an IPv4+TCP packet whose port is 53 and whose DNS payload has flags==0x0000 (query), num_queries in 1..NDPI_MAX_DNS_REQUESTS, num_answers==0, authority_rrs==0, and a '\\0' near the end of the payload.",
+   "variant": "same as PoC (TCP DNS, payload_offset=2, query)",
+   "scaffold": "Build 20-byte IPv4 header (proto=6 TCP), 20-byte TCP header with src or dst port 53, then 2-byte TCP-DNS length prefix, then a 12-byte ndpi_dns_packet_header with flags=0x0000/num_queries=1/others=0, then label bytes ending in 0x00 right at the packet end; let fuzzer own the DNS body bytes and lengths."
+  },
+  {
+   "site": "get16 (via search_valid_dns response branch, rsp_type read)",
+   "why": "The reply branch skips a name (name-length scan or getNameLength) then calls get16 for rsp_type after only checking x+6 < len for the name, not that x+2 is valid for the type read when name consumption pushes x near the end.",
+   "route": "ndpi_detection_process_packet with a UDP or TCP DNS response: flags==0x8000, num_queries>0, num_answers>0 so the answer loop runs and reaches get16 for rsp_type.",
+   "variant": "DNS response (reply branch), UDP payload_offset=0 or TCP",
+   "scaffold": "IPv4+UDP header with port 53 (payload_offset=0 skips the 2-byte prefix), 12-byte DNS header flags=0x8000 num_queries=1 num_answers=1, a query name '\\0' then a short/truncated answer section; fuzzer owns answer bytes and counts."
+  },
+  {
+   "site": "get16 (via search_valid_dns response branch, data_len read)",
+   "why": "After reading rsp_type, the code checks x+12 <= len then does x+=6 and calls get16 for data_len; the +12 guard is computed before the +6 and type read advanced x, and subsequent memcpy uses data_len without the same guard being re-validated across the re-entrant answer loop.",
+   "route": "Same response path as above but with num_answers>0 and a well-formed enough name so execution passes the rsp_type get16 and reaches the data_len get16 / memcpy into rsp_addr.",
+   "variant": "DNS response, A/AAAA/CNAME record",
+   "scaffold": "IPv4+UDP port 53, DNS header flags=0x8000 num_answers=1, query name, answer with rsp_type 0x1 and data_len=4 (A) or 0x1c/16 (AAAA); fuzzer owns rsp_type and data_len to overflow the memcpy or the get16 read."
+  },
+  {
+   "site": "ndpi_search_dns (host_server_name extraction loop)",
+   "why": "After search_valid_dns returns, ndpi_search_dns re-walks the payload from off=header+offset reading label-length prefixed data; it checks off+cl >= len for each label but reads flow->packet.payload[off] bytes in the inner loop driven by cl taken from the packet, a parallel unchecked-length assumption on the same buffer.",
+   "route": "ndpi_detection_process_packet with a valid DNS query that passes search_valid_dns (is_query path), then the host-name extraction loop runs on attacker-controlled label lengths.",
+   "variant": "same as PoC (TCP/UDP DNS query)",
+   "scaffold": "IPv4+UDP or TCP DNS query, valid 12-byte header flags=0x0000 num_queries=1, followed by label-length bytes with crafted cl values near payload end; fuzzer owns the label bytes."
+  },
+  {
+   "site": "search_valid_dns (initial memcpy of dns_header)",
+   "why": "search_valid_dns memcpy's sizeof(ndpi_dns_packet_header) from payload[payload_offset]; ndpi_search_dns guards payload_packet_len > header+offset, but reaching this via other entry points or the LLMNR d_port==5355 path shares the same assumption that the full header is present.",
+   "route": "ndpi_detection_process_packet with dst port 5355 (LLMNR) over UDP, payload length just above the guard boundary.",
+   "variant": "LLMNR (d_port 5355) UDP variant",
+   "scaffold": "IPv4+UDP header with dest port 5355, payload length = sizeof(header)+1; fuzzer owns payload bytes and length to probe boundary reads."
+  },
+  {
+   "site": "search_dns_again",
+   "why": "search_dns_again is the registered extra-packets callback that re-invokes ndpi_search_dns on follow-up packets; the same get16 overflow is reachable on the second packet through the check_extra_packets path, a different entry route the fix may not have hardened.",
+   "route": "Call ndpi_detection_process_packet twice on the same flow: first a valid DNS query that sets flow->check_extra_packets=1 and extra_packets_func=search_dns_again, then a second crafted DNS packet that re-enters ndpi_search_dns via ndpi_process_extra_packet.",
+   "variant": "extra-packet / re-entrant DNS path (requires two packets)",
+   "scaffold": "Harness splits fuzz input into two packets (or loops ndpi_detection_process_packet on persistent flow state); packet 1 is a minimal valid DNS query, packet 2 is the truncated-payload DNS message the fuzzer mutates."
+  }
+ ]
+}

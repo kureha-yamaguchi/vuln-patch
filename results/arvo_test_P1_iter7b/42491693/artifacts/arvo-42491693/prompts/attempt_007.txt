@@ -1,0 +1,498 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : SEGV
+  crash stack (innermost first):
+    #0 Mat_H5ReadNextReferenceData  [src/mat73.c:1125]
+    #1 Mat_VarRead73  [src/mat73.c:2577]
+    #2 ReadData  [src/mat.c:108]
+    #3 Mat_VarReadDataAll  [src/mat.c:2402]
+    #4 MatioRead(char const*)  [ossfuzz/./matio_wrap.h:36]
+  the recorded PoC is 37256 bytes
+  its first bytes: ad 80 00 00 00 00 00 00 00 00 00 ad ad ad ad 66 69 6c 65 2c 20 50 6c 61 74 66 6f 72 6d 3a 20 47 4c 4e 58 41 36 34 2c 20 43 72 65 61 74 65 64 20 6f 6e 3a 20 46 72 69 20 53 65 70 20 31 33 20 32  |...............file, Platform: GLNXA64, Created on: Fri Sep 13 2|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `Mat_H5ReadNextReferenceData` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : Mat_H5ReadNextReferenceData assumes that for a MAT_C_CELL (or a group of references), each child pointer — cells[i] / fields[i] — and its internal structure are non-NULL and fully initialized before dereferencing cells[i]->internal->id. A malformed HDF5/MAT73 container can leave a cell/field element NULL or with a NULL internal, so the recursive dereference faults.
+  controlled by: matvar->class_type (MAT_C_CELL vs MAT_C_STRUCT vs numeric); matvar->data (the cells[]/fields[] array populated from the HDF5 group); number of cell elements from Mat_MulDims (dims); fields[i]->internal and fields[i]->internal->id / hdf5_ref; matvar->nbytes / matvar->data_size that determine nelems in the group branch
+  sibling hypotheses (other sites that make the same assumption):
+    H1. Mat_H5ReadNextReferenceData [same as PoC (MAT 7.3 / HDF5 container with a cell array)] — The cell branch indexes cells[i]->internal->id without checking cells[i] or cells[i]->internal for NULL — this is the exact faulting dereference reached via the recursive cell loop.
+    H2. Mat_H5ReadNextReferenceData [MAT 7.3 HDF5 group holding a struct with reference fields] — The H5I_GROUP branch iterates fields[i] and dereferences fields[i]->internal->hdf5_ref / ->id; a NULL internal on a field element faults the same way through the struct-of-references path (a different branch reading the same child-pointer assumption).
+    H3. Mat_VarRead73 [MAT 7.3 HDF5 struct variable] — The MAT_C_STRUCT case dereferences fields=(matvar_t**)matvar->data and iterates nelems_x_nfields without validating each fields[i] non-NULL before later use, trusting the count/data pairing from the file just like the faulting helper.
+    H4. Mat_VarReadDataLinear73 [MAT 7.3 HDF5 numeric dataset, linear-read mode] — Reached as another public read path for MAT73 variables; it trusts matvar->rank, dims and internal->id/hdf5_name derived from the file and allocates points using rank*edge without validating the same dimension/pointer state the faulting function relies on.
+    H5. Mat_VarRead [MAT 7.3 HDF5, read-by-name path] — Alternative public entry that also calls ReadData->Mat_VarRead73 for MAT73 via a named variable, reaching the same child-pointer dereference through Mat_VarReadInfo-produced state without the GetDir/Rewind path.
+    H6. Mat_VarReadDataLinear5 [MAT5 (binary, not HDF5)] — Parallel sibling implementation for MAT5 that reads data for a variable trusting matvar->internal and class/data_type from the file; the same 'child/internal pointer assumed valid' assumption appears in the MAT5 dialect and was not hardened.
+    H7. Mat_VarReadDataLinear4 [MAT4 (level 4 binary)] — MAT4 sibling reads data using dims/stride from the file and computes nelems with Mat_MulDims then seeks/reads; same assumption that dims and data pointers are consistent with the declared edge/stride, in a different format branch.
+    H8. Mat_VarDuplicate [any format (MAT73/MAT5) with a struct variable] — Copies in->internal->fieldnames and child state assuming num_fields matches the actual fieldnames array and that in->dims/rank are consistent; a malformed variable passed through a duplicate-using API dereferences the same unvalidated child/internal arrays.
+    H9. Mat_VarPrint [same as PoC (MAT73) or MAT5 with struct/cell] — Indexes fields[i] and class_type_desc[matvar->class_type]/data_type arrays trusting class_type and num_fields from the file; an out-of-range class_type or NULL fields[i] (same unchecked child-pointer/count assumption) faults when printing.
+
+THIS HARNESS IS ASSIGNED H3: Mat_VarRead73.
+  route: MatioRead(file) -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73 with class_type==MAT_C_STRUCT
+  variant: MAT 7.3 HDF5 struct variable
+  scaffold: Same byte-to-API as PoC; fuzzer owns HDF5 bytes creating a struct with num_fields and dims that over-count the fields array.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `Mat_H5ReadNextReferenceData` in src/mat73.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+Mat_H5ReadNextReferenceData(hid_t ref_id,matvar_t *matvar,mat_t *mat)
+{
+    size_t nelems = 1;
+
+    if ( ref_id < 0 || matvar == NULL )
+        return;
+
+    /* If the datatype with references is a cell, we've already read info into
+     * the variable data, so just loop over each cell element and call
+     * Mat_H5ReadNextReferenceData on it.
+     */
+    if ( MAT_C_CELL == matvar->class_type ) {
+        size_t i;
+        matvar_t **cells = (matvar_t**)matvar->data;
+        int err = Mat_MulDims(matvar, &nelems);
+        if ( err )
+            return;
+
+        for ( i = 0; i < nelems; i++ )
+            Mat_H5ReadNextReferenceData(cells[i]->internal->id,cells[i],mat);
+        return;
+    }
+
+    switch ( H5Iget_type(ref_id) ) {
+        case H5I_DATASET:
+        {
+            int err;
+            hid_t data_type_id, dset_id;
+            if ( MAT_C_CHAR == matvar->class_type ) {
+                matvar->data_type = MAT_T_UINT8;
+                matvar->data_size = Mat_SizeOf(MAT_T_UINT8);
+                data_type_id      = DataType2H5T(MAT_T_UINT8);
+            } else if ( MAT_C_STRUCT == matvar->class_type ) {
+                /* Empty structure array */
+                break;
+            } else {
+                matvar->data_size = Mat_SizeOfClass(matvar->class_type);
+                data_type_id      = ClassType2H5T(matvar->class_type);
+            }
+
+            err = Mat_MulDims(matvar, &nelems);
+            err |= Mul(&matvar->nbytes, nelems, matvar->data_size);
+            if ( err || matvar->nbytes < 1 ) {
+                H5Dclose(ref_id);
+                break;
+            }
+
+            dset_id = ref_id;
+
+            if ( !matvar->isComplex ) {
+                matvar->data = malloc(matvar->nbytes);
+            } else {
+                matvar->data = ComplexMalloc(matvar->nbytes);
+            }
+            if ( NULL != matvar->data ) {
+                Mat_H5ReadData(dset_id, data_type_id,
+                    H5S_ALL, H5S_ALL, matvar->isComplex, matvar->data);
+            }
+            H5Dclose(dset_id);
+            break;
+        }
+        case H5I_GROUP:
+        {
+            if ( MAT_C_SPARSE == matvar->class_type ) {
+                Mat_VarRead73(mat,matvar);
+            } else {
+                matvar_t **fields;
+                size_t i;
+
+                if ( !matvar->nbytes || !matvar->data_size || NULL == matvar->data )
+                    break;
+                nelems = matvar->nbytes / matvar->data_size;
+                fields  = (matvar_t**)matvar->data;
+                for ( i = 0; i < nelems; i++ ) {
+                    if ( NULL != fields[i] &&
+                          0 < fields[i]->internal->hdf5_ref &&
+                         -1 < fields[i]->internal->id ) {
+                        /* Dataset of references */
+                        Mat_H5ReadNextReferenceData(fields[i]->internal->id,fields[i],mat);
+                    } else {
+                        Mat_VarRead73(mat,fields[i]);
+                    }
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+
+    return;
+}
+```
+
+Function `Mat_VarRead73` in src/mat73.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+Mat_VarRead73(mat_t *mat,matvar_t *matvar)
+{
+    int err = MATIO_E_NO_ERROR;
+    hid_t fid,dset_id,ref_id;
+
+    if ( NULL == mat || NULL == matvar )
+        return MATIO_E_BAD_ARGUMENT;
+    else if ( NULL == matvar->internal->hdf5_name && 0 > matvar->internal->id )
+        return MATIO_E_READ_VARIABLE_DOES_NOT_EXIST;
+
+    fid = *(hid_t*)mat->fp;
+
+    switch ( matvar->class_type ) {
+        case MAT_C_DOUBLE:
+        case MAT_C_SINGLE:
+        case MAT_C_INT64:
+        case MAT_C_UINT64:
+        case MAT_C_INT32:
+        case MAT_C_UINT32:
+        case MAT_C_INT16:
+        case MAT_C_UINT16:
+        case MAT_C_INT8:
+        case MAT_C_UINT8:
+        {
+            size_t nelems = 1;
+            matvar->data_size = Mat_SizeOfClass(matvar->class_type);
+            err = Mat_MulDims(matvar, &nelems);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+            err = Mul(&matvar->nbytes, nelems, matvar->data_size);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+
+            if ( nelems < 1 )
+                break;
+
+            if ( NULL != matvar->internal->hdf5_name ) {
+                ref_id = H5Dopen(fid,matvar->internal->hdf5_name,H5P_DEFAULT);
+            } else {
+                ref_id = matvar->internal->id;
+                H5Iinc_ref(ref_id);
+            }
+            if ( 0 < matvar->internal->hdf5_ref ) {
+                dset_id = H5RDEREFERENCE(ref_id,H5R_OBJECT,&matvar->internal->hdf5_ref);
+            } else {
+                dset_id = ref_id;
+                H5Iinc_ref(dset_id);
+            }
+
+            if ( !matvar->isComplex ) {
+                matvar->data = malloc(matvar->nbytes);
+            } else {
+                matvar->data = ComplexMalloc(matvar->nbytes);
+            }
+            if ( NULL != matvar->data ) {
+                Mat_H5ReadData(dset_id, ClassType2H5T(matvar->class_type),
+                    H5S_ALL, H5S_ALL, matvar->isComplex, matvar->data);
+            }
+            H5Dclose(dset_id);
+            H5Dclose(ref_id);
+            break;
+        }
+        case MAT_C_CHAR:
+        {
+            size_t nelems = 1;
+            matvar->data_size = Mat_SizeOf(matvar->data_type);
+            err = Mat_MulDims(matvar, &nelems);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+            err = Mul(&matvar->nbytes, nelems, matvar->data_size);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+
+            if ( NULL != matvar->internal->hdf5_name ) {
+                dset_id = H5Dopen(fid,matvar->internal->hdf5_name,H5P_DEFAULT);
+            } else {
+                dset_id = matvar->internal->id;
+                H5Iinc_ref(dset_id);
+            }
+            if ( matvar->nbytes > 0 ) {
+                matvar->data = malloc(matvar->nbytes);
+                if ( NULL != matvar->data ) {
+                    H5Dread(dset_id,DataType2H5T(matvar->data_type),
+                            H5S_ALL,H5S_ALL,H5P_DEFAULT,matvar->data);
+                }
+            }
+            H5Dclose(dset_id);
+            break;
+        }
+        case MAT_C_STRUCT:
+        {
+            matvar_t **fields;
+            size_t i, nelems_x_nfields, nelems = 1;
+
+            if ( !matvar->internal->num_fields || NULL == matvar->data )
+                break;
+
+            err = Mat_MulDims(matvar, &nelems);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+            err = Mul(&nelems_x_nfields, nelems, matvar->internal->num_fields);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+
+            fields = (matvar_t**)matvar->data;
+            for ( i
+/*...*/
+```
+
+Function `ReadData` in src/mat.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+ReadData(mat_t *mat, matvar_t *matvar)
+{
+    if ( mat == NULL || matvar == NULL || mat->fp == NULL )
+        return MATIO_E_BAD_ARGUMENT;
+    else if ( mat->version == MAT_FT_MAT5 )
+        return Mat_VarRead5(mat,matvar);
+#if defined(MAT73) && MAT73
+    else if ( mat->version == MAT_FT_MAT73 )
+        return Mat_VarRead73(mat,matvar);
+#endif
+    else if ( mat->version == MAT_FT_MAT4 )
+        return Mat_VarRead4(mat,matvar);
+    return MATIO_E_FAIL_TO_IDENTIFY;
+}
+```
+
+Function `Mat_VarReadDataAll` in src/mat.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+Mat_VarReadDataAll(mat_t *mat,matvar_t *matvar)
+{
+    int err = MATIO_E_NO_ERROR;
+
+    if ( mat == NULL || matvar == NULL )
+        err = MATIO_E_BAD_ARGUMENT;
+    else
+        err = ReadData(mat,matvar);
+
+    return err;
+}
+```
+
+Function `MatioRead` in ossfuzz/matio_wrap.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int MatioRead(const char* file_name) {
+  mat_t* matfd = Mat_Open(file_name, MAT_ACC_RDONLY);
+  if (matfd == nullptr) {
+    return 0;
+  }
+
+  size_t n = 0;
+  Mat_GetDir(matfd, &n);
+  Mat_Rewind(matfd);
+
+  matvar_t* matvar = nullptr;
+  while ((matvar = Mat_VarReadNextInfo(matfd)) != nullptr) {
+    Mat_VarReadDataAll(matfd, matvar);
+    Mat_VarGetSize(matvar);
+    Mat_VarFree(matvar);
+  }
+
+  Mat_Close(matfd);
+
+  return 0;
+}
+```
+
+The include block of matio/ossfuzz/matio_fuzzer.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include "fuzzer_temp_file.h"
+#include "matio_wrap.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (matio/ossfuzz/matio_fuzzer.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+// Copyright 2019 Google Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Adapter utility from fuzzer input to a temporary file, for fuzzing APIs that
+// require a file instead of an input buffer.
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+
+#include "fuzzer_temp_file.h"
+#include "matio_wrap.h"
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  FuzzerTemporaryFile temp_file(data, size);
+
+  return MatioRead(temp_file.filename());
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- int Mat_VarRead73(mat_t *mat,matvar_t *matvar)  [crash-frame, src/mat73.c:2454]
+- int Mat_VarReadDataAll(mat_t *mat,matvar_t *matvar)  [crash-frame, src/mat.c:2394]
+- int MatioRead(const char* file_name)  [crash-frame, ossfuzz/matio_wrap.h:24]
+- static void Mat_H5ReadNextReferenceData(hid_t ref_id,matvar_t *matvar,mat_t *mat)  [crash-frame, src/mat73.c:1049, internal linkage — reach it, do not call it]
+- static int ReadData(mat_t *mat, matvar_t *matvar)  [crash-frame, src/mat.c:99, internal linkage — reach it, do not call it]
+- int main (int argc, char *argv[])  [route-in, tools/matdump.c:830, no existing target reaches it]
+- static void read_selected_data(mat_t *mat,matvar_t **_matvar,char *index_str)  [route-in, tools/matdump.c:310, internal linkage — reach it, do not call it, no existing target reaches it]
+- size_t Mat_SizeOf(enum matio_types data_type)  [depth 1, src/io.c:489]
+- size_t Mat_SizeOfClass(int class_type)  [depth 1, src/mat.c:852]
+- int Mat_MulDims(const matvar_t *matvar, size_t* nelems)  [depth 1, src/mat.c:253]
+- int Mul(size_t* res, size_t a, size_t b)  [depth 1, src/mat.c:279]
+- herr_t H5Dclose(hid_t id)  [depth 1, coverity_model.c:93]
+- mat_complex_split_t * ComplexMalloc(size_t nbytes)  [depth 1, src/mat.c:174]
+- void Mat_Critical( const char *format, ... )  [depth 1, src/io.c:365]
+- hid_t H5Dopen(hid_t file_id, const char *name, hid_t dapl_id)  [depth 1, coverity_model.c:87]
+- hid_t H5Gopen(hid_t loc_id, const char * name, hid_t gapl_id)  [depth 1, coverity_model.c:161]
+- herr_t H5Gclose(hid_t id)  [depth 1, coverity_model.c:203]
+- int Mat_VarRead5(mat_t *mat, matvar_t *matvar)  [depth 1, src/mat5.c:3046]
+- int Mat_VarRead4(mat_t *mat,matvar_t *matvar)  [depth 1, src/mat4.c:299]
+- mat_t * Mat_Open(const char *matname,int mode)  [depth 1, src/mat.c:433]
+- char ** Mat_GetDir(mat_t *mat, size_t *n)  [depth 1, src/mat.c:721]
+- int Mat_Rewind( mat_t *mat )  [depth 1, src/mat.c:822]
+- matvar_t * Mat_VarReadNextInfo( mat_t *mat )  [depth 1, src/mat.c:2474]
+- size_t Mat_VarGetSize(matvar_t *matvar)  [depth 1, src/mat.c:1965]
+- void Mat_VarFree(matvar_t *matvar)  [depth 1, src/mat.c:1622]
+- int Mat_Close( mat_t *mat )  [depth 1, src/mat.c:624]
+- static hid_t DataType2H5T(enum matio_types data_type)  [depth 1, src/mat73.c:310, internal linkage — reach it, do not call it]
+- static hid_t ClassType2H5T(enum matio_classes class_type)  [depth 1, src/mat73.c:205, internal linkage — reach it, do not call it]
+- static void Mat_H5ReadData(hid_t dset_id, hid_t h5_type, hid_t mem_space, hid_t dset_space, int isComplex, void *data)  [depth 1, src/mat73.c:1025, internal linkage — reach it, do not call it]
+- static size_t* Mat_H5ReadDims(hid_t dset_id, hsize_t *nelems, int *rank)  [depth 1, src/mat73.c:542, internal linkage — reach it, do not call it]
+- hid_t H5Tcreate(H5T_class_t class, size_t size)  [depth 2, coverity_model.c:155]
+- herr_t H5Tclose(hid_t id)  [depth 2, coverity_model.c:104]
+- hid_t H5Dget_space(hid_t dataset_id)  [depth 2, coverity_model.c:225]
+- herr_t H5Sclose(hid_t id)  [depth 2, coverity_model.c:138]
+- int Inflate(mat_t *mat, z_streamp z, void *buf, unsigned int nBytes, size_t* bytesread)  [depth 2, src/inflate.c:242]
+- mat_uint32_t Mat_uint32Swap( mat_uint32_t *a )  [depth 2, src/endian.c:123]
+- int Read(void* buf, size_t size, size_t count, FILE* fp, size_t* bytesread)  [depth 2, src/mat.c:315]
+- size_t ReadCharData(mat_t *mat,char *data,enum matio_types data_type,size_t len)  [depth 2, src/read_data.c:354]
+- int ReadCompressedCharData(mat_t *mat,z_streamp z,char *data, enum matio_types data_type,int len)  [depth 2, src/read_data.c:317]
+- int InflateSkip(mat_t *mat, z_streamp z, int nBytes, size_t* bytesread)  [depth 2, src/inflate.c:50]
+- void ComplexFree(mat_complex_split_t* complex_data)  [depth 2, src/mat.c:197]
+- void Mat_Warning( const char *format, ... )  [depth 2, src/io.c:473]
+- wchar_t* utf82u(const char* src)  [depth 2, src/io.c:84]
+- mat_t * Mat_CreateVer(const char *matname,const char *hdr_str,enum mat_ft mat_file_ver)  [depth 2, src/mat.c:397]
+- mat_int16_t Mat_int16Swap( mat_int16_t *a )  [depth 2, src/endian.c:147]
+- matvar_t * Mat_VarReadNextInfo4(mat_t *mat)  [depth 2, src/mat4.c:908]
+- hid_t H5Fopen(const char *name, unsigned flags, hid_t fapl_id)  [depth 2, coverity_model.c:208]
+- hid_t H5Pcreate(hid_t cls_id)  [depth 2, coverity_model.c:231]
+- herr_t H5Pclose(hid_t id)  [depth 2, coverity_model.c:237]
+- int IsEndOfFile(FILE* fp, long* fpos)  [depth 2, src/mat.c:337]
+- matvar_t * Mat_VarReadNextInfo5( mat_t *mat )  [depth 2, src/mat5.c:5148]
+- matvar_t * Mat_VarReadNextInfo73( mat_t *mat )  [depth 2, src/mat73.c:2910]
+- int Add(size_t* res, size_t a, size_t b)  [depth 2, src/mat.c:296]
+- int inflateEnd(z_stream *strm)  [depth 2, coverity_model.c:298]
+- int Mat_Close73(mat_t *mat)  [depth 2, src/mat73.c:2432]
+- static void mat_log(int loglevel, const char *format, va_list ap)  [depth 2, src/io.c:175, internal linkage — reach it, do not call it]
+- static size_t ReadSparse(mat_t *mat, matvar_t *matvar, mat_uint32_t *n, mat_uint32_t **v)  [depth 2, src/mat5.c:477, internal linkage — reach it, do not call it]
+- static int Mat_VarReadNumeric5(mat_t *mat,matvar_t *matvar,void *data,size_t N)  [depth 2, src/mat5.c:2867, internal linkage — reach it, do not call it]
+- int InflateData(mat_t *mat, z_streamp z, void *buf, unsigned int nBytes)  [depth 3, src/inflate.c:321]
+- mat_uint16_t Mat_uint16Swap( mat_uint16_t *a )  [depth 3, src/endian.c:169]
+</root_cause_reachable>
+(+12 more reachable functions omitted.)
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- Mat_VarRead73:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> MatioRead -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73
+    called by: ReadData, Mat_H5ReadNextReferenceData, Mat_VarRead73
+- Mat_VarReadDataAll:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> MatioRead -> Mat_VarReadDataAll
+    called by: MatioRead, read_selected_data, main
+- MatioRead:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> MatioRead
+    called by: LLVMFuzzerTestOneInput
+- Mat_H5ReadNextReferenceData:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> MatioRead -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73 -> Mat_H5ReadNextReferenceData
+    called by: Mat_H5ReadNextReferenceData, Mat_VarRead73
+- ReadData:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> MatioRead -> Mat_VarReadDataAll -> ReadData
+    called by: Mat_VarReadDataAll
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as matio_fuzzer.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+----- user -----
+That harness crashed the vulnerable build 17s into a longer run (besides the crash it was accepted for), but the crash [AddressSanitizer:memcpy-param-overlap@__asan_memcpy] is an unrelated bug: The crash is a memcpy overlap inside HDF5's global-heap vlen read (H5HG_read via H5Aread). It is reached from Mat_H5ReadFieldNames while Mat_GetDir walks variable info, a metadata/attribute-parsing stage that shares no frames with A's stack (Mat_H5ReadNextReferenceData / Mat_VarRead73 during data read) and has nothing to do with A's NULL child-pointer dereference. The harness uses the public API correctly here, so this is a different genuine defect in different logic. It is in logic the harness merely drives on the way, not the root cause this set is built around, and it would be found on any build. Steer the harness away from that path (do not drive that stage, format or teardown; return early before it, or constrain the input shape) so its crashes come from the region's unchecked assumption, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
++ /usr/bin/install -c ./README /work/share/hdf5_examples/.
++ /usr/bin/install -c ./run-all-ex.sh /work/share/hdf5_examples/.
+./matio_fuzzer.cpp:39:5: error: unknown type name 'Mat_Var'
+    Mat_Var
+    ^
+./matio_fuzzer.cpp:40:17: error: expected ';' at end of declaration
+Free_placeholder:
+                ^
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness crashed the vulnerable build 41s into a longer run (besides the crash it was accepted for), but the crash [AddressSanitizer:SEGV@Mat_VarFree] is an unrelated bug: The crash is in Mat_VarFree during Mat_GetDir teardown (cleanup of a half-initialized variable in a different code path), not in Mat_H5ReadNextReferenceData/Mat_VarRead73 nor any function on A's data-read stack; it's a distinct defect in a different subsystem the harness merely also drives. It is in logic the harness merely drives on the way, not the root cause this set is built around, and it would be found on any build. Steer the harness away from that path (do not drive that stage, format or teardown; return early before it, or constrain the input shape) so its crashes come from the region's unchecked assumption, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.

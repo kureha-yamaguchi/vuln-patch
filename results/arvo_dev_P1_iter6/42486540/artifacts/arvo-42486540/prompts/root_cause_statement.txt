@@ -1,0 +1,142 @@
+{
+  "root_cause": "hfs_cat_traverse trusts the catalog B-tree header fields read from the volume (nodesize, rootNode, totalNodes) and the per-node record count/offsets without validating them against the actual size of the catalog attribute; a node index that passes the loose `> totalNodes` sanity check (but not `>=`, and not checked against the real attribute length) causes tsk_fs_attr_read / in-node record-offset arithmetic to read past the allocated node buffer, producing the 1-byte heap read in hfs:839.",
+  "controlled_by": [
+    "catalog_header.nodesize (node buffer allocation size)",
+    "catalog_header.rootNode (starting node id)",
+    "catalog_header.totalNodes (upper-bound sanity check, off-by-one `>` vs `>=`)",
+    "hfs_btree_node->num_rec (record count per node)",
+    "per-record offset words at node[nodesize-(rec+1)*2]",
+    "node_desc->type (IDX vs LEAF branch)",
+    "size of catalog_attr vs computed cur_off = cur_node * nodesize"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "hfs_cat_get_record_offset",
+      "why": "Another caller of hfs_cat_traverse that drives the same B-tree walk with a key-search callback; it reads the same unvalidated nodesize/record offsets so the same out-of-bounds node/record arithmetic applies on a different traversal entry.",
+      "route": "Build an HFS+ image whose superblock parses; after hfs_open succeeds past hfs_find_highest_inum, any metadata/path lookup (hfs_dir_open_meta -> hfs_cat_get_record_offset) re-traverses the malformed catalog. Harness calls tsk_fs_open_img on the fuzz buffer then performs a directory/inode lookup.",
+      "variant": "HFS+ (HFS_VH_SIG_HFSPLUS) catalog with crafted header",
+      "scaffold": "Emit a valid hfs_plus_vh at HFS_VH_OFF with HFSPLUS signature and a catalog extent pointing at a fuzzer-controlled catalog file; leave catalog_header nodesize/rootNode/totalNodes and node num_rec/record-offset bytes to the fuzzer."
+    },
+    {
+      "site": "hfs_dir_open_meta",
+      "why": "Reaches hfs_cat_traverse through a different public path (directory enumeration) which also trusts the same catalog header fields; the fix at the traverse site may not harden the index-node offset logic exercised here.",
+      "route": "tsk_fs_open_img(DETECT) to open HFS+, then tsk_fs_dir_open_meta / walk the root directory, re-entering hfs_cat_traverse with the leaf-finding callback.",
+      "variant": "HFS+ catalog, directory-walk mode",
+      "scaffold": "Same HFS+ superblock + catalog scaffold; fuzzer owns the catalog node bytes, record counts and offsets; harness adds a dir-walk call after open."
+    },
+    {
+      "site": "hfs_find_highest_inum",
+      "why": "Direct faulting caller: it unconditionally interprets the traverse result and uses hfs->fs->attr/next_cat_id fallbacks read from the volume without range checks; the same trusted-header assumption lives at the call boundary and the fallback inum arithmetic.",
+      "route": "tsk_fs_open_img -> tsk_fs_open_img_decrypt -> hfs_open (anchor path of the PoC); exact same bytes-to-API mapping as the reference harness.",
+      "variant": "same as PoC",
+      "scaffold": "Pass (data,size) through a TSK memory/file image to tsk_fs_open_img with TSK_FS_TYPE_DETECT; fuzzer owns the whole 5140-byte superblock+catalog image."
+    },
+    {
+      "site": "hfs_open",
+      "why": "The HFS-wrapper branch re-enters hfs_open at a fuzzer-computed hfsplus_offset (drAlBlSt/drAlBlkSiz/startBlock) without validating it lies within the image, so the nested open reads a catalog at an attacker-chosen offset and feeds hfs_cat_traverse an out-of-range node buffer.",
+      "route": "tsk_fs_open_img(DETECT) on an HFS (not HFS+) MDB whose drEmbedSigWord=HFSPLUS; hfs_open recurses with offset+hfsplus_offset into the same traverse logic.",
+      "variant": "HFS-wrapped HFS+ (HFS_VH_SIG_HFS with embedded HFS+ extent)",
+      "scaffold": "Emit an hfs_mdb with HFS signature and drEmbedSigWord=HFS_VH_SIG_HFSPLUS; fuzzer controls drAlBlSt, drAlBlkSiz, drEmbedExtent_startBlock and the embedded HFS+ superblock/catalog bytes."
+    },
+    {
+      "site": "tsk_fs_open_img_decrypt",
+      "why": "Autodetect mode calls every FS opener including hfs_open with test=1 on the same raw buffer; any opener that trusts file-declared lengths (the HFS path here) is reached without the type being user-chosen, so the same unvalidated-header assumption is hit via detection.",
+      "route": "Harness calls tsk_fs_open_img(img, 0, TSK_FS_TYPE_DETECT); the FS_OPENERS loop invokes hfs_open on the fuzz bytes.",
+      "variant": "autodetect (TSK_FS_TYPE_DETECT), HFS+ signature present",
+      "scaffold": "Just a valid-enough HFS+ superblock so hfs_open is not rejected by magic; fuzzer owns catalog header fields that the traverse trusts."
+    },
+    {
+      "site": "tsk_pool_open_img",
+      "why": "Parallel one-token sibling of tsk_*_open_img that constructs volume containers (APFS pool) from attacker images and then opens filesystems; it trusts img/offset arrays and pool block pointers similarly, a candidate copy of the trust-the-container-header pattern.",
+      "route": "Harness builds a TSK_IMG_INFO over the fuzz bytes and calls tsk_pool_open_img(1,&img,&offset,TSK_POOL_TYPE_DETECT), then opens the enclosed FS.",
+      "variant": "APFS pool container (NX superblock)",
+      "scaffold": "Emit an APFS NX block magic header so APFSPoolCompat accepts it; fuzzer owns block pointers and object-map fields."
+    },
+    {
+      "site": "aff_read",
+      "why": "Underlying image read helper used by the same open chain; it bounds-checks only offset>size but passes caller-supplied len straight to af_read and later memset(buf,0,len), so a len larger than the catalog node buffer (nodesize) could overfill when zero-filling sparse pages.",
+      "route": "Open an AFF-format image via tsk_img_open, then tsk_fs_open_img(DETECT); catalog reads go through aff_read with nodesize-derived len.",
+      "variant": "AFF image container wrapping an HFS+ filesystem",
+      "scaffold": "Emit a minimal AFF container header recognized by af_open; fuzzer owns the embedded HFS+ bytes and the segment/page sizing that controls len."
+    },
+    {
+      "site": "tsk_parse_offset",
+      "why": "Sibling parser that copies a length-bounded string into a fixed 64-char stack buffer using TSTRNCPY after a length check; if the >63 guard and the copy length ever diverge (multibyte TCHAR), the same trust-the-length-field assumption could overflow offset_lcl.",
+      "route": "Harness feeds fuzz bytes as the offset string argument to tsk_parse_offset (public parse API) before opening the image.",
+      "variant": "offset-string parsing, same raw bytes as a TCHAR string",
+      "scaffold": "No filesystem container needed; pass the PoC bytes as a NUL-terminated TSK_TCHAR string; fuzzer owns full string contents and length."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "hfs_cat_traverse trusts the catalog B-tree header fields read from the volume (nodesize, rootNode, totalNodes) and the per-node record count/offsets without validating them against the actual size of the catalog attribute; a node index that passes the loose `> totalNodes` sanity check (but not `>=`, and not checked against the real attribute length) causes tsk_fs_attr_read / in-node record-offset arithmetic to read past the allocated node buffer, producing the 1-byte heap read in hfs:839.",
+ "controlled_by": [
+  "catalog_header.nodesize (node buffer allocation size)",
+  "catalog_header.rootNode (starting node id)",
+  "catalog_header.totalNodes (upper-bound sanity check, off-by-one `>` vs `>=`)",
+  "hfs_btree_node->num_rec (record count per node)",
+  "per-record offset words at node[nodesize-(rec+1)*2]",
+  "node_desc->type (IDX vs LEAF branch)",
+  "size of catalog_attr vs computed cur_off = cur_node * nodesize"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "hfs_cat_get_record_offset",
+   "why": "Another caller of hfs_cat_traverse that drives the same B-tree walk with a key-search callback; it reads the same unvalidated nodesize/record offsets so the same out-of-bounds node/record arithmetic applies on a different traversal entry.",
+   "route": "Build an HFS+ image whose superblock parses; after hfs_open succeeds past hfs_find_highest_inum, any metadata/path lookup (hfs_dir_open_meta -> hfs_cat_get_record_offset) re-traverses the malformed catalog. Harness calls tsk_fs_open_img on the fuzz buffer then performs a directory/inode lookup.",
+   "variant": "HFS+ (HFS_VH_SIG_HFSPLUS) catalog with crafted header",
+   "scaffold": "Emit a valid hfs_plus_vh at HFS_VH_OFF with HFSPLUS signature and a catalog extent pointing at a fuzzer-controlled catalog file; leave catalog_header nodesize/rootNode/totalNodes and node num_rec/record-offset bytes to the fuzzer."
+  },
+  {
+   "site": "hfs_dir_open_meta",
+   "why": "Reaches hfs_cat_traverse through a different public path (directory enumeration) which also trusts the same catalog header fields; the fix at the traverse site may not harden the index-node offset logic exercised here.",
+   "route": "tsk_fs_open_img(DETECT) to open HFS+, then tsk_fs_dir_open_meta / walk the root directory, re-entering hfs_cat_traverse with the leaf-finding callback.",
+   "variant": "HFS+ catalog, directory-walk mode",
+   "scaffold": "Same HFS+ superblock + catalog scaffold; fuzzer owns the catalog node bytes, record counts and offsets; harness adds a dir-walk call after open."
+  },
+  {
+   "site": "hfs_find_highest_inum",
+   "why": "Direct faulting caller: it unconditionally interprets the traverse result and uses hfs->fs->attr/next_cat_id fallbacks read from the volume without range checks; the same trusted-header assumption lives at the call boundary and the fallback inum arithmetic.",
+   "route": "tsk_fs_open_img -> tsk_fs_open_img_decrypt -> hfs_open (anchor path of the PoC); exact same bytes-to-API mapping as the reference harness.",
+   "variant": "same as PoC",
+   "scaffold": "Pass (data,size) through a TSK memory/file image to tsk_fs_open_img with TSK_FS_TYPE_DETECT; fuzzer owns the whole 5140-byte superblock+catalog image."
+  },
+  {
+   "site": "hfs_open",
+   "why": "The HFS-wrapper branch re-enters hfs_open at a fuzzer-computed hfsplus_offset (drAlBlSt/drAlBlkSiz/startBlock) without validating it lies within the image, so the nested open reads a catalog at an attacker-chosen offset and feeds hfs_cat_traverse an out-of-range node buffer.",
+   "route": "tsk_fs_open_img(DETECT) on an HFS (not HFS+) MDB whose drEmbedSigWord=HFSPLUS; hfs_open recurses with offset+hfsplus_offset into the same traverse logic.",
+   "variant": "HFS-wrapped HFS+ (HFS_VH_SIG_HFS with embedded HFS+ extent)",
+   "scaffold": "Emit an hfs_mdb with HFS signature and drEmbedSigWord=HFS_VH_SIG_HFSPLUS; fuzzer controls drAlBlSt, drAlBlkSiz, drEmbedExtent_startBlock and the embedded HFS+ superblock/catalog bytes."
+  },
+  {
+   "site": "tsk_fs_open_img_decrypt",
+   "why": "Autodetect mode calls every FS opener including hfs_open with test=1 on the same raw buffer; any opener that trusts file-declared lengths (the HFS path here) is reached without the type being user-chosen, so the same unvalidated-header assumption is hit via detection.",
+   "route": "Harness calls tsk_fs_open_img(img, 0, TSK_FS_TYPE_DETECT); the FS_OPENERS loop invokes hfs_open on the fuzz bytes.",
+   "variant": "autodetect (TSK_FS_TYPE_DETECT), HFS+ signature present",
+   "scaffold": "Just a valid-enough HFS+ superblock so hfs_open is not rejected by magic; fuzzer owns catalog header fields that the traverse trusts."
+  },
+  {
+   "site": "tsk_pool_open_img",
+   "why": "Parallel one-token sibling of tsk_*_open_img that constructs volume containers (APFS pool) from attacker images and then opens filesystems; it trusts img/offset arrays and pool block pointers similarly, a candidate copy of the trust-the-container-header pattern.",
+   "route": "Harness builds a TSK_IMG_INFO over the fuzz bytes and calls tsk_pool_open_img(1,&img,&offset,TSK_POOL_TYPE_DETECT), then opens the enclosed FS.",
+   "variant": "APFS pool container (NX superblock)",
+   "scaffold": "Emit an APFS NX block magic header so APFSPoolCompat accepts it; fuzzer owns block pointers and object-map fields."
+  },
+  {
+   "site": "aff_read",
+   "why": "Underlying image read helper used by the same open chain; it bounds-checks only offset>size but passes caller-supplied len straight to af_read and later memset(buf,0,len), so a len larger than the catalog node buffer (nodesize) could overfill when zero-filling sparse pages.",
+   "route": "Open an AFF-format image via tsk_img_open, then tsk_fs_open_img(DETECT); catalog reads go through aff_read with nodesize-derived len.",
+   "variant": "AFF image container wrapping an HFS+ filesystem",
+   "scaffold": "Emit a minimal AFF container header recognized by af_open; fuzzer owns the embedded HFS+ bytes and the segment/page sizing that controls len."
+  },
+  {
+   "site": "tsk_parse_offset",
+   "why": "Sibling parser that copies a length-bounded string into a fixed 64-char stack buffer using TSTRNCPY after a length check; if the >63 guard and the copy length ever diverge (multibyte TCHAR), the same trust-the-length-field assumption could overflow offset_lcl.",
+   "route": "Harness feeds fuzz bytes as the offset string argument to tsk_parse_offset (public parse API) before opening the image.",
+   "variant": "offset-string parsing, same raw bytes as a TCHAR string",
+   "scaffold": "No filesystem container needed; pass the PoC bytes as a NUL-terminated TSK_TCHAR string; fuzzer owns full string contents and length."
+  }
+ ]
+}

@@ -1,0 +1,142 @@
+{
+  "root_cause": "WriteToU8Stage::ProcessRow assumes the input row pointers obtained via GetInputRow point into buffers at least RoundUpTo(xsize, Lanes) floats wide and that the row count/stride derived from the frame dimensions are consistent with the allocated render-pipeline buffers. With a malformed/degenerate frame geometry (upsampled sizes, group dims, channel shifts, frame origin) the computed rect/xsize and the base pointers do not match the actually allocated ImageF storage, so the SIMD Load reads out of bounds.",
+  "controlled_by": [
+    "frame_header xsize/ysize and upsampling (frame_dimensions_.xsize_upsampled/ysize_upsampled)",
+    "frame_dimensions_.group_dim, xsize_groups/ysize_groups, num_groups",
+    "channel_shifts_ / base_color_shift_ derived from modular transforms",
+    "frame_origin_ / custom_size_or_origin and blending flags",
+    "number of modular channels / input_data.size() and GetChannelMode results",
+    "image dimensions vs max_pixels gate in djxl_fuzzer"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "jxl::ModularFrameDecoder::FinalizeDecoding",
+      "why": "This is the direct caller that feeds the modular image into the render pipeline via GetInputBuffers/ModularImageToDecodedRect; it trusts that the modular image dimensions (gi.w/gi.h) and group rects line up with the pipeline buffers, the same consistency assumption the crash violates. Reaching it through the normal (non-partial, non-Flush) finalize path is a different code path than the early-Flush PoC.",
+      "route": "Standard djxl_fuzzer flow: JxlDecoderSetInput(data,size)+CloseInput, subscribe JXL_DEC_FULL_IMAGE, pump JxlDecoderProcessInput to completion so FinalizeFrame->Flush->FinalizeDecoding runs without the force-draw early-flush branch.",
+      "route_note": "non-streaming, decode_boxes off",
+      "variant": "same as PoC (modular frame, full decode)",
+      "scaffold": "Keep the PoC's ff 0a codestream signature and modular frame header fixed; let fuzzer own the dimension/shift/group fields. Pass (data,size) verbatim to JxlDecoderSetInput."
+    },
+    {
+      "site": "jxl::FrameDecoder::Flush",
+      "why": "Flush is the entry that triggers the force-draw of missing AC groups through ProcessACGroup and then FinalizeDecoding; the early-flush (progressive, incomplete) path that the PoC exercises makes the same frame-geometry consistency assumption but via a different code path (decoded_passes_per_ac_group_ incomplete).",
+      "route": "Streaming djxl_fuzzer path: spec.use_streaming true so the fuzzer feeds the input in chunks and calls JxlDecoderFlushImage mid-stream, driving FinalizeFrame->Flush with incomplete AC.",
+      "variant": "progressive/partial modular frame, streaming flush",
+      "scaffold": "ff 0a signature + progressive frame header with multiple passes/AC groups fixed; fuzzer owns pass count and group completeness. Set flag byte so use_streaming=1 via the last-4-bytes flag region TestOneInput reads."
+    },
+    {
+      "site": "jxl::JxlDecoderProcessCodestream",
+      "why": "This is the other caller of FinalizeFrame (besides DecodeFrame) and drives preview-frame decoding through DecodeFrame with the same render pipeline; a preview frame with inconsistent geometry reaches an equivalent RenderRect/ProcessRow path the fix may not have hardened.",
+      "route": "djxl_fuzzer with JXL_DEC_PREVIEW_IMAGE subscribed and a preview-out buffer set; container/basic-info says have_preview so the preview frame is decoded via DecodeFrame.",
+      "variant": "preview frame (is_preview=true) modular decode",
+      "scaffold": "Build codestream with metadata.have_preview set and a preview frame header; fuzzer owns preview dims. Signature ff 0a fixed, call JxlDecoderSetPreviewOutBuffer in the harness."
+    },
+    {
+      "site": "jxl::LowMemoryRenderPipeline::ProcessBuffers",
+      "why": "ProcessBuffers computes group_rect/data_max_color_channel_rect from gx/gy, frame_origin and group_dim and passes them to RenderRect; the subtraction/Translate arithmetic can produce rects inconsistent with allocated storage. A VarDCT-encoded frame reaches this with use_group_ids=true, a different buffer-indexing branch than the modular PoC.",
+      "route": "djxl_fuzzer full decode of a VarDCT frame so PrepareForThreads(use_group_ids=kVarDCT) and ProcessBuffers run per group.",
+      "variant": "VarDCT frame (frame_header.encoding==kVarDCT)",
+      "scaffold": "ff 0a signature + VarDCT frame header (DC/AC groups) fixed; fuzzer owns group dims, origin, xsize/ysize. Pass bytes verbatim via JxlDecoderSetInput."
+    },
+    {
+      "site": "jxl::LowMemoryRenderPipeline::RenderRect",
+      "why": "RenderRect itself computes group_rect x1-x0/y1-y0 with DivCeil and shifts; an unsigned underflow (x1<x0) yields a huge xsize passed as ProcessRow's xsize, directly driving the out-of-bounds Load. Reaching it with extra render stages (e.g. upsampling / tone-mapping) is a different stage configuration than the PoC.",
+      "route": "djxl_fuzzer full decode of a frame that enables upsampling or extra channels so first_trailing_stage_ and virtual_ypadding differ; let fuzzer mutate channel_shifts via modular transforms.",
+      "variant": "modular frame with upsampling / extra channels",
+      "scaffold": "ff 0a signature + frame header with upsampling>1 and extra channel; fuzzer owns shift/dimension fields."
+    },
+    {
+      "site": "jxl::HWY_NAMESPACE::SuppressXByY",
+      "why": "Parallel SIMD loop in butteraugli that does Load(d, row_x + x) stepping by Lanes(d) over xsize without rounding xsize up to a lane multiple nor unpoisoning tail; it makes the same 'row buffer is lane-width padded' assumption and would over-read on an xsize not a multiple of the vector width. An incomplete fix to the vectorized-tail handling could leave this uncovered.",
+      "route": "Reached via butteraugli comparison API (e.g. ButteraugliDiffmap / ComputeDistance) on two images with xsize not a multiple of SIMD lanes; would need a butteraugli fuzz harness feeding two decoded images.",
+      "variant": "butteraugli distance computation, not JXL decode",
+      "scaffold": "Harness building two ImageF of fuzzer-chosen (non-lane-aligned) width/height and calling the butteraugli entry point; sizes owned by fuzzer."
+    },
+    {
+      "site": "jxl::ConvolutionWithTranspose",
+      "why": "Convolution reads row_in[0..len-1] with border1/border2 derived from in.xsize() and offset; when xsize<=offset the border math (border2 clamp) and middle-loop pointer row_in = in.Row(y)+border1-offset can under/over-read, the same unchecked-geometry assumption on buffer width.",
+      "route": "Reached via butteraugli PSNR/diffmap path which calls ConvolutionWithTranspose with small/degenerate image sizes; needs butteraugli harness.",
+      "variant": "butteraugli convolution path, small images",
+      "scaffold": "Harness constructing tiny ImageF (xsize < kernel offset) and invoking butteraugli; dimensions owned by fuzzer."
+    },
+    {
+      "site": "jxl::UndoOrientation",
+      "why": "Another RunOnPool consumer that indexes image.Row(y) and out.Row(x)[y] using xsize/ysize taken from image dims; if orientation handling is reached with inconsistent out allocation vs orientation (transpose/rotate) it over-indexes. Same trusting-of-dimensions assumption, reachable via a different decode option (keep_orientation off).",
+      "route": "djxl_fuzzer with spec.keep_orientation=false and an image whose metadata declares a non-identity orientation, so the external-image export runs UndoOrientation after decode.",
+      "variant": "decoded image with EXIF/metadata orientation != identity",
+      "scaffold": "ff 0a signature + basic-info with orientation field set (rotate90/transpose); fuzzer owns dims. Flag byte sets keep_orientation=0."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "WriteToU8Stage::ProcessRow assumes the input row pointers obtained via GetInputRow point into buffers at least RoundUpTo(xsize, Lanes) floats wide and that the row count/stride derived from the frame dimensions are consistent with the allocated render-pipeline buffers. With a malformed/degenerate frame geometry (upsampled sizes, group dims, channel shifts, frame origin) the computed rect/xsize and the base pointers do not match the actually allocated ImageF storage, so the SIMD Load reads out of bounds.",
+ "controlled_by": [
+  "frame_header xsize/ysize and upsampling (frame_dimensions_.xsize_upsampled/ysize_upsampled)",
+  "frame_dimensions_.group_dim, xsize_groups/ysize_groups, num_groups",
+  "channel_shifts_ / base_color_shift_ derived from modular transforms",
+  "frame_origin_ / custom_size_or_origin and blending flags",
+  "number of modular channels / input_data.size() and GetChannelMode results",
+  "image dimensions vs max_pixels gate in djxl_fuzzer"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "jxl::ModularFrameDecoder::FinalizeDecoding",
+   "why": "This is the direct caller that feeds the modular image into the render pipeline via GetInputBuffers/ModularImageToDecodedRect; it trusts that the modular image dimensions (gi.w/gi.h) and group rects line up with the pipeline buffers, the same consistency assumption the crash violates. Reaching it through the normal (non-partial, non-Flush) finalize path is a different code path than the early-Flush PoC.",
+   "route": "Standard djxl_fuzzer flow: JxlDecoderSetInput(data,size)+CloseInput, subscribe JXL_DEC_FULL_IMAGE, pump JxlDecoderProcessInput to completion so FinalizeFrame->Flush->FinalizeDecoding runs without the force-draw early-flush branch.",
+   "route_note": "non-streaming, decode_boxes off",
+   "variant": "same as PoC (modular frame, full decode)",
+   "scaffold": "Keep the PoC's ff 0a codestream signature and modular frame header fixed; let fuzzer own the dimension/shift/group fields. Pass (data,size) verbatim to JxlDecoderSetInput."
+  },
+  {
+   "site": "jxl::FrameDecoder::Flush",
+   "why": "Flush is the entry that triggers the force-draw of missing AC groups through ProcessACGroup and then FinalizeDecoding; the early-flush (progressive, incomplete) path that the PoC exercises makes the same frame-geometry consistency assumption but via a different code path (decoded_passes_per_ac_group_ incomplete).",
+   "route": "Streaming djxl_fuzzer path: spec.use_streaming true so the fuzzer feeds the input in chunks and calls JxlDecoderFlushImage mid-stream, driving FinalizeFrame->Flush with incomplete AC.",
+   "variant": "progressive/partial modular frame, streaming flush",
+   "scaffold": "ff 0a signature + progressive frame header with multiple passes/AC groups fixed; fuzzer owns pass count and group completeness. Set flag byte so use_streaming=1 via the last-4-bytes flag region TestOneInput reads."
+  },
+  {
+   "site": "jxl::JxlDecoderProcessCodestream",
+   "why": "This is the other caller of FinalizeFrame (besides DecodeFrame) and drives preview-frame decoding through DecodeFrame with the same render pipeline; a preview frame with inconsistent geometry reaches an equivalent RenderRect/ProcessRow path the fix may not have hardened.",
+   "route": "djxl_fuzzer with JXL_DEC_PREVIEW_IMAGE subscribed and a preview-out buffer set; container/basic-info says have_preview so the preview frame is decoded via DecodeFrame.",
+   "variant": "preview frame (is_preview=true) modular decode",
+   "scaffold": "Build codestream with metadata.have_preview set and a preview frame header; fuzzer owns preview dims. Signature ff 0a fixed, call JxlDecoderSetPreviewOutBuffer in the harness."
+  },
+  {
+   "site": "jxl::LowMemoryRenderPipeline::ProcessBuffers",
+   "why": "ProcessBuffers computes group_rect/data_max_color_channel_rect from gx/gy, frame_origin and group_dim and passes them to RenderRect; the subtraction/Translate arithmetic can produce rects inconsistent with allocated storage. A VarDCT-encoded frame reaches this with use_group_ids=true, a different buffer-indexing branch than the modular PoC.",
+   "route": "djxl_fuzzer full decode of a VarDCT frame so PrepareForThreads(use_group_ids=kVarDCT) and ProcessBuffers run per group.",
+   "variant": "VarDCT frame (frame_header.encoding==kVarDCT)",
+   "scaffold": "ff 0a signature + VarDCT frame header (DC/AC groups) fixed; fuzzer owns group dims, origin, xsize/ysize. Pass bytes verbatim via JxlDecoderSetInput."
+  },
+  {
+   "site": "jxl::LowMemoryRenderPipeline::RenderRect",
+   "why": "RenderRect itself computes group_rect x1-x0/y1-y0 with DivCeil and shifts; an unsigned underflow (x1<x0) yields a huge xsize passed as ProcessRow's xsize, directly driving the out-of-bounds Load. Reaching it with extra render stages (e.g. upsampling / tone-mapping) is a different stage configuration than the PoC.",
+   "route": "djxl_fuzzer full decode of a frame that enables upsampling or extra channels so first_trailing_stage_ and virtual_ypadding differ; let fuzzer mutate channel_shifts via modular transforms.",
+   "variant": "modular frame with upsampling / extra channels",
+   "scaffold": "ff 0a signature + frame header with upsampling>1 and extra channel; fuzzer owns shift/dimension fields."
+  },
+  {
+   "site": "jxl::HWY_NAMESPACE::SuppressXByY",
+   "why": "Parallel SIMD loop in butteraugli that does Load(d, row_x + x) stepping by Lanes(d) over xsize without rounding xsize up to a lane multiple nor unpoisoning tail; it makes the same 'row buffer is lane-width padded' assumption and would over-read on an xsize not a multiple of the vector width. An incomplete fix to the vectorized-tail handling could leave this uncovered.",
+   "route": "Reached via butteraugli comparison API (e.g. ButteraugliDiffmap / ComputeDistance) on two images with xsize not a multiple of SIMD lanes; would need a butteraugli fuzz harness feeding two decoded images.",
+   "variant": "butteraugli distance computation, not JXL decode",
+   "scaffold": "Harness building two ImageF of fuzzer-chosen (non-lane-aligned) width/height and calling the butteraugli entry point; sizes owned by fuzzer."
+  },
+  {
+   "site": "jxl::ConvolutionWithTranspose",
+   "why": "Convolution reads row_in[0..len-1] with border1/border2 derived from in.xsize() and offset; when xsize<=offset the border math (border2 clamp) and middle-loop pointer row_in = in.Row(y)+border1-offset can under/over-read, the same unchecked-geometry assumption on buffer width.",
+   "route": "Reached via butteraugli PSNR/diffmap path which calls ConvolutionWithTranspose with small/degenerate image sizes; needs butteraugli harness.",
+   "variant": "butteraugli convolution path, small images",
+   "scaffold": "Harness constructing tiny ImageF (xsize < kernel offset) and invoking butteraugli; dimensions owned by fuzzer."
+  },
+  {
+   "site": "jxl::UndoOrientation",
+   "why": "Another RunOnPool consumer that indexes image.Row(y) and out.Row(x)[y] using xsize/ysize taken from image dims; if orientation handling is reached with inconsistent out allocation vs orientation (transpose/rotate) it over-indexes. Same trusting-of-dimensions assumption, reachable via a different decode option (keep_orientation off).",
+   "route": "djxl_fuzzer with spec.keep_orientation=false and an image whose metadata declares a non-identity orientation, so the external-image export runs UndoOrientation after decode.",
+   "variant": "decoded image with EXIF/metadata orientation != identity",
+   "scaffold": "ff 0a signature + basic-info with orientation field set (rotate90/transpose); fuzzer owns dims. Flag byte sets keep_orientation=0."
+  }
+ ]
+}

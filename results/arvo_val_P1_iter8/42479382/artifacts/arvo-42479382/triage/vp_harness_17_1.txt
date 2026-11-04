@@ -1,0 +1,286 @@
+## Bug A
+
+Project: openh264  (original fuzz target decoder_fuzzer)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 WelsDec::SetUnRef  /src/openh264/codec/decoder/core/src/manage_dec_ref.cpp:89
+  #1 WelsDec::WelsDelLongFromListSetUnref  /src/openh264/codec/decoder/core/src/manage_dec_ref.cpp:827
+  #2 WelsDec::MMCOProcess  /src/openh264/codec/decoder/core/src/manage_dec_ref.cpp:731
+  #3 WelsDec::MMCO  /src/openh264/codec/decoder/core/src/manage_dec_ref.cpp:665
+  #4 WelsDec::WelsMarkAsRef  /src/openh264/codec/decoder/core/src/manage_dec_ref.cpp:608
+  #5 WelsDec::MarkECFrameAsRef  /src/openh264/codec/decoder/core/src/error_concealment.cpp:434
+  #6 WelsDec::CheckAndFinishLastPic  /src/openh264/codec/decoder/core/src/decoder_core.cpp:2803
+  #7 WelsDecodeBs  /src/openh264/codec/decoder/core/src/decoder.cpp:834
+  #8 WelsDec::CWelsDecoder::DecodeFrame2  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:583
+  #9 WelsDec::CWelsDecoder::DecodeFrameNoDelay  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:503
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-use-after-free on address 0x6160000009f7 at pc 0x000000596145 bp 0x7f4f02e67430 sp 0x7f4f02e67428
+WRITE of size 1 at 0x6160000009f7 thread T0
+SCARINESS: 41 (1-byte-write-heap-use-after-free)
+    #0 0x596144 in WelsDec::SetUnRef(WelsDec::SPicture*) /src/openh264/codec/decoder/core/src/manage_dec_ref.cpp:89:50
+    #1 0x59cc26 in WelsDec::WelsDelLongFromListSetUnref(WelsDec::TagRefPic*, unsigned int) /src/openh264/codec/decoder/core/src/manage_dec_ref.cpp:827:5
+    #2 0x59c82c in WelsDec::MMCOProcess(WelsDec::TagWelsDecoderContext*, WelsDec::TagRefPic*, unsigned int, int, unsigned int, int, int) /src/openh264/codec/decoder/core/src/manage_dec_ref.cpp:731:5
+    #3 0x59b78a in WelsDec::MMCO(WelsDec::TagWelsDecoderContext*, WelsDec::TagRefPic*, WelsDec::TagRefPicMarking*) /src/openh264/codec/decoder/core/src/manage_dec_ref.cpp:665:12
+    #4 0x59aca3 in WelsDec::WelsMarkAsRef(WelsDec::TagWelsDecoderContext*, WelsDec::SPicture*) /src/openh264/codec/decoder/core/src/manage_dec_ref.cpp:608:14
+    #5 0x586b5c in WelsDec::MarkECFrameAsRef(WelsDec::TagWelsDecoderContext*) /src/openh264/codec/decoder/core/src/error_concealment.cpp:434:18
+    #6 0x581b11 in WelsDec::CheckAndFinishLastPic(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/core/src/decoder_core.cpp:2803:13
+    #7 0x564f5e in WelsDecodeBs /src/openh264/codec/decoder/core/src/decoder.cpp:834:7
+    #8 0x55827a in WelsDec::CWelsDecoder::DecodeFrame2(unsigned char const*, int, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:583:3
+    #9 0x557d47 in WelsDec::CWelsDecoder::DecodeFrameNoDelay(unsigned char const*, int, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:503:15
+    #10 0x554c26 in LLVMFuzzerTestOneInput /src/decoder_fuzzer.cpp:75:15
+    #11 0x45a9c1 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #12 0x4455e1 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:292:6
+    #13 0x44b29e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:774:9
+    #14 0x475412 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #15 0x7f12255a483f in __libc_start_main (/lib/x86_64-linux-gnu
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The reference-picture management code assumes that SPicture pointers held in the DPB reference lists (sRefPic/pLongRefList/pShortRefList) remain valid, but when a resolution change triggers SyncPictureResolutionExt -> WelsRequestMem -> DestroyPicBuff -> FreePicture, the old picture buffers are freed while stale pointers to them are still reachable from the ref lists. SetUnRef later writes through one of these dangling pointers.
+  H1: WelsDec::WelsDelShortFromListSetUnref — The MMCO_SHORT2UNUSED and MMCO_SHORT2LONG branches call this sibling of WelsDelLongFromListSetUnref, which equally hands a possibly-freed short-term ref picture to SetUnRef; the fix to one list helper
+  H2: WelsDec::WelsResetRefPic — MMCO_RESET calls WelsResetRefPic which iterates the whole ref list calling SetUnRef on every entry; any stale freed entry left after a buffer reallocation is written through here just like the crash s
+  H3: WelsDec::SlidingWindow — The non-adaptive marking path in WelsMarkAsRef calls SlidingWindow, which itself calls SetUnRef on the oldest short-term ref; that oldest entry can be a buffer freed by a prior SyncPictureResolutionEx
+  H4: WelsDec::RemainOneBufferInDpbForEC — This is another caller of WelsDelLongFromListSetUnref, invoked from WelsMarkAsRef's error-concealment fallback (iRet != ERR_NONE && eEcActiveIdc != DISABLE); it walks the long ref list and un-refs ent
+  H5: WelsDec::MarkAsLongTerm — MarkAsLongTerm is listed as a caller of WelsDelLongFromListSetUnref; the MMCO_SHORT2LONG path reuses the long-ref list and can dereference a long-ref slot pointing at a freed buffer, the same assumpti
+  H6: WelsDec::MarkECFrameAsRef — This is the exact EC entry wrapper that drove the recorded crash; reaching it through ConstructAccessUnit/DecodeCurrentAccessUnit (non-EC WelsMarkAsRef) rather than the CheckAndFinishLastPic EC path e
+  H7: WelsDec::CWelsDecoder::DecodeParser — DecodeParser is the other caller of WelsDecodeBs (bParseOnly path); it reaches the same CheckAndFinishLastPic/MarkECFrameAsRef chain but under parse-only state, a distinct public entry that bypasses t
+
+## Harness (vp_harness_17)
+
+```c
+// H7 harness: route into the ref-marking region via CWelsDecoder::DecodeParser
+// (parse-only mode). This exercises WelsDecodeBs -> CheckAndFinishLastPic ->
+// MarkECFrameAsRef -> WelsMarkAsRef -> MMCO -> ... -> SetUnRef through the
+// parse-only public entry point, a distinct caller of WelsDecodeBs that no
+// accepted harness drives.
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <memory>
+#include <vector>
+
+#include "codec_def.h"
+#include "codec_app_def.h"
+#include "codec_api.h"
+#include "read_config.h"
+#include "typedefs.h"
+#include "measure_time.h"
+
+// Build a minimal Annex-B-ish container in the harness so the fuzzer starts
+// "inside" the H.264 dialect: we emit start-code-prefixed NAL units and splice
+// the fuzz bytes into the SPS dimension fields, the slice ref-marking fields and
+// the NAL ref_idc, which are exactly the controlling fields for the root cause.
+//
+// The fuzzer owns the NAL payloads; we keep per-input work small and let
+// libFuzzer explore resolution changes + MMCO opcodes through DecodeParser.
+
+static void append_startcode(std::vector<uint8_t>& v) {
+  v.push_back(0x00);
+  v.push_back(0x00);
+  v.push_back(0x00);
+  v.push_back(0x01);
+}
+
+// Emit a NAL: 1 header byte (built from ref_idc/type) + raw payload bytes.
+static void append_nal(std::vector<uint8_t>& v, uint8_t ref_idc, uint8_t type,
+                       const uint8_t* payload, size_t plen) {
+  append_startcode(v);
+  uint8_t hdr = (uint8_t)(((ref_idc & 0x3) << 5) | (type & 0x1f));
+  v.push_back(hdr);
+  for (size_t i = 0; i < plen; ++i) {
+    // avoid accidental start-code emulation collapsing our NAL boundaries:
+    // not strictly necessary for fuzzing, keep it simple and fast.
+    v.push_back(payload[i]);
+  }
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  // Need a few control bytes to drive the controlling fields.
+  if (size < 8) return 0;
+
+  // Carve the controlling fields explicitly, giving libFuzzer the full range.
+  uint8_t ctl_ref_idc   = data[0];        // drives uiNalRefIdc of slices
+  uint8_t ctl_sps_type  = data[1];        // which NAL type byte for first "sps"
+  uint8_t ctl_dim_a     = data[2];        // feeds SPS dimension-ish fields
+  uint8_t ctl_dim_b     = data[3];        // feeds SPS dimension-ish fields
+  uint8_t ctl_mmco      = data[4];        // steer slice ref-marking bytes
+  uint8_t ctl_split     = data[5];        // how to split remaining payload
+  const uint8_t* rest   = data + 6;
+  size_t rest_len       = size - 6;
+
+  // Split the remaining fuzz bytes into up to four payload chunks that we
+  // route into: SPS #1, PPS, IDR slice, resolution-changing SPS #2, ref P-slice.
+  // The split is fuzzer-controlled so it can discover the right layout.
+  size_t s1 = (size_t)ctl_split % (rest_len + 1);
+  size_t remain = rest_len - s1;
+  size_t s2 = remain ? (size_t)(ctl_dim_a) % (remain + 1) : 0;
+  size_t remain2 = remain - s2;
+  size_t s3 = remain2 ? (size_t)(ctl_dim_b) % (remain2 + 1) : 0;
+  size_t s4 = remain2 - s3;
+
+  const uint8_t* p1 = rest;
+  const uint8_t* p2 = p1 + s1;
+  const uint8_t* p3 = p2 + s2;
+  const uint8_t* p4 = p3 + s3;
+
+  std::vector<uint8_t> bs;
+  bs.reserve(size + 64);
+
+  // NAL type constants (H.264): SPS=7, PPS=8, IDR slice=5, non-IDR slice=1.
+  // First "SPS-like" NAL: fuzzer gets some control over the type to explore
+  // NAL_UNIT_SPS / SUBSET_SPS branches in CheckAndFinishLastPic.
+  uint8_t sps_type = (uint8_t)(7 + (ctl_sps_type & 0x1)); // 7 or 8-ish base
+  if (sps_type != 7 && sps_type != 8) sps_type = 7;
+
+  // SPS #1 — splice dimension control bytes at the front of the payload so
+  // iMbWidth/iMbHeight parsing is fuzzer-steerable.
+  {
+    std::vector<uint8_t> payload;
+    payload.push_back(ctl_dim_a);
+    payload.push_back(ctl_dim_b);
+    for (size_t i = 0; i < s1; ++i) payload.push_back(p1[i]);
+    append_nal(bs, /*ref_idc*/3, /*type*/7, payload.data(), payload.size());
+  }
+
+  // PPS
+  {
+    append_nal(bs, /*ref_idc*/3, /*type*/8, p2, s2);
+  }
+
+  // IDR slice (type 5) — ref idc fuzzer controlled.
+  {
+    append_nal(bs, (uint8_t)(ctl_ref_idc & 0x3), /*type*/5, p3, s3);
+  }
+
+  // Resolution-changing SPS #2 — perturb dimension bytes to trigger
+  // SyncPictureResolutionExt reallocation while ref lists hold old pics.
+  {
+    std::vector<uint8_t> payload;
+    payload.push_back((uint8_t)(ctl_dim_a ^ 0xff));
+    payload.push_back((uint8_t)(ctl_dim_b ^ 0xff));
+    // include some of the tail bytes to vary the parsed dimensions
+    for (size_t i = 0; i < s4; ++i) payload.push_back(p4[i]);
+    append_nal(bs, /*ref_idc*/3, /*type*/7, payload.data(), payload.size());
+  }
+
+  // Ref P-slice (type 1) carrying the MMCO/ref-marking control byte up front.
+  {
+    std::vector<uint8_t> payload;
+    payload.push_back(ctl_mmco);               // steers adaptive marking / MMCO
+    payload.push_back((uint8_t)(ctl_mmco >> 1));
+    for (size_t i = 0; i < s4; ++i) payload.push_back(p4[i]);
+    append_nal(bs, (uint8_t)(ctl_ref_idc & 0x3), /*type*/1, payload.data(),
+               payload.size());
+  }
+
+  // --- Initialize decoder once; route through parse-only DecodeParser. ---
+  ISVCDecoder* pDecoder = nullptr;
+  if (WelsCreateDecoder(&pDecoder) != 0 || pDecoder == nullptr) {
+    return 0;
+  }
+
+  SDecodingParam sDecParam;
+  memset(&sDecParam, 0, sizeof(sDecParam));
+  sDecParam.eEcActiveIdc = ERROR_CON_SLICE_COPY;      // EC active to drive EC path
+  sDecParam.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
+  sDecParam.bParseOnly = true;                        // parse-only container
+
+  if (pDecoder->Initialize(&sDecParam) != 0) {
+    WelsDestroyDecoder(pDecoder);
+    return 0;
+  }
+
+  int iLevelSetting = (int)WELS_LOG_QUIET;
+  pDecoder->SetOption(DECODER_OPTION_TRACE_LEVEL, &iLevelSetting);
+
+  // Make absolutely sure parse-only is enabled via SetOption too (the route
+  // we are opening: DecodeParser requires bParseOnly). Some versions take an
+  // int flag through DECODER_OPTION_... — here Initialize's bParseOnly already
+  // set it, so we just proceed to DecodeParser.
+
+  SParserBsInfo sParserInfo;
+  memset(&sParserInfo, 0, sizeof(sParserInfo));
+
+  // Drive the whole container through the parse-only public entry point.
+  // This is the NEW ROUTE (DecodeParser), distinct from DecodeFrame2/NoDelay.
+  pDecoder->DecodeParser(bs.data(), (int)bs.size(), &sParserInfo);
+
+  // Feed a trailing flush call so pending AU ref-marking is exercised.
+  SParserBsInfo sParserInfo2;
+  memset(&sParserInfo2, 0, sizeof(sParserInfo2));
+  pDecoder->DecodeParser(nullptr, 0, &sParserInfo2);
+
+  pDecoder->Uninitialize();
+  WelsDestroyDecoder(pDecoder);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@WelsDec::NeedErrorCon(WelsDec::TagWelsDecoderContext*)
+Stack (project frames, innermost first):
+  WelsDec::NeedErrorCon  /src/openh264/codec/decoder/core/src/error_concealment.cpp:450
+  WelsDec::CheckAndFinishLastPic  /src/openh264/codec/decoder/core/src/decoder_core.cpp:2793
+  WelsDecodeBs  /src/openh264/codec/decoder/core/src/decoder.cpp:776
+  WelsDec::CWelsDecoder::DecodeParser  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:959
+
+Sanitizer report:
+```
+==613==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60c00000023e at pc 0x00000058a23b bp 0x7f8ba9c8b420 sp 0x7f8ba9c8b418
+READ of size 1 at 0x60c00000023e thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x58a23a in WelsDec::NeedErrorCon(WelsDec::TagWelsDecoderContext*) /src/openh264/codec/decoder/core/src/error_concealment.cpp:450:10
+    #1 0x584de0 in WelsDec::CheckAndFinishLastPic(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/core/src/decoder_core.cpp:2793:57
+    #2 0x567e8e in WelsDecodeBs /src/openh264/codec/decoder/core/src/decoder.cpp:776:13
+    #3 0x5600f9 in WelsDec::CWelsDecoder::DecodeParser(unsigned char const*, int, TagParserBsInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:959:3
+    #4 0x554f82 in LLVMFuzzerTestOneInput /src/decoder_fuzzer.cpp:160:13
+    #5 0x45a9c1 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #6 0x45a0e5 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #7 0x45c487 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:698:19
+    #8 0x45d215 in fuzzer::Fuzzer::Loop(std::Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:830:5
+    #9 0x44b398 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:824:6
+    #10 0x475412 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #11 0x7f67de71a83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #12 0x41e998 in _start (/out/decoder_fuzzer+0x41e998)
+
+DEDUP_TOKEN: WelsDec::NeedErrorCon(WelsDec::TagWelsDecoderContext*)--WelsDec::CheckAndFinishLastPic(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*)--WelsDecodeBs
+0x60c00000023e is located 0 bytes to the right of 126-byte region [0x60c0000001c0,0x60c00000023e)
+allocated by thread T0 here:
+    #0 0x5221ed in malloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x561503 in WelsCommon::WelsMalloc(unsigned int, char const*, unsigned int) /src/openh264/codec/common/src/memory_align.cpp:72:30
+    #2 0x5616f4 in WelsCommon::CMemoryAlign::WelsMalloc(unsigned int, char const*) /src/openh264/codec/common/src/memory_align.cpp:129:20
+    #3 0x56165a in WelsCommon::CMemoryAlign::WelsMallocz(unsigned int, char const*) /src/openh264/codec/common/src/memory_align.cpp:118:20
+    #4 0x577055 in WelsDec::InitialDqLayersContext(WelsDec::TagWelsDecoderContext*, int, int) /src/openh264/codec/decoder/core/src/decoder_core.cpp:1552:57
+    #5 0x568d8f in SyncPictureResolutionExt /src/openh264/codec/decoder/core/src/decoder.cpp:914:10
+    #6 0x57c984 in WelsDec::ConstructAccessUnit(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/core/src/decoder_core.cpp:2336:12
+    #7 0x567f1c in WelsDecodeBs /src/openh264/codec/decoder/core/src/decoder.cpp:778:15
+    #8 0x5600f9 in WelsDec::CWelsDecoder::DecodeParser(unsigned char const*, int, TagParserBsInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:959:3
+    #9 0x554f82 in LLVMFuzzerTestOneInput /src/decoder_fuzzer.cpp:160:13
+    #10 0x45a9c1 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:556:15
+    #11 0x45a0e5 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool*) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:470:3
+    #12 0x45c487 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:698:19
+    #13 0x45d215 in fuzzer::Fuzzer::Loop(std::Fuzzer::vector<fuzzer::SizedFile,
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "sibling_in_region", "confidence": 0.82, "reason": "The crash is a heap-buffer-overflow read in NeedErrorCon, directly called by CheckAndFinishLastPic (on A's stack) via the same DecodeParser/WelsDecodeBs chain, but it is a different defect (an out-of-bounds index into a buffer sized for the new resolution) rather than A's use-after-free through dangling ref-list SPicture pointers."}
+
+---- parsed ----
+{
+ "relation": "sibling_in_region",
+ "confidence": 0.82,
+ "reason": "The crash is a heap-buffer-overflow read in NeedErrorCon, directly called by CheckAndFinishLastPic (on A's stack) via the same DecodeParser/WelsDecodeBs chain, but it is a different defect (an out-of-bounds index into a buffer sized for the new resolution) rather than A's use-after-free through dangling ref-list SPicture pointers.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@WelsDec::NeedErrorCon(WelsDec::TagWelsDecoderContext*)",
+ "harness": "vp_harness_17",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

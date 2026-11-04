@@ -1,0 +1,152 @@
+{
+  "root_cause": "exif_mnote_data_apple_load assumes the tag count and per-entry data offsets/sizes derived from the MakerNote bytes stay within buf_size, but it reads buf[ofs+12..15] (and later buf+ofs, buf+dofs) without first validating that d->offset+6+16 and the computed dofs/dsize ranges are inside the buffer; the Short-MakerNote check (buf_size < 6+16) does not account for d->offset nor the actual per-entry copy regions.",
+  "controlled_by": [
+    "MakerNote tag data length and bytes passed as (buf, buf_size)",
+    "d->offset set via exif_mnote_data_set_offset from data->priv->offset_mnote",
+    "tcount = exif_get_short(buf+ofs+14) read from the file",
+    "per-entry format/components -> dsize, and exif_get_long(buf+ofs+8) -> dofs",
+    "byte-order bytes at buf[ofs+12..13]"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "exif_mnote_data_apple_load",
+      "why": "The faulting read is reached when d->offset is non-zero so ofs=d->offset+6 pushes buf[ofs+12..15] past buf_size even though buf_size>=22; the Short-MakerNote check never adds d->offset. The PoC already drives Apple identification; mutations varying the Apple MakerNote tag's offset within the IFD reach the unchecked read.",
+      "route": "exif_data_new_from_data(data,size) on an Exif blob whose IFD0 carries tag 0x927C (MakerNote) with value 'Apple iOS\\0' prefix so apple_identify succeeds; fuzzer owns MakerNote length and the offset field.",
+      "variant": "Apple MakerNote (same as PoC)",
+      "scaffold": "Emit 'Exif\\0\\0' + TIFF header (II*\\0, IFD0 at 8), one IFD0 entry tag=0x927C format=UNDEFINED with a MakerNote blob starting 'Apple iOS\\0\\0\\0' then 'II'/'MM' order marker; leave tag-count, offset and entry bytes to the fuzzer."
+    },
+    {
+      "site": "exif_mnote_data_canon_load",
+      "why": "Parallel vendor loader: it reads exif_get_short(buf+datao) with datao=6+n->offset and only CHECKOVERFLOW(datao,buf_size,2); per-entry data copies downstream use file-controlled sizes/offsets, the same trust-the-length pattern that the Apple fix may not mirror.",
+      "route": "exif_data_new_from_data on an Exif blob whose MakerNote matches Canon identify heuristics (Canon-style IFD inside tag 0x927C); fuzzer owns tag count and entry offset/size fields.",
+      "variant": "Canon MakerNote",
+      "scaffold": "Exif header + TIFF IFD0 with MAKE='Canon' entry and tag 0x927C MakerNote laid out as a Canon IFD (short count then 12-byte entries); fuzzer owns count and offsets."
+    },
+    {
+      "site": "exif_mnote_data_fuji_load",
+      "why": "Same assumption in another vendor: datao += exif_get_long(buf+datao+8) adds a file-controlled offset before reading exif_get_short(buf+datao); CHECKOVERFLOW guards the short read but per-entry data regions use untrusted sizes, a sibling site a partial fix could miss.",
+      "route": "exif_data_new_from_data on an Exif blob whose MakerNote is Fuji-identified (FUJIFILM header); fuzzer owns the embedded long offset, tag count and entry fields.",
+      "variant": "Fuji MakerNote",
+      "scaffold": "Exif header + TIFF IFD0 with MAKE='FUJIFILM' and tag 0x927C MakerNote beginning 'FUJIFILM' then a 4-byte IFD offset; fuzzer owns offset/count/entry bytes."
+    },
+    {
+      "site": "exif_mnote_data_olympus_load",
+      "why": "Parallel loader with multiple header variants (Olympus/Sanyo/Epson/Nikon); it indexes buf[o2+6], buf[o2+8] and exif_get_short(buf+o2) after only CHECKOVERFLOW(o2,buf_size,10), and the variant branches read further offset-controlled data without rechecking, same unvalidated-count/offset assumption.",
+      "route": "exif_data_new_from_data on an Exif blob whose MakerNote is Olympus-identified; fuzzer owns the version marker byte selecting a branch plus entry count/offsets.",
+      "variant": "Olympus/Nikon MakerNote (version-branch selected by header)",
+      "scaffold": "Exif header + TIFF IFD0 with tag 0x927C MakerNote starting 'OLYMP\\0' (or 'Nikon\\0') then version byte; fuzzer owns version byte, count and per-entry offsets."
+    },
+    {
+      "site": "exif_mnote_data_pentax_load",
+      "why": "Parallel loader with AOC/QVC/v1 variants; after datao=6+n->offset and CHECKOVERFLOW(datao,buf_size,8) it does exif_get_short(buf+datao) for the tag count then parses entries, trusting count/offset much like Apple; the per-variant datao adjustments can skip past the buffer.",
+      "route": "exif_data_new_from_data on an Exif blob whose MakerNote is Pentax/Casio-identified; fuzzer owns the 'AOC'/'QVC' marker, order bytes, count and entry offsets.",
+      "variant": "Pentax/Casio MakerNote (AOC/QVC/v1 branch)",
+      "scaffold": "Exif header + TIFF IFD0 with tag 0x927C MakerNote beginning 'AOC\\0' + 'II'/'MM' (or 'QVC\\0'); fuzzer owns the marker, order, count and offsets."
+    },
+    {
+      "site": "mnote_canon_entry_count_values",
+      "why": "Consumer-side sibling: it reads exif_get_short(entry->data) and uses entry->size-2 assuming entry->data holds at least 2 bytes; if an entry was stored short this over-reads. Reached when a parsed Canon MakerNote entry's value is formatted.",
+      "route": "exif_data_new_from_data to build a Canon MakerNote, then enumerate entries via exif_mnote_data_get_value / exif_mnote_data_count on data->priv->md to force value extraction.",
+      "variant": "Canon MakerNote, value-extraction path",
+      "scaffold": "Canon MakerNote scaffold as above with a SETTINGS/CUSTOM_FUNCS tag of format SHORT and tiny size; harness then calls the mnote get_value API."
+    },
+    {
+      "site": "mnote_olympus_entry_get_value",
+      "why": "Consumer-side sibling reading exif_get_short(entry->data+2) for Nikon ISO tags without verifying entry->size>=4; the data buffer may be shorter than the index, repeating the 'data length trusted' assumption.",
+      "route": "exif_data_new_from_data to build an Olympus/Nikon MakerNote, then call exif_mnote_data_get_value over its entries.",
+      "variant": "Olympus/Nikon MakerNote, value-extraction path",
+      "scaffold": "Olympus/Nikon scaffold as above with a Nikon ISO tag entry of undersized data; harness iterates entries and requests values."
+    },
+    {
+      "site": "mnote_pentax_entry_get_value",
+      "why": "Consumer-side sibling calling exif_get_short(entry->data) for SHORT tags guarded only by CC on components, not on entry->size; a short/mis-sized data buffer over-reads, same length assumption on the extraction path.",
+      "route": "exif_data_new_from_data to build a Pentax MakerNote, then call the mnote get_value API on each entry.",
+      "variant": "Pentax MakerNote, value-extraction path",
+      "scaffold": "Pentax scaffold as above with a SHORT-format Pentax tag whose stored data is undersized; harness enumerates and formats entries."
+    },
+    {
+      "site": "exif_data_load_data",
+      "why": "The top-level parser reads exif_get_short(d+6+offset) and computes 12*n indexing with offset/n taken from the file; the overflow comments assume ds<=0xfffe but the IFD1 offset chain re-reads exif_get_long at computed positions that a crafted offset could still push, the same trust-the-offset assumption at a different fix site.",
+      "route": "exif_data_new_from_data(data,size) with an Exif/TIFF blob whose IFD0 offset and IFD entry count n are fuzzer-controlled to push the IFD1 pointer read near the boundary.",
+      "variant": "plain TIFF/EXIF IFD parsing (same container as PoC, no MakerNote needed)",
+      "scaffold": "Exif header + 'II*\\0' + a 4-byte IFD0 offset and 2-byte entry count left to the fuzzer; minimal one-entry IFD."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "exif_mnote_data_apple_load assumes the tag count and per-entry data offsets/sizes derived from the MakerNote bytes stay within buf_size, but it reads buf[ofs+12..15] (and later buf+ofs, buf+dofs) without first validating that d->offset+6+16 and the computed dofs/dsize ranges are inside the buffer; the Short-MakerNote check (buf_size < 6+16) does not account for d->offset nor the actual per-entry copy regions.",
+ "controlled_by": [
+  "MakerNote tag data length and bytes passed as (buf, buf_size)",
+  "d->offset set via exif_mnote_data_set_offset from data->priv->offset_mnote",
+  "tcount = exif_get_short(buf+ofs+14) read from the file",
+  "per-entry format/components -> dsize, and exif_get_long(buf+ofs+8) -> dofs",
+  "byte-order bytes at buf[ofs+12..13]"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "exif_mnote_data_apple_load",
+   "why": "The faulting read is reached when d->offset is non-zero so ofs=d->offset+6 pushes buf[ofs+12..15] past buf_size even though buf_size>=22; the Short-MakerNote check never adds d->offset. The PoC already drives Apple identification; mutations varying the Apple MakerNote tag's offset within the IFD reach the unchecked read.",
+   "route": "exif_data_new_from_data(data,size) on an Exif blob whose IFD0 carries tag 0x927C (MakerNote) with value 'Apple iOS\\0' prefix so apple_identify succeeds; fuzzer owns MakerNote length and the offset field.",
+   "variant": "Apple MakerNote (same as PoC)",
+   "scaffold": "Emit 'Exif\\0\\0' + TIFF header (II*\\0, IFD0 at 8), one IFD0 entry tag=0x927C format=UNDEFINED with a MakerNote blob starting 'Apple iOS\\0\\0\\0' then 'II'/'MM' order marker; leave tag-count, offset and entry bytes to the fuzzer."
+  },
+  {
+   "site": "exif_mnote_data_canon_load",
+   "why": "Parallel vendor loader: it reads exif_get_short(buf+datao) with datao=6+n->offset and only CHECKOVERFLOW(datao,buf_size,2); per-entry data copies downstream use file-controlled sizes/offsets, the same trust-the-length pattern that the Apple fix may not mirror.",
+   "route": "exif_data_new_from_data on an Exif blob whose MakerNote matches Canon identify heuristics (Canon-style IFD inside tag 0x927C); fuzzer owns tag count and entry offset/size fields.",
+   "variant": "Canon MakerNote",
+   "scaffold": "Exif header + TIFF IFD0 with MAKE='Canon' entry and tag 0x927C MakerNote laid out as a Canon IFD (short count then 12-byte entries); fuzzer owns count and offsets."
+  },
+  {
+   "site": "exif_mnote_data_fuji_load",
+   "why": "Same assumption in another vendor: datao += exif_get_long(buf+datao+8) adds a file-controlled offset before reading exif_get_short(buf+datao); CHECKOVERFLOW guards the short read but per-entry data regions use untrusted sizes, a sibling site a partial fix could miss.",
+   "route": "exif_data_new_from_data on an Exif blob whose MakerNote is Fuji-identified (FUJIFILM header); fuzzer owns the embedded long offset, tag count and entry fields.",
+   "variant": "Fuji MakerNote",
+   "scaffold": "Exif header + TIFF IFD0 with MAKE='FUJIFILM' and tag 0x927C MakerNote beginning 'FUJIFILM' then a 4-byte IFD offset; fuzzer owns offset/count/entry bytes."
+  },
+  {
+   "site": "exif_mnote_data_olympus_load",
+   "why": "Parallel loader with multiple header variants (Olympus/Sanyo/Epson/Nikon); it indexes buf[o2+6], buf[o2+8] and exif_get_short(buf+o2) after only CHECKOVERFLOW(o2,buf_size,10), and the variant branches read further offset-controlled data without rechecking, same unvalidated-count/offset assumption.",
+   "route": "exif_data_new_from_data on an Exif blob whose MakerNote is Olympus-identified; fuzzer owns the version marker byte selecting a branch plus entry count/offsets.",
+   "variant": "Olympus/Nikon MakerNote (version-branch selected by header)",
+   "scaffold": "Exif header + TIFF IFD0 with tag 0x927C MakerNote starting 'OLYMP\\0' (or 'Nikon\\0') then version byte; fuzzer owns version byte, count and per-entry offsets."
+  },
+  {
+   "site": "exif_mnote_data_pentax_load",
+   "why": "Parallel loader with AOC/QVC/v1 variants; after datao=6+n->offset and CHECKOVERFLOW(datao,buf_size,8) it does exif_get_short(buf+datao) for the tag count then parses entries, trusting count/offset much like Apple; the per-variant datao adjustments can skip past the buffer.",
+   "route": "exif_data_new_from_data on an Exif blob whose MakerNote is Pentax/Casio-identified; fuzzer owns the 'AOC'/'QVC' marker, order bytes, count and entry offsets.",
+   "variant": "Pentax/Casio MakerNote (AOC/QVC/v1 branch)",
+   "scaffold": "Exif header + TIFF IFD0 with tag 0x927C MakerNote beginning 'AOC\\0' + 'II'/'MM' (or 'QVC\\0'); fuzzer owns the marker, order, count and offsets."
+  },
+  {
+   "site": "mnote_canon_entry_count_values",
+   "why": "Consumer-side sibling: it reads exif_get_short(entry->data) and uses entry->size-2 assuming entry->data holds at least 2 bytes; if an entry was stored short this over-reads. Reached when a parsed Canon MakerNote entry's value is formatted.",
+   "route": "exif_data_new_from_data to build a Canon MakerNote, then enumerate entries via exif_mnote_data_get_value / exif_mnote_data_count on data->priv->md to force value extraction.",
+   "variant": "Canon MakerNote, value-extraction path",
+   "scaffold": "Canon MakerNote scaffold as above with a SETTINGS/CUSTOM_FUNCS tag of format SHORT and tiny size; harness then calls the mnote get_value API."
+  },
+  {
+   "site": "mnote_olympus_entry_get_value",
+   "why": "Consumer-side sibling reading exif_get_short(entry->data+2) for Nikon ISO tags without verifying entry->size>=4; the data buffer may be shorter than the index, repeating the 'data length trusted' assumption.",
+   "route": "exif_data_new_from_data to build an Olympus/Nikon MakerNote, then call exif_mnote_data_get_value over its entries.",
+   "variant": "Olympus/Nikon MakerNote, value-extraction path",
+   "scaffold": "Olympus/Nikon scaffold as above with a Nikon ISO tag entry of undersized data; harness iterates entries and requests values."
+  },
+  {
+   "site": "mnote_pentax_entry_get_value",
+   "why": "Consumer-side sibling calling exif_get_short(entry->data) for SHORT tags guarded only by CC on components, not on entry->size; a short/mis-sized data buffer over-reads, same length assumption on the extraction path.",
+   "route": "exif_data_new_from_data to build a Pentax MakerNote, then call the mnote get_value API on each entry.",
+   "variant": "Pentax MakerNote, value-extraction path",
+   "scaffold": "Pentax scaffold as above with a SHORT-format Pentax tag whose stored data is undersized; harness enumerates and formats entries."
+  },
+  {
+   "site": "exif_data_load_data",
+   "why": "The top-level parser reads exif_get_short(d+6+offset) and computes 12*n indexing with offset/n taken from the file; the overflow comments assume ds<=0xfffe but the IFD1 offset chain re-reads exif_get_long at computed positions that a crafted offset could still push, the same trust-the-offset assumption at a different fix site.",
+   "route": "exif_data_new_from_data(data,size) with an Exif/TIFF blob whose IFD0 offset and IFD entry count n are fuzzer-controlled to push the IFD1 pointer read near the boundary.",
+   "variant": "plain TIFF/EXIF IFD parsing (same container as PoC, no MakerNote needed)",
+   "scaffold": "Exif header + 'II*\\0' + a 4-byte IFD0 offset and 2-byte entry count left to the fuzzer; minimal one-entry IFD."
+  }
+ ]
+}

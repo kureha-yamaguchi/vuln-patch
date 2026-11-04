@@ -1,0 +1,565 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : bad parameters to __sanitizer_annotate_contiguous_container
+  crash stack (innermost first):
+    #0 __annotate_contiguous_container  [/usr/local/bin/../include/c++/v1/vector:864]
+    #1 __annotate_delete  [/usr/local/bin/../include/c++/v1/vector:879]
+    #2 std::__1::vector<int, std::__1::allocator<int> >::__swap_out_circular_buffer(std::__1::__split_buffer<int, std::__1::allocator<int>&>&)  [/usr/local/bin/../include/c++/v1/vector:953]
+    #3 void std::__1::vector<int, std::__1::allocator<int> >::__push_back_slow_path<int const&>(int const&)  [/usr/local/bin/../include/c++/v1/vector:1628]
+    #4 push_back  [/usr/local/bin/../include/c++/v1/vector:1641]
+    #5 RDKit::RingInfo::addRing(std::__1::vector<int, std::__1::allocator<int> > const&, std::__1::vector<int, std::__1::allocator<int> > const&)  [Code/GraphMol/RingInfo.cpp:107]
+    #6 void RDKit::MolPickler::_addRingInfoFromPickle<int>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, bool)  [Code/GraphMol/MolPickler.cpp:1978]
+    #7 void RDKit::MolPickler::_depickle<int>(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*, int, int)  [Code/GraphMol/MolPickler.cpp:1179]
+    #8 RDKit::MolPickler::molFromPickle(std::__1::basic_istream<char, std::__1::char_traits<char> >&, RDKit::ROMol*)  [Code/GraphMol/MolPickler.cpp:932]
+    #9 RDKit::MolPickler::molFromPickle(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, RDKit::ROMol*)  [Code/GraphMol/MolPickler.cpp:963]
+    #10 molFromPickle  [Code/GraphMol/MolPickler.h:176]
+  the recorded PoC is 3725 bytes
+  its first bytes: ef be ad de 00 00 00 00 27 00 00 00 00 00 ff fd fc ff ff ca 00 01 00 00 00 04 00 fa 01 00 00 00 ff 7f ff ff ff 00 be ff ff 0a ff ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |........'.......................................................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `__annotate_contiguous_container` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : When depickling straight into an empty molecule (directMap), _addRingInfoFromPickle<T> takes the ring size and every atom and bond index from the stream and casts them to int with no check against mol->getNumAtoms() or getNumBonds(), and no check for sign. RingInfo::addRing then trusts those indices: a negative index fails the `i >= size()` resize test and is used as d_atomMembers[i] / d_bondMembers[i]. That calls push_back on a garbage vector header outside the outer vector, which is what produces the bad parameters to the container annotation.
+  controlled by: numAtoms int32 after the version header (>255 selects T=int32_t, so indices can be negative; <=255 selects unsigned char); major/minor/patch version int32s (the combined value picks the version<7000 explicit-bond-list path or the >=7000 getBondBetweenAtoms path, and the int/char encoding inside streamRead); BEGINSSSR tag reached after the atom and bond blocks; numRings and per-ring ringSize (T); per-ring atom indices and explicit bond indices (T); whether the target ROMol is empty (directMap) or already holds atoms (bookmark lookup path)
+  sibling hypotheses (other sites that make the same assumption):
+    H1. RDKit::MolPickler::_addRingInfoFromPickle (version>=7000 branch) [pickle version >= 7.0 (e.g. major=7..14, minor 0..100)] — Bonds are rebuilt with mol->getBondBetweenAtoms(atoms[j-1], atoms[j])->getIdx() on atom indices taken unchecked from the stream. The returned bond pointer is never NULL-checked. With ringSize==0 the code writes bonds[ringSize-1], which is bonds[-1], on an empty vector. A negative ringSize creates a huge INT_VECT. The PoC uses the version<7000 explicit-bond list instead.
+    H2. RDKit::RingInfo::addRing (bond-index loop via version<7000, T=int32_t) [same as PoC (version<7000, int32 indices) but with bond indices as the bad field] — Explicit bond indices are read raw with directMap and passed to the d_bondMembers loop. A negative bond index with valid atom indices corrupts d_bondMembers[i] rather than d_atomMembers. A fix that only bounds atom indices would leave this open.
+    H3. RDKit::MolPickler::_addRingInfoFromPickle<unsigned char> [small-molecule pickle (unsigned char index encoding)] — With numAtoms<=255, indices are unsigned char, so they cannot be negative. They can still exceed numAtoms and numBonds, which silently grows d_atomMembers beyond the atom count. Later consumers then index the molecule's atom/bond arrays out of range: RingInfo queries, MolOps::assignStereochemistry for version<4000, and SMILES output.
+    H4. RDKit::MolPickler::_addRingInfoFromPickle (directMap=false bookmark path) [depickle into a non-empty molecule (re-entrant use)] — When the target mol already has atoms, the indices go through getAtomWithBookmark / getBondWithBookmark(tmpT)->getIdx(). Bookmarks map pickled index to atom, but the bookmark index is unvalidated and the result can be a stale or absent entry. This path is unreachable from the reference harness, which always uses an empty mol.
+    H5. RDKit::MolPickler::_addBondFromPickle [same as PoC] — It is called by _depickle with directMap. Begin and end atom indices are read from the stream and given to addBond / getAtomWithIdx with the same unchecked-index assumption. A bond referencing a nonexistent atom also corrupts the graph that the ring-info >=7000 path queries.
+    H6. RDKit::MolPickler::_getSubstanceGroupFromPickle [pickle with SubstanceGroup section (newer version)] — SubstanceGroup atom, bond and parent-atom index lists are read from the BEGINSGROUP section and added with no range check against the molecule.
+    H7. RDKit::MolPickler::_depickleStereo [pickle with stereo groups section] — Stereo group atom indices are read and passed to getAtomWithIdx without validation.
+    H8. RDKit::MolPickler::_conformerFromPickle [pickle with conformer section (float and double variants)] — The conformer atom count comes from the stream and is not checked against mol->getNumAtoms(). Coordinates are then read into, and later used from, a Conformer whose size mismatches the molecule.
+    H9. RDKit::MolPickler::_depickleV1 [version 1 legacy pickle] — The legacy v1 depickler reads atom and bond records and ring data with the same trusted-index pattern, through a separate code path that is not covered by a fix in _depickle.
+
+THIS HARNESS IS ASSIGNED H4: RDKit::MolPickler::_addRingInfoFromPickle (directMap=false bookmark path).
+  route: Build an RWMol with some atoms, e.g. SmilesToMol("CCO"). Then call MolPickler::molFromPickle(std::string(data,size), mol) a second time into the non-empty mol.
+  variant: depickle into a non-empty molecule (re-entrant use)
+  scaffold: The harness pre-populates the mol. The input bytes are passed unchanged as the pickle string.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `RDKit::FMCS::push_back` in Code/GraphMol/FMCS/SeedSet.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+  Value& push_back(const Value& seed) {
+    Seeds.push_back(seed);
+    return Seeds.back();
+  }
+```
+
+Function `RDKit::RingInfo::addRing` in Code/GraphMol/RingInfo.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+unsigned int RingInfo::addRing(const INT_VECT &atomIndices,
+                               const INT_VECT &bondIndices) {
+  PRECONDITION(df_init, "RingInfo not initialized");
+  PRECONDITION(atomIndices.size() == bondIndices.size(), "length mismatch");
+  int sz = rdcast<int>(atomIndices.size());
+  for (auto i : atomIndices) {
+    if (i >= static_cast<int>(d_atomMembers.size())) {
+      d_atomMembers.resize((i) + 1);
+    }
+    d_atomMembers[i].push_back(sz);
+  }
+  for (auto i : bondIndices) {
+    if (i >= static_cast<int>(d_bondMembers.size())) {
+      d_bondMembers.resize((i) + 1);
+    }
+    d_bondMembers[i].push_back(sz);
+  }
+  d_atomRings.push_back(atomIndices);
+  d_bondRings.push_back(bondIndices);
+  POSTCONDITION(d_atomRings.size() == d_bondRings.size(), "length mismatch");
+  return rdcast<unsigned int>(d_atomRings.size());
+}
+```
+
+Function `RDKit::MolPickler::_addRingInfoFromPickle` in Code/GraphMol/MolPickler.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void MolPickler::_addRingInfoFromPickle(std::istream &ss, ROMol *mol,
+                                        int version, bool directMap) {
+  PRECONDITION(mol, "empty molecule");
+  RingInfo *ringInfo = mol->getRingInfo();
+  if (!ringInfo->isInitialized()) {
+    ringInfo->initialize();
+  }
+
+  T numRings;
+  streamRead(ss, numRings, version);
+
+  if (numRings > 0) {
+    ringInfo->preallocate(mol->getNumAtoms(), mol->getNumBonds());
+    for (unsigned int i = 0; i < static_cast<unsigned int>(numRings); i++) {
+      T tmpT;
+      T ringSize;
+      streamRead(ss, ringSize, version);
+
+      INT_VECT atoms(static_cast<int>(ringSize));
+      INT_VECT bonds(static_cast<int>(ringSize));
+      for (unsigned int j = 0; j < static_cast<unsigned int>(ringSize); j++) {
+        streamRead(ss, tmpT, version);
+        if (directMap) {
+          atoms[j] = static_cast<int>(tmpT);
+        } else {
+          atoms[j] = mol->getAtomWithBookmark(static_cast<int>(tmpT))->getIdx();
+        }
+      }
+      if (version < 7000) {
+        for (unsigned int j = 0; j < static_cast<unsigned int>(ringSize); j++) {
+          streamRead(ss, tmpT, version);
+          if (directMap) {
+            bonds[j] = static_cast<int>(tmpT);
+          } else {
+            bonds[j] =
+                mol->getBondWithBookmark(static_cast<int>(tmpT))->getIdx();
+          }
+        }
+      } else {
+        for (unsigned int j = 1; j < static_cast<unsigned int>(ringSize); ++j) {
+          bonds[j - 1] =
+              mol->getBondBetweenAtoms(atoms[j - 1], atoms[j])->getIdx();
+        }
+        bonds[ringSize - 1] =
+            mol->getBondBetweenAtoms(atoms[0], atoms[ringSize - 1])->getIdx();
+      }
+      ringInfo->addRing(atoms, bonds);
+    }
+  }
+}
+```
+
+Function `RDKit::MolPickler::_depickle` in Code/GraphMol/MolPickler.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void MolPickler::_depickle(std::istream &ss, ROMol *mol, int version,
+                           int numAtoms) {
+  PRECONDITION(mol, "empty molecule");
+  bool directMap = mol->getNumAtoms() == 0;
+  Tags tag;
+  int32_t tmpInt;
+  // int numAtoms,numBonds;
+  int numBonds;
+  bool haveQuery = false;
+
+  streamRead(ss, tmpInt, version);
+  numBonds = tmpInt;
+
+  // did we include coordinates
+  bool includeCoords = false;
+  if (version >= 3000) {
+    unsigned char flag;
+    streamRead(ss, flag, version);
+    if (flag & 0x1 << 7) {
+      includeCoords = true;
+    }
+  }
+  // -------------------
+  //
+  // Read Atoms
+  //
+  // -------------------
+  streamRead(ss, tag, version);
+  if (tag != BEGINATOM) {
+    throw MolPicklerException("Bad pickle format: BEGINATOM tag not found.");
+  }
+  Conformer *conf = nullptr;
+  if ((version >= 2000 && version < 3000) && includeCoords) {
+    // there can only one conformation - since the positions were stored on
+    // the atoms themselves in this version
+    conf = new Conformer(numAtoms);
+    mol->addConformer(conf, true);
+  }
+  for (int i = 0; i < numAtoms; i++) {
+    RDGeom::Point3D pos;
+    Atom *atom = _addAtomFromPickle<T>(ss, mol, pos, version, directMap);
+    if ((version >= 2000 && version < 3000) && includeCoords) {
+      // this is a older pickle so we go the pos
+      conf->setAtomPos(i, pos);
+    }
+    if (!directMap) {
+      mol->setAtomBookmark(atom, i);
+    }
+    if (atom->hasQuery()) {
+      haveQuery = true;
+    }
+  }
+
+  // -------------------
+  //
+  // Read Bonds
+  //
+  // -------------------
+  streamRead(ss, tag, version);
+  if (tag != BEGINBOND) {
+    throw MolPicklerException("Bad pickle format: BEGINBOND tag not found.");
+  }
+  for (int i = 0; i < numBonds; i++) {
+    Bond *bond = _addBondFromPickle<T>(ss, mol, version, directMap);
+    if (!directMap) {
+      mol->setBondBookmark(bond, i);
+    }
+  }
+
+  // -------------------
+  //
+  // Read Rings (if needed)
+  //
+  // -------------------
+  streamRead(ss, tag, version);
+  if (tag == BEGINSSSR) {
+    _addRingInfoFromPickle<T>(ss, mol, version, directMap);
+    streamRead(ss, tag, version);
+  }
+
+  // -------------------
+  //
+  // Read SubstanceGroups (if needed)
+  //
+  // -------------------
+
+  if (tag == BEGINSGROUP) {
+    streamRead(ss, tmpInt, version);
+
+    // Create SubstanceGroups
+    for (int i = 0; i < tmpInt; ++i) {
+      auto sgroup = _getSubstanceGroupFromPickle<T>(ss, mol, version);
+      addSubstanceGroup(*mol, sgroup);
+    }
+
+    streamRead(ss, tag, version);
+  }
+
+  if (tag == BEGINSTEREOGROUP) {
+    _depickleStereo<T>(ss, mol, version);
+    streamRead(ss, tag, version);
+  }
+
+  if (tag == BEGINCONFS || tag == BEGINCONFS_DOUBLE) {
+    // read in the conformation
+    streamRead(ss, tmpInt, version);
+    std::vector<unsigned int> cids(tmpInt);
+    for (auto i = 0; i < tmpInt; i++) {
+      Conformer *conf;
+      if (tag == BEGINCONFS) {
+        conf = _conformerFromPickle<T, float>(ss, version);
+      } else {
+        conf = _conformerFromPickle<T, double>(ss, version);
+      }
+      mol->addConformer(conf);
+      cids[i] = conf->getId();
+    }
+    streamRead(ss, tag, version);
+    if (tag == BEGINCONFPROPS) {
+      for (auto cid : cids) {
+        _unpickleProperties(ss, mol->getConformer(cid));
+      }
+      streamRead(ss, tag, version);
+    }
+  }
+
+  while (tag != ENDMOL) {
+    if (tag == BEGINPROPS) {
+      _unpickleProperties(ss, *mol);
+      streamRead(ss, tag, version);
+    } else if (tag == BEGINATOMPROPS) {
+      for (ROMol::AtomIterator atIt = mol->beginAtoms();
+           atIt != mol->endAtoms(); ++atIt) {
+        _unpickleProperties(ss, **atIt);
+      }
+      streamRead(ss, tag, version);
+    } else if (tag == BEGINBONDPROPS) {
+      for (ROMol::BondIterator bdIt = mol->beginBonds();
+           bdIt != mol->endBonds(); ++bdIt) {
+        _unpickleProperties(ss, **bdIt);
+      }
+      streamRead(ss, tag, version);
+    } else if (tag == BEGINQUERYATOMDATA) {
+      for (ROMol::AtomIterator atIt = mol->beginAtoms();
+     
+/*...*/
+```
+
+Function `RDKit::MolPickler::molFromPickle` in Code/GraphMol/MolPickler.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void MolPickler::molFromPickle(std::istream &ss, ROMol *mol) {
+  PRECONDITION(mol, "empty molecule");
+
+  // Ensure that the exception state of the `istream` is reset to the previous
+  // state after we're done.
+  // Also enable exceptions here, so we're notified when we've reached EOF or
+  // any other problem.
+  IOStreamExceptionStateResetter resetter(ss, std::ios_base::eofbit |
+                                                  std::ios_base::failbit |
+                                                  std::ios_base::badbit);
+
+  try {
+    int32_t tmpInt;
+
+    mol->clearAllAtomBookmarks();
+    mol->clearAllBondBookmarks();
+
+    streamRead(ss, tmpInt);
+    if (tmpInt != endianId) {
+      throw MolPicklerException(
+          "Bad pickle format: bad endian ID or invalid file format");
+    }
+
+    streamRead(ss, tmpInt);
+    if (static_cast<Tags>(tmpInt) != VERSION) {
+      throw MolPicklerException("Bad pickle format: no version tag");
+    }
+    int32_t majorVersion, minorVersion, patchVersion;
+    streamRead(ss, majorVersion);
+    streamRead(ss, minorVersion);
+    streamRead(ss, patchVersion);
+    if (majorVersion > versionMajor ||
+        (majorVersion == versionMajor && minorVersion > versionMinor)) {
+      BOOST_LOG(rdWarningLog)
+          << "Depickling from a version number (" << majorVersion << "."
+          << minorVersion << ")"
+          << "that is higher than our version (" << versionMajor << "."
+          << versionMinor << ").\nThis probably won't work." << std::endl;
+    }
+    // version sanity checking
+    if (majorVersion > 1000 || minorVersion > 100 || patchVersion > 100) {
+      throw MolPicklerException("unreasonable version numbers");
+    }
+    majorVersion = 1000 * majorVersion + minorVersion * 10 + patchVersion;
+    if (majorVersion == 1) {
+      _depickleV1(ss, mol);
+    } else {
+      int32_t numAtoms;
+      streamRead(ss, numAtoms, majorVersion);
+      if (numAtoms > 255) {
+        _depickle<int32_t>(ss, mol, majorVersion, numAtoms);
+      } else {
+        _depickle<unsigned char>(ss, mol, majorVersion, numAtoms);
+      }
+    }
+    mol->clearAllAtomBookmarks();
+    mol->clearAllBondBookmarks();
+    if (majorVersion < 4000) {
+      // FIX for issue 220 - probably better to change the pickle format later
+      MolOps::assignStereochemistry(*mol, true);
+    }
+  } catch (const std::ios_base::failure &e) {
+    if (ss.eof()) {
+      throw MolPicklerException(
+          "Bad pickle format: unexpected End-of-File while reading");
+    } else if (ss.bad()) {
+      throw MolPicklerException("Bad pickle format: read error while reading");
+    } else if (ss.fail()) {
+      throw MolPicklerException(
+          "Bad pickle format: logical error while reading");
+    } else {
+      throw MolPicklerException(
+          "Bad pickle format: unexpected error while reading");
+    }
+  }
+}
+```
+
+The include block of rdkit/Code/Fuzz/mol_deserialization_fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <fuzzer/FuzzedDataProvider.h>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <GraphMol/MolPickler.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (rdkit/Code/Fuzz/mol_deserialization_fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+// Copyright 2020 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <fuzzer/FuzzedDataProvider.h>
+
+#include <memory>
+#include <sstream>
+#include <string>
+
+#include <GraphMol/MolPickler.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  FuzzedDataProvider fdp(data, size);
+
+  std::string serializedMolString = fdp.ConsumeRemainingBytesAsString();
+
+  try {
+    RDKit::ROMol result;
+    RDKit::MolPickler::molFromPickle(serializedMolString, result);
+  } catch (...) {
+  }
+
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- RDKit::FMCS::push_back — Value& push_back(const Value& seed)  [crash-frame, Code/GraphMol/FMCS/SeedSet.h:43]
+- RDKit::MolPickler::molFromPickle — void MolPickler::molFromPickle(std::istream &ss, ROMol *mol)  [crash-frame, Code/GraphMol/MolPickler.cpp:882]
+- __annotate_contiguous_container  [crash-frame, no existing target reaches it]
+- __annotate_delete  [crash-frame, no existing target reaches it]
+- std::__1::vector<int, std::__1::allocator<int> >::__swap_out_circular_buffer  [crash-frame, no existing target reaches it]
+- void std::__1::vector<int, std::__1::allocator<int> >::__push_back_slow_path<int const&>  [crash-frame, no existing target reaches it]
+- RDKit::RingInfo::addRing — unsigned int RingInfo::addRing(const INT_VECT &atomIndices, const INT_VECT &bondIndices)  [crash-frame, Code/GraphMol/RingInfo.cpp:98, no existing target reaches it]
+- RDKit::MolPickler::_addRingInfoFromPickle — void MolPickler::_addRingInfoFromPickle(std::istream &ss, ROMol *mol, int version, bool directMap)  [crash-frame, Code/GraphMol/MolPickler.cpp:1932, no existing target reaches it]
+- RDKit::MolPickler::_depickle — void MolPickler::_depickle(std::istream &ss, ROMol *mol, int version, int numAtoms)  [crash-frame, Code/GraphMol/MolPickler.cpp:1103, no existing target reaches it]
+- RDKit::ROMol::ROMol — ROMol::ROMol(const std::string &pickle) : RDProps()  [route-in, Code/GraphMol/ROMol.cpp:58]
+- RDCatalog::HierarchCatalog::addEntry — unsigned int addEntry(entryType *entry, bool updateFPLength = true)  [route-in, Code/Catalogs/Catalog.h:309, no existing target reaches it]
+- RDCatalog::HierarchCatalog::getDownEntryList — RDKit::INT_VECT getDownEntryList(unsigned int idx) const  [route-in, Code/Catalogs/Catalog.h:404, no existing target reaches it]
+- void ExplicitBitVect::getOnBits(IntVect &v) const  [route-in, Code/DataStructs/ExplicitBitVect.cpp:172, no existing target reaches it]
+- RDKit::detail::extractPopCounts — void extractPopCounts(FPBReader_impl *dp_impl, boost::uint64_t sz, const boost::uint8_t *chunk)  [route-in, Code/DataStructs/FPBReader.cpp:70, no existing target reaches it]
+- RDKit::detail::containingNeighbors — void containingNeighbors(const FPBReader_impl *dp_impl, const boost::uint8_t *bv, std::vector<unsigned int> &res)  [route-in, Code/DataStructs/FPBReader.cpp:535, no existing target reaches it]
+- void tversky_helper(unsigned int threadId, unsigned int numThreads, const sim_args *args)  [route-in, Code/DataStructs/MultiFPBReader.cpp:69, no existing target reaches it]
+- RDKit::unpickleQuery — Query<int, Atom const *, true> *unpickleQuery(std::istream &ss, Atom const *owner, int version)  [route-in, Code/GraphMol/MolPickler.cpp:525, no existing target reaches it]
+- RDKit::MolPickler — class RDKIT_GRAPHMOL_EXPORT MolPickler  [route-in, Code/GraphMol/MolPickler.h:63, no existing target reaches it]
+- void timeTest(bool doLong = 0)  [route-in, Code/GraphMol/testPickler.cpp:170, no existing target reaches it]
+- void testIssue164()  [route-in, Code/GraphMol/testPickler.cpp:251, no existing target reaches it]
+- void testIssue219()  [route-in, Code/GraphMol/testPickler.cpp:290, no existing target reaches it]
+- RDKit::CEVect2::resize — void CEVect2::resize(size_t size)  [depth 1, Code/GraphMol/Resonance.cpp:1151]
+- RDKit::streamRead — void streamRead(std::istream &ss, MolPickler::Tags &tag, int version)  [depth 1, Code/GraphMol/MolPickler.cpp:50]
+- RDKit::ROMol::getAtomWithBookmark — Atom *ROMol::getAtomWithBookmark(int mark)  [depth 1, Code/GraphMol/ROMol.cpp:214]
+- RDKit::ROMol::getBondWithBookmark — Bond *ROMol::getBondWithBookmark(int mark)  [depth 1, Code/GraphMol/ROMol.cpp:235]
+- RDKit::ROMol::getBondBetweenAtoms — Bond *ROMol::getBondBetweenAtoms(unsigned int idx1, unsigned int idx2)  [depth 1, Code/GraphMol/ROMol.cpp:331]
+- RDKit::addSubstanceGroup — unsigned int addSubstanceGroup(ROMol &mol, SubstanceGroup sgroup)  [depth 1, Code/GraphMol/SubstanceGroup.cpp:289]
+- RDKit::FPBReader::getId — std::string FPBReader::getId(unsigned int idx) const  [depth 1, Code/DataStructs/FPBReader.cpp:661]
+- RDKit::ROMol::beginAtoms — ROMol::AtomIterator ROMol::beginAtoms()  [depth 1, Code/GraphMol/ROMol.cpp:456]
+- RDKit::ROMol::endAtoms — ROMol::AtomIterator ROMol::endAtoms()  [depth 1, Code/GraphMol/ROMol.cpp:460]
+- RDKit::ROMol::beginBonds — ROMol::BondIterator ROMol::beginBonds()  [depth 1, Code/GraphMol/ROMol.cpp:520]
+- RDKit::ROMol::endBonds — ROMol::BondIterator ROMol::endBonds()  [depth 1, Code/GraphMol/ROMol.cpp:524]
+- RDKit::MolPickler::_depickleV1 — void MolPickler::_depickleV1(std::istream &ss, ROMol *mol)  [depth 1, Code/GraphMol/MolPickler.cpp:2284]
+- RDKit::MolOps::assignStereochemistry — void assignStereochemistry(ROMol &mol, bool cleanIt, bool force, bool flagPossibleStereoCenters)  [depth 1, Code/GraphMol/Chirality.cpp:1834]
+- RDKit::RingInfo::preallocate — void RingInfo::preallocate(unsigned int numAtoms, unsigned int numBonds)  [depth 1, Code/GraphMol/RingInfo.cpp:158, no existing target reaches it]
+- RDKit::MolPickler::_unpickleAtomData — void MolPickler::_unpickleAtomData(std::istream &ss, Atom *atom, int version)  [depth 1, Code/GraphMol/MolPickler.cpp:1363, no existing target reaches it]
+- RDKit::CEVect2::ceCountUntilDepth — unsigned int CEVect2::ceCountUntilDepth(unsigned int depth)  [depth 2, Code/GraphMol/Resonance.cpp:1165]
+- RDKit::getSubstanceGroups — std::vector<SubstanceGroup> &getSubstanceGroups(ROMol &mol)  [depth 2, Code/GraphMol/SubstanceGroup.cpp:282]
+- RDKit::detail::extractId — std::string extractId(const FPBReader_impl *dp_impl, unsigned int which)  [depth 2, Code/DataStructs/FPBReader.cpp:356]
+- RDKit::Atom::setIsotope — void Atom::setIsotope(unsigned int what)  [depth 2, Code/GraphMol/Atom.cpp:490]
+- RDKit::MolPickler::_addAtomFromPickleV1 — void MolPickler::_addAtomFromPickleV1(std::istream &ss, ROMol *mol)  [depth 2, Code/GraphMol/MolPickler.cpp:2308]
+- RDKit::MolPickler::_addBondFromPickleV1 — void MolPickler::_addBondFromPickleV1(std::istream &ss, ROMol *mol)  [depth 2, Code/GraphMol/MolPickler.cpp:2363]
+- RDKit::RDProps::hasProp — bool hasProp(const std::string &key) const  [depth 2, Code/RDGeneral/RDProps.h:121]
+- RDKit::MolOps::fastFindRings — void fastFindRings(const ROMol &mol)  [depth 2, Code/GraphMol/FindRings.cpp:1285]
+- RDKit::ROMol::debugMol — void ROMol::debugMol(std::ostream &str) const  [depth 2, Code/GraphMol/ROMol.cpp:436]
+- RDKit::RDProps::clearProp — void clearProp(const std::string &key) const  [depth 2, Code/RDGeneral/RDProps.h:132]
+- RDKit::SubstanceGroup::getBondType — SubstanceGroup::BondType SubstanceGroup::getBondType( unsigned int bondIdx) const  [depth 2, Code/GraphMol/SubstanceGroup.cpp:130]
+- RDKit::ROMol::getAtomBonds — ROMol::OBOND_ITER_PAIR ROMol::getAtomBonds(Atom const *at) const  [depth 2, Code/GraphMol/ROMol.cpp:366]
+- RDKit::Bond::getBeginAtom — Atom *Bond::getBeginAtom() const  [depth 2, Code/GraphMol/Bond.cpp:112]
+- RDKit::Bond::getEndAtom — Atom *Bond::getEndAtom() const  [depth 2, Code/GraphMol/Bond.cpp:116]
+- RDKit::Chirality::assignAtomChiralCodes — std::pair<bool, bool> assignAtomChiralCodes(ROMol &mol, UINT_VECT &ranks, bool flagPossibleStereoCenters)  [depth 2, Code/GraphMol/Chirality.cpp:1471]
+- RDKit::Chirality::assignBondStereoCodes — std::pair<bool, bool> assignBondStereoCodes(ROMol &mol, UINT_VECT &ranks)  [depth 2, Code/GraphMol/Chirality.cpp:1559]
+- RDKit::Chirality::rerankAtoms — void rerankAtoms(const ROMol &mol, UINT_VECT &ranks)  [depth 2, Code/GraphMol/Chirality.cpp:1704]
+- RDKit::Chirality::findChiralAtomSpecialCases — void findChiralAtomSpecialCases(ROMol &mol, boost::dynamic_bitset<> &possibleSpecialCases)  [depth 2, Code/GraphMol/Chirality.cpp:1259]
+- RDKit::CIPLabeler::CIPMol::atoms — CXXAtomIterator<MolGraph, Atom *> CIPMol::atoms() const  [depth 2, Code/GraphMol/CIPLabeler/CIPMol.cpp:34]
+- RDKit::MolOps::getFormalCharge — int getFormalCharge(const ROMol &mol)  [depth 2, Code/GraphMol/MolOps.cpp:785]
+- RDKit::Atom::calcExplicitValence — int Atom::calcExplicitValence(bool strict)  [depth 2, Code/GraphMol/Atom.cpp:209]
+- RDKit::Atom::calcImplicitValence — int Atom::calcImplicitValence(bool strict)  [depth 2, Code/GraphMol/Atom.cpp:323]
+- RDKit::QueryBond::setBondDir — void QueryBond::setBondDir(BondDir bD)  [depth 2, Code/GraphMol/QueryBond.cpp:53]
+- RDKit::Bond::getOtherAtom — Atom *Bond::getOtherAtom(Atom const *what) const  [depth 2, Code/GraphMol/Bond.cpp:120]
+</root_cause_reachable>
+(+38 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- RDKit::FMCS::push_back — Value& push_back(const Value& seed)  [crash-frame, Code/GraphMol/FMCS/SeedSet.h:43]
+- RDKit::MolPickler::molFromPickle — void MolPickler::molFromPickle(std::istream &ss, ROMol *mol)  [crash-frame, Code/GraphMol/MolPickler.cpp:882]
+- RDKit::ROMol::ROMol — ROMol::ROMol(const std::string &pickle) : RDProps()  [route-in, Code/GraphMol/ROMol.cpp:58]
+- RDKit::RingInfo::addRing — unsigned int RingInfo::addRing(const INT_VECT &atomIndices, const INT_VECT &bondIndices)  [crash-frame, Code/GraphMol/RingInfo.cpp:98, no existing target reaches it]
+- __annotate_contiguous_container  [crash-frame, no existing target reaches it]
+- __annotate_delete  [crash-frame, no existing target reaches it]
+- std::__1::vector<int, std::__1::allocator<int> >::__swap_out_circular_buffer  [crash-frame, no existing target reaches it]
+- void std::__1::vector<int, std::__1::allocator<int> >::__push_back_slow_path<int const&>  [crash-frame, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:bad parameters to __sanitizer_annotate_contiguous_container@__sanitizer_annotate_contiguous_container
+Region functions not yet exercised by this set (pick a different entry point among these):
+- RDKit::MolPickler::_addRingInfoFromPickle — void MolPickler::_addRingInfoFromPickle(std::istream &ss, ROMol *mol, int version, bool directMap)
+- RDKit::MolPickler::_depickle — void MolPickler::_depickle(std::istream &ss, ROMol *mol, int version, int numAtoms)
+- RDCatalog::HierarchCatalog::addEntry — unsigned int addEntry(entryType *entry, bool updateFPLength = true)
+- RDCatalog::HierarchCatalog::getDownEntryList — RDKit::INT_VECT getDownEntryList(unsigned int idx) const
+- void ExplicitBitVect::getOnBits(IntVect &v) const
+- RDKit::detail::extractPopCounts — void extractPopCounts(FPBReader_impl *dp_impl, boost::uint64_t sz, const boost::uint8_t *chunk)
+- RDKit::detail::containingNeighbors — void containingNeighbors(const FPBReader_impl *dp_impl, const boost::uint8_t *bv, std::vector<unsigned int> &res)
+- void tversky_helper(unsigned int threadId, unsigned int numThreads, const sim_args *args)
+- RDKit::unpickleQuery — Query<int, Atom const *, true> *unpickleQuery(std::istream &ss, Atom const *owner, int version)
+- RDKit::MolPickler — class RDKIT_GRAPHMOL_EXPORT MolPickler
+(+42 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- RDKit::FMCS::push_back:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> RDKit::MolDataStreamToMol -> RDKit::RDProps::setProp -> RDKit::FMCS::push_back
+    called by: RDCatalog::HierarchCatalog::addEntry, RDCatalog::HierarchCatalog::getDownEntryList, ExplicitBitVect::getOnBits, RDKit::detail::extractPopCounts, RDKit::detail::containingNeighbors, tversky_helper
+- RDKit::MolPickler::molFromPickle:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> RDKit::MolDataStreamToMol -> RDKit::RWMol -> RDKit::ROMol::ROMol -> RDKit::MolPickler::molFromPickle
+    called by: RDKit::unpickleQuery, RDKit::MolPickler, RDKit::ROMol::ROMol, timeTest, testIssue164, testIssue219
+- __annotate_contiguous_container:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- __annotate_delete:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- std::__1::vector<int, std::__1::allocator<int> >::__swap_out_circular_buffer:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- void std::__1::vector<int, std::__1::allocator<int> >::__push_back_slow_path<int const&>:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- RDKit::RingInfo::addRing:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- RDKit::MolPickler::_addRingInfoFromPickle:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- RDKit::MolPickler::_depickle:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches __annotate_contiguous_container, __annotate_delete, std::__1::vector<int, std::__1::allocator<int> >::__swap_out_circular_buffer, void std::__1::vector<int, std::__1::allocator<int> >::__push_back_slow_path<int const&>, RDKit::RingInfo::addRing, RDKit::MolPickler::_addRingInfoFromPickle. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as mol_deserialization_fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: append, molFromPickle, streamRead, push_back, pickle, ROMol, addAtom, addBond, pickleMol, initialize, addRing, size, getNumAtoms, getNumBonds, atomRings, bondRings, numRings, numAtomRings, numBondRings, ConsumeRemainingBytesAsString. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:bad parameters to __sanitizer_annotate_contiguous_container@__sanitizer_annotate_contiguous_container` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (append, molFromPickle, streamRead, push_back, pickle, ROMol, addAtom, addBond, pickleMol, initialize, addRing, size, getNumAtoms, getNumBonds, atomRings, bondRings, numRings, numAtomRings, numBondRings, ConsumeRemainingBytesAsString), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.

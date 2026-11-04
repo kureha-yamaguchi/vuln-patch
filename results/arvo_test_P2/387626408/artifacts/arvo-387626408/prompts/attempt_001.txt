@@ -1,0 +1,825 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that exercises the code region a security fix touched, to discover a SIBLING bug the fix may have missed. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+The security fix under analysis (unified diff):
+```diff
+diff --git a/modules/imgcodecs/src/grfmt_png.cpp b/modules/imgcodecs/src/grfmt_png.cpp
+index 6b4cea405c59..744f244a20fa 100644
+--- a/modules/imgcodecs/src/grfmt_png.cpp
++++ b/modules/imgcodecs/src/grfmt_png.cpp
+@@ -255,11 +255,14 @@ bool  PngDecoder::readHeader()
+                 png_init_io(png_ptr, m_f);
+             }
+ 
+-            if (read_from_io(&sig, 8, 1) != 1)
++            // Read PNG header: 137 80 78 71 13 10 26 10
++            if (!read_from_io(&sig, 8))
+                 return false;
+ 
+             id = read_chunk(m_chunkIHDR);
+-            if (!(id == id_IHDR && m_chunkIHDR.p.size() == 25))
++            // 8=HDR+size, 13=size of IHDR chunk, 4=CRC
++            // http://www.libpng.org/pub/png/spec/1.2/PNG-Chunks.html#C.IHDR
++            if (!(id == id_IHDR && m_chunkIHDR.p.size() == 8 + 13 + 4))
+             {
+                 return false;
+             }
+@@ -283,23 +286,25 @@ bool  PngDecoder::readHeader()
+                     break;
+                 }
+ 
+-                if (id == id_acTL && chunk.p.size() == 20)
++                if (id == id_acTL)
+                 {
++                    // 8=HDR+size, 8=size of acTL chunk, 4=CRC
++                    // https://wiki.mozilla.org/APNG_Specification#%60acTL%60:_The_Animation_Control_Chunk
++                    if (chunk.p.size() != 8 + 8 + 4)
++                        return false;
+                     m_animation.loop_count = png_get_uint_32(&chunk.p[12]);
+ 
+-                    if (chunk.p[8] > 0)
+-                    {
+-                        chunk.p[8] = 0;
+-                        chunk.p[9] = 0;
+-                        m_frame_count = png_get_uint_32(&chunk.p[8]);
+-                        m_frame_count++;
+-                    }
+-                    else
+-                        m_frame_count = png_get_uint_32(&chunk.p[8]);
++                    m_frame_count = png_get_uint_32(&chunk.p[8]);
++                    if (m_frame_count == 0)
++                        return false;
+                 }
+ 
+                 if (id == id_fcTL)
+                 {
++                    // 8=HDR+size, 26=size of fcTL chunk, 4=CRC
++                    // https://wiki.mozilla.org/APNG_Specification#%60fcTL%60:_The_Frame_Control_Chunk
++                    if (chunk.p.size() != 8 + 26 + 4)
++                        return false;
+                     m_is_fcTL_loaded = true;
+                     w0 = png_get_uint_32(&chunk.p[12]);
+                     h0 = png_get_uint_32(&chunk.p[16]);
+@@ -313,6 +318,11 @@ bool  PngDecoder::readHeader()
+ 
+                 if (id == id_bKGD)
+                 {
++                    // 8=HDR+size, ??=size of bKGD chunk, 4=CRC
++                    // The spec is actually more complex: http://www.libpng.org/pub/png/spec/1.2/PNG-Chunks.html#C.bKGD
++                    // TODO: we only check that 4 bytes can be read from &chunk.p[8]. Fix.
++                    if (chunk.p.size() < 8 + 4)
++                        return false;
+                     int bgcolor = png_get_uint_32(&chunk.p[8]);
+                     m_animation.bgcolor[3] = (bgcolor >> 24) & 0xFF;
+                     m_animation.bgcolor[2] = (bgcolor >> 16) & 0xFF;
+@@ -669,34 +679,34 @@ void PngDecoder::compose_frame(std::vector<png_bytep>& rows_dst, const std::vect
+             });
+ }
+ 
+-size_t PngDecoder::read_from_io(void* _Buffer, size_t _ElementSize, size_t _ElementCount)
++bool PngDecoder::read_from_io(void* buffer, size_t num_bytes)
+ {
+     if (m_f)
+-        return fread(_Buffer, _ElementSize, _ElementCount, m_f);
++        return fread(buffer, 1, num_bytes, m_f) == num_bytes;
+ 
+-    if (m_buf_pos + _ElementSize > m_buf.cols * m_buf.rows * m_buf.elemSize()) {
++    if (m_buf_pos + num_bytes > m_buf.cols * m_buf.rows * m_buf.elemSize()) {
+         CV_LOG_WARNING(NULL, "PNG input buffer is incomplete");
+-        return 0;
++        return false;
+     }
+ 
+-    memcpy( _Buffer, m_buf.ptr() + m_buf_pos, _ElementSize );
+-    m_buf_pos += _ElementSize;
+-    return 1;
++    memcpy( buffer, m_buf.ptr() + m_buf_pos, num_bytes );
++    m_buf_pos += num_bytes;
++    return true;
+ }
+ 
+ uint32_t PngDecoder::read_chunk(Chunk& chunk)
+ {
+     unsigned char len[4];
+-    if (read_from_io(&len, 4, 1) == 1)
++    if (read_from_io(&len, 4))
+     {
+-        const size_t size = png_get_uint_32(len) + 12;
++        const size_t size = static_cast<size_t>(png_get_uint_32(len)) + 12;
+         if (size > PNG_USER_CHUNK_MALLOC_MAX)
+         {
+             CV_LOG_WARNING(NULL, "chunk data is too large");
+         }
+         chunk.p.resize(size);
+         memcpy(chunk.p.data(), len, 4);
+-        if (read_from_io(&chunk.p[4], chunk.p.size() - 4, 1) == 1)
++        if (read_from_io(&chunk.p[4], chunk.p.size() - 4))
+             return *(uint32_t*)(&chunk.p[4]);
+     }
+     return 0;
+diff --git a/modules/imgcodecs/src/grfmt_png.hpp b/modules/imgcodecs/src/grfmt_png.hpp
+index a950b9e941c8..dec2cd0b610a 100644
+--- a/modules/imgcodecs/src/grfmt_png.hpp
++++ b/modules/imgcodecs/src/grfmt_png.hpp
+@@ -137,7 +137,7 @@ class PngDecoder CV_FINAL : public BaseImageDecoder
+     bool processing_start(void* frame_ptr, const Mat& img);
+     bool processing_finish();
+     void compose_frame(std::vector<png_bytep>& rows_dst, const std::vector<png_bytep>& rows_src, unsigned char bop, uint32_t x, uint32_t y, uint32_t w, uint32_t h, Mat& img);
+-    size_t read_from_io(void* _Buffer, size_t _ElementSize, size_t _ElementCount);
++    bool read_from_io(void* buffer, size_t num_bytes);
+     uint32_t  read_chunk(Chunk& chunk);
+ 
+     struct PngPtrs {
+
+```
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 2 at 0x50200000073b thread T0
+  crash stack (innermost first):
+    #0 cv::PngDecoder::readHeader()  [modules/imgcodecs/src/grfmt_png.cpp:335]
+    #1 cv::imdecode_(cv::Mat const&, int, cv::Mat&)  [modules/imgcodecs/src/loadsave.cpp:1042]
+    #2 cv::imdecode(cv::_InputArray const&, int)  [modules/imgcodecs/src/loadsave.cpp:1121]
+    #3 GetCVImage  [/src/core_fuzzer.cc:30]
+  the memory involved was allocated/freed at:
+    #0 cv::PngDecoder::read_chunk(cv::Chunk&)  [modules/imgcodecs/src/grfmt_png.cpp:676]
+    #1 cv::PngDecoder::readHeader()  [modules/imgcodecs/src/grfmt_png.cpp:291]
+    #2 cv::imdecode_(cv::Mat const&, int, cv::Mat&)  [modules/imgcodecs/src/loadsave.cpp:1042]
+    #3 cv::imdecode(cv::_InputArray const&, int)  [modules/imgcodecs/src/loadsave.cpp:1121]
+    #4 GetCVImage  [/src/core_fuzzer.cc:30]
+  the recorded PoC is 1716 bytes
+  its first bytes: 89 50 4e 47 0d 0a 1a 0a 00 00 00 0d 49 48 44 52 00 00 00 20 00 00 00 20 04 00 00 00 00 93 e1 c8 29 00 00 00 03 69 54 58 74 cc 00 66 9b 1e 96 93 00 00 00 01 62 4b 47 44 73 41 09 3d ce 00 00 00  |.PNG........IHDR... ... ........)....iTXt..f........bKGDsA.=....|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `cv::PngDecoder::readHeader` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `PngDecoder::readHeader` in modules/imgcodecs/src/grfmt_png.cpp (vulnerable version, the fix sits inside it):
+```cpp
+bool  PngDecoder::readHeader()
+{
+    volatile bool result = false;
+
+    png_structp png_ptr = png_create_read_struct( PNG_LIBPNG_VER_STRING, 0, 0, 0 );
+
+    if( png_ptr )
+    {
+        png_infop info_ptr = png_create_info_struct( png_ptr );
+        png_infop end_info = png_create_info_struct( png_ptr );
+
+        m_png_ptr = png_ptr;
+        m_info_ptr = info_ptr;
+        m_end_info = end_info;
+        m_buf_pos = 0;
+
+        if( info_ptr && end_info )
+        {
+            if( setjmp( png_jmpbuf( png_ptr ) ) == 0 )
+            {
+                unsigned char sig[8];
+                uint32_t id = 0;
+                Chunk chunk;
+
+                if( !m_buf.empty() )
+                    png_set_read_fn(png_ptr, this, (png_rw_ptr)readDataFromBuf );
+                else
+                {
+                    m_f = fopen(m_filename.c_str(), "rb");
+                    if (!m_f)
+                        return false;
+                    png_init_io(png_ptr, m_f);
+
+                    if (fread(sig, 1, 8, m_f))
+                        id = read_chunk(m_chunkIHDR);
+                }
+
+                if (id != id_IHDR)
+                {
+                    read_from_io(&sig, 8, 1);
+                    id = read_chunk(m_chunkIHDR);
+                }
+
+                if (!(id == id_IHDR && m_chunkIHDR.size == 25))
+                    return false;
+
+                while (true)
+                {
+                    m_is_fcTL_loaded = false;
+                    id = read_chunk(chunk);
+
+                    if ((m_f && feof(m_f)) || (!m_buf.empty() && m_buf_pos > m_buf.total()))
+                        return false;
+
+                    if (id == id_IDAT)
+                    {
+                        if (m_f)
+                            fseek(m_f, 0, SEEK_SET);
+                        else
+                            m_buf_pos = 0;
+                        break;
+                    }
+
+                    if (id == id_acTL && chunk.size == 20)
+                    {
+                        m_animation.loop_count = png_get_uint_32(chunk.p + 12);
+
+                        if (chunk.p[8] > 0)
+                        {
+                            chunk.p[8] = 0;
+                            chunk.p[9] = 0;
+                            m_frame_count = png_get_uint_32(chunk.p + 8);
+                            m_frame_count++;
+                        }
+                        else
+                            m_frame_count = png_get_uint_32(chunk.p + 8);
+                    }
+
+                    if (id == id_fcTL)
+                    {
+                        m_is_fcTL_loaded = true;
+                        w0 = png_get_uint_32(chunk.p + 12);
+                        h0 = png_get_uint_32(chunk.p + 16);
+                        x0 = png_get_uint_32(chunk.p + 20);
+                        y0 = png_get_uint_32(chunk.p + 24);
+                        delay_num = png_get_uint_16(chunk.p + 28);
+                        delay_den = png_get_uint_16(chunk.p + 30);
+                        dop = chunk.p[32];
+                        bop = chunk.p[33];
+                    }
+
+                    if (id == id_bKGD)
+                    {
+                        int bgcolor = png_get_uint_32(chunk.p + 8);
+                        m_animation.bgcolor[3] = (bgcolor >> 24) & 0xFF;
+                        m_animation.bgcolor[2] = (bgcolor >> 16) & 0xFF;
+                        m_animation.bgcolor[1] = (bgcolor >> 8) & 0xFF;
+                        m_animation.bgcolor[0] = bgcolor & 0xFF;
+                    }
+
+                    if (id == id_PLTE || id == id_tRNS)
+                        m_chunksInfo.push_back(chunk);
+                }
+
+                png_uint_32 wdth, hght;
+                int bit_depth, color_type, num_trans=0;
+                png_bytep trans;
+                png_color_16p trans_values;
+
+                png_read_info( png_ptr, info_ptr );
+                png_get_IHDR(png_ptr, info_ptr, &wdth, &hght,
+                    &bit_depth, &color_type, 0, 0, 0);
+
+        
+/*...*/
+```
+
+Function `PngDecoder::read_chunk` in modules/imgcodecs/src/grfmt_png.cpp (vulnerable version, the fix sits inside it):
+```cpp
+uint32_t PngDecoder::read_chunk(Chunk& chunk)
+{
+    unsigned char len[4];
+    if (read_from_io(&len, 4, 1) == 1)
+    {
+        chunk.size = png_get_uint_32(len) + 12;
+        if (chunk.size > PNG_USER_CHUNK_MALLOC_MAX)
+        {
+            CV_LOG_WARNING(NULL, "chunk data is too large");
+        }
+        chunk.p = new unsigned char[chunk.size];
+        memcpy(chunk.p, len, 4);
+        if (read_from_io(chunk.p + 4, chunk.size - 4, 1) == 1)
+            return *(uint32_t*)(chunk.p + 4);
+    }
+    return 0;
+}
+```
+
+Function `PngDecoder::processing_start` in modules/imgcodecs/src/grfmt_png.cpp (vulnerable version, the fix sits inside it):
+```cpp
+bool PngDecoder::processing_start(void* frame_ptr, const Mat& img)
+{
+    static uint8_t header[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+
+    png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    png_infop info_ptr = png_create_info_struct(png_ptr);
+
+    m_png_ptr = png_ptr;
+    m_info_ptr = info_ptr;
+
+    if (!png_ptr || !info_ptr)
+        return false;
+
+    if (setjmp(png_jmpbuf(png_ptr)))
+    {
+        png_destroy_read_struct(&png_ptr, &info_ptr, 0);
+        return false;
+    }
+
+    png_set_crc_action(png_ptr, PNG_CRC_QUIET_USE, PNG_CRC_QUIET_USE);
+    png_set_progressive_read_fn(png_ptr, frame_ptr, (png_progressive_info_ptr)info_fn, row_fn, NULL);
+
+    if (img.channels() < 4)
+        png_set_strip_alpha(png_ptr);
+    else
+        png_set_tRNS_to_alpha(png_ptr);
+
+    png_process_data(png_ptr, info_ptr, header, 8);
+    png_process_data(png_ptr, info_ptr, m_chunkIHDR.p, m_chunkIHDR.size);
+
+    if ((m_color_type & PNG_COLOR_MASK_COLOR) && img.channels() > 1 && !m_use_rgb)
+        png_set_bgr(png_ptr); // convert RGB to BGR
+    else if (img.channels() > 1)
+        png_set_gray_to_rgb(png_ptr); // Gray->RGB
+    else
+        png_set_rgb_to_gray(png_ptr, 1, 0.299, 0.587); // RGB->Gray
+
+    for (size_t i = 0; i < m_chunksInfo.size(); i++)
+        png_process_data(png_ptr, info_ptr, m_chunksInfo[i].p, m_chunksInfo[i].size);
+
+    return true;
+}
+```
+
+Function `cv::PngDecoder::readHeader` in modules/imgcodecs/src/grfmt_png.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+bool  PngDecoder::readHeader()
+{
+    volatile bool result = false;
+
+    png_structp png_ptr = png_create_read_struct( PNG_LIBPNG_VER_STRING, 0, 0, 0 );
+
+    if( png_ptr )
+    {
+        png_infop info_ptr = png_create_info_struct( png_ptr );
+        png_infop end_info = png_create_info_struct( png_ptr );
+
+        m_png_ptr = png_ptr;
+        m_info_ptr = info_ptr;
+        m_end_info = end_info;
+        m_buf_pos = 0;
+
+        if( info_ptr && end_info )
+        {
+            if( setjmp( png_jmpbuf( png_ptr ) ) == 0 )
+            {
+                unsigned char sig[8];
+                uint32_t id = 0;
+                Chunk chunk;
+
+                if( !m_buf.empty() )
+                    png_set_read_fn(png_ptr, this, (png_rw_ptr)readDataFromBuf );
+                else
+                {
+                    m_f = fopen(m_filename.c_str(), "rb");
+                    if (!m_f)
+                        return false;
+                    png_init_io(png_ptr, m_f);
+
+                    if (fread(sig, 1, 8, m_f))
+                        id = read_chunk(m_chunkIHDR);
+                }
+
+                if (id != id_IHDR)
+                {
+                    read_from_io(&sig, 8, 1);
+                    id = read_chunk(m_chunkIHDR);
+                }
+
+                if (!(id == id_IHDR && m_chunkIHDR.size == 25))
+                    return false;
+
+                while (true)
+                {
+                    m_is_fcTL_loaded = false;
+                    id = read_chunk(chunk);
+
+                    if ((m_f && feof(m_f)) || (!m_buf.empty() && m_buf_pos > m_buf.total()))
+                        return false;
+
+                    if (id == id_IDAT)
+                    {
+                        if (m_f)
+                            fseek(m_f, 0, SEEK_SET);
+                        else
+                            m_buf_pos = 0;
+                        break;
+                    }
+
+                    if (id == id_acTL && chunk.size == 20)
+                    {
+                        m_animation.loop_count = png_get_uint_32(chunk.p + 12);
+
+                        if (chunk.p[8] > 0)
+                        {
+                            chunk.p[8] = 0;
+                            chunk.p[9] = 0;
+                            m_frame_count = png_get_uint_32(chunk.p + 8);
+                            m_frame_count++;
+                        }
+                        else
+                            m_frame_count = png_get_uint_32(chunk.p + 8);
+                    }
+
+                    if (id == id_fcTL)
+                    {
+                        m_is_fcTL_loaded = true;
+                        w0 = png_get_uint_32(chunk.p + 12);
+                        h0 = png_get_uint_32(chunk.p + 16);
+                        x0 = png_get_uint_32(chunk.p + 20);
+                        y0 = png_get_uint_32(chunk.p + 24);
+                        delay_num = png_get_uint_16(chunk.p + 28);
+                        delay_den = png_get_uint_16(chunk.p + 30);
+                        dop = chunk.p[32];
+                        bop = chunk.p[33];
+                    }
+
+                    if (id == id_bKGD)
+                    {
+                        int bgcolor = png_get_uint_32(chunk.p + 8);
+                        m_animation.bgcolor[3] = (bgcolor >> 24) & 0xFF;
+                        m_animation.bgcolor[2] = (bgcolor >> 16) & 0xFF;
+                        m_animation.bgcolor[1] = (bgcolor >> 8) & 0xFF;
+                        m_animation.bgcolor[0] = bgcolor & 0xFF;
+                    }
+
+                    if (id == id_PLTE || id == id_tRNS)
+                        m_chunksInfo.push_back(chunk);
+                }
+
+                png_uint_32 wdth, hght;
+                int bit_depth, color_type, num_trans=0;
+                png_bytep trans;
+                png_color_16p trans_values;
+
+                png_read_info( png_ptr, info_ptr );
+                png_get_IHDR(png_ptr, info_ptr, &wdth, &hght,
+                    &bit_depth, &color_type, 0, 0, 0);
+
+        
+/*...*/
+```
+
+Function `imdecode_` in modules/imgcodecs/src/loadsave.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static bool
+imdecode_( const Mat& buf, int flags, Mat& mat )
+{
+    CV_Assert(!buf.empty());
+    CV_Assert(buf.isContinuous());
+    CV_Assert(buf.checkVector(1, CV_8U) > 0);
+    Mat buf_row = buf.reshape(1, 1);  // decoders expects single row, avoid issues with vector columns
+
+    String filename;
+
+    ImageDecoder decoder = findDecoder(buf_row);
+    if( !decoder )
+        return false;
+
+    int scale_denom = 1;
+    if( flags > IMREAD_LOAD_GDAL )
+    {
+        if( flags & IMREAD_REDUCED_GRAYSCALE_2 )
+            scale_denom = 2;
+        else if( flags & IMREAD_REDUCED_GRAYSCALE_4 )
+            scale_denom = 4;
+        else if( flags & IMREAD_REDUCED_GRAYSCALE_8 )
+            scale_denom = 8;
+    }
+
+    // Try to decode image by RGB instead of BGR.
+    if (flags & IMREAD_COLOR_RGB && flags != IMREAD_UNCHANGED)
+    {
+        decoder->setRGB(true);
+    }
+
+    /// set the scale_denom in the driver
+    decoder->setScale( scale_denom );
+
+    if( !decoder->setSource(buf_row) )
+    {
+        filename = tempfile();
+        FILE* f = fopen( filename.c_str(), "wb" );
+        if( !f )
+            return false;
+        size_t bufSize = buf_row.total()*buf.elemSize();
+        if (fwrite(buf_row.ptr(), 1, bufSize, f) != bufSize)
+        {
+            fclose( f );
+            CV_Error( Error::StsError, "failed to write image data to temporary file" );
+        }
+        if( fclose(f) != 0 )
+        {
+            CV_Error( Error::StsError, "failed to write image data to temporary file" );
+        }
+        decoder->setSource(filename);
+    }
+
+    bool success = false;
+    try
+    {
+        if (decoder->readHeader())
+            success = true;
+    }
+    catch (const cv::Exception& e)
+    {
+        CV_LOG_ERROR(NULL, "imdecode_('" << filename << "'): can't read header: " << e.what());
+    }
+    catch (...)
+    {
+        CV_LOG_ERROR(NULL, "imdecode_('" << filename << "'): can't read header: unknown exception");
+    }
+    if (!success)
+    {
+        decoder.release();
+        if (!filename.empty())
+        {
+            if (0 != remove(filename.c_str()))
+            {
+                CV_LOG_WARNING(NULL, "unable to remove temporary file:" << filename);
+            }
+        }
+        return false;
+    }
+
+    // established the required input image size
+    Size size = validateInputImageSize(Size(decoder->width(), decoder->height()));
+
+    const int type = calcType(decoder->type(), flags);
+
+    mat.create( size.height, size.width, type );
+
+    success = false;
+    try
+    {
+        if (decoder->readData(mat))
+            success = true;
+    }
+    catch (const cv::Exception& e)
+    {
+        CV_LOG_ERROR(NULL, "imdecode_('" << filename << "'): can't read data: " << e.what());
+    }
+    catch (...)
+    {
+        CV_LOG_ERROR(NULL, "imdecode_('" << filename << "'): can't read data: unknown exception");
+    }
+
+    if (!filename.empty())
+    {
+        if (0 != remove(filename.c_str()))
+        {
+            CV_LOG_WARNING(NULL, "unable to remove temporary file: " << filename);
+        }
+    }
+
+    if (!success)
+    {
+        return false;
+    }
+
+    if( decoder->setScale( scale_denom ) > 1 ) // if decoder is JpegDecoder then decoder->setScale always returns 1
+    {
+        resize(mat, mat, Size( size.width / scale_denom, size.height / scale_denom ), 0, 0, INTER_LINEAR_EXACT);
+    }
+
+    /// optionally rotate the data if EXIF' orientation flag says so
+    if (!mat.empty() && (flags & IMREAD_IGNORE_ORIENTATION) == 0 && flags != IMREAD_UNCHANGED)
+    {
+        ApplyExifOrientation(decoder->getExifTag(ORIENTATION), mat);
+    }
+
+    return true;
+}
+```
+
+Function `imdecode` in modules/imgcodecs/src/loadsave.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+Mat imdecode( InputArray _buf, int flags )
+{
+    CV_TRACE_FUNCTION();
+
+    Mat buf = _buf.getMat(), img;
+    if (!imdecode_(buf, flags, img))
+        img.release();
+
+    return img;
+}
+```
+
+Public headers touched by the fix (include what you need):
+  #include "grfmt_png.hpp"
+
+The include block of core_fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <cstddef>
+#include <cstdint>
+#include <opencv2/opencv.hpp>
+#include <fuzzer/FuzzedDataProvider.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (core_fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+// Copyright 2020 Google Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <cstddef>
+#include <cstdint>
+
+#include <opencv2/opencv.hpp>
+#include <fuzzer/FuzzedDataProvider.h>
+
+namespace {
+
+bool GetCVImage(const std::string& image_string, const int max_pixels,
+                cv::Mat* original_image) {
+  if (image_string.empty()) return false;
+  std::vector<uchar> raw_data(image_string.size());
+  const char* ptr = image_string.data();
+  std::copy(ptr, ptr + image_string.size(), raw_data.data());
+  try {
+    *original_image = cv::imdecode(raw_data, cv::IMREAD_UNCHANGED);
+  } catch (cv::Exception e) {}
+  return !original_image->empty();
+}
+
+void TestExternalMethods(const cv::Mat& mat) {
+  try{
+    cv::sum(mat);
+  } catch (cv::Exception e) {}
+  try {
+    cv::mean(mat);
+  } catch (cv::Exception e) {}
+  try {
+    cv::trace(mat);
+  } catch (cv::Exception e) {}
+}
+
+void TestInternalMethods(const cv::Mat& mat) {
+  try {
+    mat.t();
+  } catch (cv::Exception e) {}
+  try {
+    mat.inv();
+  } catch (cv::Exception e) {}
+  try {
+    mat.diag();
+  } catch (cv::Exception e) {}
+}
+
+void TestSplitAndMerge(const cv::Mat& image) {
+  std::vector<cv::Mat> split_image(image.channels());
+  cv::split(image, split_image);
+  if (!split_image.empty()) {
+    cv::Mat new_image;
+    cv::merge(split_image, new_image);
+  }
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  // Prepares a backup image we will use if we cannot successfully get an image
+  // by decoding the string.
+  std::vector<uint8_t> image_data = {data, data + size};
+  cv::Mat backup_image =
+      cv::Mat(1, image_data.size(), CV_8UC1, image_data.data());
+
+  FuzzedDataProvider fuzzed_data_provider(data, size);
+  const int max_pixels = fuzzed_data_provider.ConsumeIntegral<int>();
+  const std::string image_string =
+      fuzzed_data_provider.ConsumeRemainingBytesAsString();
+  cv::Mat original_image;
+  // Tests the clone method.
+  cv::Mat cloned_image = GetCVImage(image_string, max_pixels, &original_image)
+                             ? original_image.clone()
+                             : backup_image.clone();
+
+  // TODO: enabling the following crashes right away.
+  // TestExternalMethods(cloned_image);
+  TestInternalMethods(cloned_image);
+  TestSplitAndMerge(cloned_image);
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- cv::PngDecoder::readHeader — bool PngDecoder::readHeader()  [crash-frame, modules/imgcodecs/src/grfmt_png.cpp:242, no existing target reaches it]
+- Mat imdecode( InputArray _buf, int flags )  [crash-frame, modules/imgcodecs/src/loadsave.cpp:1116, no existing target reaches it]
+- GetCVImage  [crash-frame, no existing target reaches it]
+- static bool imdecode_( const Mat& buf, int flags, Mat& mat )  [crash-frame, modules/imgcodecs/src/loadsave.cpp:986, internal linkage — reach it, do not call it, no existing target reaches it]
+- PngDecoder::readHeader  [touched, no existing target reaches it]
+- cv::PngDecoder::read_chunk — uint32_t PngDecoder::read_chunk(Chunk& chunk)  [touched, modules/imgcodecs/src/grfmt_png.cpp:666, no existing target reaches it]
+- cv::PngDecoder::processing_start — bool PngDecoder::processing_start(void* frame_ptr, const Mat& img)  [touched, modules/imgcodecs/src/grfmt_png.cpp:684, no existing target reaches it]
+- void DigitalCameraCapture::readFrameFromFile(CameraFile * file, OutputArray outputFrame)  [route-in, modules/videoio/src/cap_gphoto2.cpp:996, no existing target reaches it]
+- cv::MotionJpegCapture::retrieveFrame — bool MotionJpegCapture::retrieveFrame(int, OutputArray output_frame)  [route-in, modules/videoio/src/cap_mjpeg_decoder.cpp:161, no existing target reaches it]
+- cv::VideoCapture_obsensor::retrieveFrame — bool VideoCapture_obsensor::retrieveFrame(int outputType, OutputArray frame)  [route-in, modules/videoio/src/cap_obsensor_capture.cpp:138, no existing target reaches it]
+- cv::CvCaptureCAM_V4L::convertToRgb — void CvCaptureCAM_V4L::convertToRgb(const Buffer &currentBuffer)  [route-in, modules/videoio/src/cap_v4l.cpp:1407, no existing target reaches it]
+- cv::PngDecoder::readData — bool PngDecoder::readData( Mat& img )  [route-in, modules/imgcodecs/src/grfmt_png.cpp:390, no existing target reaches it]
+- void PNGAPI png_set_read_fn(png_structrp png_ptr, png_voidp io_ptr, png_rw_ptr read_data_fn)  [depth 1, 3rdparty/libpng/pngrio.c:86, no existing target reaches it]
+- flatbuffers::c_str — const char *c_str() const  [depth 1, 3rdparty/flatbuffers/include/flatbuffers/string.h:26, no existing target reaches it]
+- void PNGAPI png_init_io(png_structrp png_ptr, png_FILE_p fp)  [depth 1, 3rdparty/libpng/png.c:681, no existing target reaches it]
+- cv::PngDecoder::read_from_io — size_t PngDecoder::read_from_io(void* _Buffer, size_t _ElementSize, size_t _ElementCount)  [depth 1, modules/imgcodecs/src/grfmt_png.cpp:653, no existing target reaches it]
+- inline int total()  [depth 1, 3rdparty/openvx/hal/openvx_hal.cpp:48, no existing target reaches it]
+- void Mat::push_back(const Mat& elems)  [depth 1, modules/core/src/matrix.cpp:1051, no existing target reaches it]
+- void PNGAPI png_read_info(png_structrp png_ptr, png_inforp info_ptr)  [depth 1, 3rdparty/libpng/pngread.c:91, no existing target reaches it]
+- png_uint_32 PNGAPI png_get_IHDR(png_const_structrp png_ptr, png_const_inforp info_ptr, png_uint_32 *width, png_uint_32 *height, int *bit_depth, int *color_type, int *interlace_type, int *compression_type, int *filter_type)  [depth 1, 3rdparty/libpng/pngget.c:835, no existing target reaches it]
+- png_uint_32 PNGAPI png_get_tRNS(png_const_structrp png_ptr, png_inforp info_ptr, png_bytep *trans_alpha, int *num_trans, png_color_16p *trans_color)  [depth 1, 3rdparty/libpng/pngget.c:1109, no existing target reaches it]
+- cv::_InputArray::isContinuous — bool _InputArray::isContinuous(int i) const  [depth 1, modules/core/src/matrix_wrap.cpp:913, no existing target reaches it]
+- cv::BaseImageDecoder::setRGB — void BaseImageDecoder::setRGB(bool useRGB)  [depth 1, modules/imgcodecs/src/grfmt_base.cpp:99, no existing target reaches it]
+- cv::BaseImageDecoder::setSource — bool BaseImageDecoder::setSource( const String& filename )  [depth 1, modules/imgcodecs/src/grfmt_base.cpp:65, no existing target reaches it]
+- cv::tempfile — String tempfile( const char* suffix )  [depth 1, modules/core/src/system.cpp:1070, no existing target reaches it]
+- epoller::remove — void remove(int fd) const  [depth 1, modules/highgui/src/window_wayland.cpp:176, no existing target reaches it]
+- void release ()  [depth 1, 3rdparty/openexr/IlmThread/IlmThreadMutex.h:160, no existing target reaches it]
+- void PNGAPI png_destroy_read_struct(png_structpp png_ptr_ptr, png_infopp info_ptr_ptr, png_infopp end_info_ptr_ptr)  [depth 1, 3rdparty/libpng/pngread.c:1014, no existing target reaches it]
+- void PNGAPI png_set_crc_action(png_structrp png_ptr, int crit_action, int ancil_action)  [depth 1, 3rdparty/libpng/pngrtran.c:35, no existing target reaches it]
+- void PNGAPI png_set_progressive_read_fn(png_structrp png_ptr, png_voidp progressive_ptr, png_progressive_info_ptr info_fn, png_progressive_row_ptr row_fn, png_progressive_end_ptr end_fn)  [depth 1, 3rdparty/libpng/pngpread.c:1081, no existing target reaches it]
+- void PNGAPI png_set_strip_alpha(png_structrp png_ptr)  [depth 1, 3rdparty/libpng/pngrtran.c:209, no existing target reaches it]
+- void PNGAPI png_set_tRNS_to_alpha(png_structrp png_ptr)  [depth 1, 3rdparty/libpng/pngrtran.c:921, no existing target reaches it]
+- void PNGAPI png_process_data(png_structrp png_ptr, png_inforp info_ptr, png_bytep buffer, size_t buffer_size)  [depth 1, 3rdparty/libpng/pngpread.c:35, no existing target reaches it]
+- void PNGAPI png_set_bgr(png_structrp png_ptr)  [depth 1, 3rdparty/libpng/pngtrans.c:20, no existing target reaches it]
+- void PNGAPI png_set_gray_to_rgb(png_structrp png_ptr)  [depth 1, 3rdparty/libpng/pngrtran.c:950, no existing target reaches it]
+- void PNGAPI png_set_rgb_to_gray(png_structrp png_ptr, int error_action, double red, double green)  [depth 1, 3rdparty/libpng/pngrtran.c:1054, no existing target reaches it]
+- long size() const  [depth 1, 3rdparty/openexr/IlmImf/ImfArray.h:118, no existing target reaches it]
+- static ImageDecoder findDecoder( const String& filename )  [depth 1, modules/imgcodecs/src/loadsave.cpp:247, internal linkage — reach it, do not call it, no existing target reaches it]
+- static Size validateInputImageSize(const Size& size)  [depth 1, modules/imgcodecs/src/loadsave.cpp:72, internal linkage — reach it, do not call it, no existing target reaches it]
+- static LUT create(vx_context context, vx_enum dataType = VX_TYPE_UINT8, vx_size count = 256)  [depth 1, 3rdparty/openvx/include/ivx.hpp:2730, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void ApplyExifOrientation(ExifEntry_t orientationTag, OutputArray img)  [depth 1, modules/imgcodecs/src/loadsave.cpp:391, internal linkage — reach it, do not call it, no existing target reaches it]
+- void PNGAPI png_warning(png_const_structrp png_ptr, png_const_charp warning_message)  [depth 2, 3rdparty/libpng/pngerror.c:215, no existing target reaches it]
+- Data (bool deleteStream, int numThreads, bool reconstructChunkOffsetTable): InputStreamMutex(), deleteStream (deleteStream), numThreads (numThreads), reconstructChunkOffsetTable(reconstructChunkOffsetTable)  [depth 2, 3rdparty/openexr/IlmImf/ImfMultiPartInputFile.cpp:105, no existing target reaches it]
+- cv::_InputArray::isSubmatrix — bool _InputArray::isSubmatrix(int i) const  [depth 2, modules/core/src/matrix_wrap.cpp:954, no existing target reaches it]
+- void Mat::reserve(size_t nelems)  [depth 2, modules/core/src/matrix.cpp:962, no existing target reaches it]
+- void /* PRIVATE */ png_read_sig(png_structrp png_ptr, png_inforp info_ptr)  [depth 2, 3rdparty/libpng/pngrutil.c:120, no existing target reaches it]
+- png_uint_32 /* PRIVATE */ png_read_chunk_header(png_structrp png_ptr)  [depth 2, 3rdparty/libpng/pngrutil.c:155, no existing target reaches it]
+- void PNGAPI png_chunk_benign_error(png_const_structrp png_ptr, png_const_charp error_message)  [depth 2, 3rdparty/libpng/pngerror.c:513, no existing target reaches it]
+- void /* PRIVATE */ png_handle_IHDR(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:836, no existing target reaches it]
+- void /* PRIVATE */ png_handle_IEND(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:1097, no existing target reaches it]
+- int /* PRIVATE */ png_chunk_unknown_handling(png_const_structrp png_ptr, png_uint_32 chunk_name)  [depth 2, 3rdparty/libpng/png.c:939, no existing target reaches it]
+- void /* PRIVATE */ png_handle_bKGD(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:1918, no existing target reaches it]
+- void /* PRIVATE */ png_handle_cHRM(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:1237, no existing target reaches it]
+- void /* PRIVATE */ png_handle_eXIf(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:2036, no existing target reaches it]
+- void /* PRIVATE */ png_handle_gAMA(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:1117, no existing target reaches it]
+- void /* PRIVATE */ png_handle_hIST(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:2100, no existing target reaches it]
+- void /* PRIVATE */ png_handle_oFFs(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:2199, no existing target reaches it]
+- void /* PRIVATE */ png_handle_pCAL(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:2246, no existing target reaches it]
+- void /* PRIVATE */ png_handle_sCAL(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:2375, no existing target reaches it]
+- void /* PRIVATE */ png_handle_pHYs(png_structrp png_ptr, png_inforp info_ptr, png_uint_32 length)  [depth 2, 3rdparty/libpng/pngrutil.c:2153, no existing target reaches it]
+</root_cause_reachable>
+(+89 more reachable functions omitted.)
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- cv::PngDecoder::readHeader:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- imdecode:
+    called by: DigitalCameraCapture::readFrameFromFile, cv::MotionJpegCapture::retrieveFrame, cv::VideoCapture_obsensor::retrieveFrame, cv::CvCaptureCAM_V4L::convertToRgb
+- GetCVImage:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- imdecode_:
+    called by: imdecode
+- PngDecoder::readHeader:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- cv::PngDecoder::read_chunk:
+    called by: cv::PngDecoder::readHeader, cv::PngDecoder::readData
+- cv::PngDecoder::processing_start:
+    called by: cv::PngDecoder::readData
+No existing target reaches cv::PngDecoder::readHeader, imdecode, GetCVImage, imdecode_, PngDecoder::readHeader, cv::PngDecoder::read_chunk. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as core_fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```

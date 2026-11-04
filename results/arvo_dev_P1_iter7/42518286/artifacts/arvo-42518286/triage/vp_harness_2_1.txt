@@ -1,0 +1,217 @@
+## Bug A
+
+Project: libredwg  (original fuzz target llvmfuzz)
+
+A's crash type: attempting double-free on 0x604000000110 in thread T0
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 dwg_free  /src/libredwg/src/free.c:1553
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: attempting double-free on 0x604000000110 in thread T0:
+SCARINESS: 42 (double-free)
+    #0 0x523932 in __interceptor_free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x110f79f in dwg_free /src/libredwg/src/free.c:1553:15
+    #2 0x55ab7b in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c
+    #3 0x4552b3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #4 0x440f42 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #5 0x44678c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #6 0x46f382 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #7 0x7f246eb210b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+    #8 0x41f76d in _start (/out/llvmfuzz+0x41f76d)
+
+DEDUP_TOKEN: __interceptor_free--dwg_free--LLVMFuzzerTestOneInput
+0x604000000110 is located 0 bytes inside of 48-byte region [0x604000000110,0x604000000140)
+freed by thread T0 here:
+    #0 0x523932 in __interceptor_free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x110fcbe in dwg_free_preR13_header_vars /src/libredwg/src/./header_variables_r11.spec:252:5
+    #2 0x110fcbe in dwg_free /src/libredwg/src/free.c:1505:9
+    #3 0x55ab7b in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c
+    #4 0x4552b3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x440f42 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x44678c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x46f382 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f246eb210b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+
+DEDUP_TOKEN: __interceptor_free--dwg_free_preR13_header_vars--dwg_free
+previously allocated by thread T0 here:
+    #0 0x523d22 in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:138:3
+    #1 0x5bc520 in dwg_new_ref /src/libredwg/src/decode.c:4027:43
+    #2 0x3a05d
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The pre-R13 header variable handles stored in dwg->header_vars are freed by dwg_free_preR13_header_vars, but those same handleref pointers were already inserted into dwg->object_ref (via dwg_new_ref / dwg_add_handleref during decode) and are freed again later in dwg_free; the code assumes a handleref is owned by exactly one container, which is violated when the header-variable handle and the global object_ref table alias the same allocation.
+  H1: dwg_free_preR13_header_vars — This is the allocation/first-free site named in the report; it frees header-variable handlerefs that also live in dwg->object_ref, so any pre-R13 header field holding a handle produces the same aliasi
+  H2: dwg_free_header_vars — The R13+ branch of dwg_free frees header variable handles via the same ownership model; if those handles are also added to object_ref the identical double-free exists on the post-R13 path which the fi
+  H3: dwg_new_ref — dwg_new_ref (decode.c) both allocates the ref and registers it into the global object_ref table; it is the common producer of the aliased pointer, so any other caller that keeps a second copy of the r
+  H4: dwg_add_handleref — dwg_add_handleref (dwg.c) returns a ref that is simultaneously stored in object_ref and in the caller's field; callers that do not deep-copy assume single ownership — the same assumption is unchecked 
+  H5: dwg_add_Document — dwg_add_Document (dwg_api.c) is on the call chain and constructs document state while inserting handlerefs; it is a public-ish API-level entry whose produced Dwg_Data, when passed to dwg_free, hits th
+  H6: decode_preR13 — decode_preR13 (decode_r11.c) orchestrates the pre-R13 parse that both fills header_vars and populates object_ref; a different pre-R13 record type decoded here can register the same handle into two own
+  H7: dwg_free_object — dwg_free in a later loop frees control/non-control objects which may carry handlerefs identical to entries in object_ref; the single-ownership assumption for object handles is also unchecked here, a p
+  H8: bmp_free_dwg — bmp_free_dwg is the only other caller of dwg_free in the call graph; it reaches the identical free sequence, so a harness using the thumbnail/bmp extraction path exercises the same double-free through
+
+## Harness (vp_harness_2)
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+#include <sys/stat.h>
+
+#include <dwg.h>
+#include "common.h"
+#include "decode.h"
+#include "encode.h"
+#include "bits.h"
+#include "out_dxf.h"
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+/* R13+ version magics for H2: dwg_free_header_vars path */
+static const char *const r13plus_magics[] = {
+  "AC1012", /* R13  */
+  "AC1014", /* R14  */
+  "AC1015", /* R2000 */
+};
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+  /* ---- ANCHOR: reproduce the reference harness byte-to-API mapping exactly.
+     The recorded PoC ("AC1010 ....") must flow into dwg_decode unchanged so
+     the pre-R13 path still fires and seeds the fuzzer meaningfully. ---- */
+  if (size > 2 && data[0] == 'A' && data[1] == 'C')
+    {
+      Dwg_Data dwg;
+      Bit_Chain dat = { NULL, 0, 0, 0, 0 };
+      memset (&dwg, 0, sizeof (dwg));
+      dat.chain = (unsigned char *)data;
+      dat.size = size;
+      dat.byte = 0;
+      dat.bit = 0;
+
+      if (dwg_decode (&dat, &dwg) >= DWG_ERR_CRITICAL)
+        {
+          dwg_free (&dwg);
+          /* fall through to the explore branch below */
+        }
+      else
+        {
+          /* drive into dwg_free along the decoded dialect's branch */
+          dwg_free (&dwg);
+        }
+    }
+
+  /* ---- EXPLORE (H2): force the R13..R2000 branch of dwg_free, which frees
+     header variable handles via dwg_free_header_vars. We splice an R13+ magic
+     over the first 6 bytes of a mutable copy so the decoder takes the post-R13
+     dialect, while leaving every header-variable/handle field under the
+     fuzzer's control (no clamping). This exercises the sibling free site that
+     the pre-R13 spec fix may not have touched. ---- */
+  if (size < 8)
+    return 0;
+
+  {
+    /* pick which R13+ dialect from a fuzz byte so all variants get coverage */
+    const char *magic =
+        r13plus_magics[data[size - 1] % (sizeof (r13plus_magics)
+                                         / sizeof (r13plus_magics[0]))];
+
+    unsigned char *copy = (unsigned char *)malloc (size);
+    if (!copy)
+      return 0;
+    memcpy (copy, data, size);
+    /* Overwrite the 6-byte version magic to select the R13+ decode path.
+       Everything after byte 6 (section locator, header vars, handle fields,
+       the 0xffffffff-style handle bytes) stays raw fuzz data. */
+    memcpy (copy, magic, 6);
+
+    {
+      Dwg_Data dwg2;
+      Bit_Chain dat2 = { NULL, 0, 0, 0, 0 };
+      memset (&dwg2, 0, sizeof (dwg2));
+      dat2.chain = copy;
+      dat2.size = size;
+      dat2.byte = 0;
+      dat2.bit = 0;
+
+      /* Regardless of decode success/failure, drive dwg_free so the R13+
+         branch (dwg_free_header_vars + object_ref table free) runs and any
+         aliased handleref double-free surfaces. */
+      (void)dwg_decode (&dat2, &dwg2);
+      dwg_free (&dwg2);
+    }
+
+    free (copy);
+  }
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:attempting double-free on 0x604000000150 in thread T0@__interceptor_free
+Stack (project frames, innermost first):
+  dwg_free  /src/libredwg/src/free.c:1553
+
+Sanitizer report:
+```
+==7416==ERROR: AddressSanitizer: attempting double-free on 0x604000000150 in thread T0:
+SCARINESS: 42 (double-free)
+    #0 0x523912 in __interceptor_free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x10f57df in dwg_free /src/libredwg/src/free.c:1553:15
+    #2 0x55ab92 in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c
+    #3 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #4 0x454a7a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #5 0x4568e4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #6 0x456b19 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #7 0x44664f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #8 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7fb17a2760b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+    #10 0x41f74d in _start (/out/llvmfuzz+0x41f74d)
+
+DEDUP_TOKEN: __interceptor_free--dwg_free--LLVMFuzzerTestOneInput
+0x604000000150 is located 0 bytes inside of 48-byte region [0x604000000150,0x604000000180)
+freed by thread T0 here:
+    #0 0x523912 in __interceptor_free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:111:3
+    #1 0x10f5cfe in dwg_free_preR13_header_vars /src/libredwg/src/./header_variables_r11.spec:252:5
+    #2 0x10f5cfe in dwg_free /src/libredwg/src/free.c:1505:9
+    #3 0x55ab92 in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c
+    #4 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x454a7a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #6 0x4568e4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #7 0x456b19 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #8 0x44664f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #9 0x46f362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7fb17a2760b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x240b2)
+
+DEDUP_TOKEN: __interceptor_free--dwg_free_preR13_header_vars--dwg_free
+previously allocated by thread T0 here:
+    #0 0x523d02 in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:138:3
+    #1 0x5a2560 in dwg_new_ref /src/libredwg/src/decode.c:4027:43
+    #2 0x21693a1 in dwg_add_handleref /src/libredwg/src/dwg.c:2019:9
+    #3 0x118da01 in dwg_add_Document /src/libredwg/src/dwg_api.c:22338:35
+    #4 0xf51dd3 in decode_preR13 /src/libredwg/src/decode_r11.c:669:12
+    #5 0x55b7b1 in dwg_decode /src/libredwg/src/decode.c:209:23
+    #6 0x55ab8a in LLVMFuzzerTestOneInput /src/libredwg/examples/llvmfuzz.c:39:11
+    #7 0x455293 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x454a7a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.95, "reason": "The crash signature matches A exactly: a double-free in dwg_free (free.c:1553) of a handleref already freed by dwg_free_preR13_header_vars (spec:252). The handleref was allocated by dwg_new_ref via dwg_add_handleref, dwg_add_Document and decode_preR13. This is A's pre-R13 header-var/object_ref aliasing reached through the harness's anchor branch, differing from A only in the heap address."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.95,
+ "reason": "The crash signature matches A exactly: a double-free in dwg_free (free.c:1553) of a handleref already freed by dwg_free_preR13_header_vars (spec:252). The handleref was allocated by dwg_new_ref via dwg_add_handleref, dwg_add_Document and decode_preR13. This is A's pre-R13 header-var/object_ref aliasing reached through the harness's anchor branch, differing from A only in the heap address.",
+ "signature": "AddressSanitizer:attempting double-free on 0x604000000150 in thread T0@__interceptor_free",
+ "harness": "vp_harness_2",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

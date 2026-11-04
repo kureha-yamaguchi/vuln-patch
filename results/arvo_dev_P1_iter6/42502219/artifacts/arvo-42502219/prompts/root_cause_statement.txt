@@ -1,0 +1,142 @@
+{
+  "root_cause": "MqttDecode_Props trusts the wire-supplied property-length VBI and each property's own size (a fixed 1/2/4-byte read, a 2-byte string or binary length) without checking any of them against buf_len. When a property pushes buf past the end of the received packet, the unsigned expression buf_len - (buf - pbuf) wraps to a huge value, and prop_len can also wrap. The next MqttDecode_Vbi call therefore believes it has plenty of room and reads past the end of client->rx_buf. MqttDecode_Disconnect adds to this: it never checks remain_len against rx_buf_len, and it only checks props_len against the bytes left after the reason code.",
+  "controlled_by": [
+    "fixed-header packet type byte (0xE0 DISCONNECT in the crashing packet; 0x20/0x30/0x40-0x70/0x90/0xB0/0xF0 for siblings)",
+    "fixed-header remaining-length VBI (decides the bytes read into rx_buf, i.e. rx_buf_len)",
+    "property-length VBI after the reason code / packet id",
+    "property identifier VBI (selects the gPropMatrix data type: BYTE/SHORT/INT/STRING/BINARY/STRING_PAIR/VAR_INT)",
+    "2-byte length prefixes of STRING / BINARY / STRING_PAIR properties",
+    "client->protocol_level == 5 (WOLFMQTT_V5) so the property path is taken",
+    "client rx_buf_len / heap rx_buf size set at MqttClient_Init"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "MqttDecode_PublishResp",
+      "why": "PUBACK/PUBREC/PUBREL/PUBCOMP v5 decoding reads a reason code and then a property-length VBI. It hands the remaining buffer to MqttDecode_Props, which applies the same unchecked per-property lengths, so a BINARY/STRING length larger than the packet pushes buf past rx_buf_len and the next Vbi over-reads. The PoC's first packet is already 0x40 (PUBACK), so this site is one mutation away.",
+      "route": "MqttClient_Init + MqttClient_Connect (v5) then MqttClient_Publish_ex with QoS1/2, or MqttClient_WaitMessage. The fake net read callback feeds the fuzz bytes; the packet goes 0x40|0x50|0x62|0x70 -> MqttClient_Decod_Packet -> MqttDecode_PublishResp -> MqttDecode_Props.",
+      "variant": "MQTT v5 PUBLISH-response packet (same framing family as the PoC, type byte 0x40/0x50/0x62/0x70)",
+      "scaffold": "Build fixed header: type byte 0x40, remaining-length VBI, body = 2-byte packet id, 1-byte reason code, property-length VBI, then property bytes. Leave property-length and property contents to the fuzzer; set protocol_level=5 in the client."
+    },
+    {
+      "site": "MqttDecode_Props (MQTT_DATA_TYPE_BINARY branch)",
+      "why": "The BINARY case does 'cur_prop->data_bin.data = buf; buf += cur_prop->data_bin.len' with no bound on data_bin.len versus buf_len. The subsequent loop iteration's MqttDecode_Vbi(buf, ..., buf_len-(buf-pbuf)) wraps the unsigned length when buf is already past the end, giving an over-read distinct from the STRING/VAR_INT path the PoC exercises.",
+      "route": "Same DISCONNECT path as the PoC but select a property id whose gPropMatrix type is BINARY; drive via MqttClient_WaitMessage with a 0xE0 packet.",
+      "variant": "MQTT v5 DISCONNECT with a BINARY property (same packet type as PoC, different property id)",
+      "scaffold": "0xE0, remaining-length VBI, reason code byte, property-length VBI, then [binary-property-id VBI][2-byte length >= remaining bytes][arbitrary bytes]. Fuzzer owns property id, binary length and payload."
+    },
+    {
+      "site": "MqttDecode_ConnectAck",
+      "why": "CONNACK v5 decodes a property-length VBI and calls MqttDecode_Props with the same wrap-prone buf_len arithmetic and no per-property bound; reachable through a different public entry (MqttClient_Connect) that the fix may not have hardened the same way.",
+      "route": "MqttClient_Init then MqttClient_Connect (protocol_level 5); the fake read callback supplies a CONNACK (0x20) built from fuzz bytes; MqttClient_WaitType -> MqttClient_DecodePacket -> MqttDecode_ConnectAck -> MqttDecode_Props.",
+      "variant": "MQTT v5 CONNACK packet",
+      "scaffold": "0x20, remaining-length VBI, 1-byte ack flags, 1-byte reason code, property-length VBI, property bytes. Set client protocol_level=5. Fuzzer owns the property-length VBI and property content."
+    },
+    {
+      "site": "MqttDecode_Publish",
+      "why": "PUBLISH v5 decodes topic string, optional packet id, then a property-length VBI feeding MqttDecode_Props with the same unchecked arithmetic; the leading topic-length field gives extra ways to desynchronise buf from buf_len before the over-read.",
+      "route": "MqttClient_WaitMessage after connect; fake read returns a 0x30-family PUBLISH packet from fuzz bytes -> MqttClient_DecodePacket -> MqttDecode_Publish -> MqttDecode_Props.",
+      "variant": "MQTT v5 PUBLISH packet (type 0x30, QoS bits set for a packet id)",
+      "scaffold": "0x32 (PUBLISH QoS1), remaining-length VBI, [2-byte topic len][topic][2-byte packet id][property-length VBI][props]. Fuzzer owns topic length, property length and props."
+    },
+    {
+      "site": "MqttDecode_Auth",
+      "why": "AUTH is v5-only and decodes a reason code plus property-length VBI into MqttDecode_Props with the identical wrap-prone buf_len computation; reached through MqttClient_Auth/WaitType, a distinct public route the DISCONNECT fix may not cover.",
+      "route": "MqttClient_Init + connect (v5), call MqttClient_Auth or wait for an AUTH (0xF0) packet; MqttClient_DecodePacket dispatches to MqttDecode_Auth -> MqttDecode_Props.",
+      "variant": "MQTT v5 AUTH packet (type 0xF0)",
+      "scaffold": "0xF0, remaining-length VBI, 1-byte reason code, property-length VBI, props. protocol_level=5. Fuzzer owns reason code, property length and props."
+    },
+    {
+      "site": "MqttDecode_UnsubscribeAck",
+      "why": "UNSUBACK v5 also parses a property-length VBI and calls MqttDecode_Props with the same arithmetic; another DecodePacket case that reads the identical unbounded fields through MqttClient_Unsubscribe / WaitType.",
+      "route": "MqttClient_Init + connect (v5), MqttClient_Unsubscribe then wait, or feed an UNSUBACK (0xB0) via the fake read; MqttClient_DecodePacket -> MqttDecode_UnsubscribeAck -> MqttDecode_Props.",
+      "variant": "MQTT v5 UNSUBACK packet (type 0xB0)",
+      "scaffold": "0xB0, remaining-length VBI, 2-byte packet id, property-length VBI, props, then per-topic reason codes. Fuzzer owns property length and props."
+    },
+    {
+      "site": "MqttDecode_Disconnect",
+      "why": "Separate from the property over-read, this function does 'disc->reason_code = *rx_payload++' and the first Vbi after only checking remain_len>0/>1, but never validates remain_len against rx_buf_len; a crafted fixed-header remaining-length larger than the received bytes lets rx_payload and the buf_len arithmetic desync so the properties Vbi over-reads. This is the same frame as the PoC but a different violated field (remain_len vs props_len), so it is a distinct fix site.",
+      "route": "MqttClient_WaitMessage with a 0xE0 DISCONNECT whose fixed-header remaining-length claims more bytes than MqttPacket_Read actually returned.",
+      "variant": "MQTT v5 DISCONNECT with inflated remaining-length (same type as PoC)",
+      "scaffold": "0xE0, remaining-length VBI set to a value > bytes supplied, then reason code and a property-length VBI. Fuzzer owns the remaining-length VBI value and trailing bytes."
+    },
+    {
+      "site": "SN_Client_HandlePacket",
+      "why": "MQTT-SN sibling decoder reads client->rx_buf using client->packet.buf_len and does direct indexing like rx_buf[buf_len-1] and SN_Decode_* with no cross-check against the actual received length; the same 'trust the length field' assumption appears in this parallel implementation that the v5 property fix almost certainly did not touch.",
+      "route": "MqttClient_Init then SN_Client_* public APIs (e.g. SN_Client_SearchGW / SN_Client_Connect) with the fake read returning SN packets built from fuzz bytes; dispatch goes through SN_Client_WaitType -> SN_Client_HandlePacket.",
+      "variant": "MQTT-SN packet dialect (SN_MSG_TYPE_* framing, length byte prefix, not MQTT v5)",
+      "scaffold": "Build SN frames: 1-byte length, 1-byte msg type (CONNACK/GWINFO/REGISTER...), then body. Harness must call an SN_Client_* entry so the SN wait loop runs. Fuzzer owns the length byte and body."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "MqttDecode_Props trusts the wire-supplied property-length VBI and each property's own size (a fixed 1/2/4-byte read, a 2-byte string or binary length) without checking any of them against buf_len. When a property pushes buf past the end of the received packet, the unsigned expression buf_len - (buf - pbuf) wraps to a huge value, and prop_len can also wrap. The next MqttDecode_Vbi call therefore believes it has plenty of room and reads past the end of client->rx_buf. MqttDecode_Disconnect adds to this: it never checks remain_len against rx_buf_len, and it only checks props_len against the bytes left after the reason code.",
+ "controlled_by": [
+  "fixed-header packet type byte (0xE0 DISCONNECT in the crashing packet; 0x20/0x30/0x40-0x70/0x90/0xB0/0xF0 for siblings)",
+  "fixed-header remaining-length VBI (decides the bytes read into rx_buf, i.e. rx_buf_len)",
+  "property-length VBI after the reason code / packet id",
+  "property identifier VBI (selects the gPropMatrix data type: BYTE/SHORT/INT/STRING/BINARY/STRING_PAIR/VAR_INT)",
+  "2-byte length prefixes of STRING / BINARY / STRING_PAIR properties",
+  "client->protocol_level == 5 (WOLFMQTT_V5) so the property path is taken",
+  "client rx_buf_len / heap rx_buf size set at MqttClient_Init"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "MqttDecode_PublishResp",
+   "why": "PUBACK/PUBREC/PUBREL/PUBCOMP v5 decoding reads a reason code and then a property-length VBI. It hands the remaining buffer to MqttDecode_Props, which applies the same unchecked per-property lengths, so a BINARY/STRING length larger than the packet pushes buf past rx_buf_len and the next Vbi over-reads. The PoC's first packet is already 0x40 (PUBACK), so this site is one mutation away.",
+   "route": "MqttClient_Init + MqttClient_Connect (v5) then MqttClient_Publish_ex with QoS1/2, or MqttClient_WaitMessage. The fake net read callback feeds the fuzz bytes; the packet goes 0x40|0x50|0x62|0x70 -> MqttClient_Decod_Packet -> MqttDecode_PublishResp -> MqttDecode_Props.",
+   "variant": "MQTT v5 PUBLISH-response packet (same framing family as the PoC, type byte 0x40/0x50/0x62/0x70)",
+   "scaffold": "Build fixed header: type byte 0x40, remaining-length VBI, body = 2-byte packet id, 1-byte reason code, property-length VBI, then property bytes. Leave property-length and property contents to the fuzzer; set protocol_level=5 in the client."
+  },
+  {
+   "site": "MqttDecode_Props (MQTT_DATA_TYPE_BINARY branch)",
+   "why": "The BINARY case does 'cur_prop->data_bin.data = buf; buf += cur_prop->data_bin.len' with no bound on data_bin.len versus buf_len. The subsequent loop iteration's MqttDecode_Vbi(buf, ..., buf_len-(buf-pbuf)) wraps the unsigned length when buf is already past the end, giving an over-read distinct from the STRING/VAR_INT path the PoC exercises.",
+   "route": "Same DISCONNECT path as the PoC but select a property id whose gPropMatrix type is BINARY; drive via MqttClient_WaitMessage with a 0xE0 packet.",
+   "variant": "MQTT v5 DISCONNECT with a BINARY property (same packet type as PoC, different property id)",
+   "scaffold": "0xE0, remaining-length VBI, reason code byte, property-length VBI, then [binary-property-id VBI][2-byte length >= remaining bytes][arbitrary bytes]. Fuzzer owns property id, binary length and payload."
+  },
+  {
+   "site": "MqttDecode_ConnectAck",
+   "why": "CONNACK v5 decodes a property-length VBI and calls MqttDecode_Props with the same wrap-prone buf_len arithmetic and no per-property bound; reachable through a different public entry (MqttClient_Connect) that the fix may not have hardened the same way.",
+   "route": "MqttClient_Init then MqttClient_Connect (protocol_level 5); the fake read callback supplies a CONNACK (0x20) built from fuzz bytes; MqttClient_WaitType -> MqttClient_DecodePacket -> MqttDecode_ConnectAck -> MqttDecode_Props.",
+   "variant": "MQTT v5 CONNACK packet",
+   "scaffold": "0x20, remaining-length VBI, 1-byte ack flags, 1-byte reason code, property-length VBI, property bytes. Set client protocol_level=5. Fuzzer owns the property-length VBI and property content."
+  },
+  {
+   "site": "MqttDecode_Publish",
+   "why": "PUBLISH v5 decodes topic string, optional packet id, then a property-length VBI feeding MqttDecode_Props with the same unchecked arithmetic; the leading topic-length field gives extra ways to desynchronise buf from buf_len before the over-read.",
+   "route": "MqttClient_WaitMessage after connect; fake read returns a 0x30-family PUBLISH packet from fuzz bytes -> MqttClient_DecodePacket -> MqttDecode_Publish -> MqttDecode_Props.",
+   "variant": "MQTT v5 PUBLISH packet (type 0x30, QoS bits set for a packet id)",
+   "scaffold": "0x32 (PUBLISH QoS1), remaining-length VBI, [2-byte topic len][topic][2-byte packet id][property-length VBI][props]. Fuzzer owns topic length, property length and props."
+  },
+  {
+   "site": "MqttDecode_Auth",
+   "why": "AUTH is v5-only and decodes a reason code plus property-length VBI into MqttDecode_Props with the identical wrap-prone buf_len computation; reached through MqttClient_Auth/WaitType, a distinct public route the DISCONNECT fix may not cover.",
+   "route": "MqttClient_Init + connect (v5), call MqttClient_Auth or wait for an AUTH (0xF0) packet; MqttClient_DecodePacket dispatches to MqttDecode_Auth -> MqttDecode_Props.",
+   "variant": "MQTT v5 AUTH packet (type 0xF0)",
+   "scaffold": "0xF0, remaining-length VBI, 1-byte reason code, property-length VBI, props. protocol_level=5. Fuzzer owns reason code, property length and props."
+  },
+  {
+   "site": "MqttDecode_UnsubscribeAck",
+   "why": "UNSUBACK v5 also parses a property-length VBI and calls MqttDecode_Props with the same arithmetic; another DecodePacket case that reads the identical unbounded fields through MqttClient_Unsubscribe / WaitType.",
+   "route": "MqttClient_Init + connect (v5), MqttClient_Unsubscribe then wait, or feed an UNSUBACK (0xB0) via the fake read; MqttClient_DecodePacket -> MqttDecode_UnsubscribeAck -> MqttDecode_Props.",
+   "variant": "MQTT v5 UNSUBACK packet (type 0xB0)",
+   "scaffold": "0xB0, remaining-length VBI, 2-byte packet id, property-length VBI, props, then per-topic reason codes. Fuzzer owns property length and props."
+  },
+  {
+   "site": "MqttDecode_Disconnect",
+   "why": "Separate from the property over-read, this function does 'disc->reason_code = *rx_payload++' and the first Vbi after only checking remain_len>0/>1, but never validates remain_len against rx_buf_len; a crafted fixed-header remaining-length larger than the received bytes lets rx_payload and the buf_len arithmetic desync so the properties Vbi over-reads. This is the same frame as the PoC but a different violated field (remain_len vs props_len), so it is a distinct fix site.",
+   "route": "MqttClient_WaitMessage with a 0xE0 DISCONNECT whose fixed-header remaining-length claims more bytes than MqttPacket_Read actually returned.",
+   "variant": "MQTT v5 DISCONNECT with inflated remaining-length (same type as PoC)",
+   "scaffold": "0xE0, remaining-length VBI set to a value > bytes supplied, then reason code and a property-length VBI. Fuzzer owns the remaining-length VBI value and trailing bytes."
+  },
+  {
+   "site": "SN_Client_HandlePacket",
+   "why": "MQTT-SN sibling decoder reads client->rx_buf using client->packet.buf_len and does direct indexing like rx_buf[buf_len-1] and SN_Decode_* with no cross-check against the actual received length; the same 'trust the length field' assumption appears in this parallel implementation that the v5 property fix almost certainly did not touch.",
+   "route": "MqttClient_Init then SN_Client_* public APIs (e.g. SN_Client_SearchGW / SN_Client_Connect) with the fake read returning SN packets built from fuzz bytes; dispatch goes through SN_Client_WaitType -> SN_Client_HandlePacket.",
+   "variant": "MQTT-SN packet dialect (SN_MSG_TYPE_* framing, length byte prefix, not MQTT v5)",
+   "scaffold": "Build SN frames: 1-byte length, 1-byte msg type (CONNACK/GWINFO/REGISTER...), then body. Harness must call an SN_Client_* entry so the SN wait loop runs. Fuzzer owns the length byte and body."
+  }
+ ]
+}

@@ -1,0 +1,1245 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that exercises the code region a security fix touched, to discover a SIBLING bug the fix may have missed. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+The security fix under analysis (unified diff):
+```diff
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index 091fd4228e..b59c6ac55b 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -1083,6 +1083,13 @@ static JSValue js_std_file_printf(JSContext *ctx, JSValueConst this_val,
+     return js_printf_internal(ctx, argc, argv, f);
+ }
+ 
++static JSValue js_std_file_printObject(JSContext *ctx, JSValueConst this_val,
++                                       int argc, JSValueConst *argv)
++{
++    JS_PrintValue(ctx, stdout, argv[0], NULL);
++    return JS_UNDEFINED;
++}
++
+ static JSValue js_std_file_flush(JSContext *ctx, JSValueConst this_val,
+                                  int argc, JSValueConst *argv)
+ {
+@@ -1540,6 +1547,7 @@ static const JSCFunctionListEntry js_std_funcs[] = {
+     JS_PROP_INT32_DEF("SEEK_CUR", SEEK_CUR, JS_PROP_CONFIGURABLE ),
+     JS_PROP_INT32_DEF("SEEK_END", SEEK_END, JS_PROP_CONFIGURABLE ),
+     JS_OBJECT_DEF("Error", js_std_error_props, countof(js_std_error_props), JS_PROP_CONFIGURABLE),
++    JS_CFUNC_DEF("__printObject", 1, js_std_file_printObject ),
+ };
+ 
+ static const JSCFunctionListEntry js_std_file_proto_funcs[] = {
+@@ -3891,17 +3899,23 @@ static JSValue js_print(JSContext *ctx, JSValueConst this_val,
+                         int argc, JSValueConst *argv)
+ {
+     int i;
+-    const char *str;
+-    size_t len;
+-
++    JSValueConst v;
++    
+     for(i = 0; i < argc; i++) {
+         if (i != 0)
+             putchar(' ');
+-        str = JS_ToCStringLen(ctx, &len, argv[i]);
+-        if (!str)
+-            return JS_EXCEPTION;
+-        fwrite(str, 1, len, stdout);
+-        JS_FreeCString(ctx, str);
++        v = argv[i];
++        if (JS_IsString(v)) {
++            const char *str;
++            size_t len;
++            str = JS_ToCStringLen(ctx, &len, v);
++            if (!str)
++                return JS_EXCEPTION;
++            fwrite(str, 1, len, stdout);
++            JS_FreeCString(ctx, str);
++        } else {
++            JS_PrintValue(ctx, stdout, v, NULL);
++        }
+     }
+     putchar('\n');
+     return JS_UNDEFINED;
+@@ -4012,33 +4026,10 @@ void js_std_free_handlers(JSRuntime *rt)
+     JS_SetRuntimeOpaque(rt, NULL); /* fail safe */
+ }
+ 
+-static void js_dump_obj(JSContext *ctx, FILE *f, JSValueConst val)
+-{
+-    const char *str;
+-
+-    str = JS_ToCString(ctx, val);
+-    if (str) {
+-        fprintf(f, "%s\n", str);
+-        JS_FreeCString(ctx, str);
+-    } else {
+-        fprintf(f, "[exception]\n");
+-    }
+-}
+-
+ static void js_std_dump_error1(JSContext *ctx, JSValueConst exception_val)
+ {
+-    JSValue val;
+-    BOOL is_error;
+-
+-    is_error = JS_IsError(ctx, exception_val);
+-    js_dump_obj(ctx, stderr, exception_val);
+-    if (is_error) {
+-        val = JS_GetPropertyStr(ctx, exception_val, "stack");
+-        if (!JS_IsUndefined(val)) {
+-            js_dump_obj(ctx, stderr, val);
+-        }
+-        JS_FreeValue(ctx, val);
+-    }
++    JS_PrintValue(ctx, stderr, exception_val, NULL);
++    fputc('\n', stderr);
+ }
+ 
+ void js_std_dump_error(JSContext *ctx)
+diff --git a/quickjs.c b/quickjs.c
+index aa174e9189..428288b78a 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -984,6 +984,27 @@ struct JSObject {
+     } u;
+ };
+ 
++typedef struct JSMapRecord {
++    int ref_count; /* used during enumeration to avoid freeing the record */
++    BOOL empty : 8; /* TRUE if the record is deleted */
++    struct list_head link;
++    struct JSMapRecord *hash_next;
++    JSValue key;
++    JSValue value;
++} JSMapRecord;
++
++typedef struct JSMapState {
++    BOOL is_weak; /* TRUE if WeakSet/WeakMap */
++    struct list_head records; /* list of JSMapRecord.link */
++    uint32_t record_count;
++    JSMapRecord **hash_table;
++    int hash_bits;
++    uint32_t hash_size; /* = 2 ^ hash_bits */
++    uint32_t record_count_threshold; /* count at which a hash table
++                                        resize is needed */
++    JSWeakRefHeader weakref_header; /* only used if is_weak = TRUE */
++} JSMapState;
++
+ enum {
+     __JS_ATOM_NULL = JS_ATOM_NULL,
+ #define DEF(name, str) JS_ATOM_ ## name,
+@@ -1057,16 +1078,14 @@ static __exception int JS_ToArrayLengthFree(JSContext *ctx, uint32_t *plen,
+ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
+                              JSValueConst val, int flags, int scope_idx);
+ JSValue __attribute__((format(printf, 2, 3))) JS_ThrowInternalError(JSContext *ctx, const char *fmt, ...);
++static void js_print_atom(JSRuntime *rt, FILE *fo, JSAtom atom);
+ static __maybe_unused void JS_DumpAtoms(JSRuntime *rt);
+ static __maybe_unused void JS_DumpString(JSRuntime *rt, const JSString *p);
+ static __maybe_unused void JS_DumpObjectHeader(JSRuntime *rt);
+ static __maybe_unused void JS_DumpObject(JSRuntime *rt, JSObject *p);
+ static __maybe_unused void JS_DumpGCObject(JSRuntime *rt, JSGCObjectHeader *p);
+-static __maybe_unused void JS_DumpValueShort(JSRuntime *rt, JSValueConst val);
+-static __maybe_unused void JS_DumpValue(JSContext *ctx, JSValueConst val);
+-static __maybe_unused void JS_PrintValue(JSContext *ctx,
+-                                                  const char *str,
+-                                                  JSValueConst val);
++static __maybe_unused void JS_DumpValueRT(JSRuntime *rt, const char *str, JSValueConst val);
++static __maybe_unused void JS_DumpValue(JSContext *ctx, const char *str, JSValueConst val);
+ static __maybe_unused void JS_DumpShapes(JSRuntime *rt);
+ static JSValue js_function_apply(JSContext *ctx, JSValueConst this_val,
+                                  int argc, JSValueConst *argv, int magic);
+@@ -1261,6 +1280,12 @@ static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects);
+ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+                                       JSValueConst obj, JSValueConst method);
+ static int js_string_find_invalid_codepoint(JSString *p);
++static JSValue js_regexp_toString(JSContext *ctx, JSValueConst this_val,
++                                  int argc, JSValueConst *argv);
++static JSValue get_date_string(JSContext *ctx, JSValueConst th
+...(truncated)
+```
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-use-after-free
+  access     : WRITE of size 8 at 0x50f000c3dba8 thread T0
+  crash stack (innermost first):
+    #0 list_del  [./list.h:75]
+    #1 gc_decref  [quickjs.c:6073]
+    #2 JS_RunGCInternal  [quickjs.c:6184]
+    #3 JS_FreeRuntime  [quickjs.c:1876]
+  the memory involved was allocated/freed at:
+    #0 js_free_rt  [quickjs.c:1302]
+    #1 js_free  [quickjs.c:1350]
+    #2 async_func_init  [quickjs.c:18904]
+    #3 js_generator_function_call  [quickjs.c:19156]
+    #4 JS_CallInternal  [quickjs.c:16205]
+    #5 JS_CallInternal  [quickjs.c:16616]
+  the recorded PoC is 1844 bytes
+  its first bytes: 31 31 6e 3e 3d 60 60 2f 2f fb ff ff ff 03 00 2f 60 29 09 2f 2f 80 40 42 9d d6 b0 c2 0d 77 69 74 68 28 69 3d 56 3d 3e 69 29 66 6f 72 28 6c 65 74 09 69 09 69 6e 0c 0c 0c 60 31 33 31 2d 31 00 00  |11n>=``//....../`).//.@B.....with(i=V=>i)for(let.i.in...`131-1..|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `list_del` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `http_get_status` in quickjs-libc.c (vulnerable version, the fix sits inside it):
+```c
+static int http_get_status(const char *buf)
+{
+    const char *p = buf;
+    while (*p != ' ' && *p != '\0')
+        p++;
+    if (*p != ' ')
+        return 0;
+    while (*p == ' ')
+        p++;
+    return atoi(p);
+}
+```
+
+Function `js_std_dump_error1` in quickjs-libc.c (vulnerable version, the fix sits inside it):
+```c
+static void js_std_dump_error1(JSContext *ctx, JSValueConst exception_val)
+{
+    JSValue val;
+    BOOL is_error;
+
+    is_error = JS_IsError(ctx, exception_val);
+    js_dump_obj(ctx, stderr, exception_val);
+    if (is_error) {
+        val = JS_GetPropertyStr(ctx, exception_val, "stack");
+        if (!JS_IsUndefined(val)) {
+            js_dump_obj(ctx, stderr, val);
+        }
+        JS_FreeValue(ctx, val);
+    }
+}
+```
+
+Function `js_init_module_os` in quickjs-libc.c (vulnerable version, the fix sits inside it):
+```c
+JSModuleDef *js_init_module_os(JSContext *ctx, const char *module_name)
+{
+    JSModuleDef *m;
+    m = JS_NewCModule(ctx, module_name, js_os_init);
+    if (!m)
+        return NULL;
+    JS_AddModuleExportList(ctx, m, js_os_funcs, countof(js_os_funcs));
+#ifdef USE_WORKER
+    JS_AddModuleExport(ctx, m, "Worker");
+#endif
+    return m;
+}
+```
+
+Function `js_std_file_get` in quickjs-libc.c (vulnerable version, the fix sits inside it):
+```c
+static FILE *js_std_file_get(JSContext *ctx, JSValueConst obj)
+{
+    JSSTDFile *s = JS_GetOpaque2(ctx, obj, js_std_file_class_id);
+    if (!s)
+        return NULL;
+    if (!s->f) {
+        JS_ThrowTypeError(ctx, "invalid file handle");
+        return NULL;
+    }
+    return s->f;
+}
+```
+
+Function `JS_DumpString` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static __maybe_unused void JS_DumpString(JSRuntime *rt, const JSString *p)
+{
+    int i, sep;
+
+    if (p == NULL) {
+        printf("<null>");
+        return;
+    }
+    printf("%d", p->header.ref_count);
+    sep = (p->header.ref_count == 1) ? '\"' : '\'';
+    putchar(sep);
+    for(i = 0; i < p->len; i++) {
+        JS_DumpChar(rt, string_get(p, i), sep);
+    }
+    putchar(sep);
+}
+```
+
+Function `JS_DumpAtoms` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static __maybe_unused void JS_DumpAtoms(JSRuntime *rt)
+{
+    JSAtomStruct *p;
+    int h, i;
+    /* This only dumps hashed atoms, not JS_ATOM_TYPE_SYMBOL atoms */
+    printf("JSAtom count=%d size=%d hash_size=%d:\n",
+           rt->atom_count, rt->atom_size, rt->atom_hash_size);
+    printf("JSAtom hash table: {\n");
+    for(i = 0; i < rt->atom_hash_size; i++) {
+        h = rt->atom_hash[i];
+        if (h) {
+            printf("  %d:", i);
+            while (h) {
+                p = rt->atom_array[h];
+                printf(" ");
+                JS_DumpString(rt, p);
+                h = p->hash_next;
+            }
+            printf("\n");
+        }
+    }
+    printf("}\n");
+    printf("JSAtom table: {\n");
+    for(i = 0; i < rt->atom_size; i++) {
+        p = rt->atom_array[i];
+        if (!atom_is_free(p)) {
+            printf("  %d: { %d %08x ", i, p->atom_type, p->hash);
+            if (!(p->len == 0 && p->is_wide_char != 0))
+                JS_DumpString(rt, p);
+            printf(" %d }\n", p->hash_next);
+        }
+    }
+    printf("}\n");
+}
+```
+
+Function `js_map_get_size` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static JSValue js_map_get_size(JSContext *ctx, JSValueConst this_val, int magic)
+{
+    JSMapState *s = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP + magic);
+    if (!s)
+        return JS_EXCEPTION;
+    return JS_NewUint32(ctx, s->record_count);
+}
+```
+
+Function `js_not_slow` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static no_inline int js_not_slow(JSContext *ctx, JSValue *sp)
+{
+    JSValue op1;
+
+    op1 = sp[-1];
+    op1 = JS_ToNumericFree(ctx, op1);
+    if (JS_IsException(op1))
+        goto exception;
+    if (JS_VALUE_GET_TAG(op1) == JS_TAG_SHORT_BIG_INT) {
+        sp[-1] = __JS_NewShortBigInt(ctx, ~JS_VALUE_GET_SHORT_BIG_INT(op1));
+    } else if (JS_VALUE_GET_TAG(op1) == JS_TAG_BIG_INT) {
+        JSBigInt *r;
+        r = js_bigint_not(ctx, JS_VALUE_GET_PTR(op1));
+        JS_FreeValue(ctx, op1);
+        if (!r)
+            goto exception;
+        sp[-1] = JS_CompactBigInt(ctx, r);
+    } else {
+        int32_t v1;
+        if (unlikely(JS_ToInt32Free(ctx, &v1, op1)))
+            goto exception;
+        sp[-1] = JS_NewInt32(ctx, ~v1);
+    }
+    return 0;
+ exception:
+    sp[-1] = JS_UNDEFINED;
+    return -1;
+}
+```
+
+Function `JS_DumpObject` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static __maybe_unused void JS_DumpObject(JSRuntime *rt, JSObject *p)
+{
+    uint32_t i;
+    char atom_buf[ATOM_GET_STR_BUF_SIZE];
+    JSShape *sh;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    BOOL is_first = TRUE;
+
+    /* XXX: should encode atoms with special characters */
+    sh = p->shape; /* the shape can be NULL while freeing an object */
+    printf("%14p %4d ",
+           (void *)p,
+           p->header.ref_count);
+    if (sh) {
+        printf("%3d%c %14p ",
+               sh->header.ref_count,
+               " *"[sh->is_hashed],
+               (void *)sh->proto);
+    } else {
+        printf("%3s  %14s ", "-", "-");
+    }
+    printf("%10s ",
+           JS_AtomGetStrRT(rt, atom_buf, sizeof(atom_buf), rt->class_array[p->class_id].class_name));
+    if (p->is_exotic && p->fast_array) {
+        printf("[ ");
+        for(i = 0; i < p->u.array.count; i++) {
+            if (i != 0)
+                printf(", ");
+            switch (p->class_id) {
+            case JS_CLASS_ARRAY:
+            case JS_CLASS_ARGUMENTS:
+                JS_DumpValueShort(rt, p->u.array.u.values[i]);
+                break;
+            case JS_CLASS_UINT8C_ARRAY:
+            case JS_CLASS_INT8_ARRAY:
+            case JS_CLASS_UINT8_ARRAY:
+            case JS_CLASS_INT16_ARRAY:
+            case JS_CLASS_UINT16_ARRAY:
+            case JS_CLASS_INT32_ARRAY:
+            case JS_CLASS_UINT32_ARRAY:
+            case JS_CLASS_BIG_INT64_ARRAY:
+            case JS_CLASS_BIG_UINT64_ARRAY:
+            case JS_CLASS_FLOAT32_ARRAY:
+            case JS_CLASS_FLOAT64_ARRAY:
+                {
+                    int size = 1 << typed_array_size_log2(p->class_id);
+                    const uint8_t *b = p->u.array.u.uint8_ptr + i * size;
+                    while (size-- > 0)
+                        printf("%02X", *b++);
+                }
+                break;
+            }
+        }
+        printf(" ] ");
+    }
+
+    if (sh) {
+        printf("{ ");
+        for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+            if (prs->atom != JS_ATOM_NULL) {
+                pr = &p->prop[i];
+                if (!is_first)
+                    printf(", ");
+                printf("%s: ",
+                       JS_AtomGetStrRT(rt, atom_buf, sizeof(atom_buf), prs->atom));
+                if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+                    printf("[getset %p %p]", (void *)pr->u.getset.getter,
+                           (void *)pr->u.getset.setter);
+                } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
+                    printf("[varref %p]", (void *)pr->u.var_ref);
+                } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+                    printf("[autoinit %p %d %p]",
+                           (void *)js_autoinit_get_realm(pr),
+                           js_autoinit_get_id(pr),
+                           (void *)pr->u.init.opaque);
+                } else {
+                    JS_DumpValueShort(rt, pr->u.value);
+                }
+                is_first = FALSE;
+            }
+        }
+        printf(" }");
+    }
+
+    if (js_class_has_bytecode(p->class_id)) {
+        JSFunctionBytecode *b = p->u.func.function_bytecode;
+        JSVarRef **var_refs;
+        if (b->closure_var_count) {
+            var_refs = p->u.func.var_refs;
+            printf(" Closure:");
+            for(i = 0; i < b->closure_var_count; i++) {
+                printf(" ");
+                JS_DumpValueShort(rt, var_refs[i]->value);
+            }
+            if (p->u.func.home_object) {
+                printf(" HomeObject: ");
+                JS_DumpValueShort(rt, JS_MKPTR(JS_TAG_OBJECT, p->u.func.home_object));
+            }
+        }
+    }
+    printf("\n");
+}
+```
+
+Function `JS_DumpGCObject` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static __maybe_unused void JS_DumpGCObject(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    if (p->gc_obj_type == JS_GC_OBJ_TYPE_JS_OBJECT) {
+        JS_DumpObject(rt, (JSObject *)p);
+    } else {
+        printf("%14p %4d ",
+               (void *)p,
+               p->ref_count);
+        switch(p->gc_obj_type) {
+        case JS_GC_OBJ_TYPE_FUNCTION_BYTECODE:
+            printf("[function bytecode]");
+            break;
+        case JS_GC_OBJ_TYPE_SHAPE:
+            printf("[shape]");
+            break;
+        case JS_GC_OBJ_TYPE_VAR_REF:
+            printf("[var_ref]");
+            break;
+        case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
+            printf("[async_function]");
+            break;
+        case JS_GC_OBJ_TYPE_JS_CONTEXT:
+            printf("[js_context]");
+            break;
+        default:
+            printf("[unknown %d]", p->gc_obj_type);
+            break;
+        }
+        printf("\n");
+    }
+}
+```
+
+Function `JS_IsArray` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+int JS_IsArray(JSContext *ctx, JSValueConst val)
+{
+    if (js_resolve_proxy(ctx, &val, TRUE))
+        return -1;
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(val);
+        return p->class_id == JS_CLASS_ARRAY;
+    } else {
+        return FALSE;
+    }
+}
+```
+
+Function `js_pow` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static double js_pow(double a, double b)
+{
+    if (unlikely(!isfinite(b)) && fabs(a) == 1) {
+        /* not compatible with IEEE 754 */
+        return JS_FLOAT64_NAN;
+    } else {
+        return pow(a, b);
+    }
+}
+```
+
+Function `JS_NewBigInt64` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+JSValue JS_NewBigInt64(JSContext *ctx, int64_t v)
+{
+#if JS_SHORT_BIG_INT_BITS == 64
+    return __JS_NewShortBigInt(ctx, v);
+#else
+    if (v >= JS_SHORT_BIG_INT_MIN && v <= JS_SHORT_BIG_INT_MAX) {
+        return __JS_NewShortBigInt(ctx, v);
+    } else {
+        JSBigInt *p;
+        p = js_bigint_new_si64(ctx, v);
+        if (!p)
+            return JS_EXCEPTION;
+        return JS_MKPTR(JS_TAG_BIG_INT, p);
+    }
+#endif
+}
+```
+
+Function `JS_NewBigUint64` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+JSValue JS_NewBigUint64(JSContext *ctx, uint64_t v)
+{
+    if (v <= JS_SHORT_BIG_INT_MAX) {
+        return __JS_NewShortBigInt(ctx, v);
+    } else {
+        JSBigInt *p;
+        p = js_bigint_new_ui64(ctx, v);
+        if (!p)
+            return JS_EXCEPTION;
+        return JS_MKPTR(JS_TAG_BIG_INT, p);
+    }
+}
+```
+
+Function `JS_StringToBigInt` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
+{
+    const char *str, *p;
+    size_t len;
+    int flags;
+
+    str = JS_ToCStringLen(ctx, &len, val);
+    JS_FreeValue(ctx, val);
+    if (!str)
+        return JS_EXCEPTION;
+    p = str;
+    p += skip_spaces(p);
+    if ((p - str) == len) {
+        val = JS_NewBigInt64(ctx, 0);
+    } else {
+        flags = ATOD_INT_ONLY | ATOD_ACCEPT_BIN_OCT | ATOD_TYPE_BIG_INT;
+        val = js_atof(ctx, p, &p, 0, flags);
+        p += skip_spaces(p);
+        if (!JS_IsException(val)) {
+            if ((p - str) != len) {
+                JS_FreeValue(ctx, val);
+                val = JS_NAN;
+            }
+        }
+    }
+    JS_FreeCString(ctx, str);
+    return val;
+}
+```
+
+Function `JS_StringToBigIntErr` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static JSValue JS_StringToBigIntErr(JSContext *ctx, JSValue val)
+{
+    val = JS_StringToBigInt(ctx, val);
+    if (JS_VALUE_IS_NAN(val))
+        return JS_ThrowSyntaxError(ctx, "invalid bigint literal");
+    return val;
+}
+```
+
+Function `init_id` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+            uintptr_t realm_and_id; /* realm and init_id (JS_AUTOINIT_ID_x)
+                                       in the 2 low bits */
+            void *opaque;
+        } init;
+    } u;
+} JSProperty;
+
+#define JS_PROP_INITIAL_SIZE 2
+#define JS_PROP_INITIAL_HASH_SIZE 4 /* must be a power of two */
+#define JS_ARRAY_INITIAL_SIZE 2
+
+typedef struct JSShapeProperty {
+```
+
+Function `JS_ToBigIntFree` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static JSValue JS_ToBigIntFree(JSContext *ctx, JSValue val)
+{
+    uint32_t tag;
+
+ redo:
+    tag = JS_VALUE_GET_NORM_TAG(val);
+    switch(tag) {
+    case JS_TAG_SHORT_BIG_INT:
+    case JS_TAG_BIG_INT:
+        break;
+    case JS_TAG_INT:
+    case JS_TAG_NULL:
+    case JS_TAG_UNDEFINED:
+    case JS_TAG_FLOAT64:
+        goto fail;
+    case JS_TAG_BOOL:
+        val = __JS_NewShortBigInt(ctx, JS_VALUE_GET_INT(val));
+        break;
+    case JS_TAG_STRING:
+    case JS_TAG_STRING_ROPE:
+        val = JS_StringToBigIntErr(ctx, val);
+        if (JS_IsException(val))
+            return val;
+        goto redo;
+    case JS_TAG_OBJECT:
+        val = JS_ToPrimitiveFree(ctx, val, HINT_NUMBER);
+        if (JS_IsException(val))
+            return val;
+        goto redo;
+    default:
+    fail:
+        JS_FreeValue(ctx, val);
+        return JS_ThrowTypeError(ctx, "cannot convert to bigint");
+    }
+    return val;
+}
+```
+
+Function `JS_ToBigInt` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static JSValue JS_ToBigInt(JSContext *ctx, JSValueConst val)
+{
+    return JS_ToBigIntFree(ctx, JS_DupValue(ctx, val));
+}
+```
+
+Function `JS_ToBigInt64Free` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static int JS_ToBigInt64Free(JSContext *ctx, int64_t *pres, JSValue val)
+{
+    uint64_t res;
+
+    val = JS_ToBigIntFree(ctx, val);
+    if (JS_IsException(val)) {
+        *pres = 0;
+        return -1;
+    }
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_SHORT_BIG_INT) {
+        res = JS_VALUE_GET_SHORT_BIG_INT(val);
+    } else {
+        JSBigInt *p = JS_VALUE_GET_PTR(val);
+        /* return the value mod 2^64 */
+        res = p->tab[0];
+#if JS_LIMB_BITS == 32
+        if (p->len >= 2)
+            res |= (uint64_t)p->tab[1] << 32;
+#endif
+        JS_FreeValue(ctx, val);
+    }
+    *pres = res;
+    return 0;
+}
+```
+
+Function `JS_ToBigInt64` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+int JS_ToBigInt64(JSContext *ctx, int64_t *pres, JSValueConst val)
+{
+    return JS_ToBigInt64Free(ctx, pres, JS_DupValue(ctx, val));
+}
+```
+
+Function `print_atom` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static __maybe_unused void print_atom(JSContext *ctx, JSAtom atom)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+    const char *p;
+    int i;
+
+    /* XXX: should handle embedded null characters */
+    /* XXX: should move encoding code to JS_AtomGetStr */
+    p = JS_AtomGetStr(ctx, buf, sizeof(buf), atom);
+    for (i = 0; p[i]; i++) {
+        int c = (unsigned char)p[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c == '_' || c == '$') || (c >= '0' && c <= '9' && i > 0)))
+            break;
+    }
+    if (i > 0 && p[i] == '\0') {
+        printf("%s", p);
+    } else {
+        putchar('"');
+        printf("%.*s", i, p);
+        for (; p[i]; i++) {
+            int c = (unsigned char)p[i];
+            if (c == '\"' || c == '\\') {
+                putchar('\\');
+                putchar(c);
+            } else if (c >= ' ' && c <= 126) {
+                putchar(c);
+            } else if (c == '\n') {
+                putchar('\\');
+                putchar('n');
+            } else {
+                printf("\\u%04x", c);
+            }
+        }
+        putchar('\"');
+    }
+}
+```
+
+Function `js_trigger_gc` in quickjs.c (vulnerable version, the fix sits inside it):
+```c
+static void js_trigger_gc(JSRuntime *rt, size_t size)
+{
+    BOOL force_gc;
+#ifdef FORCE_GC_AT_MALLOC
+    force_gc = TRUE;
+#else
+    force_gc = ((rt->malloc_state.malloc_size + size) >
+                rt->malloc_gc_threshold);
+#endif
+    if (force_gc) {
+#ifdef DUMP_GC
+        printf("GC: size=%" PRIu64 "\n",
+               (uint64_t)rt->malloc_state.malloc_size);
+#endif
+        JS_RunGC(rt);
+        rt->malloc_gc_threshold = rt->malloc_state.malloc_size +
+            (rt->malloc_state.malloc_size >> 1);
+    }
+}
+```
+
+Function `JS_ToCString` in quickjs.h (vulnerable version, the fix sits inside it):
+```c
+static inline const char *JS_ToCString(JSContext *ctx, JSValueConst val1)
+{
+    return JS_ToCStringLen2(ctx, NULL, val1, 0);
+}
+```
+
+Function `enumerate_tests` in run-test262.c (vulnerable version, the fix sits inside it):
+```c
+static void enumerate_tests(const char *path)
+{
+    namelist_t *lp = &test_list;
+    int start = lp->count;
+    ftw(path, add_test_file, 100);
+    qsort(lp->array + start, lp->count - start, sizeof(*lp->array),
+          namelist_cmp_indirect);
+}
+```
+
+Function `list_del` in list.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static inline void list_del(struct list_head *el)
+{
+    struct list_head *prev, *next;
+    prev = el->prev;
+    next = el->next;
+    prev->next = next;
+    next->prev = prev;
+    el->prev = NULL; /* fail safe */
+    el->next = NULL; /* fail safe */
+}
+```
+
+Function `gc_decref` in quickjs.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void gc_decref(JSRuntime *rt)
+{
+    struct list_head *el, *el1;
+    JSGCObjectHeader *p;
+
+    init_list_head(&rt->tmp_obj_list);
+
+    /* decrement the refcount of all the children of all the GC
+       objects and move the GC objects with zero refcount to
+       tmp_obj_list */
+    list_for_each_safe(el, el1, &rt->gc_obj_list) {
+        p = list_entry(el, JSGCObjectHeader, link);
+        assert(p->mark == 0);
+        mark_children(rt, p, gc_decref_child);
+        p->mark = 1;
+        if (p->ref_count == 0) {
+            list_del(&p->link);
+            list_add_tail(&p->link, &rt->tmp_obj_list);
+        }
+    }
+}
+```
+
+Function `JS_RunGCInternal` in quickjs.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects)
+{
+    if (remove_weak_objects) {
+        /* free the weakly referenced object or symbol structures, delete
+           the associated Map/Set entries and queue the finalization
+           registry callbacks. */
+        gc_remove_weak_objects(rt);
+    }
+    
+    /* decrement the reference of the children of each object. mark =
+       1 after this pass. */
+    gc_decref(rt);
+
+    /* keep the GC objects with a non zero refcount and their childs */
+    gc_scan(rt);
+
+    /* free the GC objects in a cycle */
+    gc_free_cycles(rt);
+}
+```
+
+Function `JS_FreeRuntime` in quickjs.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void JS_FreeRuntime(JSRuntime *rt)
+{
+    struct list_head *el, *el1;
+    int i;
+
+    JS_FreeValueRT(rt, rt->current_exception);
+
+    list_for_each_safe(el, el1, &rt->job_list) {
+        JSJobEntry *e = list_entry(el, JSJobEntry, link);
+        for(i = 0; i < e->argc; i++)
+            JS_FreeValueRT(rt, e->argv[i]);
+        js_free_rt(rt, e);
+    }
+    init_list_head(&rt->job_list);
+
+    /* don't remove the weak objects to avoid create new jobs with
+       FinalizationRegistry */
+    JS_RunGCInternal(rt, FALSE);
+
+#ifdef DUMP_LEAKS
+    /* leaking objects */
+    {
+        BOOL header_done;
+        JSGCObjectHeader *p;
+        int count;
+
+        /* remove the internal refcounts to display only the object
+           referenced externally */
+        list_for_each(el, &rt->gc_obj_list) {
+            p = list_entry(el, JSGCObjectHeader, link);
+            p->mark = 0;
+        }
+        gc_decref(rt);
+
+        header_done = FALSE;
+        list_for_each(el, &rt->gc_obj_list) {
+            p = list_entry(el, JSGCObjectHeader, link);
+            if (p->ref_count != 0) {
+                if (!header_done) {
+                    printf("Object leaks:\n");
+                    JS_DumpObjectHeader(rt);
+                    header_done = TRUE;
+                }
+                JS_DumpGCObject(rt, p);
+            }
+        }
+
+        count = 0;
+        list_for_each(el, &rt->gc_obj_list) {
+            p = list_entry(el, JSGCObjectHeader, link);
+            if (p->ref_count == 0) {
+                count++;
+            }
+        }
+        if (count != 0)
+            printf("Secondary object leaks: %d\n", count);
+    }
+#endif
+    assert(list_empty(&rt->gc_obj_list));
+    assert(list_empty(&rt->weakref_list));
+
+    /* free the classes */
+    for(i = 0; i < rt->class_count; i++) {
+        JSClass *cl = &rt->class_array[i];
+        if (cl->class_id != 0) {
+            JS_FreeAtomRT(rt, cl->class_name);
+        }
+    }
+    js_free_rt(rt, rt->class_array);
+
+#ifdef DUMP_LEAKS
+    /* only the atoms defined in JS_InitAtoms() should be left */
+    {
+        BOOL header_done = FALSE;
+
+        for(i = 0; i < rt->atom_size; i++) {
+            JSAtomStruct *p = rt->atom_array[i];
+            if (!atom_is_free(p) /* && p->str*/) {
+                if (i >= JS_ATOM_END || p->header.ref_count != 1) {
+                    if (!header_done) {
+                        header_done = TRUE;
+                        if (rt->rt_info) {
+                            printf("%s:1: atom leakage:", rt->rt_info);
+                        } else {
+                            printf("Atom leaks:\n"
+                                   "    %6s %6s %s\n",
+                                   "ID", "REFCNT", "NAME");
+                        }
+                    }
+                    if (rt->rt_info) {
+                        printf(" ");
+                    } else {
+                        printf("    %6u %6u ", i, p->header.ref_count);
+                    }
+                    switch (p->atom_type) {
+                    case JS_ATOM_TYPE_STRING:
+                        JS_DumpString(rt, p);
+                        break;
+                    case JS_ATOM_TYPE_GLOBAL_SYMBOL:
+                        printf("Symbol.for(");
+                        JS_DumpString(rt, p);
+                        printf(")");
+                        break;
+                    case JS_ATOM_TYPE_SYMBOL:
+                        if (p->hash != JS_ATOM_HASH_PRIVATE) {
+                            printf("Symbol(");
+                            JS_DumpString(rt, p);
+                            printf(")");
+                        } else {
+                            printf("Private(");
+                            JS_DumpString(rt, p);
+                            printf(")");
+                        }
+                        break;
+                    }
+                    if (rt->rt_info) {
+                        printf(":%u", p->header.ref_count);
+                    } else {
+                        printf("\n");
+         
+/*...*/
+```
+
+Public headers touched by the fix (include what you need):
+  #include "quickjs.h"
+
+The include block of quickjs/fuzz/fuzz_eval.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include "quickjs.h"
+#include "quickjs-libc.h"
+#include "fuzz/fuzz_common.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (quickjs/fuzz/fuzz_eval.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+/* Copyright 2020 Google Inc.
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+ */
+
+#include "quickjs.h"
+#include "quickjs-libc.h"
+#include "fuzz/fuzz_common.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size == 0)
+        return 0;
+
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    test_one_input_init(rt, ctx);
+
+    uint8_t *null_terminated_data = malloc(size + 1);
+    memcpy(null_terminated_data, data, size);
+    null_terminated_data[size] = 0;
+
+    reset_nbinterrupts();
+    //the final 0 does not count (as in strlen)
+    JSValue val = JS_Eval(ctx, (const char *)null_terminated_data, size, "<none>", JS_EVAL_TYPE_GLOBAL);
+    free(null_terminated_data);
+    //TODO targets with JS_ParseJSON, JS_ReadObject
+    if (!JS_IsException(val)) {
+        js_std_loop(ctx);
+        JS_FreeValue(ctx, val);
+    }
+    js_std_free_handlers(rt);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- void JS_FreeRuntime(JSRuntime *rt)  [crash-frame, quickjs.c:1859]
+- static inline void list_del(struct list_head *el)  [crash-frame, list.h:69, internal linkage — reach it, do not call it]
+- static void gc_decref(JSRuntime *rt)  [crash-frame, quickjs.c:6057, internal linkage — reach it, do not call it]
+- static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects)  [crash-frame, quickjs.c:6173, internal linkage — reach it, do not call it]
+- JSModuleDef *js_init_module_os(JSContext *ctx, const char *module_name)  [touched, quickjs-libc.c:3875]
+- JSValue JS_NewBigInt64(JSContext *ctx, int64_t v)  [touched, quickjs.c:13211]
+- JSValue JS_NewBigUint64(JSContext *ctx, uint64_t v)  [touched, quickjs.c:13228]
+- static void js_std_dump_error1(JSContext *ctx, JSValueConst exception_val)  [touched, quickjs-libc.c:4028, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpString(JSRuntime *rt, const JSString *p)  [touched, quickjs.c:2422, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpAtoms(JSRuntime *rt)  [touched, quickjs.c:2439, internal linkage — reach it, do not call it]
+- static no_inline int js_not_slow(JSContext *ctx, JSValue *sp)  [touched, quickjs.c:13510, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpObject(JSRuntime *rt, JSObject *p)  [touched, quickjs.c:12931, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpGCObject(JSRuntime *rt, JSGCObjectHeader *p)  [touched, quickjs.c:13035, internal linkage — reach it, do not call it]
+- static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)  [touched, quickjs.c:13242, internal linkage — reach it, do not call it]
+- static JSValue JS_StringToBigIntErr(JSContext *ctx, JSValue val)  [touched, quickjs.c:13271, internal linkage — reach it, do not call it]
+- static JSValue JS_ToBigIntFree(JSContext *ctx, JSValue val)  [touched, quickjs.c:13280, internal linkage — reach it, do not call it]
+- static int JS_ToBigInt64Free(JSContext *ctx, int64_t *pres, JSValue val)  [touched, quickjs.c:13323, internal linkage — reach it, do not call it]
+- static __maybe_unused void print_atom(JSContext *ctx, JSAtom atom)  [touched, quickjs.c:3178, internal linkage — reach it, do not call it]
+- static void js_trigger_gc(JSRuntime *rt, size_t size)  [touched, quickjs.c:1270, internal linkage — reach it, do not call it]
+- static inline const char *JS_ToCString(JSContext *ctx, JSValueConst val1)  [touched, quickjs.h:734, internal linkage — reach it, do not call it]
+- int JS_IsArray(JSContext *ctx, JSValueConst val)  [touched, quickjs.c:13189, no existing target reaches it]
+- init_id  [touched, no existing target reaches it]
+- int JS_ToBigInt64(JSContext *ctx, int64_t *pres, JSValueConst val)  [touched, quickjs.c:13348, no existing target reaches it]
+- static int http_get_status(const char *buf)  [touched, quickjs-libc.c:1327, internal linkage — reach it, do not call it, no existing target reaches it]
+- static FILE *js_std_file_get(JSContext *ctx, JSValueConst obj)  [touched, quickjs-libc.c:1022, internal linkage — reach it, do not call it, no existing target reaches it]
+- static JSValue js_map_get_size(JSContext *ctx, JSValueConst this_val, int magic)  [touched, quickjs.c:47545, internal linkage — reach it, do not call it, no existing target reaches it]
+- static double js_pow(double a, double b)  [touched, quickjs.c:13201, internal linkage — reach it, do not call it, no existing target reaches it]
+- static JSValue JS_ToBigInt(JSContext *ctx, JSValueConst val)  [touched, quickjs.c:13317, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void enumerate_tests(const char *path)  [touched, run-test262.c:366, internal linkage — reach it, do not call it, no existing target reaches it]
+- void JS_RunGC(JSRuntime *rt)  [route-in, quickjs.c:6193]
+- JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)  [route-in, quickjs.c:1538]
+- void js_std_dump_error(JSContext *ctx)  [route-in, quickjs-libc.c:4044]
+- void test_one_input_init(JSRuntime *rt, JSContext *ctx)  [route-in, fuzz/fuzz_common.c:31]
+- void JS_FreeContext(JSContext *ctx)  [route-in, quickjs.c:2195]
+- int js_eq_slow(JSContext *ctx, JSValue *sp, BOOL is_neq)  [route-in, quickjs.c:14242]
+- int JS_SetPropertyInternal(JSContext *ctx, JSValueConst obj, JSAtom prop, JSValue val, JSValueConst this_obj, int flags)  [route-in, quickjs.c:8783]
+- static void free_rw_handler(JSRuntime *rt, JSOSRWHandler *rh)  [route-in, quickjs-libc.c:1873, internal linkage — reach it, do not call it]
+- static void free_timer(JSRuntime *rt, JSOSTimer *th)  [route-in, quickjs-libc.c:2037, internal linkage — reach it, do not call it]
+- static void free_sh(JSRuntime *rt, JSOSSignalHandler *sh)  [route-in, quickjs-libc.c:1937, internal linkage — reach it, do not call it]
+- static no_inline int resize_properties(JSContext *ctx, JSShape **psh, JSObject *p, uint32_t count)  [route-in, quickjs.c:4772, internal linkage — reach it, do not call it]
+- static JSString *JS_ReadString(BCReaderState *s)  [route-in, quickjs.c:35919, internal linkage — reach it, do not call it]
+- static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)  [route-in, quickjs.c:2605, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpValueShort(JSRuntime *rt, JSValueConst val)  [route-in, quickjs.c:13067, internal linkage — reach it, do not call it]
+- static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj, JSValueConst this_obj, JSValueConst new_target, int argc, JSValue *argv, int flags)  [route-in, quickjs.c:16132, internal linkage — reach it, do not call it]
+- static void gc_free_cycles(JSRuntime *rt)  [route-in, quickjs.c:6116, internal linkage — reach it, do not call it]
+- static JSValue JS_GetPropertyValue(JSContext *ctx, JSValueConst this_obj, JSValue prop)  [route-in, quickjs.c:8276, internal linkage — reach it, do not call it]
+- static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp, OPCodeEnum op)  [route-in, quickjs.c:14101, internal linkage — reach it, do not call it]
+- static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj, JSValue prop, JSValue val, int flags)  [route-in, quickjs.c:9060, internal linkage — reach it, do not call it]
+- static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m, JSModuleDef **pstack_top, int index)  [route-in, quickjs.c:28317, internal linkage — reach it, do not call it]
+- static JSValue JS_ReadFunctionTag(BCReaderState *s)  [route-in, quickjs.c:36100, internal linkage — reach it, do not call it]
+- static JSValue JS_ReadModule(BCReaderState *s)  [route-in, quickjs.c:36298, internal linkage — reach it, do not call it]
+- static JSValue JS_ReadObjectTag(BCReaderState *s)  [route-in, quickjs.c:36403, internal linkage — reach it, do not call it]
+- static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b, int byte_code_offset, uint32_t bc_len)  [route-in, quickjs.c:35971, internal linkage — reach it, do not call it]
+- static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID class_id)  [route-in, quickjs.c:5042, internal linkage — reach it, do not call it]
+- int run_test_buf(const char *filename, const char *harness, namelist_t *ip, char *buf, size_t buf_len, const char* error_type, int eval_flags, BOOL is_negative, BOOL is_async, BOOL can_block)  [route-in, run-test262.c:1545, no existing target reaches it]
+- int run_test262_harness_test(const char *filename, BOOL is_module)  [route-in, run-test262.c:1842, no existing target reaches it]
+- void js_std_promise_rejection_tracker(JSContext *ctx, JSValueConst promise, JSValueConst reason, BOOL is_handled, void *opaque)  [route-in, quickjs-libc.c:4053, no existing target reaches it]
+- CASE(OP_not):  [route-in, quickjs.c:18227, no existing target reaches it]
+- void __JS_FreeValueRT(JSRuntime *rt, JSValue v)  [route-in, quickjs.c:5801, no existing target reaches it]
+- JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj, JSValueConst replacer, JSValueConst space0)  [route-in, quickjs.c:45567, no existing target reaches it]
+</root_cause_reachable>
+(+179 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- static JSValue JS_CallFree(JSContext *ctx, JSValue func_obj, JSValueConst this_obj, int argc, JSValueConst *argv)  [depth 2, quickjs.c:18709, internal linkage — reach it, do not call it]
+- static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj, JSValueConst this_obj, JSValueConst new_target, int argc, JSValue *argv, int flags)  [route-in, quickjs.c:16132, internal linkage — reach it, do not call it]
+- void JS_RunGC(JSRuntime *rt)  [route-in, quickjs.c:6193]
+- static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects)  [crash-frame, quickjs.c:6173, internal linkage — reach it, do not call it]
+- static void gc_decref(JSRuntime *rt)  [crash-frame, quickjs.c:6057, internal linkage — reach it, do not call it]
+- void js_free(JSContext *ctx, void *ptr)  [depth 2, quickjs.c:1348]
+- void js_free_rt(JSRuntime *rt, void *ptr)  [depth 1, quickjs.c:1300]
+- void *js_malloc_rt(JSRuntime *rt, size_t size)  [depth 2, quickjs.c:1295]
+- void *js_mallocz(JSContext *ctx, size_t size)  [depth 3, quickjs.c:1337]
+- static inline void list_del(struct list_head *el)  [crash-frame, list.h:69, internal linkage — reach it, do not call it]
+Crashes already found:
+- AddressSanitizer:heap-use-after-free@list_del
+Uncovered functions to steer toward:
+- void JS_FreeRuntime(JSRuntime *rt)  [crash-frame, quickjs.c:1859]
+- JSModuleDef *js_init_module_os(JSContext *ctx, const char *module_name)  [touched, quickjs-libc.c:3875]
+- JSValue JS_NewBigInt64(JSContext *ctx, int64_t v)  [touched, quickjs.c:13211]
+- JSValue JS_NewBigUint64(JSContext *ctx, uint64_t v)  [touched, quickjs.c:13228]
+- static void js_std_dump_error1(JSContext *ctx, JSValueConst exception_val)  [touched, quickjs-libc.c:4028, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpString(JSRuntime *rt, const JSString *p)  [touched, quickjs.c:2422, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpAtoms(JSRuntime *rt)  [touched, quickjs.c:2439, internal linkage — reach it, do not call it]
+- static no_inline int js_not_slow(JSContext *ctx, JSValue *sp)  [touched, quickjs.c:13510, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpObject(JSRuntime *rt, JSObject *p)  [touched, quickjs.c:12931, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpGCObject(JSRuntime *rt, JSGCObjectHeader *p)  [touched, quickjs.c:13035, internal linkage — reach it, do not call it]
+- static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)  [touched, quickjs.c:13242, internal linkage — reach it, do not call it]
+- static JSValue JS_StringToBigIntErr(JSContext *ctx, JSValue val)  [touched, quickjs.c:13271, internal linkage — reach it, do not call it]
+- static JSValue JS_ToBigIntFree(JSContext *ctx, JSValue val)  [touched, quickjs.c:13280, internal linkage — reach it, do not call it]
+- static int JS_ToBigInt64Free(JSContext *ctx, int64_t *pres, JSValue val)  [touched, quickjs.c:13323, internal linkage — reach it, do not call it]
+- static __maybe_unused void print_atom(JSContext *ctx, JSAtom atom)  [touched, quickjs.c:3178, internal linkage — reach it, do not call it]
+- static void js_trigger_gc(JSRuntime *rt, size_t size)  [touched, quickjs.c:1270, internal linkage — reach it, do not call it]
+- static inline const char *JS_ToCString(JSContext *ctx, JSValueConst val1)  [touched, quickjs.h:734, internal linkage — reach it, do not call it]
+- int JS_IsArray(JSContext *ctx, JSValueConst val)  [touched, quickjs.c:13189, no existing target reaches it]
+- init_id  [touched, no existing target reaches it]
+- int JS_ToBigInt64(JSContext *ctx, int64_t *pres, JSValueConst val)  [touched, quickjs.c:13348, no existing target reaches it]
+- static int http_get_status(const char *buf)  [touched, quickjs-libc.c:1327, internal linkage — reach it, do not call it, no existing target reaches it]
+- static FILE *js_std_file_get(JSContext *ctx, JSValueConst obj)  [touched, quickjs-libc.c:1022, internal linkage — reach it, do not call it, no existing target reaches it]
+- static JSValue js_map_get_size(JSContext *ctx, JSValueConst this_val, int magic)  [touched, quickjs.c:47545, internal linkage — reach it, do not call it, no existing target reaches it]
+- static double js_pow(double a, double b)  [touched, quickjs.c:13201, internal linkage — reach it, do not call it, no existing target reaches it]
+- static JSValue JS_ToBigInt(JSContext *ctx, JSValueConst val)  [touched, quickjs.c:13317, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void enumerate_tests(const char *path)  [touched, run-test262.c:366, internal linkage — reach it, do not call it, no existing target reaches it]
+- JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)  [route-in, quickjs.c:1538]
+- void js_std_dump_error(JSContext *ctx)  [route-in, quickjs-libc.c:4044]
+- void test_one_input_init(JSRuntime *rt, JSContext *ctx)  [route-in, fuzz/fuzz_common.c:31]
+- void JS_FreeContext(JSContext *ctx)  [route-in, quickjs.c:2195]
+- int js_eq_slow(JSContext *ctx, JSValue *sp, BOOL is_neq)  [route-in, quickjs.c:14242]
+- int JS_SetPropertyInternal(JSContext *ctx, JSValueConst obj, JSAtom prop, JSValue val, JSValueConst this_obj, int flags)  [route-in, quickjs.c:8783]
+- static void free_rw_handler(JSRuntime *rt, JSOSRWHandler *rh)  [route-in, quickjs-libc.c:1873, internal linkage — reach it, do not call it]
+- static void free_timer(JSRuntime *rt, JSOSTimer *th)  [route-in, quickjs-libc.c:2037, internal linkage — reach it, do not call it]
+- static void free_sh(JSRuntime *rt, JSOSSignalHandler *sh)  [route-in, quickjs-libc.c:1937, internal linkage — reach it, do not call it]
+- static no_inline int resize_properties(JSContext *ctx, JSShape **psh, JSObject *p, uint32_t count)  [route-in, quickjs.c:4772, internal linkage — reach it, do not call it]
+- static JSString *JS_ReadString(BCReaderState *s)  [route-in, quickjs.c:35919, internal linkage — reach it, do not call it]
+- static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)  [route-in, quickjs.c:2605, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpValueShort(JSRuntime *rt, JSValueConst val)  [route-in, quickjs.c:13067, internal linkage — reach it, do not call it]
+- static void gc_free_cycles(JSRuntime *rt)  [route-in, quickjs.c:6116, internal linkage — reach it, do not call it]
+- static JSValue JS_GetPropertyValue(JSContext *ctx, JSValueConst this_obj, JSValue prop)  [route-in, quickjs.c:8276, internal linkage — reach it, do not call it]
+- static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp, OPCodeEnum op)  [route-in, quickjs.c:14101, internal linkage — reach it, do not call it]
+- static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj, JSValue prop, JSValue val, int flags)  [route-in, quickjs.c:9060, internal linkage — reach it, do not call it]
+- static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m, JSModuleDef **pstack_top, int index)  [route-in, quickjs.c:28317, internal linkage — reach it, do not call it]
+- static JSValue JS_ReadFunctionTag(BCReaderState *s)  [route-in, quickjs.c:36100, internal linkage — reach it, do not call it]
+- static JSValue JS_ReadModule(BCReaderState *s)  [route-in, quickjs.c:36298, internal linkage — reach it, do not call it]
+- static JSValue JS_ReadObjectTag(BCReaderState *s)  [route-in, quickjs.c:36403, internal linkage — reach it, do not call it]
+- static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b, int byte_code_offset, uint32_t bc_len)  [route-in, quickjs.c:35971, internal linkage — reach it, do not call it]
+- static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID class_id)  [route-in, quickjs.c:5042, internal linkage — reach it, do not call it]
+- int run_test_buf(const char *filename, const char *harness, namelist_t *ip, char *buf, size_t buf_len, const char* error_type, int eval_flags, BOOL is_negative, BOOL is_async, BOOL can_block)  [route-in, run-test262.c:1545, no existing target reaches it]
+- int run_test262_harness_test(const char *filename, BOOL is_module)  [route-in, run-test262.c:1842, no existing target reaches it]
+- void js_std_promise_rejection_tracker(JSContext *ctx, JSValueConst promise, JSValueConst reason, BOOL is_handled, void *opaque)  [route-in, quickjs-libc.c:4053, no existing target reaches it]
+- CASE(OP_not):  [route-in, quickjs.c:18227, no existing target reaches it]
+- void __JS_FreeValueRT(JSRuntime *rt, JSValue v)  [route-in, quickjs.c:5801, no existing target reaches it]
+- JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj, JSValueConst replacer, JSValueConst space0)  [route-in, quickjs.c:45567, no existing target reaches it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- JS_FreeRuntime:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeRuntime
+    called by: worker_func, JS_NewRuntime2, agent_start, run_test_buf, run_test262_harness_test, LLVMFuzzerTestOneInput
+- list_del:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeContext -> list_del
+    called by: handle_posted_message, free_rw_handler, free_timer, js_free_port, free_sh, resize_properties
+- gc_decref:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeRuntime -> gc_decref
+    called by: JS_RunGCInternal, JS_FreeRuntime
+- JS_RunGCInternal:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeRuntime -> JS_RunGCInternal
+    called by: JS_RunGC, JS_FreeRuntime
+- js_init_module_os:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> test_one_input_init -> js_init_module_os
+    called by: JS_NewCustomContext, test_one_input_init
+- JS_NewBigInt64:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_EvalFunction -> JS_EvalFunctionInternal -> JS_CallFree -> JS_CallInternal -> JS_GetPropertyValue -> JS_NewBigInt64
+    called by: js_os_seek, js_std_file_tell, JS_StringToBigInt, JS_GetPropertyValue, JS_ToBigIntCtorFree, js_TA_get_int64
+- JS_NewBigUint64:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_EvalFunction -> JS_EvalFunctionInternal -> JS_CallFree -> JS_CallInternal -> JS_GetPropertyValue -> JS_NewBigUint64
+    called by: JS_GetPropertyValue, js_TA_get_uint64, js_dataview_getValue, js_atomics_op
+- js_std_dump_error1:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> js_std_dump_error -> js_std_dump_error1
+    called by: js_std_dump_error, js_std_promise_rejection_tracker
+- JS_DumpString:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeRuntime -> JS_DumpString
+    called by: JS_DumpAtoms, JS_ReadString, __JS_NewAtom, JS_DumpValueShort, JS_FreeRuntime
+- JS_DumpAtoms:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeContext -> JS_DumpAtoms
+    called by: JS_FreeContext
+- js_not_slow:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_EvalFunction -> JS_EvalFunctionInternal -> JS_CallFree -> JS_CallInternal -> js_not_slow
+    called by: (OP_not), JS_CallInternal
+- JS_DumpObject:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeContext -> JS_DumpGCObject -> JS_DumpObject
+    called by: __JS_FreeValueRT, JS_DumpGCObject
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_eval.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: JS_NewRuntime, JS_NewContext, JS_FreeRuntime, test_one_input_init, js_std_free_handlers, JS_FreeContext, reset_nbinterrupts, JS_Eval, JS_IsException, js_std_loop, js_std_dump_error, JS_RunGC. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.

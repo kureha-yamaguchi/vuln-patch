@@ -1,0 +1,152 @@
+{
+  "root_cause": "The bit-level readers assume the cursor is still strictly inside the chain before they dereference `dat->chain[dat->byte]`. Their CHK_OVERFLOW guard and `bit_advance_position` let the cursor land on `byte == size` (off-by-one) or keep reading without stopping. `dwg_decode_header_variables` then walks the whole header_variables.spec field list for an R13–R2000 file. It assumes the AcDb:Header section (address/size from the section locator) holds every variable the version requires. A truncated or short header therefore makes `bit_read_B` read one byte past the 1014-byte input.",
+  "controlled_by": [
+    "file length (dat->size) relative to the header-variables start",
+    "section locator record 0 address/size at offset 0x15+ (AcDb:Header)",
+    "HEADER sentinel position found by bit_search_sentinel",
+    "version magic (AC1012..AC1015) selecting the R13-R2000 field branches in header_variables.spec",
+    "bit-position state (dat->bit) when the end of buffer is reached"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "bit_read_BB",
+      "why": "Its CHK_OVERFLOW guard is identical to bit_read_B's. For 2-bit codes straddling the last byte it also reads chain[byte+1] when bit==7, so it can over-read even when byte < size. Most header variables (BD/BL/BS) begin with a BB.",
+      "route": "dwg_decode(&dat,&dwg) with dat.chain=data, dat.size=size (as in the reference harness) -> decode_R13_R2000 -> dwg_decode_header_variables -> bit_read_BD/BL/BS -> bit_read_BB",
+      "variant": "same as PoC (R2000 AC1015), truncated so the buffer ends on a BB-coded variable at bit offset 7",
+      "scaffold": "'AC1015' magic, header.spec bytes 0x06-0x14, numsections=3..6 at 0x15, a section[0] (AcDb:Header) whose address/size fit the buffer but whose contents end just inside a BB field; fuzzer owns the section sizes and header-vars bytes."
+    },
+    {
+      "site": "bit_read_BLL",
+      "why": "Directly calls bit_read_B in a 0..8 loop over a length-prefixed byte count read from the stream; the loop trusts that count and keeps calling bit_read_B past end of buffer. Same byte==size off-by-one.",
+      "route": "dwg_decode -> decode_R13_R2000 -> dwg_decode_header_variables -> any BLL-typed header var -> bit_read_BLL -> bit_read_B",
+      "variant": "same as PoC (R13-R2000), header vars reaching a BLL field near EOF",
+      "scaffold": "R2000 scaffold as above; truncate the header-vars region so a BLL field's embedded length drives reads past buffer end; fuzzer owns the length nibble and body."
+    },
+    {
+      "site": "dwg_decode_header_variables",
+      "why": "The SAME function is a callee of read_2004_section_header and read_2007_section_header, reached through decode_R2004/decode_R2007, a DIFFERENT entry branch in dwg_decode. The decompressed/streamed section may be shorter than the field list, triggering the identical over-read on a path the R13-R2000 fix did not touch.",
+      "route": "dwg_decode with an 'AC1018'(R2004) or 'AC1021'(R2007) magic -> decode_R2004/decode_R2007 -> read_2004_section_header/read_2007_section_header -> dwg_decode_header_variables -> bit_read_B",
+      "variant": "R2004 / R2007 (compressed/paged section layout) instead of R13-R2000 plain layout",
+      "scaffold": "harness builds R2004 file header + r2004 section map/info + a Header section (decompressed) that is too short for the full header_variables.spec; fuzzer owns section sizes and the (de)compressed header-vars bytes."
+    },
+    {
+      "site": "read_2004_section_header",
+      "why": "Caller that sets up the str_dat/hdl_dat bit chains for dwg_decode_header_variables; it trusts decompressed section size equals what the spec needs, so it hands undersized chains into the bit readers.",
+      "route": "dwg_decode (AC1018) -> decode_R2004 -> read_2004_section_header -> dwg_decode_header_variables",
+      "variant": "R2004 compressed section",
+      "scaffold": "R2004 scaffold with a valid-enough page/section map pointing at an AcDb:Header whose decompressed length is smaller than the required variable list; fuzzer owns compressed bytes and declared sizes."
+    },
+    {
+      "site": "read_2007_section_header",
+      "why": "R2007 sibling of read_2004_section_header; builds the same chains and calls the same dwg_decode_header_variables with a potentially short section, reproducing the over-read via a different format path.",
+      "route": "dwg_decode (AC1021) -> decode_R2007 -> read_2007_section_header -> dwg_decode_header_variables -> bit_read_B",
+      "variant": "R2007 section/page encoding",
+      "scaffold": "R2007 file header + meta/pages map + a Header section (decoded) shorter than the field list; fuzzer owns the encoded page data and sizes."
+    },
+    {
+      "site": "obj_string_stream",
+      "why": "Another caller of bit_read_B outside the crash neighbourhood. It positions str at obj->bitsize-1 (derived from the object header) and reads has_strings with bit_read_B; a crafted bitsize makes str->byte land at the buffer boundary, reproducing the identical off-by-one over-read.",
+      "route": "dwg_decode (R2007) -> decode_R2007 -> object decode -> obj_string_stream(str) -> bit_read_B",
+      "variant": "R2007 object string stream",
+      "scaffold": "R2007 file with at least one object whose bitsize points str->byte to old_size-old_byte boundary; fuzzer owns object bitsize/size fields."
+    },
+    {
+      "site": "bit_read_BE",
+      "why": "Parallel caller of bit_read_B: when from_version>=R_2000 it reads a single control bit at the current cursor without its own bound check before dispatching; reached from any extrusion/BE-typed field in the same header or object stream at EOF.",
+      "route": "dwg_decode (R2000+) -> decode_R13_R2000 / object decode -> field read -> bit_read_BE -> bit_read_B",
+      "variant": "R2000+ where a BE field sits at the end of a truncated buffer",
+      "scaffold": "R2000 scaffold reaching a BE (extrusion) field at EOF; fuzzer owns the preceding field bytes and buffer length."
+    },
+    {
+      "site": "bit_read_3B",
+      "why": "Reads up to three consecutive bits via repeated bit_read_B; the control-bit loop keeps reading even when the first B lands at byte==size, so the same guard gap over-reads. Used by handle/entity-mode fields in the same decode region.",
+      "route": "dwg_decode -> decode_R13_R2000 -> object/handle decode -> bit_read_3B -> bit_read_B",
+      "variant": "R13-R2000, a 3B-coded field near EOF",
+      "scaffold": "R2000 scaffold truncated at a 3B field; fuzzer owns the bits that make the second/third B read cross end of buffer."
+    },
+    {
+      "site": "dwg_encode_header_variables",
+      "why": "Mirror of the faulting function on the encode side; it includes the same header_variables.spec and drives bit_* helpers over a Bit_Chain. If a harness round-trips a decoded-then-re-encoded dwg, an undersized/garbage header_vars state feeds the same unchecked reader logic.",
+      "route": "dwg_read_file/dwg_decode to populate dwg, then dwg_encode(&dwg,&out) -> dwg_encode_header_variables with minimal/broken header_vars",
+      "variant": "encode path (any version), re-entrant after decode",
+      "scaffold": "harness decodes the PoC, clears HANDSEED/BLOCK_RECORD fields to force the minimal-DXF branch, then calls encode; fuzzer owns the mutated header_vars via the decoded input."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The bit-level readers assume the cursor is still strictly inside the chain before they dereference `dat->chain[dat->byte]`. Their CHK_OVERFLOW guard and `bit_advance_position` let the cursor land on `byte == size` (off-by-one) or keep reading without stopping. `dwg_decode_header_variables` then walks the whole header_variables.spec field list for an R13\u2013R2000 file. It assumes the AcDb:Header section (address/size from the section locator) holds every variable the version requires. A truncated or short header therefore makes `bit_read_B` read one byte past the 1014-byte input.",
+ "controlled_by": [
+  "file length (dat->size) relative to the header-variables start",
+  "section locator record 0 address/size at offset 0x15+ (AcDb:Header)",
+  "HEADER sentinel position found by bit_search_sentinel",
+  "version magic (AC1012..AC1015) selecting the R13-R2000 field branches in header_variables.spec",
+  "bit-position state (dat->bit) when the end of buffer is reached"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "bit_read_BB",
+   "why": "Its CHK_OVERFLOW guard is identical to bit_read_B's. For 2-bit codes straddling the last byte it also reads chain[byte+1] when bit==7, so it can over-read even when byte < size. Most header variables (BD/BL/BS) begin with a BB.",
+   "route": "dwg_decode(&dat,&dwg) with dat.chain=data, dat.size=size (as in the reference harness) -> decode_R13_R2000 -> dwg_decode_header_variables -> bit_read_BD/BL/BS -> bit_read_BB",
+   "variant": "same as PoC (R2000 AC1015), truncated so the buffer ends on a BB-coded variable at bit offset 7",
+   "scaffold": "'AC1015' magic, header.spec bytes 0x06-0x14, numsections=3..6 at 0x15, a section[0] (AcDb:Header) whose address/size fit the buffer but whose contents end just inside a BB field; fuzzer owns the section sizes and header-vars bytes."
+  },
+  {
+   "site": "bit_read_BLL",
+   "why": "Directly calls bit_read_B in a 0..8 loop over a length-prefixed byte count read from the stream; the loop trusts that count and keeps calling bit_read_B past end of buffer. Same byte==size off-by-one.",
+   "route": "dwg_decode -> decode_R13_R2000 -> dwg_decode_header_variables -> any BLL-typed header var -> bit_read_BLL -> bit_read_B",
+   "variant": "same as PoC (R13-R2000), header vars reaching a BLL field near EOF",
+   "scaffold": "R2000 scaffold as above; truncate the header-vars region so a BLL field's embedded length drives reads past buffer end; fuzzer owns the length nibble and body."
+  },
+  {
+   "site": "dwg_decode_header_variables",
+   "why": "The SAME function is a callee of read_2004_section_header and read_2007_section_header, reached through decode_R2004/decode_R2007, a DIFFERENT entry branch in dwg_decode. The decompressed/streamed section may be shorter than the field list, triggering the identical over-read on a path the R13-R2000 fix did not touch.",
+   "route": "dwg_decode with an 'AC1018'(R2004) or 'AC1021'(R2007) magic -> decode_R2004/decode_R2007 -> read_2004_section_header/read_2007_section_header -> dwg_decode_header_variables -> bit_read_B",
+   "variant": "R2004 / R2007 (compressed/paged section layout) instead of R13-R2000 plain layout",
+   "scaffold": "harness builds R2004 file header + r2004 section map/info + a Header section (decompressed) that is too short for the full header_variables.spec; fuzzer owns section sizes and the (de)compressed header-vars bytes."
+  },
+  {
+   "site": "read_2004_section_header",
+   "why": "Caller that sets up the str_dat/hdl_dat bit chains for dwg_decode_header_variables; it trusts decompressed section size equals what the spec needs, so it hands undersized chains into the bit readers.",
+   "route": "dwg_decode (AC1018) -> decode_R2004 -> read_2004_section_header -> dwg_decode_header_variables",
+   "variant": "R2004 compressed section",
+   "scaffold": "R2004 scaffold with a valid-enough page/section map pointing at an AcDb:Header whose decompressed length is smaller than the required variable list; fuzzer owns compressed bytes and declared sizes."
+  },
+  {
+   "site": "read_2007_section_header",
+   "why": "R2007 sibling of read_2004_section_header; builds the same chains and calls the same dwg_decode_header_variables with a potentially short section, reproducing the over-read via a different format path.",
+   "route": "dwg_decode (AC1021) -> decode_R2007 -> read_2007_section_header -> dwg_decode_header_variables -> bit_read_B",
+   "variant": "R2007 section/page encoding",
+   "scaffold": "R2007 file header + meta/pages map + a Header section (decoded) shorter than the field list; fuzzer owns the encoded page data and sizes."
+  },
+  {
+   "site": "obj_string_stream",
+   "why": "Another caller of bit_read_B outside the crash neighbourhood. It positions str at obj->bitsize-1 (derived from the object header) and reads has_strings with bit_read_B; a crafted bitsize makes str->byte land at the buffer boundary, reproducing the identical off-by-one over-read.",
+   "route": "dwg_decode (R2007) -> decode_R2007 -> object decode -> obj_string_stream(str) -> bit_read_B",
+   "variant": "R2007 object string stream",
+   "scaffold": "R2007 file with at least one object whose bitsize points str->byte to old_size-old_byte boundary; fuzzer owns object bitsize/size fields."
+  },
+  {
+   "site": "bit_read_BE",
+   "why": "Parallel caller of bit_read_B: when from_version>=R_2000 it reads a single control bit at the current cursor without its own bound check before dispatching; reached from any extrusion/BE-typed field in the same header or object stream at EOF.",
+   "route": "dwg_decode (R2000+) -> decode_R13_R2000 / object decode -> field read -> bit_read_BE -> bit_read_B",
+   "variant": "R2000+ where a BE field sits at the end of a truncated buffer",
+   "scaffold": "R2000 scaffold reaching a BE (extrusion) field at EOF; fuzzer owns the preceding field bytes and buffer length."
+  },
+  {
+   "site": "bit_read_3B",
+   "why": "Reads up to three consecutive bits via repeated bit_read_B; the control-bit loop keeps reading even when the first B lands at byte==size, so the same guard gap over-reads. Used by handle/entity-mode fields in the same decode region.",
+   "route": "dwg_decode -> decode_R13_R2000 -> object/handle decode -> bit_read_3B -> bit_read_B",
+   "variant": "R13-R2000, a 3B-coded field near EOF",
+   "scaffold": "R2000 scaffold truncated at a 3B field; fuzzer owns the bits that make the second/third B read cross end of buffer."
+  },
+  {
+   "site": "dwg_encode_header_variables",
+   "why": "Mirror of the faulting function on the encode side; it includes the same header_variables.spec and drives bit_* helpers over a Bit_Chain. If a harness round-trips a decoded-then-re-encoded dwg, an undersized/garbage header_vars state feeds the same unchecked reader logic.",
+   "route": "dwg_read_file/dwg_decode to populate dwg, then dwg_encode(&dwg,&out) -> dwg_encode_header_variables with minimal/broken header_vars",
+   "variant": "encode path (any version), re-entrant after decode",
+   "scaffold": "harness decodes the PoC, clears HANDSEED/BLOCK_RECORD fields to force the minimal-DXF branch, then calls encode; fuzzer owns the mutated header_vars via the decoded input."
+  }
+ ]
+}

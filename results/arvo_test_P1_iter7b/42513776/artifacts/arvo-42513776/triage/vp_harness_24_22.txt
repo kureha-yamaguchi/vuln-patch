@@ -1,0 +1,246 @@
+## Bug A
+
+Project: assimp  (original fuzz target assimp_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 SkipSpacesAndLineEnd  /src/assimp/code/AssetLib/MD5/MD5Parser.h:453
+  #1 Assimp::MD5::MD5Parser::ParseHeader  /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:130
+  #2 Assimp::MD5::MD5Parser::MD5Parser  /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:74
+  #3 Assimp::MD5Importer::LoadMD5MeshFile  /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:355
+  #4 Assimp::MD5Importer::InternReadFile  /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:158
+  #5 Assimp::BaseImporter::ReadFile  /src/assimp/code/Common/BaseImporter.cpp:111
+  #6 Assimp::Importer::ReadFile  /src/assimp/code/Common/Importer.cpp:675
+  #7 Assimp::Importer::ReadFileFromMemory  /src/assimp/code/Common/Importer.cpp:512
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60300000083c at pc 0x0000009a915d bp 0x7fd373dae010 sp 0x7fd373dae008
+READ of size 1 at 0x60300000083c thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x9a915c in SkipSpacesAndLineEnd /src/assimp/code/AssetLib/MD5/MD5Parser.h:436:17
+    #1 0x9a915c in SkipSpacesAndLineEnd /src/assimp/code/AssetLib/MD5/MD5Parser.h:453:16
+    #2 0x9a915c in Assimp::MD5::MD5Parser::ParseHeader() /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:130:5
+    #3 0x9a7dd3 in Assimp::MD5::MD5Parser::MD5Parser(char*, unsigned int) /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:74:5
+    #4 0x99afa0 in Assimp::MD5Importer::LoadMD5MeshFile() /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:355:20
+    #5 0x994027 in Assimp::MD5Importer::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*) /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:158:13
+    #6 0x156344c in Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*) /src/assimp/code/Common/BaseImporter.cpp:111:9
+    #7 0x61cbca in Assimp::Importer::ReadFile(char const*, unsigned int) /src/assimp/code/Common/Importer.cpp:675:30
+    #8 0x61b00c in Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*) /src/assimp/code/Common/Importer.cpp:512:5
+    #9 0x560312 in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:53:34
+    #10 0x459773 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) cxa_noexception.cpp
+    #11 0x4450d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #12 0x44ab4d in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) cxa_noexception.cpp
+    #13 0x473ac2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #14 0x7fa2924280b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #15 0x4222dd in _start (/out/assimp_fuzzer+0x4222dd)
+
+DEDUP_TOKEN: SkipSpacesAndLineEnd--SkipSpacesAndLineEnd--Assimp::MD5::MD5Parser::ParseHeader()
+0x60300000083c is located 0 bytes to the right of 28-byte region [0x603000000820,0x60300000083c)
+allocated by thread T0 here:
+    #0 0x55dcfd in operator new[](unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:98:3
+
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The MD5 parser assumes the in-memory buffer is NUL-terminated and/or that line-end/space scanning stops within bounds; SkipSpacesAndLineEnd (and the manual `while (!IsLineEnd(*buffer++))` loop in ParseHeader) walks past the end of the heap buffer when the file ends mid-token without a terminating newline, because no bound against fileSize/bufferEnd is enforced.
+  H1: MD5Parser::ParseHeader — The faulting SkipSpacesAndLineEnd is reached from here; the preceding manual loop `while (!IsLineEnd(*buffer++))` also lacks any bufferEnd check and reads past the buffer when the version line has no 
+  H2: MD5Importer::LoadMD5AnimFile — The anim loader constructs the same MD5Parser over a raw buffer and calls ParseHeader, hitting the identical unbounded SkipSpacesAndLineEnd; the non-md5camera default path in InternReadFile calls Load
+  H3: MD5Importer::LoadMD5CameraFile — The camera loader also builds an MD5Parser and runs ParseHeader on an unterminated raw buffer, reaching the same overrun; this is a distinct InternReadFile branch (extension=='md5camera') that the MD5
+  H4: MD5Parser::MD5Parser — The constructor stores buffer/fileSize but never establishes a bufferEnd sentinel used by the Skip* helpers; every section parse after ParseHeader (ParseSection loop) uses the same unbounded scanning 
+  H5: SkipSpacesAndLineEnd — The helper itself is the recursive/self-calling (436 and 453 in the stack) unbounded scanner; any caller that reaches it with buffer at end-of-data overruns. A harness that reaches it via a crafted se
+  H6: AcSkipToNextToken — Parallel sibling in the AC3D loader: it calls SkipSpaces on a raw buffer only logging (not stopping) on EOF, so parsing continues past end-of-data — the same 'scan trusts a terminator that may be abse
+  H7: Discreet3DSImporter::ReadChunk — Parallel sibling in the 3DS loader: it trusts a file-supplied Size field and computes `Size - sizeof(Chunk)` which underflows for small Size, and the remaining-size comparison can be bypassed — the sa
+  H8: Discreet3DSImporter::ParseObjectChunk — Parallel sibling: the CHUNK_OBJBLOCK/CHUNK_BIT_MAP cases scan `while (stream->GetI1()) ++cnt;` over a stream assuming a NUL terminator exists before end-of-data, the same unbounded string scan as the 
+
+## Harness (vp_harness_24)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+
+using namespace Assimp;
+
+// 3DS chunk IDs (from Discreet3DS enum, matching the loader's switch cases)
+static const uint16_t CHUNK_MAIN    = 0x4D4D;
+static const uint16_t CHUNK_OBJMESH = 0x3D3D;
+static const uint16_t CHUNK_OBJBLOCK= 0x4000;
+
+// helper: append little-endian 16/32-bit values
+static void put16(std::vector<uint8_t> &v, uint16_t x) {
+    v.push_back((uint8_t)(x & 0xFF));
+    v.push_back((uint8_t)((x >> 8) & 0xFF));
+}
+static void put32(std::vector<uint8_t> &v, uint32_t x) {
+    v.push_back((uint8_t)(x & 0xFF));
+    v.push_back((uint8_t)((x >> 8) & 0xFF));
+    v.push_back((uint8_t)((x >> 16) & 0xFF));
+    v.push_back((uint8_t)((x >> 24) & 0xFF));
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // Initialise logging once, mirroring the reference harness setup but
+    // only on the first invocation to keep per-input work cheap.
+    static bool inited = false;
+    if (!inited) {
+        aiLogStream stream = aiGetPredefinedLogStream(aiDefaultLogStream_STDOUT, NULL);
+        aiAttachLogStream(&stream);
+        inited = true;
+    }
+
+    // ---------------------------------------------------------------
+    // ANCHOR: feed the raw (data,size) bytes straight to the public
+    // ReadFileFromMemory API, exactly as the reference harness does.
+    // We use pFlags = 0 (no post-processing) to avoid the unrelated
+    // RemoveRedundantMatsProcess ABRT in the post-process stage, so
+    // any crash observed originates in the parsing region itself.
+    // A nullptr hint lets the importer sniff the format, so the
+    // recorded MD5 PoC still routes into the MD5 parser header scan.
+    // ---------------------------------------------------------------
+    {
+        Importer importer;
+        importer.ReadFileFromMemory(data, size, 0, nullptr);
+        // importer owns everything; nothing to free.
+    }
+
+    // ---------------------------------------------------------------
+    // EXPLORE (H8): build a 3DS binary container in-harness that
+    // routes into Discreet3DSImporter::ParseObjectChunk's OBJBLOCK
+    // name-scan. The loop `while (stream->GetI1()) ++cnt;` trusts a
+    // NUL terminator to exist before end-of-data. We carve the chunk
+    // sizes from the fuzz bytes (giving libFuzzer the whole range, no
+    // clamping to safe values) and splice fuzz bytes into the OBJBLOCK
+    // name field so it can run to EOF without a 0 byte.
+    // ---------------------------------------------------------------
+    if (size >= 4) {
+        // Carve controlling fields directly from the fuzz input.
+        // These are the chunk Size fields the loader trusts.
+        uint32_t objblock_size = ((uint32_t)data[0]) | ((uint32_t)data[1] << 8) |
+                                 ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+
+        // The payload (name bytes) is the remainder of the fuzz input.
+        const uint8_t *name = data;
+        size_t name_len = size;
+
+        std::vector<uint8_t> buf;
+        buf.reserve(name_len + 32);
+
+        // --- OBJBLOCK inner chunk, built first so we know its length ---
+        std::vector<uint8_t> objblock;
+        put16(objblock, CHUNK_OBJBLOCK);
+        // placeholder size; patch below. ParseObjectChunk reads the name
+        // from GetPtr() and scans GetI1() until a 0 byte -- we deliberately
+        // supply name bytes with no guaranteed terminator before EOF.
+        size_t objblock_size_pos = objblock.size();
+        put32(objblock, 0); // patched later
+        // Spliced fuzz name bytes (may contain or omit a NUL).
+        for (size_t i = 0; i < name_len; ++i) {
+            objblock.push_back(name[i]);
+        }
+        // Patch OBJBLOCK size: use the fuzz-carved value so the length
+        // field itself is attacker-controlled (no lower-bound clamp).
+        {
+            uint32_t sz = objblock_size; // raw fuzz value
+            objblock[objblock_size_pos + 0] = (uint8_t)(sz & 0xFF);
+            objblock[objblock_size_pos + 1] = (uint8_t)((sz >> 8) & 0xFF);
+            objblock[objblock_size_pos + 2] = (uint8_t)((sz >> 16) & 0xFF);
+            objblock[objblock_size_pos + 3] = (uint8_t)((sz >> 24) & 0xFF);
+        }
+
+        // --- OBJMESH (0x3D3D) wrapping the OBJBLOCK ---
+        std::vector<uint8_t> objmesh;
+        put16(objmesh, CHUNK_OBJMESH);
+        put32(objmesh, (uint32_t)(6 + objblock.size()));
+        objmesh.insert(objmesh.end(), objblock.begin(), objblock.end());
+
+        // --- MAIN (0x4D4D) top-level chunk ---
+        put16(buf, CHUNK_MAIN);
+        put32(buf, (uint32_t)(6 + objmesh.size()));
+        buf.insert(buf.end(), objmesh.begin(), objmesh.end());
+
+        Importer importer3ds;
+        // Hint "3ds" routes straight into the 3DS binary loader so the
+        // fuzzer starts inside the right dialect. pFlags = 0 keeps us out
+        // of the post-processing stage.
+        importer3ds.ReadFileFromMemory(buf.data(), buf.size(), 0, "3ds");
+        // importer owns the scene; nothing to free.
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 7s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@ODDLParser::OpenDDLParser::parseIdentifier(char*,
+Stack (project frames, innermost first):
+  ODDLParser::OpenDDLParser::parseIdentifier  /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:551
+  ODDLParser::OpenDDLParser::parseHeader  /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:268
+  parseNextNode  /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:246
+  ODDLParser::OpenDDLParser::parse  /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:227
+  Assimp::OpenGEX::OpenGEXImporter::InternReadFile  /src/assimp/code/AssetLib/OpenGEX/OpenGEXImporter.cpp:320
+  Assimp::BaseImporter::ReadFile  /src/assimp/code/Common/BaseImporter.cpp:111
+  Assimp::Importer::ReadFile  /src/assimp/code/Common/Importer.cpp:675
+  Assimp::Importer::ReadFileFromMemory  /src/assimp/code/Common/Importer.cpp:512
+
+Sanitizer report:
+```
+==11443==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000239 at pc 0x00000153bb1e bp 0x7fb3afb9a110 sp 0x7fb3afb9a108
+READ of size 1 at 0x602000000239 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x153bb1d in ODDLParser::OpenDDLParser::parseIdentifier(char*, char*, ODDLParser::Text**) /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:551:25
+    #1 0x1539348 in ODDLParser::OpenDDLParser::parseHeader(char*, char*) /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:268:10
+    #2 0x1537ccf in parseNextNode /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:246:10
+    #3 0x1537ccf in ODDLParser::OpenDDLParser::parse() /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:227:19
+    #4 0xb66571 in Assimp::OpenGEX::OpenGEXImporter::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*) /src/assimp/code/AssetLib/OpenGEX/OpenGEXImporter.cpp:320:27
+    #5 0x1565ffc in Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*) /src/assimp/code/Common/BaseImporter.cpp:111:9
+    #6 0x620a7a in Assimp::Importer::ReadFile(char const*, unsigned int) /src/assimp/code/Common/Importer.cpp:675:30
+    #7 0x61eebc in Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*) /src/assimp/code/Common/Importer.cpp:512:5
+    #8 0x56038b in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:53:18
+    #9 0x459773 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) cxa_noexception.cpp
+    #10 0x4450d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #11 0x44ab4d in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) cxa_noexception.cpp
+    #12 0x473ac2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7f0fcbfdc0b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #14 0x4222dd in _start (/out/assimp_fuzzer+0x4222dd)
+
+DEDUP_TOKEN: ODDLParser::OpenDDLParser::parseIdentifier(char*, char*, ODDLParser::Text**)--ODDLParser::OpenDDLParser::parseHeader(char*, char*)--parseNextNode
+0x602000000239 is located 0 bytes to the right of 9-byte region [0x602000000230,0x602000000239)
+allocated by thread T0 here:
+    #0 0x55dbed in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:95:3
+    #1 0x66cd15 in __libcpp_operator_new<unsigned long> /usr/local/bin/../include/c++/v1/new:235:10
+    #2 0x66cd15 in __libcpp_allocate /usr/local/bin/../include/c++/v1/new:261:10
+    #3 0x66cd15 in allocate /usr/local/bin/../include/c++/v1/__memory/allocator.h:105:38
+    #4 0x66cd15 in allocate /usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:262:20
+    #5 0x66cd15 in __split_buffer /usr/local/bin/../include/c++/v1/__split_buffer:306:29
+    #6 0x66cd15 in std::__1::vector<char, std::__1::allocator<char> >::__append(unsigned long) /usr/local/bin/../include/c++/v1/vector:1115:53
+    #7 0x153633f in resize /usr/local/bin/../include/c++/v1/vector:2046:15
+    #8 0x153633f in ODDLParser::OpenDDLParser::setBuffer(char const*, unsigned long) /src/assimp/contrib/openddlparser/code/OpenDDLParser.cpp:168:14
+    #9 0xb66569 in Assimp::OpenGEX::OpenGEXImporter::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*) /src/assimp/code/AssetLib/OpenGEX/OpenGEXImporter.cpp:319:14
+    #10 0x1565ffc in Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*) /src/assimp/code/Common/BaseImporter.cpp:111:9
+    #11 0x620a7a in Assimp::Importer::ReadFile(char const*, unsigned int) /src/assimp/code/Common/Importer.cpp:
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.85, "reason": "The overflow is in the OpenDDL/OpenGEX parser (OpenDDLParser::parseIdentifier via OpenGEXImporter::InternReadFile), reached because the harness's raw ReadFileFromMemory call lets format sniffing pick a different importer. None of A's MD5Parser/MD5Importer stack functions are involved, so although it is a similar unbounded-scan read, it is a separate defect in a different format and component."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.85,
+ "reason": "The overflow is in the OpenDDL/OpenGEX parser (OpenDDLParser::parseIdentifier via OpenGEXImporter::InternReadFile), reached because the harness's raw ReadFileFromMemory call lets format sniffing pick a different importer. None of A's MD5Parser/MD5Importer stack functions are involved, so although it is a similar unbounded-scan read, it is a separate defect in a different format and component.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@ODDLParser::OpenDDLParser::parseIdentifier(char*,",
+ "harness": "vp_harness_24",
+ "how": "found by fuzzing, 7s into a 90s fork-mode screen run"
+}

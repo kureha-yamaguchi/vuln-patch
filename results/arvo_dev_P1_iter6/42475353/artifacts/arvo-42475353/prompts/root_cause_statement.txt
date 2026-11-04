@@ -1,0 +1,136 @@
+{
+  "root_cause": "bin_pe_get_certificate assumes the SECURITY data-directory Size is at least 8, and passes `size - 8` directly as the read length to r_buf_read_at/r_buf_read; when Size is 1..7 the subtraction underflows to a huge size_t that is interpreted as a negative int length, and when Size is 0 it returns early but any 1<=Size<8 yields a negative/giant length. The length field from the PE header is trusted without a lower bound.",
+  "controlled_by": [
+    "PE data_directory[PE_IMAGE_DIRECTORY_ENTRY_SECURITY].Size (certificate table size)",
+    "PE data_directory[PE_IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress",
+    "bin->size (file/buffer size)",
+    "the NT headers / optional header presence so data_directory is populated"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "bin_pe_get_certificate",
+      "why": "This is the PoC's own site but the PE64 build instantiates the same template with PE_() macros; the fix for Pe32 may not cover the Pe64 path which reads the same Size field and does the same `size - 8` subtraction.",
+      "route": "Harness calls r_bin_open_io / r_bin_file_new_from_bytes with a buffer that is a valid PE32+ (PE64) with a SECURITY directory Size between 1 and 7; load_buffer->bin_pe_init->bin_pe_get_certificate reaches r_buf_read_at with underflowed size.",
+      "variant": "PE32+ (PE64, Pe64_r_bin_pe_new_buf) where the PoC is PE32",
+      "scaffold": "MZ header, e_lfanew pointing to 'PE\\0\\0', IMAGE_FILE_HEADER with Machine=0x8664, IMAGE_OPTIONAL_HEADER64 magic 0x20b, DataDirectory[4] (SECURITY) with VirtualAddress<=bin->size and Size in 1..7; fuzzer owns Size and VirtualAddress bytes."
+    },
+    {
+      "site": "Pe32_r_bin_pe_new_buf",
+      "why": "Public PE entry that drives bin_pe_init and thus the unchecked certificate read; a harness hitting this directly exercises the same trusted Size with the PoC's own dialect, confirming whether the fix generalises past the single subtraction.",
+      "route": "Build a RBuffer from (data,size) and call Pe32_r_bin_pe_new_buf directly (or via r_bin_open_io), letting mutations vary the SECURITY directory Size around the 0/8 boundary.",
+      "variant": "same as PoC (PE32)",
+      "scaffold": "MZ + e_lfanew -> 'PE\\0\\0' + IMAGE_FILE_HEADER (Machine=0x14c) + IMAGE_OPTIONAL_HEADER32 (magic 0x10b) + DataDirectory[4] security entry; fuzzer owns Size/VirtualAddress."
+    },
+    {
+      "site": "consume_r",
+      "why": "Another caller of r_buf_read that computes a read length from file-controlled bounds (max/cur) and passes a fixed 16 then uses buf+max+1 without validating that max+1 stays inside the 16-byte buffer; same pattern of trusting a file-derived length/offset to r_buf_read.",
+      "route": "Open a WASM file via r_bin_open_io so bin_wasm parsing calls consume_r with a crafted section whose max is file-controlled.",
+      "variant": "WASM binary",
+      "scaffold": "4-byte '\\0asm' magic + version 0x01000000 + a section id/length LEB that drives consume_r with a large max; fuzzer owns the section length/body."
+    },
+    {
+      "site": "pdb7_parse",
+      "why": "Reads num_root_index_pages derived from file-controlled root_size/page_size and passes `4 * num_root_index_pages` as the r_buf_read length; a negative or huge computed count produces the same negative-size-param into r_buf_read.",
+      "route": "Reach PDB parsing through the pdb public API / r_bin pdb load with a crafted PDB7 header where root_size and page_size produce an out-of-range page count.",
+      "variant": "PDB7 container",
+      "scaffold": "PDB7 signature bytes (PDB7_SIGNATURE) + page_size, alloc_tbl_ptr, num_file_pages, root_size, reserved int fields; fuzzer owns root_size/page_size to control num_root_index_pages."
+    },
+    {
+      "site": "r_bin_dex_new_buf",
+      "why": "Uses dexhdr->strings_size and sizes derived from header fields for calloc/loops, and performs fixed-length r_buf_read of 8/20 after seeking; header size fields trusted from file could feed later unchecked read lengths with the same underflow/overflow class.",
+      "route": "Open a DEX file via r_bin_open_io; load_buffer->r_bin_dex_new_buf parses the header with file-controlled size fields.",
+      "variant": "DEX binary",
+      "scaffold": "'dex\\n' magic + version + 112-byte header with crafted strings_size/strings_offset and data_size fields; fuzzer owns the header size/offset fields."
+    },
+    {
+      "site": "r_sign_is_flirt",
+      "why": "Another caller of r_buf_read with a fixed-size header read; while sizeof-based lengths are safe, flirt_parse (same file) reads length fields from the signature and passes them onward, sharing the trust-the-file-length assumption into r_buf_read.",
+      "route": "Load a FLIRT signature via the sign/flirt public API (r_sign_is_flirt then flirt_parse) with a crafted IDASGN header and node/length fields.",
+      "variant": "IDA FLIRT signature (.sig)",
+      "scaffold": "'IDASGN' magic + version byte + v5/v6/v7 header fields with crafted length fields that flirt_parse feeds to r_buf_read; fuzzer owns the length fields."
+    },
+    {
+      "site": "r_buf_insert_bytes",
+      "why": "Computes `sz - addr` and passes it as r_buf_read length; if addr > sz (caller-controlled) the subtraction underflows to a giant size_t, the same negative-size-param into r_buf_read via a different helper and fix site.",
+      "route": "Reach r_buf_insert_bytes via a write/edit path (e.g. wa/wx io write or r_buf API) with addr beyond current buffer size.",
+      "variant": "buffer-edit path (write mode), any format",
+      "scaffold": "A small backing buffer plus an insert call with addr larger than r_buf_size; fuzzer owns addr and insert length."
+    },
+    {
+      "site": "check_bytes_buf",
+      "why": "Caller of r_buf_read with a fixed 4; benign itself but is the bin_wasm detection entry that gates the WASM path, so a harness exercising it alongside consume_r confirms whether the WASM read-length pattern is guarded at the detection boundary.",
+      "route": "Feed bytes beginning with the WASM magic through r_bin_open_io so check_bytes_buf runs then full wasm parse reaches consume_r.",
+      "variant": "WASM binary",
+      "scaffold": "'\\0asm' 4-byte magic followed by fuzzer-owned section bytes."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "bin_pe_get_certificate assumes the SECURITY data-directory Size is at least 8, and passes `size - 8` directly as the read length to r_buf_read_at/r_buf_read; when Size is 1..7 the subtraction underflows to a huge size_t that is interpreted as a negative int length, and when Size is 0 it returns early but any 1<=Size<8 yields a negative/giant length. The length field from the PE header is trusted without a lower bound.",
+ "controlled_by": [
+  "PE data_directory[PE_IMAGE_DIRECTORY_ENTRY_SECURITY].Size (certificate table size)",
+  "PE data_directory[PE_IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress",
+  "bin->size (file/buffer size)",
+  "the NT headers / optional header presence so data_directory is populated"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "bin_pe_get_certificate",
+   "why": "This is the PoC's own site but the PE64 build instantiates the same template with PE_() macros; the fix for Pe32 may not cover the Pe64 path which reads the same Size field and does the same `size - 8` subtraction.",
+   "route": "Harness calls r_bin_open_io / r_bin_file_new_from_bytes with a buffer that is a valid PE32+ (PE64) with a SECURITY directory Size between 1 and 7; load_buffer->bin_pe_init->bin_pe_get_certificate reaches r_buf_read_at with underflowed size.",
+   "variant": "PE32+ (PE64, Pe64_r_bin_pe_new_buf) where the PoC is PE32",
+   "scaffold": "MZ header, e_lfanew pointing to 'PE\\0\\0', IMAGE_FILE_HEADER with Machine=0x8664, IMAGE_OPTIONAL_HEADER64 magic 0x20b, DataDirectory[4] (SECURITY) with VirtualAddress<=bin->size and Size in 1..7; fuzzer owns Size and VirtualAddress bytes."
+  },
+  {
+   "site": "Pe32_r_bin_pe_new_buf",
+   "why": "Public PE entry that drives bin_pe_init and thus the unchecked certificate read; a harness hitting this directly exercises the same trusted Size with the PoC's own dialect, confirming whether the fix generalises past the single subtraction.",
+   "route": "Build a RBuffer from (data,size) and call Pe32_r_bin_pe_new_buf directly (or via r_bin_open_io), letting mutations vary the SECURITY directory Size around the 0/8 boundary.",
+   "variant": "same as PoC (PE32)",
+   "scaffold": "MZ + e_lfanew -> 'PE\\0\\0' + IMAGE_FILE_HEADER (Machine=0x14c) + IMAGE_OPTIONAL_HEADER32 (magic 0x10b) + DataDirectory[4] security entry; fuzzer owns Size/VirtualAddress."
+  },
+  {
+   "site": "consume_r",
+   "why": "Another caller of r_buf_read that computes a read length from file-controlled bounds (max/cur) and passes a fixed 16 then uses buf+max+1 without validating that max+1 stays inside the 16-byte buffer; same pattern of trusting a file-derived length/offset to r_buf_read.",
+   "route": "Open a WASM file via r_bin_open_io so bin_wasm parsing calls consume_r with a crafted section whose max is file-controlled.",
+   "variant": "WASM binary",
+   "scaffold": "4-byte '\\0asm' magic + version 0x01000000 + a section id/length LEB that drives consume_r with a large max; fuzzer owns the section length/body."
+  },
+  {
+   "site": "pdb7_parse",
+   "why": "Reads num_root_index_pages derived from file-controlled root_size/page_size and passes `4 * num_root_index_pages` as the r_buf_read length; a negative or huge computed count produces the same negative-size-param into r_buf_read.",
+   "route": "Reach PDB parsing through the pdb public API / r_bin pdb load with a crafted PDB7 header where root_size and page_size produce an out-of-range page count.",
+   "variant": "PDB7 container",
+   "scaffold": "PDB7 signature bytes (PDB7_SIGNATURE) + page_size, alloc_tbl_ptr, num_file_pages, root_size, reserved int fields; fuzzer owns root_size/page_size to control num_root_index_pages."
+  },
+  {
+   "site": "r_bin_dex_new_buf",
+   "why": "Uses dexhdr->strings_size and sizes derived from header fields for calloc/loops, and performs fixed-length r_buf_read of 8/20 after seeking; header size fields trusted from file could feed later unchecked read lengths with the same underflow/overflow class.",
+   "route": "Open a DEX file via r_bin_open_io; load_buffer->r_bin_dex_new_buf parses the header with file-controlled size fields.",
+   "variant": "DEX binary",
+   "scaffold": "'dex\\n' magic + version + 112-byte header with crafted strings_size/strings_offset and data_size fields; fuzzer owns the header size/offset fields."
+  },
+  {
+   "site": "r_sign_is_flirt",
+   "why": "Another caller of r_buf_read with a fixed-size header read; while sizeof-based lengths are safe, flirt_parse (same file) reads length fields from the signature and passes them onward, sharing the trust-the-file-length assumption into r_buf_read.",
+   "route": "Load a FLIRT signature via the sign/flirt public API (r_sign_is_flirt then flirt_parse) with a crafted IDASGN header and node/length fields.",
+   "variant": "IDA FLIRT signature (.sig)",
+   "scaffold": "'IDASGN' magic + version byte + v5/v6/v7 header fields with crafted length fields that flirt_parse feeds to r_buf_read; fuzzer owns the length fields."
+  },
+  {
+   "site": "r_buf_insert_bytes",
+   "why": "Computes `sz - addr` and passes it as r_buf_read length; if addr > sz (caller-controlled) the subtraction underflows to a giant size_t, the same negative-size-param into r_buf_read via a different helper and fix site.",
+   "route": "Reach r_buf_insert_bytes via a write/edit path (e.g. wa/wx io write or r_buf API) with addr beyond current buffer size.",
+   "variant": "buffer-edit path (write mode), any format",
+   "scaffold": "A small backing buffer plus an insert call with addr larger than r_buf_size; fuzzer owns addr and insert length."
+  },
+  {
+   "site": "check_bytes_buf",
+   "why": "Caller of r_buf_read with a fixed 4; benign itself but is the bin_wasm detection entry that gates the WASM path, so a harness exercising it alongside consume_r confirms whether the WASM read-length pattern is guarded at the detection boundary.",
+   "route": "Feed bytes beginning with the WASM magic through r_bin_open_io so check_bytes_buf runs then full wasm parse reaches consume_r.",
+   "variant": "WASM binary",
+   "scaffold": "'\\0asm' 4-byte magic followed by fuzzer-owned section bytes."
+  }
+ ]
+}

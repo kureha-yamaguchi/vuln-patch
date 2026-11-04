@@ -1,0 +1,231 @@
+## Bug A
+
+Project: mongoose  (original fuzz target fuzz)
+
+A's crash type: negative-size-param
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 deliver_chunked_chunks  /src/mongoose/src/http.c:998
+  #1 http_cb  /src/mongoose/src/http.c:1062
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: negative-size-param: (size=-2)
+SCARINESS: 10 (negative-size-param)
+    #0 0x52e6ec in __asan_memmove /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:30:3
+    #1 0x58a4fb in deliver_chunked_chunks /src/mongoose/src/http.c:998:5
+    #2 0x58a4fb in http_cb(mg_connection*, int, void*, void*) /src/mongoose/src/http.c:1062:9
+    #3 0x5af7b3 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:112:5
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x429582 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x42ee2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f8a3aa2c082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #9 0x41f74d in _start (/out/fuzz+0x41f74d)
+
+DEDUP_TOKEN: __asan_memmove--deliver_chunked_chunks--http_cb(mg_connection*, int, void*, void*)
+0x61d0000000b1 is located 49 bytes inside of 2048-byte region [0x61d000000080,0x61d000000880)
+allocated by thread T0 here:
+    #0 0x52f18e in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:77:3
+    #1 0x5792c4 in mg_iobuf_resize /src/mongoose/src/iobuf.c:29:15
+    #2 0x5af684 in mg_iobuf_add /src/mongoose/src/iobuf.c:55:3
+    #3 0x5af684 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:111:5
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x429582 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x42ee2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f8a3aa2c082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+
+DEDUP_TOKEN: __interceptor_calloc--mg_iobuf_resize--mg_iobuf_add
+SUMMARY: AddressSanitizer: negat
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): deliver_chunked_chunks assumes `processed` (recovered from c->pfn_data) is <= len and that the chunk framing from getchunk yields non-negative lengths, so that `len - ofs` and the memmove size `dl` stay non-negative; a malformed chunked body makes `len - ofs` or `hlen + processed`/`del` underflow to a huge size_t, which is then passed as a size parameter (negative-size-param).
+  H1: deliver_chunked_chunks — The faulting frame itself; the fix did not change it. The arithmetic `len - ofs`, `hlen + processed`, and memmove size `dl` underflow when getchunk reports a declared chunk size larger than the buffer
+  H2: deliver_normal_chunks — Parallel helper reached from the same http_cb branch for non-chunked bodies; it performs the same `c->recv.len - hlen` subtraction and body length arithmetic and makes the same assumption that hlen <=
+  H3: getchunk — The chunk-size parser hands back pl/dl that deliver_chunked_chunks trusts without bounding against the remaining buffer; a hex size that overflows size_t or exceeds len is the direct source of the neg
+  H4: http_cb — In the MG_EV_CLOSE path it computes hm.body.len = hm.message.len - (hm.body.ptr - hm.message.ptr), assuming body.ptr is within the message; a parse where body.ptr precedes or exceeds message bounds un
+  H5: mg_iobuf_del — Called with `hlen + processed, del` where both operands are attacker-influenced; if processed wraps past recv.len or del underflows, mg_iobuf_del receives a length/offset that exceeds the buffer, the 
+  H6: mg_iobuf_resize — Underlying allocator that received the memory in the crash report; if deliver_chunked_chunks' memmove or subsequent mg_iobuf_add grows the buffer with an underflowed size, resize is asked for a near-S
+  H7: mg_is_chunked — Gatekeeper that decides the chunked path; it assumes Transfer-Encoding matching is well-formed. Case/whitespace variants (PoC uses 'TransfEr-Encoding:chuNked') show it is lenient, so many malformed he
+
+## Harness (vp_harness_19)
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#define MG_ENABLE_SOCKET 0
+#define MG_ENABLE_LOG 0
+#define MG_ENABLE_LINES 1
+#define MG_ENABLE_TCPIP 1
+
+#include "mongoose.c"
+#include "driver_mock.c"
+
+#ifdef __cplusplus
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *, size_t);
+#else
+int LLVMFuzzerTestOneInput(const uint8_t *, size_t);
+#endif
+
+static void ev_handler(struct mg_connection *c, int ev, void *ev_data,
+                       void *fn_data) {
+  // Exercise mg_http_get_header (a region function not yet exercised) on the
+  // delivered message, and trigger serving to drive the region deeper.
+  if (ev == MG_EV_HTTP_MSG || ev == MG_EV_HTTP_CHUNK) {
+    struct mg_http_message *hm = (struct mg_http_message *) ev_data;
+    struct mg_str *h = mg_http_get_header(hm, "Transfer-Encoding");
+    if (h != NULL) {
+      (void) mg_crc32(0, h->ptr, h->len);
+    }
+    // Sanity oracle: a well-formed message must keep body within message.
+    if (hm->body.ptr != NULL && hm->message.ptr != NULL) {
+      // body.ptr should never precede message.ptr for a correct parse.
+      if (hm->body.ptr < hm->message.ptr) {
+        fprintf(stderr, "[oracle:body-before-message] body.ptr < message.ptr\n");
+        abort();
+      }
+    }
+  }
+  (void) fn_data;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  mg_log_set(MG_LL_NONE);
+
+  if (size < 1) return 0;
+
+  // Carve a 1-byte control prefix from the fuzz input; the rest is the HTTP
+  // request payload that flows verbatim into c->recv (keeping the PoC's
+  // bytes-to-API mapping: raw request bytes, no length prefix, no re-encode).
+  uint8_t ctrl = data[0];
+  const uint8_t *payload = data + 1;
+  size_t plen = size - 1;
+
+  struct mg_mgr mgr;
+  mg_mgr_init(&mgr);
+
+  // Create a real listener so we obtain a connection whose c->pfn is http_cb,
+  // WITHOUT invoking mg_connect/mg_resolve (which needs an initialised TCP/IP
+  // interface and caused the previous harness's own SEGV). mg_http_listen does
+  // not resolve/connect in the TCPIP build; it registers a listening conn.
+  struct mg_connection *lc =
+      mg_http_listen(&mgr, "http://localhost:0", ev_handler, NULL);
+
+  if (lc != NULL && plen > 0) {
+    // Fabricate an "accepted" connection by allocating one via the same mgr
+    // machinery the library uses internally for inbound conns. We reuse the
+    // listener connection directly as the data sink: set it up so http_cb is
+    // its protocol handler and feed bytes into its recv buffer.
+    struct mg_connection *c = lc;
+
+    // Ensure the HTTP protocol handler is installed (set by mg_http_listen).
+    // Mark it as an inbound/accepted connection so http_cb takes the request
+    // (not response) branch and can set is_resp.
+    c->is_listening = 0;
+    c->is_accepted = 1;
+    c->is_client = 0;
+    c->is_resp = 0;
+    c->pfn = (mg_event_handler_t) http_cb;
+    c->pfn_data = NULL;
+
+    // Splice the fuzz bytes into the receive buffer as a raw HTTP request.
+    mg_iobuf_add(&c->recv, 0, payload, plen);
+
+    // ROUTE: deliver via MG_EV_CLOSE instead of MG_EV_READ. This takes the
+    // http_cb branch that recomputes hm.body.len from the pointer difference,
+    // then flows into deliver_chunked_chunks / deliver_normal_chunks with that
+    // attacker-shaped body length.
+    if (ctrl & 1) {
+      // First prime parse state with a READ so pfn_data (processed mark) can be
+      // set, then close: exercises multi-event re-entry into the region.
+      c->pfn(c, MG_EV_READ, NULL, NULL);
+    }
+
+    // The main anchored route for H4: the CLOSE path.
+    if (c->recv.buf != NULL && c->recv.len > 0) {
+      c->pfn(c, MG_EV_CLOSE, NULL, NULL);
+    }
+  }
+
+  mg_mgr_free(&mgr);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@mg_iobuf_resize
+Stack (project frames, innermost first):
+  mg_iobuf_resize  /src/mongoose/src/iobuf.c:20
+  mg_iobuf_free  /src/mongoose/src/iobuf.c:74
+  close_conn  /src/mongoose/src/tcpip/tcpip.c:1004
+  mg_mgr_poll  /src/mongoose/src/tcpip/tcpip.c:1034
+  mg_mgr_free  /src/mongoose/src/net.c:228
+
+Sanitizer report:
+```
+==3309==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x611000000148 at pc 0x00000057949e bp 0x7fed7fb11160 sp 0x7fed7fb11158
+READ of size 8 at 0x611000000148 thread T0
+SCARINESS: 33 (8-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x57949d in mg_iobuf_resize /src/mongoose/src/iobuf.c:20:36
+    #1 0x58850d in mg_iobuf_free /src/mongoose/src/iobuf.c:74:3
+    #2 0x58850d in close_conn /src/mongoose/src/tcpip/tcpip.c:1004:3
+    #3 0x58850d in mg_mgr_poll /src/mongoose/src/tcpip/tcpip.c:1034:24
+    #4 0x5af46a in mg_mgr_free /src/mongoose/src/net.c:228:3
+    #5 0x5af46a in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:101:3
+    #6 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #7 0x43d60a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #8 0x43f474 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #9 0x43f6a9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #10 0x42ed0f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #11 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7f3f4d044082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #13 0x41f74d in _start (/out/fuzz+0x41f74d)
+
+DEDUP_TOKEN: mg_iobuf_resize--mg_iobuf_free--close_conn
+0x611000000148 is located 48 bytes to the right of 216-byte region [0x611000000040,0x611000000118)
+allocated by thread T0 here:
+    #0 0x52f18e in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:77:3
+    #1 0x5aecf0 in mg_alloc_conn /src/mongoose/src/net.c:125:32
+    #2 0x5aecf0 in mg_listen /src/mongoose/src/net.c:179:12
+    #3 0x5aecf0 in mg_http_listen /src/mongoose/src/http.c:1114:29
+    #4 0x5aecf0 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:63:7
+    #5 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #6 0x43d60a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #7 0x43f474 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #8 0x43f6a9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #9 0x42ed0f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #10 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7f3f4d044082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+
+DEDUP_TOKEN: __interceptor_calloc--mg_alloc_conn--mg_listen
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/mongoose/src/iobuf.c:20:36 in mg_iobuf_resize
+Shadow bytes around the buggy address:
+  0x0c227fff7fd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c227fff7fe0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c227fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c227fff8000: fa fa fa fa fa fa fa fa 00 00 00 00 00 00 00 00
+  0x0c227fff8010: 00 00 00 00 00 0
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+The crash occurs during `mg_mgr_free` → `close_conn` → `mg_iobuf_free` on a connection the harness obtained via `mg_http_listen` but then misused. The harness reuses the listener connection as a data sink, overwriting its state fields (`is_listening`, `is_accepted`, `pfn`, `pfn_data`) and manually splicing bytes into `c->recv`, which corrupts the library-owned connection object; the read 48 bytes past the 216-byte conn allocation during teardown reflects that corrupted/mishandled struct, not A's chunked-body size arithmetic.
+
+{"relation": "harness_fault", "confidence": 0.85, "reason": "The harness hand-mutates a library-owned listener connection (overwriting state flags, pfn/pfn_data, and injecting recv bytes) rather than driving a real accepted connection, corrupting the conn struct so teardown reads past it; this is API misuse in a teardown path unrelated to A's deliver_chunked_chunks size-underflow."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.85,
+ "reason": "The harness hand-mutates a library-owned listener connection (overwriting state flags, pfn/pfn_data, and injecting recv bytes) rather than driving a real accepted connection, corrupting the conn struct so teardown reads past it; this is API misuse in a teardown path unrelated to A's deliver_chunked_chunks size-underflow.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@mg_iobuf_resize",
+ "harness": "vp_harness_19",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

@@ -1,0 +1,323 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that exercises the code region a security fix touched, to discover a SIBLING bug the fix may have missed. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it.
+
+The security fix under analysis (unified diff):
+```diff
+
+```
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 8 at 0x613000000380 thread T0
+  crash stack (innermost first):
+    #0 mu::ParserBase::ParseCmdCodeBulk(int, int) const  [src/muParserBase.cpp:1242]
+    #1 mu::ParserBase::ParseString() const  [src/muParserBase.cpp:1520]
+  the memory involved was allocated/freed at:
+    #0 allocate  [/usr/local/bin/../include/c++/v1/memory:1789]
+    #1 allocate  [/usr/local/bin/../include/c++/v1/memory:1525]
+    #2 __split_buffer  [/usr/local/bin/../include/c++/v1/__split_buffer:318]
+    #3 std::__1::vector<double, std::__1::allocator<double> >::__append(unsigned long)  [/usr/local/bin/../include/c++/v1/vector:1096]
+    #4 resize  [/usr/local/bin/../include/c++/v1/vector:2027]
+    #5 mu::ParserBase::CreateRPN() const  [src/muParserBase.cpp:1493]
+  the recorded PoC is 280 bytes
+  its first bytes: 28 22 22 29 2c 28 22 20 22 29 2c 28 22 22 29 2c 28 22 22 29 2c 28 22 22 29 2c 28 22 22 29 2c 28 22 20 22 29 2c 28 22 22 29 2c 28 22 20 20 20 20 22 29 2c 28 22 22 29 2c 28 22 20 20 22 29 2c 28  |(""),(" "),(""),(""),(""),(""),(" "),(""),("    "),(""),("  "),(|
+  Build inputs of THIS SHAPE from (data, size) — same magic bytes, same field order, comparable length — and let the fuzzer vary the rest. Do NOT hard-code these bytes: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `mu::ParserBase::ParseCmdCodeBulk` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `mu::ParserBase::ParseCmdCodeBulk` in src/muParserBase.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+	value_type ParserBase::ParseCmdCodeBulk(int nOffset, int nThreadID) const
+	{
+		assert(nThreadID <= s_MaxNumOpenMPThreads);
+
+		// Note: The check for nOffset==0 and nThreadID here is not necessary but 
+		//       brings a minor performance gain when not in bulk mode.
+		value_type* Stack = ((nOffset == 0) && (nThreadID == 0)) ? &m_vStackBuffer[0] : &m_vStackBuffer[nThreadID * (m_vStackBuffer.size() / s_MaxNumOpenMPThreads)];
+		value_type buf;
+		int sidx(0);
+		for (const SToken* pTok = m_vRPN.GetBase(); pTok->Cmd != cmEND; ++pTok)
+		{
+			switch (pTok->Cmd)
+			{
+			// built in binary operators
+			case  cmLE:   --sidx; Stack[sidx] = Stack[sidx] <= Stack[sidx + 1]; continue;
+			case  cmGE:   --sidx; Stack[sidx] = Stack[sidx] >= Stack[sidx + 1]; continue;
+			case  cmNEQ:  --sidx; Stack[sidx] = Stack[sidx] != Stack[sidx + 1]; continue;
+			case  cmEQ:   --sidx; Stack[sidx] = Stack[sidx] == Stack[sidx + 1]; continue;
+			case  cmLT:   --sidx; Stack[sidx] = Stack[sidx] < Stack[sidx + 1];  continue;
+			case  cmGT:   --sidx; Stack[sidx] = Stack[sidx] > Stack[sidx + 1];  continue;
+			case  cmADD:  --sidx; Stack[sidx] += Stack[1 + sidx]; continue;
+			case  cmSUB:  --sidx; Stack[sidx] -= Stack[1 + sidx]; continue;
+			case  cmMUL:  --sidx; Stack[sidx] *= Stack[1 + sidx]; continue;
+			case  cmDIV:  --sidx;
+				Stack[sidx] /= Stack[1 + sidx];
+				continue;
+
+			case  cmPOW:
+				--sidx; Stack[sidx] = MathImpl<value_type>::Pow(Stack[sidx], Stack[1 + sidx]);
+				continue;
+
+			case  cmLAND: --sidx; Stack[sidx] = Stack[sidx] && Stack[sidx + 1]; continue;
+			case  cmLOR:  --sidx; Stack[sidx] = Stack[sidx] || Stack[sidx + 1]; continue;
+
+			case  cmASSIGN:
+				// Bugfix for Bulkmode:
+				// for details see:
+				//    https://groups.google.com/forum/embed/?place=forum/muparser-dev&showsearch=true&showpopout=true&showtabs=false&parenturl=http://muparser.beltoforion.de/mup_forum.html&afterlogin&pli=1#!topic/muparser-dev/szgatgoHTws
+				--sidx; Stack[sidx] = *(pTok->Oprt.ptr + nOffset) = Stack[sidx + 1]; continue;
+				// original code:
+				//--sidx; Stack[sidx] = *pTok->Oprt.ptr = Stack[sidx+1]; continue;
+
+			case  cmIF:
+				if (Stack[sidx--] == 0)
+				{
+					MUP_ASSERT(sidx >= 0);
+					pTok += pTok->Oprt.offset;
+				}
+				continue;
+
+			case  cmELSE:
+				pTok += pTok->Oprt.offset;
+				continue;
+
+			case  cmENDIF:
+				continue;
+
+				// value and variable tokens
+			case  cmVAR:    Stack[++sidx] = *(pTok->Val.ptr + nOffset);  continue;
+			case  cmVAL:    Stack[++sidx] = pTok->Val.data2;  continue;
+
+			case  cmVARPOW2: buf = *(pTok->Val.ptr + nOffset);
+				Stack[++sidx] = buf * buf;
+				continue;
+
+			case  cmVARPOW3: buf = *(pTok->Val.ptr + nOffset);
+				Stack[++sidx] = buf * buf * buf;
+				continue;
+
+			case  cmVARPOW4: buf = *(pTok->Val.ptr + nOffset);
+				Stack[++sidx] = buf * buf * buf * buf;
+				continue;
+
+			case  cmVARMUL:  
+				Stack[++sidx] = *(pTok->Val.ptr + nOffset) * pTok->Val.data + pTok->Val.data2;
+				continue;
+
+				// Next is treatment of numeric functions
+			case  cmFUNC:
+			{
+				int iArgCount = pTok->Fun.argc;
+
+				// switch according to argument count
+				switch (iArgCount)
+				{
+				case 0: sidx += 1; Stack[sidx] = (*(fun_type0)pTok->Fun.ptr)(); continue;
+				case 1:            Stack[sidx] = (*(fun_type1)pTok->Fun.ptr)(Stack[sidx]);   continue;
+				case 2: sidx -= 1; Stack[sidx] = (*(fun_type2)pTok->Fun.ptr)(Stack[sidx], Stack[sidx + 1]); continue;
+				case 3: sidx -= 2; Stack[sidx] = (*(fun_type3)pTok->Fun.ptr)(Stack[sidx], Stack[sidx + 1], Stack[sidx + 2]); continue;
+				case 4: sidx -= 3; Stack[sidx] = (*(fun_type4)pTok->Fun.ptr)(Stack[sidx], Stack[sidx + 1], Stack[sidx + 2], Stack[sidx + 3]); continue;
+				case 5: sidx -= 4; Stack[sidx] = (*(fun_type5)pTok->Fun.ptr)(Stack[sidx], Stack[sidx + 1], Stack[sidx + 2], Stack[sidx + 3], Stack[sidx + 4]); continue;
+				case 6: sidx -= 5; Stack[sidx] = (*(fun_type6)pTok->Fun.ptr)(Stack[sidx], Stack[sidx + 1], Stack[sidx + 2], Stack[sidx + 3], Stack[sidx + 4], Stack[sidx + 5]); continue;
+				case 
+/*...*/
+```
+
+Function `mu::ParserBase::ParseString` in src/muParserBase.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+	value_type ParserBase::ParseString() const
+	{
+		try
+		{
+			CreateRPN();
+
+			if (m_vRPN.GetSize() == 2)
+			{
+				m_pParseFormula = &ParserBase::ParseCmdCodeShort;
+			}
+			else
+			{
+				m_pParseFormula = &ParserBase::ParseCmdCode;
+			}
+			
+			return (this->*m_pParseFormula)();
+		}
+		catch (ParserError& exc)
+		{
+			exc.SetFormula(m_pTokenReader->GetExpr());
+			throw;
+		}
+	}
+```
+
+The include block of set_eval_fuzzer.cc — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdint.h>
+#include <stdio.h>
+#include <iostream>
+#include <string>
+#include "muParser.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead.
+
+REFERENCE HARNESS (set_eval_fuzzer.cc) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+// Copyright 2020 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <stdint.h>
+#include <stdio.h>
+#include <iostream>
+#include <string>
+
+#include "muParser.h"
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  std::string line_string((char *)data, size);
+  try {
+    mu::Parser parser;
+    parser.SetExpr(line_string);
+    parser.Eval();
+  } catch (mu::Parser::exception_type &e) {
+     // Skip logging errors to avoid log spam.
+     // std::cout << e.GetMsg() << std::endl;
+  }
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, the same way it turns bytes into whatever the API wants) and then diverge where it matters: it drives the API generically, and your job is to drive it into the region the fix touched. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- mu::ParserBase::ParseCmdCodeBulk — value_type ParserBase::ParseCmdCodeBulk(int nOffset, int nThreadID) const  [crash-frame, src/muParserBase.cpp:1074, no existing target reaches it]
+- mu::ParserBase::ParseString — value_type ParserBase::ParseString() const  [crash-frame, src/muParserBase.cpp:1505, no existing target reaches it]
+- mu::ParserBase::ParseCmdCode — value_type ParserBase::ParseCmdCode() const  [route-in, src/muParserBase.cpp:1023, no existing target reaches it]
+- mu::ParserByteCode::GetBase — inline const SToken* GetBase() const  [depth 1, include/muParserBytecode.h:137, no existing target reaches it]
+- mu::ParserBase::CreateRPN — void ParserBase::CreateRPN() const  [depth 1, src/muParserBase.cpp:1246, no existing target reaches it]
+- mu::ParserByteCode::GetSize — std::size_t GetSize() const  [depth 1, include/muParserBytecode.h:132, no existing target reaches it]
+- mu::ParserError::ParserError — ParserError::ParserError() :m_strMsg() , m_strFormula() , m_strTok() , m_iPos(-1) , m_iErrc(ecUNDEFINED) , m_ErrMsg(ParserErrorMsg::Instance())  [depth 2, src/muParserError.cpp:113, no existing target reaches it]
+- mu::ParserTokenReader::ReadNextToken — ParserTokenReader::token_type ParserTokenReader::ReadNextToken()  [depth 2, src/muParserTokenReader.cpp:263, no existing target reaches it]
+- mu::ParserToken::SetIdx — void SetIdx(int a_iIdx)  [depth 2, include/muParserToken.h:248, no existing target reaches it]
+- mu::ParserByteCode::AddVar — void ParserByteCode::AddVar(value_type* a_pVar)  [depth 2, src/muParserBytecode.cpp:108, no existing target reaches it]
+- mu::ParserToken::GetVar — TBase* GetVar() const  [depth 2, include/muParserToken.h:366, no existing target reaches it]
+- mu::ParserByteCode::AddVal — void ParserByteCode::AddVal(value_type a_fVal)  [depth 2, src/muParserBytecode.cpp:135, no existing target reaches it]
+- mu::ParserToken::GetVal — TBase GetVal() const  [depth 2, include/muParserToken.h:350, no existing target reaches it]
+- mu::ParserBase::ApplyRemainingOprt — void ParserBase::ApplyRemainingOprt(std::stack<token_type>& stOpt, std::stack<token_type>& stVal) const  [depth 2, src/muParserBase.cpp:974, no existing target reaches it]
+- mu::ParserByteCode::AddIfElse — void ParserByteCode::AddIfElse(ECmdCode a_Oprt)  [depth 2, src/muParserBytecode.cpp:340, no existing target reaches it]
+- mu::ParserBase::ApplyFunc — void ParserBase::ApplyFunc(std::stack<token_type>& a_stOpt, std::stack<token_type>& a_stVal, int a_iArgCount) const  [depth 2, src/muParserBase.cpp:789, no existing target reaches it]
+- mu::ParserBase::GetOprtAssociativity — EOprtAssociativity ParserBase::GetOprtAssociativity(const token_type& a_Tok) const  [depth 2, src/muParserBase.cpp:658, no existing target reaches it]
+- mu::ParserBase::ApplyBinOprt — void ParserBase::ApplyBinOprt(std::stack<token_type>& a_stOpt, std::stack<token_type>& a_stVal) const  [depth 2, src/muParserBase.cpp:927, no existing target reaches it]
+- mu::ParserByteCode::Finalize — void ParserByteCode::Finalize()  [depth 2, src/muParserBytecode.cpp:487, no existing target reaches it]
+- mu::ParserBase::StackDump — void ParserBase::StackDump(const std::stack<token_type>& a_stVal, const std::stack<token_type>& a_stOprt) const  [depth 2, src/muParserBase.cpp:1703, no existing target reaches it]
+- mu::ParserByteCode::AsciiDump — void ParserByteCode::AsciiDump()  [depth 2, src/muParserBytecode.cpp:548, no existing target reaches it]
+- mu::ParserByteCode::GetMaxStackSize — std::size_t ParserByteCode::GetMaxStackSize() const  [depth 2, src/muParserBytecode.cpp:525, no existing target reaches it]
+- mu::ParserBase::ApplyIfElse — void ParserBase::ApplyIfElse(std::stack<token_type>& a_stOpt, std::stack<token_type>& a_stVal) const  [depth 3, src/muParserBase.cpp:879, no existing target reaches it]
+- mu::ParserToken::GetFuncAddr — generic_fun_type GetFuncAddr() const  [depth 3, include/muParserToken.h:339, no existing target reaches it]
+- mu::ParserToken::GetArgCount — int GetArgCount() const  [depth 3, include/muParserToken.h:379, no existing target reaches it]
+- mu::ParserBase::ApplyStrFunc — ParserBase::token_type ParserBase::ApplyStrFunc(const token_type& a_FunTok, const std::vector<token_type>& a_vArg) const  [depth 3, src/muParserBase.cpp:747, no existing target reaches it]
+- mu::ParserByteCode::AddBulkFun — void ParserByteCode::AddBulkFun(generic_fun_type a_pFun, int a_iArgc)  [depth 3, src/muParserBytecode.cpp:448, no existing target reaches it]
+- mu::ParserByteCode::AddFun — void ParserByteCode::AddFun(generic_fun_type a_pFun, int a_iArgc)  [depth 3, src/muParserBytecode.cpp:374, no existing target reaches it]
+- mu::ParserByteCode::AddAssignOp — void ParserByteCode::AddAssignOp(value_type* a_pVar)  [depth 3, src/muParserBytecode.cpp:358, no existing target reaches it]
+- mu::ParserByteCode::AddOp — void ParserByteCode::AddOp(ECmdCode a_Oprt)  [depth 3, src/muParserBytecode.cpp:194, no existing target reaches it]
+- mu::console — inline std::wostream& console()  [depth 3, include/muParserDef.h:98, no existing target reaches it]
+</root_cause_reachable>
+First harness: establish the most direct path from the fuzz entrypoint through the patched code.
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- mu::ParserBase::ParseCmdCodeBulk:
+    called by: mu::ParserBase::ParseCmdCode
+- mu::ParserBase::ParseString:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches mu::ParserBase::ParseCmdCodeBulk, mu::ParserBase::ParseString. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as set_eval_fuzzer.cc and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+1", StrFun1);
+               ^~~~~~~~~~~~~
+                void DefineFun(const string_type& a_strName, T a_pFun, bool a_bAllowOpt = true)
+                     ^
+/src/set_eval_fuzzer.cc:65:16: error: no member named 'DefineStrFunc' in 'mu::Parser'; did you mean 'DefineFun'?
+        parser.DefineStrFunc("s2", StrFun2);
+               ^~~~~~~~~~~~~
+                void DefineFun(const string_type& a_strName, T a_pFun, bool a_bAllowOpt = true)
+                     ^
+/src/set_eval_fuzzer.cc:66:16: error: no member named 'DefineStrFunc' in 'mu::Parser'; did you mean 'DefineFun'?
+        parser.DefineStrFunc("s3", StrFun3);
+               ^~~~~~~~~~~~~
+                void DefineFun(const string_type& a_strName, T a_pFun, bool a_bAllowOpt = true)
+                     ^
+/usr/local/include/muParserBase.h:141:27: error: no matching constructor for initialization of 'mu::ParserCallback'
+                        AddCallback(a_strName, ParserCallback(a_pFun, a_bAllowOpt), m_FunDef, ValidNameChars());
+                                               ^              ~~~~~~~~~~~~~~~~~~~
+In file included from /src/set_eval_fuzzer.cc:9:
+In file included from /usr/local/include/muParser.h:36:
+/usr/local/include/muParserBase.h:141:27: error: no matching constructor for initialization of 'mu::ParserCallback'
+                        AddCallback(a_strName, ParserCallback(a_pFun, a_bAllowOpt), m_FunDef, ValidNameChars());
+                                               ^              ~~~~~~~~~~~~~~~~~~~
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+ol a_bAllowOpt = true)
+                     ^
+/src/set_eval_fuzzer.cc:52:16: error: no member named 'DefineStrFunc' in 'mu::Parser'; did you mean 'DefineFun'?
+        parser.DefineStrFunc(_T("s2"), StrFun2);
+               ^~~~~~~~~~~~~
+                void DefineFun(const string_type& a_strName, T a_pFun, bool a_bAllowOpt = true)
+                     ^
+/src/set_eval_fuzzer.cc:53:16: error: no member named 'DefineStrFunc' in 'mu::Parser'; did you mean 'DefineFun'?
+        parser.DefineStrFunc(_T("s3"), StrFun3);
+               ^~~~~~~~~~~~~
+                void DefineFun(const string_type& a_strName, T a_pFun, bool a_bAllowOpt = true)
+                     ^
+/src/set_eval_fuzzer.cc:79:20: error: no member named 'DefineStrFunc' in 'mu::Parser'; did you mean 'DefineFun'?
+        bulkParser.DefineStrFunc(_T("s1"), StrFun1);
+                   ^~~~~~~~~~~~~
+                void DefineFun(const string_type& a_strName, T a_pFun, bool a_bAllowOpt = true)
+                     ^
+/src/set_eval_fuzzer.cc:80:20: error: no member named 'DefineStrFunc' in 'mu::Parser'; did you mean 'DefineFun'?
+        bulkParser.DefineStrFunc(_T("s2"), StrFun2);
+                   ^~~~~~~~~~~~~
+                void DefineFun(const string_type& a_strName, T a_pFun, bool a_bAllowOpt = true)
+                     ^
+/src/set_eval_fuzzer.cc:81:20: error: no member named 'DefineStrFunc' in 'mu::Parser'; did you mean 'DefineFun'?
+        bulkParser.DefineStrFunc(_T("s3"), StrFun3);
+                   ^~~~~~~~~~~~~

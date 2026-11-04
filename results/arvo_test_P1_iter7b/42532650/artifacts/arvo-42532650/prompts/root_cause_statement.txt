@@ -1,0 +1,134 @@
+{
+  "root_cause": "RTSP_UnpackURL copies the schema prefix of the URL into a fixed 10-byte local buffer (`char schema[10]`) one byte at a time, assuming the text before the first ':' is at most 9 characters; it never bounds the write index `i` against sizeof(schema), so a URL whose scheme (or whatever precedes the first ':') is long overflows the stack buffer.",
+  "controlled_by": [
+    "the source URL string passed to gf_rtsp_session_new / RTSP_UnpackURL (ctx->src)",
+    "the number of characters before the first ':' in the URL (the scheme length)",
+    "the absence of a bound check between loop index i and sizeof(schema)==10"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "RTSP_UnpackURL",
+      "why": "This is the faulting helper, but it has a SECOND public entry point (gf_rtsp_load_service_name per the call graph) that passes a caller-controlled URL into the same unbounded schema[] copy; the fix must harden the function for every caller, so reaching it via the other caller tests whether the bound was actually added in the shared function.",
+      "route": "Build a GPAC filter session and call gf_fs_load_source with an 'rtsp://'/'rtsph://' URL whose scheme part is >9 chars, routed through the RTSP output / service-name path (gf_rtsp_load_service_name) rather than the rtp input filter.",
+      "variant": "RTSP URL reaching gf_rtsp_load_service_name (out_rtsp path) instead of the rtp input filter",
+      "scaffold": "Harness constructs a null-terminated URL string from the fuzz bytes beginning with an rtsp-family scheme token longer than 9 chars followed by ':' and '://host/service'; feed to gf_fs_load_destination/out_rtsp entry. Fuzzer owns the scheme length and body bytes."
+    },
+    {
+      "site": "gf_rtsp_session_new",
+      "why": "Public GF_EXPORT API that forwards its sURL argument straight into RTSP_UnpackURL with stack buffers; any harness that calls it directly with an over-long scheme reproduces the overflow, and it is the narrowest public surface that still exercises the unbounded copy.",
+      "route": "Directly call the public gf_rtsp_session_new(sURL, DefaultPort) with sURL = the fuzz input interpreted as a NUL-terminated C string (same bytes-to-API mapping as the PoC: 'rtsph://:-1.1701...aaaa...').",
+      "variant": "same as PoC",
+      "scaffold": "memcpy fuzz bytes into a heap buffer, NUL-terminate, pass pointer as sURL and a default port; no container needed. Fuzzer owns the entire URL string."
+    },
+    {
+      "site": "rtpin_rtsp_new",
+      "why": "Caller that gf_strdup's session_control and passes it to gf_rtsp_session_new; it also has a second caller (rtpin_add_stream) that supplies a different control URL, so the overflow is reachable through a stream-setup path the PoC never took and that path is not length-checked here.",
+      "route": "Create an RTP input filter and drive it through rtpin_add_stream with a track control URL (from SDP a= control line) whose scheme/prefix exceeds 9 chars, via gf_fs_load_source('sdp://...') feeding an SDP whose control attribute is a long rtsp URL.",
+      "variant": "SDP-driven RTSP control URL (rtpin_add_stream branch) rather than ctx->src",
+      "scaffold": "Harness builds a minimal SDP blob (v=0, m= line, a=control:rtsp...<long scheme>) and loads it as a source so rtpin configures a PID and calls rtpin_add_stream->rtpin_rtsp_new. Fuzzer owns the a=control value."
+    },
+    {
+      "site": "rtpin_initialize",
+      "why": "The crash's own route set ctx->src to the URL; this is the public-filter initialization that forwards ctx->src unmodified to rtpin_rtsp_new, so a harness that loads an 'rtsph://' source directly (not through filelist) reaches the same unbounded copy via a shorter, more deterministic path.",
+      "route": "gf_fs_new + gf_fs_load_source(fs, url, ...) where url is the fuzz bytes as an rtsp-family URL with an over-long scheme; then gf_fs_run to let the rtp input filter initialize.",
+      "variant": "direct rtsp source load (no filelist wrapper)",
+      "scaffold": "Create a non-blocking filter session, pass the fuzz-derived URL string to gf_fs_load_source, run the session once. Fuzzer owns the URL string bytes."
+    },
+    {
+      "site": "gf_fs_load_source_dest_internal",
+      "why": "Central source/dest resolver that builds the URL string eventually handed to the rtp filter; it has multiple public wrappers (gf_fs_load_source, gf_fs_load_destination) and a for_source=FALSE branch, so a destination-side load of an rtsp URL reaches RTSP_UnpackURL through out_rtsp without the length check.",
+      "route": "Call gf_fs_load_destination(fsess, 'rtsp://<long-scheme>...', ...) so the destination path loads the RTSP output filter which later resolves/opens an rtsp URL via gf_rtsp_session_new.",
+      "variant": "destination (for_source=FALSE) rtsp URL",
+      "scaffold": "Build a session, pass the fuzz URL to gf_fs_load_destination, run. Fuzzer owns scheme length and URL body."
+    },
+    {
+      "site": "gf_filter_connect_source",
+      "why": "Public GF_EXPORT entry that concatenates/forwards a url into gf_fs_load_source_dest_internal and thence into the rtp filter; it is called by several unrelated filters (dashdmx, vobsubdmx, cryptfin, jsfilter, out_rtsp) so the over-long-scheme URL can arrive through many front ends none of which bound it before RTSP_UnpackURL.",
+      "route": "Load a parent filter (e.g. a dash or crypt filter) whose manifest/config references an rtsp source URL with a long scheme, so filelist_load_next/dashdmx_load_source calls gf_filter_connect_source with that URL.",
+      "variant": "connect_source via a secondary filter (dashdmx/cryptfin) referencing an rtsp URL",
+      "scaffold": "Harness emits a minimal parent container (e.g. a tiny filelist text or dash MPD) containing a BaseURL/entry of 'rtsp://<long>...'; load it with gf_fs_load_source and run. Fuzzer owns the embedded rtsp URL."
+    },
+    {
+      "site": "rtspout_load_media_service",
+      "why": "Parallel caller of gf_filter_connect_source in the RTSP server/output path; it passes a client-supplied src_url (from an RTSP request) straight into source connection, giving an attacker-reachable route to the same unbounded schema copy that the in_rtp fix would not cover.",
+      "route": "Drive the RTSP output filter with an RTSP SETUP/DESCRIBE whose request URL/src has an over-long scheme, so rtspout_load_media_service -> gf_filter_connect_source -> ... -> RTSP_UnpackURL.",
+      "variant": "RTSP server input (out_rtsp request handling) rather than client input",
+      "scaffold": "Harness builds the out_rtsp filter and feeds a crafted RTSP request buffer with a long-scheme request URI. Fuzzer owns the request URI bytes."
+    },
+    {
+      "site": "jsf_filter_load_filter",
+      "why": "JS binding that passes an arbitrary JS-supplied url string into gf_filter_connect_source with no length vetting; a script/JSON-driven harness can reach RTSP_UnpackURL with an over-long scheme through a completely different front door than the filelist/rtp path.",
+      "route": "Run a QuickJS filter script that calls filter.load_source('rtsp://<long-scheme>...'), which invokes jsf_filter_load_filter -> gf_filter_connect_source.",
+      "variant": "QuickJS (GPAC_HAS_QJS) script-driven source load",
+      "scaffold": "Harness provides a minimal JS filter whose initialize calls the source-load binding with a fuzz-derived url; needs QJS build. Fuzzer owns the url string."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "RTSP_UnpackURL copies the schema prefix of the URL into a fixed 10-byte local buffer (`char schema[10]`) one byte at a time, assuming the text before the first ':' is at most 9 characters; it never bounds the write index `i` against sizeof(schema), so a URL whose scheme (or whatever precedes the first ':') is long overflows the stack buffer.",
+ "controlled_by": [
+  "the source URL string passed to gf_rtsp_session_new / RTSP_UnpackURL (ctx->src)",
+  "the number of characters before the first ':' in the URL (the scheme length)",
+  "the absence of a bound check between loop index i and sizeof(schema)==10"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "RTSP_UnpackURL",
+   "why": "This is the faulting helper, but it has a SECOND public entry point (gf_rtsp_load_service_name per the call graph) that passes a caller-controlled URL into the same unbounded schema[] copy; the fix must harden the function for every caller, so reaching it via the other caller tests whether the bound was actually added in the shared function.",
+   "route": "Build a GPAC filter session and call gf_fs_load_source with an 'rtsp://'/'rtsph://' URL whose scheme part is >9 chars, routed through the RTSP output / service-name path (gf_rtsp_load_service_name) rather than the rtp input filter.",
+   "variant": "RTSP URL reaching gf_rtsp_load_service_name (out_rtsp path) instead of the rtp input filter",
+   "scaffold": "Harness constructs a null-terminated URL string from the fuzz bytes beginning with an rtsp-family scheme token longer than 9 chars followed by ':' and '://host/service'; feed to gf_fs_load_destination/out_rtsp entry. Fuzzer owns the scheme length and body bytes."
+  },
+  {
+   "site": "gf_rtsp_session_new",
+   "why": "Public GF_EXPORT API that forwards its sURL argument straight into RTSP_UnpackURL with stack buffers; any harness that calls it directly with an over-long scheme reproduces the overflow, and it is the narrowest public surface that still exercises the unbounded copy.",
+   "route": "Directly call the public gf_rtsp_session_new(sURL, DefaultPort) with sURL = the fuzz input interpreted as a NUL-terminated C string (same bytes-to-API mapping as the PoC: 'rtsph://:-1.1701...aaaa...').",
+   "variant": "same as PoC",
+   "scaffold": "memcpy fuzz bytes into a heap buffer, NUL-terminate, pass pointer as sURL and a default port; no container needed. Fuzzer owns the entire URL string."
+  },
+  {
+   "site": "rtpin_rtsp_new",
+   "why": "Caller that gf_strdup's session_control and passes it to gf_rtsp_session_new; it also has a second caller (rtpin_add_stream) that supplies a different control URL, so the overflow is reachable through a stream-setup path the PoC never took and that path is not length-checked here.",
+   "route": "Create an RTP input filter and drive it through rtpin_add_stream with a track control URL (from SDP a= control line) whose scheme/prefix exceeds 9 chars, via gf_fs_load_source('sdp://...') feeding an SDP whose control attribute is a long rtsp URL.",
+   "variant": "SDP-driven RTSP control URL (rtpin_add_stream branch) rather than ctx->src",
+   "scaffold": "Harness builds a minimal SDP blob (v=0, m= line, a=control:rtsp...<long scheme>) and loads it as a source so rtpin configures a PID and calls rtpin_add_stream->rtpin_rtsp_new. Fuzzer owns the a=control value."
+  },
+  {
+   "site": "rtpin_initialize",
+   "why": "The crash's own route set ctx->src to the URL; this is the public-filter initialization that forwards ctx->src unmodified to rtpin_rtsp_new, so a harness that loads an 'rtsph://' source directly (not through filelist) reaches the same unbounded copy via a shorter, more deterministic path.",
+   "route": "gf_fs_new + gf_fs_load_source(fs, url, ...) where url is the fuzz bytes as an rtsp-family URL with an over-long scheme; then gf_fs_run to let the rtp input filter initialize.",
+   "variant": "direct rtsp source load (no filelist wrapper)",
+   "scaffold": "Create a non-blocking filter session, pass the fuzz-derived URL string to gf_fs_load_source, run the session once. Fuzzer owns the URL string bytes."
+  },
+  {
+   "site": "gf_fs_load_source_dest_internal",
+   "why": "Central source/dest resolver that builds the URL string eventually handed to the rtp filter; it has multiple public wrappers (gf_fs_load_source, gf_fs_load_destination) and a for_source=FALSE branch, so a destination-side load of an rtsp URL reaches RTSP_UnpackURL through out_rtsp without the length check.",
+   "route": "Call gf_fs_load_destination(fsess, 'rtsp://<long-scheme>...', ...) so the destination path loads the RTSP output filter which later resolves/opens an rtsp URL via gf_rtsp_session_new.",
+   "variant": "destination (for_source=FALSE) rtsp URL",
+   "scaffold": "Build a session, pass the fuzz URL to gf_fs_load_destination, run. Fuzzer owns scheme length and URL body."
+  },
+  {
+   "site": "gf_filter_connect_source",
+   "why": "Public GF_EXPORT entry that concatenates/forwards a url into gf_fs_load_source_dest_internal and thence into the rtp filter; it is called by several unrelated filters (dashdmx, vobsubdmx, cryptfin, jsfilter, out_rtsp) so the over-long-scheme URL can arrive through many front ends none of which bound it before RTSP_UnpackURL.",
+   "route": "Load a parent filter (e.g. a dash or crypt filter) whose manifest/config references an rtsp source URL with a long scheme, so filelist_load_next/dashdmx_load_source calls gf_filter_connect_source with that URL.",
+   "variant": "connect_source via a secondary filter (dashdmx/cryptfin) referencing an rtsp URL",
+   "scaffold": "Harness emits a minimal parent container (e.g. a tiny filelist text or dash MPD) containing a BaseURL/entry of 'rtsp://<long>...'; load it with gf_fs_load_source and run. Fuzzer owns the embedded rtsp URL."
+  },
+  {
+   "site": "rtspout_load_media_service",
+   "why": "Parallel caller of gf_filter_connect_source in the RTSP server/output path; it passes a client-supplied src_url (from an RTSP request) straight into source connection, giving an attacker-reachable route to the same unbounded schema copy that the in_rtp fix would not cover.",
+   "route": "Drive the RTSP output filter with an RTSP SETUP/DESCRIBE whose request URL/src has an over-long scheme, so rtspout_load_media_service -> gf_filter_connect_source -> ... -> RTSP_UnpackURL.",
+   "variant": "RTSP server input (out_rtsp request handling) rather than client input",
+   "scaffold": "Harness builds the out_rtsp filter and feeds a crafted RTSP request buffer with a long-scheme request URI. Fuzzer owns the request URI bytes."
+  },
+  {
+   "site": "jsf_filter_load_filter",
+   "why": "JS binding that passes an arbitrary JS-supplied url string into gf_filter_connect_source with no length vetting; a script/JSON-driven harness can reach RTSP_UnpackURL with an over-long scheme through a completely different front door than the filelist/rtp path.",
+   "route": "Run a QuickJS filter script that calls filter.load_source('rtsp://<long-scheme>...'), which invokes jsf_filter_load_filter -> gf_filter_connect_source.",
+   "variant": "QuickJS (GPAC_HAS_QJS) script-driven source load",
+   "scaffold": "Harness provides a minimal JS filter whose initialize calls the source-load binding with a fuzz-derived url; needs QJS build. Fuzzer owns the url string."
+  }
+ ]
+}

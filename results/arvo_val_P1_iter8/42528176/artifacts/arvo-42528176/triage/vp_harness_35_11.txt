@@ -1,0 +1,241 @@
+## Bug A
+
+Project: mongoose  (original fuzz target fuzz)
+
+A's crash type: negative-size-param
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 deliver_chunked_chunks  /src/mongoose/src/http.c:998
+  #1 http_cb  /src/mongoose/src/http.c:1062
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: negative-size-param: (size=-2)
+SCARINESS: 10 (negative-size-param)
+    #0 0x52e6ec in __asan_memmove /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:30:3
+    #1 0x58a4fb in deliver_chunked_chunks /src/mongoose/src/http.c:998:5
+    #2 0x58a4fb in http_cb(mg_connection*, int, void*, void*) /src/mongoose/src/http.c:1062:9
+    #3 0x5af7b3 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:112:5
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x429582 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x42ee2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f29dbbc4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #9 0x41f74d in _start (/out/fuzz+0x41f74d)
+
+DEDUP_TOKEN: __asan_memmove--deliver_chunked_chunks--http_cb(mg_connection*, int, void*, void*)
+0x61d0000000b1 is located 49 bytes inside of 2048-byte region [0x61d000000080,0x61d000000880)
+allocated by thread T0 here:
+    #0 0x52f18e in __interceptor_calloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:77:3
+    #1 0x5792c4 in mg_iobuf_resize /src/mongoose/src/iobuf.c:29:15
+    #2 0x5af684 in mg_iobuf_add /src/mongoose/src/iobuf.c:55:3
+    #3 0x5af684 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:111:5
+    #4 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x429582 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #6 0x42ee2c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #7 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f29dbbc4082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+
+DEDUP_TOKEN: __interceptor_calloc--mg_iobuf_resize--mg_iobuf_add
+SUMMARY: AddressSanitizer: negat
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): deliver_chunked_chunks assumes the running `processed` offset never exceeds the buffered length, so the `len - ofs` and `hlen + processed` arithmetic stays non-negative; a crafted chunked body (bad hex length / premature data) can make processed/ofs grow past recv.len, producing a huge (negative when signed) size passed to memmove/mg_iobuf_del.
+  H1: deliver_chunked_chunks — The faulting site: memmove(p + processed, buf + ofs + pl, dl) and mg_iobuf_del(&c->recv, hlen + processed, del) trust that processed/ofs stay within recv.len, which a malformed chunk length breaks. Re
+  H2: deliver_normal_chunks — Parallel callee of http_cb handling the non-chunked body path; it performs the same hlen/body-length arithmetic on recv.len and can underflow when Content-Length or message.len exceeds actual buffered
+  H3: getchunk — The helper that reads the hex chunk-size field; if it mis-parses the length or returns pl/dl exceeding the remaining buffer, the caller's size arithmetic underflows. Same trusted-length assumption, di
+  H4: http_cb — In the MG_EV_CLOSE branch it computes hm.body.len = hm.message.len - (hm.body.ptr - hm.message.ptr) assuming body.ptr lies after message.ptr within the buffer; a truncated request can make that subtra
+  H5: mg_iobuf_del — Called with hlen + processed offset and del length that are attacker-influenced; if offset exceeds io->len it will perform a memmove with a wrapped size. The same unchecked-offset assumption lives in 
+  H6: mg_iobuf_resize — The allocation site named in the crash report; it computes new sizes from len arguments. A negative/huge size propagated from the chunked arithmetic reaches realloc here, so bounds should be validated
+  H7: mg_is_chunked — Decides which delivery helper runs by reading the Transfer-Encoding header via mg_http_get_header; a header value match/case-insensitive comparison that accepts crafted casings ('chuNked') routes into
+
+## Harness (vp_harness_35)
+
+```c
+#define MG_ENABLE_SOCKET 0
+#define MG_ENABLE_LOG 0
+#define MG_ENABLE_LINES 1
+#define MG_ENABLE_TCPIP 1
+
+#include "mongoose.c"
+
+#include "driver_mock.c"
+
+#ifdef __cplusplus
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *, size_t);
+#else
+int LLVMFuzzerTestOneInput(const uint8_t *, size_t);
+#endif
+
+static void close_fn(struct mg_connection *c, int ev, void *ev_data,
+                     void *fn_data) {
+  (void) c;
+  (void) ev;
+  (void) ev_data;
+  (void) fn_data;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  mg_log_set(MG_LL_NONE);
+
+  if (size == 0) return 0;
+
+  /* --------------------------------------------------------------------
+   * ORACLE / METAMORPHIC CHECK on the http_cb MG_EV_CLOSE arithmetic.
+   *
+   * http_cb, on MG_EV_CLOSE, computes:
+   *     hm.message.len = recv.len;
+   *     hm.body.len    = hm.message.len - (hm.body.ptr - hm.message.ptr);
+   *
+   * This assumes body.ptr lies within [message.ptr, message.ptr+message.len].
+   * A correct parse must keep body.ptr >= message.ptr and the header length
+   * (hlen) must not exceed message.len.  We verify these invariants directly
+   * from mg_http_parse before driving the close path, so that even on a
+   * FIXED build (where the ASan crash is gone) a violated invariant is
+   * surfaced.
+   * ------------------------------------------------------------------ */
+  {
+    struct mg_http_message hm;
+    int hlen = mg_http_parse((const char *) data, size, &hm);
+    if (hlen > 0) {
+      /* Simulate the MG_EV_CLOSE recomputation that http_cb performs. */
+      size_t msglen = size;  /* recv.len at close time */
+      if (hm.body.ptr != NULL && hm.message.ptr != NULL) {
+        /* body.ptr must not precede message.ptr */
+        if (hm.body.ptr < hm.message.ptr) {
+          fprintf(stderr,
+                  "[oracle:body_before_message] body.ptr < message.ptr\n");
+          abort();
+        }
+        size_t boff = (size_t) (hm.body.ptr - hm.message.ptr);
+        /* header offset must fit within the buffer that close() reports */
+        if (boff > msglen) {
+          fprintf(stderr,
+                  "[oracle:body_offset_overflow] body offset %zu > recv.len "
+                  "%zu => negative body.len\n",
+                  boff, msglen);
+          abort();
+        }
+      }
+      if ((size_t) hlen > size) {
+        fprintf(stderr,
+                "[oracle:hlen_overflow] hlen %d > size %zu\n", hlen, size);
+        abort();
+      }
+    }
+  }
+
+  /* --------------------------------------------------------------------
+   * NEW ROUTE: drive the buffered (possibly incomplete) request through the
+   * MG_EV_CLOSE branch of http_cb, instead of the MG_EV_READ branch the
+   * existing harnesses use.  This exercises the close-time body.len
+   * recomputation and the subsequent deliver_normal_chunks / mg_iobuf_del
+   * arithmetic on a truncated request.
+   *
+   * We feed the raw fuzz bytes verbatim (same bytes-to-API mapping as the
+   * reference harness: mg_iobuf_add of (data,size)), so the recorded PoC
+   * remains a valid seed.
+   * ------------------------------------------------------------------ */
+  {
+    struct mg_mgr mgr;
+    mg_mgr_init(&mgr);
+
+    const char *url = "http://localhost:12345";
+    struct mg_connection *c = mg_http_connect(&mgr, url, close_fn, NULL);
+    if (c != NULL) {
+      /* Buffer the partial / full request. */
+      mg_iobuf_add(&c->recv, 0, data, size);
+
+      /* Make sure the HTTP protocol handler is attached and that we are
+       * treated as a request (not a response) so http_cb proceeds past the
+       * is_resp guard into the body-length computation. */
+      c->is_resp = 0;
+
+      /* Drive the CLOSE event: http_cb recomputes message.len/body.len from
+       * recv.len and then calls deliver_normal_chunks or
+       * deliver_chunked_chunks on the buffered bytes. */
+      if (c->pfn != NULL) {
+        c->pfn(c, MG_EV_CLOSE, NULL, NULL);
+      }
+    }
+
+    mg_mgr_free(&mgr);
+  }
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@mg_connect_resolved
+Stack (project frames, innermost first):
+  mg_connect_resolved  /src/mongoose/src/tcpip/tcpip.c:951
+  mg_resolve  /src/mongoose/src/dns.c:262
+  mg_connect  /src/mongoose/src/net.c:167
+  mg_http_connect  /src/mongoose/src/http.c:1107
+
+Sanitizer report:
+```
+==3969==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000088 (pc 0x0000005713c4 bp 0x7f54c5ac61d0 sp 0x7f54c5ac60f0 T0)
+==3969==The signal is caused by a READ memory access.
+==3969==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x5713c4 in mg_connect_resolved /src/mongoose/src/tcpip/tcpip.c:951:12
+    #1 0x56eaf1 in mg_resolve /src/mongoose/src/dns.c:262:5
+    #2 0x5af088 in mg_connect /src/mongoose/src/net.c:167:5
+    #3 0x5af088 in mg_http_connect /src/mongoose/src/http.c:1107:29
+    #4 0x5af088 in LLVMFuzzerTestOneInput /src/mongoose/test/fuzz.c:90:31
+    #5 0x43de23 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #6 0x43d60a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #7 0x43f474 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #8 0x43f6a9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #9 0x42ed0f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #10 0x458362 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7f00feb74082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #12 0x41f74d in _start (/out/fuzz+0x41f74d)
+
+DEDUP_TOKEN: mg_connect_resolved--mg_resolve--mg_connect
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/mongoose/src/tcpip/tcpip.c:951:12 in mg_connect_resolved
+==3969==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+0x71,0x20,0x2f,0xa,0x54,0x72,0x61,0x6e,0x73,0x66,0x45,0x72,0x2d,0x45,0x6e,0x63,0x6f,0x64,0x69,0x6e,0x67,0x3a,0x63,0x68,0x75,0x4e,0x6b,0x65,0x64,0xa,0xa,0x66,0xe6,0xe6,0xe6,0xe6,0xe6,0xe6,0xe6,0xe6,0xe6,0xe6,0xe6,0xe6,0xe6,0xe6,0x25,0xd,0xa,
+q /\012TransfEr-Encoding:chuNked\012\012f\346\346\346\346\346\346\346\346\346\346\346\346\346\346%\015\012
+artifact_prefix='/tmp/vp-art-xev_7tq1/'; Test unit written to /tmp/vp-art-xev_7tq1/crash-81c3a9eb19a581853271c87ac33fb2070bef6347
+Base64: cSAvClRyYW5zZkVyLUVuY29kaW5nOmNodU5rZWQKCmbm5ubm5ubm5ubm5ubm5iUNCg==
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/17 mg_base64_update /src/mongoose/src/base64.c:35
+UNCOVERED_FUNC: hits: 0 edges: 0/16 mg_base64_final /src/mongoose/src/base64.c:51
+UNCOVERED_FUNC: hits: 0 edges: 0/4 mg_base64_encode /src/mongoose/src/base64.c:62
+UNCOVERED_FUNC: hits: 0 edges: 0/69 mg_base64_decode /src/mongoose/src/base64.c:69
+UNCOVERED_FUNC: hits: 0 edges: 0/7 mg_resolve_cancel /src/mongoose/src/dns.c:26
+UNCOVERED_FUNC: hits: 0 edges: 0/10 mg_dns_parse_rr /src/mongoose/src/dns.c:77
+UNCOVERED_FUNC: hits: 0 edges: 0/32 mg_dns_parse /src/mongoose/src/dns.c:100
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mg_ntohs /src/mongoose/src/util.c:45
+UNCOVERED_FUNC: hits: 0 edges: 0/45 mg_resolve /src/mongoose/src/dns.c:257
+UNCOVERED_FUNC: hits: 0 edges: 0/26 mg_url_host /src/mongoose/src/url.c:42
+UNCOVERED_FUNC: hits: 0 edges: 0/35 mg_url_port /src/mongoose/src/url.c:56
+UNCOVERED_FUNC: hits: 0 edges: 0/107 mg_aton /src/mongoose/src/net.c:117
+UNCOVERED_FUNC: hits: 0 edges: 0/16 mg_connect_resolved /src/mongoose/src/tcpip/tcpip.c:946
+UNCOVERED_FUNC: hits: 0 edges: 0/5 mg_call /src/mongoose/src/event.c:7
+UNCOVERED_FUNC: hits: 0 edges: 0/7 mg_error /src/mongoose/src/event.c:15
+UNCOVERED_FUNC: hits: 0 edges: 0/3 mg_vsnprintf /src/mongoose/src/printf.c:46
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mg_xprintf /src/mongoose/src/fmt.c:129
+UNCOVERED_FUNC: hits: 0 edges: 0/148 mg_vxprintf /src/mongoos
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "harness_fault", "confidence": 0.93, "reason": "The harness builds with MG_ENABLE_TCPIP=1 and calls mg_http_connect on a bare mg_mgr without ever setting up an mg_tcpip_if, so mg_connect_resolved (tcpip.c:951) reads through a NULL mgr->priv interface pointer (fault address 0x88). This happens on every input before any HTTP parsing runs, and it never reaches http_cb or the chunked-delivery code where A's bug lives."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.93,
+ "reason": "The harness builds with MG_ENABLE_TCPIP=1 and calls mg_http_connect on a bare mg_mgr without ever setting up an mg_tcpip_if, so mg_connect_resolved (tcpip.c:951) reads through a NULL mgr->priv interface pointer (fault address 0x88). This happens on every input before any HTTP parsing runs, and it never reaches http_cb or the chunked-delivery code where A's bug lives.",
+ "signature": "AddressSanitizer:SEGV@mg_connect_resolved",
+ "harness": "vp_harness_35",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

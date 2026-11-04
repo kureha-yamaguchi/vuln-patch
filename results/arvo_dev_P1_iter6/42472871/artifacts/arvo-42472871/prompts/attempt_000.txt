@@ -1,0 +1,1257 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : SEGV
+  crash stack (innermost first):
+    #0 __tolower_l
+    #1 GlobExpression  [MagickCore/token.c:544]
+    #2 GlobExpression  [MagickCore/token.c:411]
+    #3 InterpretImageProperties  [MagickCore/property.c:3940]
+    #4 ReadLABELImage  [coders/label.c:127]
+    #5 ReadImage  [MagickCore/constitute.c:547]
+    #6 Magick::Image::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)  [Magick++/lib/Image.cpp:4094]
+    #7 fuzzEncoderWithStringFilename(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, unsigned char const*, unsigned long, bool (*)(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&))  [Magick++/fuzz/encoder_utils.cc:15]
+  the recorded PoC is 12 bytes
+  its first bytes: 25 5b 23 5d 25 5b 2a f7 91 8e a7 5d  |%[#]%[*....]|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `__tolower_l` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `MagickBooleanType::GlobExpression` in MagickCore/token.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+%    o pattern: Specifies a pointer to a text string containing a pattern.
+%
+%    o case_insensitive: set to MagickTrue to ignore the case when matching
+%      an expression.
+%
+*/
+MagickExport MagickBooleanType GlobExpression(const char *expression,
+  const char *pattern,const MagickBooleanType case_insensitive)
+{
+  MagickBooleanType
+    done,
+    match;
+
+  register const char
+    *p;
+
+  /*
+    Return on empty pattern or '*'.
+  */
+  if (pattern == (char *) NULL)
+    return(MagickTrue);
+  if (GetUTFCode(pattern) == 0)
+    return(MagickTrue);
+  if (LocaleCompare(pattern,"*") == 0)
+    return(MagickTrue);
+  p=pattern+strlen(pattern)-1;
+  if ((GetUTFCode(p) == ']') && (strchr(pattern,'[') != (char *) NULL))
+    {
+      ExceptionInfo
+        *exception;
+
+      ImageInfo
+        *image_info;
+
+      /*
+        Determine if pattern is a scene, i.e. img0001.pcd[2].
+      */
+      image_info=AcquireImageInfo();
+      (void) CopyMagickString(image_info->filename,pattern,MagickPathExtent);
+      exception=AcquireExceptionInfo();
+      (void) SetImageInfo(image_info,0,exception);
+      exception=DestroyExceptionInfo(exception);
+      if (LocaleCompare(image_info->filename,pattern) != 0)
+        {
+          image_info=DestroyImageInfo(image_info);
+          return(MagickFalse);
+        }
+      image_info=DestroyImageInfo(image_info);
+    }
+  /*
+    Evaluate glob expression.
+  */
+  done=MagickFalse;
+  while ((GetUTFCode(pattern) != 0) && (done == MagickFalse))
+  {
+    if (GetUTFCode(expression) == 0)
+      if ((GetUTFCode(pattern) != '{') && (GetUTFCode(pattern) != '*'))
+        break;
+    switch (GetUTFCode(pattern))
+    {
+      case '*':
+      {
+        MagickBooleanType
+          status;
+
+        status=MagickFalse;
+        while (GetUTFCode(pattern) == '*')
+          pattern+=GetUTFOctets(pattern);
+        while ((GetUTFCode(expression) != 0) && (status == MagickFalse))
+        {
+          status=GlobExpression(expression,pattern,case_insensitive);
+          expression+=GetUTFOctets(expression);
+        }
+        if (status != MagickFalse)
+          {
+            while (GetUTFCode(expression) != 0)
+              expression+=GetUTFOctets(expression);
+            while (GetUTFCode(pattern) != 0)
+              pattern+=GetUTFOctets(pattern);
+          }
+        break;
+      }
+      case '[':
+      {
+        int
+          c;
+
+        pattern+=GetUTFOctets(pattern);
+        for ( ; ; )
+        {
+          if ((GetUTFCode(pattern) == 0) || (GetUTFCode(pattern) == ']'))
+            {
+              done=MagickTrue;
+              break;
+            }
+          if (GetUTFCode(pattern) == '\\')
+            {
+              pattern+=GetUTFOctets(pattern);
+              if (GetUTFCode(pattern) == 0)
+                {
+                  done=MagickTrue;
+                  break;
+                }
+             }
+          if (GetUTFCode(pattern+GetUTFOctets(pattern)) == '-')
+            {
+              c=GetUTFCode(pattern);
+              pattern+=GetUTFOctets(pattern);
+              pattern+=GetUTFOctets(pattern);
+              if (GetUTFCode(pattern) == ']')
+                {
+                  done=MagickTrue;
+                  break;
+                }
+              if (GetUTFCode(pattern) == '\\')
+                {
+                  pattern+=GetUTFOctets(pattern);
+                  if (GetUTFCode(pattern) == 0)
+                    {
+                      done=MagickTrue;
+                      break;
+                    }
+                }
+              if ((GetUTFCode(expression) < c) ||
+                  (GetUTFCode(expression) > GetUTFCode(pattern)))
+                {
+                  pattern+=GetUTFOctets(pattern);
+                  continue;
+                }
+            }
+          else
+            if (GetUTFCode(pattern) != GetUTFCode(expression))
+              {
+                pattern+=GetUTFOctets(pattern);
+                continue;
+              }
+          pattern+=GetUTFOctets(pattern);
+          while ((GetUTFCode(pattern) != ']') && (Get
+/*...*/
+```
+
+Function `InterpretImageProperties` in MagickCore/property.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+%    o image_info: the image info. (required)
+%
+%    o image: the image. (optional)
+%
+%    o embed_text: the address of a character string containing the embedded
+%      formatting characters.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+MagickExport char *InterpretImageProperties(ImageInfo *image_info,Image *image,
+  const char *embed_text,ExceptionInfo *exception)
+{
+#define ExtendInterpretText(string_length) \
+DisableMSCWarning(4127) \
+{ \
+  size_t length=(string_length); \
+  if ((size_t) (q-interpret_text+length+1) >= extent) \
+    { \
+      extent+=length; \
+      interpret_text=(char *) ResizeQuantumMemory(interpret_text,extent+ \
+        MaxTextExtent,sizeof(*interpret_text)); \
+      if (interpret_text == (char *) NULL) \
+        { \
+          if (property_image != image) \
+            property_image=DestroyImage(property_image); \
+          if (property_info != image_info) \
+            property_info=DestroyImageInfo(property_info); \
+          return((char *) NULL); \
+        } \
+      q=interpret_text+strlen(interpret_text); \
+   } \
+} \
+RestoreMSCWarning
+
+#define AppendKeyValue2Text(key,value)\
+DisableMSCWarning(4127) \
+{ \
+  size_t length=strlen(key)+strlen(value)+2; \
+  if ((size_t) (q-interpret_text+length+1) >= extent) \
+    { \
+      extent+=length; \
+      interpret_text=(char *) ResizeQuantumMemory(interpret_text,extent+ \
+        MaxTextExtent,sizeof(*interpret_text)); \
+      if (interpret_text == (char *) NULL) \
+        { \
+          if (property_image != image) \
+            property_image=DestroyImage(property_image); \
+          if (property_info != image_info) \
+            property_info=DestroyImageInfo(property_info); \
+          return((char *) NULL); \
+        } \
+      q=interpret_text+strlen(interpret_text); \
+     } \
+   q+=FormatLocaleString(q,extent,"%s=%s\n",(key),(value)); \
+} \
+RestoreMSCWarning
+
+#define AppendString2Text(string) \
+DisableMSCWarning(4127) \
+{ \
+  size_t length=strlen((string)); \
+  if ((size_t) (q-interpret_text+length+1) >= extent) \
+    { \
+      extent+=length; \
+      interpret_text=(char *) ResizeQuantumMemory(interpret_text,extent+ \
+        MaxTextExtent,sizeof(*interpret_text)); \
+      if (interpret_text == (char *) NULL) \
+        { \
+          if (property_image != image) \
+            property_image=DestroyImage(property_image); \
+          if (property_info != image_info) \
+            property_info=DestroyImageInfo(property_info); \
+          return((char *) NULL); \
+        } \
+      q=interpret_text+strlen(interpret_text); \
+    } \
+  (void) CopyMagickString(q,(string),extent); \
+  q+=length; \
+} \
+RestoreMSCWarning
+
+  char
+    *interpret_text;
+
+  Image
+    *property_image;
+
+  ImageInfo
+    *property_info;
+
+  MagickBooleanType
+    number;
+
+  register char
+    *q;  /* current position in interpret_text */
+
+  register const char
+    *p;  /* position in embed_text string being expanded */
+
+  size_t
+    extent;  /* allocated length of interpret_text */
+
+  if ((image != (Image *) NULL) && (image->debug != MagickFalse))
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",image->filename);
+  else
+   if ((image_info != (ImageInfo *) NULL) && (image_info->debug != MagickFalse))
+     (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+       image_info->filename);
+   else
+     (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s","no image");
+  if (embed_text == (const char *) NULL)
+    return(ConstantString(""));
+  p=embed_text;
+  while ((isspace((int) ((unsigned char) *p)) != 0) && (*p != '\0'))
+    p++;
+  if (*p == '\0')
+    return(ConstantString(""));
+  if ((*p == '@') && (IsPathAccessible(p+1) != MagickFalse))
+    {
+      /*
+        Handle a '@' replace string from file.
+      */
+      if (IsRightsAuthorized(PathPolicyDomain,ReadPolicyRights,p) == MagickFalse)
+        {
+          errno=EPERM;
+          (void) ThrowMagickException(exception,GetMagickModule(),PolicyError,
+            "NotAuthorized","`%s'",p);
+          
+/*...*/
+```
+
+Function `ReadLABELImage` in coders/label.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+%
+*/
+static Image *ReadLABELImage(const ImageInfo *image_info,
+  ExceptionInfo *exception)
+{
+  char
+    geometry[MagickPathExtent],
+    *label;
+
+  DrawInfo
+    *draw_info;
+
+  Image
+    *image;
+
+  MagickBooleanType
+    status;
+
+  TypeMetric
+    metrics;
+
+  size_t
+    height,
+    width;
+
+  /*
+    Initialize Image structure.
+  */
+  assert(image_info != (const ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  if (image_info->debug != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  assert(exception != (ExceptionInfo *) NULL);
+  assert(exception->signature == MagickCoreSignature);
+  image=AcquireImage(image_info,exception);
+  (void) ResetImagePage(image,"0x0+0+0");
+  if ((image->columns != 0) && (image->rows != 0))
+    (void) SetImageBackgroundColor(image,exception);
+  label=InterpretImageProperties((ImageInfo *) image_info,image,
+    image_info->filename,exception);
+  if (label == (char *) NULL)
+    return(DestroyImageList(image));
+  (void) SetImageProperty(image,"label",label,exception);
+  draw_info=CloneDrawInfo(image_info,(DrawInfo *) NULL);
+  width=(size_t) floor(draw_info->pointsize*strlen(label)+0.5);
+  if (AcquireMagickResource(WidthResource,width) == MagickFalse)
+    {
+      label=DestroyString(label);
+      draw_info=DestroyDrawInfo(draw_info);
+      ThrowReaderException(ImageError,"WidthOrHeightExceedsLimit");
+    }
+  draw_info->text=ConstantString(label);
+  (void) memset(&metrics,0,sizeof(metrics));
+  status=GetMultilineTypeMetrics(image,draw_info,&metrics,exception);
+  if ((image->columns == 0) && (image->rows == 0))
+    {
+      image->columns=(size_t) floor(metrics.width+draw_info->stroke_width+0.5);
+      image->rows=(size_t) floor(metrics.height+draw_info->stroke_width+0.5);
+    }
+  else
+    if ((status != MagickFalse) && (strlen(label) > 0) &&
+        (((image->columns == 0) || (image->rows == 0)) ||
+         (fabs(image_info->pointsize) < MagickEpsilon)))
+      {
+        double
+          high,
+          low;
+
+        ssize_t
+          n;
+
+        /*
+          Auto fit text into bounding box.
+        */
+        for (n=0; n < 32; n++, draw_info->pointsize*=2.0)
+        {
+          (void) FormatLocaleString(geometry,MagickPathExtent,"%+g%+g",
+            -metrics.bounds.x1,metrics.ascent);
+          if (draw_info->gravity == UndefinedGravity)
+            (void) CloneString(&draw_info->geometry,geometry);
+          status=GetMultilineTypeMetrics(image,draw_info,&metrics,exception);
+          if (status == MagickFalse)
+            break;
+          width=(size_t) floor(metrics.width+draw_info->stroke_width+0.5);
+          height=(size_t) floor(metrics.height+draw_info->stroke_width+0.5);
+          if ((image->columns != 0) && (image->rows != 0))
+            {
+              if ((width >= image->columns) && (height >= image->rows))
+                break;
+            }
+          else
+            if (((image->columns != 0) && (width >= image->columns)) ||
+                ((image->rows != 0) && (height >= image->rows)))
+              break;
+        }
+        if (status == MagickFalse)
+          {
+            label=DestroyString(label);
+            draw_info=DestroyDrawInfo(draw_info);
+            image=DestroyImageList(image);
+            return((Image *) NULL);
+          }
+        high=draw_info->pointsize;
+        for (low=1.0; (high-low) > 0.5; )
+        {
+          draw_info->pointsize=(low+high)/2.0;
+          (void) FormatLocaleString(geometry,MagickPathExtent,"%+g%+g",
+            -metrics.bounds.x1,metrics.ascent);
+          if (draw_info->gravity == UndefinedGravity)
+            (void) CloneString(&draw_info->geometry,geometry);
+          status=GetMultilineTypeMetrics(image,draw_info,&metrics,exception);
+          if (status == MagickFalse)
+            break;
+          width=(size_t) floor(metrics.width+draw_info->stroke_width+0.5);
+          height=(size_t) floor(metrics.height+draw_info->stroke_width+0.5);
+          if ((image->co
+/*...*/
+```
+
+Function `ReadImage` in MagickCore/constitute.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+      return(MagickFalse);
+    }
+  return(MagickTrue);
+}
+
+MagickExport Image *ReadImage(const ImageInfo *image_info,
+  ExceptionInfo *exception)
+{
+  char
+    filename[MagickPathExtent],
+    magick[MagickPathExtent],
+    magick_filename[MagickPathExtent];
+
+  const char
+    *value;
+
+  const DelegateInfo
+    *delegate_info;
+
+  const MagickInfo
+    *magick_info;
+
+  DecodeImageHandler
+    *decoder;
+
+  ExceptionInfo
+    *sans_exception;
+
+  GeometryInfo
+    geometry_info;
+
+  Image
+    *image,
+    *next;
+
+  ImageInfo
+    *read_info;
+
+  MagickBooleanType
+    status;
+
+  MagickStatusType
+    flags;
+
+  /*
+    Determine image type from filename prefix or suffix (e.g. image.jpg).
+  */
+  assert(image_info != (ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  assert(image_info->filename != (char *) NULL);
+  if (image_info->debug != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  assert(exception != (ExceptionInfo *) NULL);
+  read_info=CloneImageInfo(image_info);
+  (void) CopyMagickString(magick_filename,read_info->filename,MagickPathExtent);
+  (void) SetImageInfo(read_info,0,exception);
+  (void) CopyMagickString(filename,read_info->filename,MagickPathExtent);
+  (void) CopyMagickString(magick,read_info->magick,MagickPathExtent);
+  /*
+    Call appropriate image reader based on image type.
+  */
+  sans_exception=AcquireExceptionInfo();
+  magick_info=GetMagickInfo(read_info->magick,sans_exception);
+  sans_exception=DestroyExceptionInfo(sans_exception);
+  if (magick_info != (const MagickInfo *) NULL)
+    {
+      if (GetMagickEndianSupport(magick_info) == MagickFalse)
+        read_info->endian=UndefinedEndian;
+      else
+        if ((image_info->endian == UndefinedEndian) &&
+            (GetMagickRawSupport(magick_info) != MagickFalse))
+          {
+            unsigned long
+              lsb_first;
+
+            lsb_first=1;
+            read_info->endian=(*(char *) &lsb_first) == 1 ? LSBEndian :
+              MSBEndian;
+         }
+    }
+  if ((magick_info != (const MagickInfo *) NULL) &&
+      (GetMagickDecoderSeekableStream(magick_info) != MagickFalse))
+    {
+      image=AcquireImage(read_info,exception);
+      (void) CopyMagickString(image->filename,read_info->filename,
+        MagickPathExtent);
+      status=OpenBlob(image_info,image,ReadBinaryBlobMode,exception);
+      if (status == MagickFalse)
+        {
+          read_info=DestroyImageInfo(read_info);
+          image=DestroyImage(image);
+          return((Image *) NULL);
+        }
+      if (IsBlobSeekable(image) == MagickFalse)
+        {
+          /*
+            Coder requires a seekable stream.
+          */
+          *read_info->filename='\0';
+          status=ImageToFile(image,read_info->filename,exception);
+          if (status == MagickFalse)
+            {
+              (void) CloseBlob(image);
+              read_info=DestroyImageInfo(read_info);
+              image=DestroyImage(image);
+              return((Image *) NULL);
+            }
+          read_info->temporary=MagickTrue;
+        }
+      (void) CloseBlob(image);
+      image=DestroyImage(image);
+    }
+  image=NewImageList();
+  decoder=GetImageDecoder(magick_info);
+  if (decoder == (DecodeImageHandler *) NULL)
+    {
+      delegate_info=GetDelegateInfo(read_info->magick,(char *) NULL,exception);
+      if (delegate_info == (const DelegateInfo *) NULL)
+        {
+          (void) SetImageInfo(read_info,0,exception);
+          (void) CopyMagickString(read_info->filename,filename,
+            MagickPathExtent);
+          magick_info=GetMagickInfo(read_info->magick,exception);
+          decoder=GetImageDecoder(magick_info);
+        }
+    }
+  if (decoder != (DecodeImageHandler *) NULL)
+    {
+      /*
+        Call appropriate image reader based on image type.
+      */
+      if (GetMagickDecoderThreadSupport(magick_info) == MagickFalse)
+        LockSemaphoreInfo(magick_info->semaphore);
+      status=IsCoderAuthorized(read_info->magick,ReadPolicyRights,exception
+/*...*/
+```
+
+Function `Magick::Image::read(const std::string &imageSpec_)` in Magick++/lib/Image.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void Magick::Image::read(const std::string &imageSpec_)
+{
+  MagickCore::Image
+    *newImage;
+
+  GetPPException;
+  options()->fileName(imageSpec_);
+  newImage=ReadImage(imageInfo(),exceptionInfo);
+  read(newImage,exceptionInfo);
+}
+```
+
+Function `fuzzEncoderWithStringFilename` in Magick++/fuzz/encoder_utils.cc (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int fuzzEncoderWithStringFilename(const std::string encoder, const uint8_t *Data, size_t Size, bool (*validate)(const std::string &) = NULL)
+{
+  // Allow a bit extra to make sure we do proper bounds checking in Magick++
+  if (Size > MagickPathExtent)
+    return 0;
+
+  std::string fileName(reinterpret_cast<const char*>(Data), Size);
+
+  // Can be used to deny specific file names
+  if ((validate != NULL) && (validate(fileName) == false))
+    return 0;
+
+  Magick::Image image;
+  try {
+    image.read(encoder + ":" + fileName);
+  }
+  catch (Magick::Exception &e) {
+  }
+  return 0;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- __tolower_l:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- MagickBooleanType::GlobExpression:
+    called by: GetCoderInfoList, GetCoderList, GetColorInfoList, GetColorList, LoadColorCache, ConfigureInfo **GetConfigureInfoList(const char *pattern,
+  size_t *number_options,ExceptionInfo *exception)
+- InterpretImageProperties:
+    called by: XMagickCommand, XAnimateImages, ReadImage, MagickBooleanType::InvokeDelegate, XVisualDirectoryImage, XDisplayImage
+- ReadImage:
+    called by: XMagickCommand, XAnimateImages, RenderPostscript, BlobToImage, CustomStreamToImage, ReadImages
+- Magick::Image::read(const std::string &imageSpec_):
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ReadLABELImage:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- fuzzEncoderWithStringFilename:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches __tolower_l, MagickBooleanType::GlobExpression, InterpretImageProperties, ReadImage, Magick::Image::read(const std::string &imageSpec_), ReadLABELImage. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `GetConfigureList` in MagickCore/configure.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+    **p,
+    **q;
+
+  p=(char **) x;
+  q=(char **) y;
+  return(LocaleCompare(*p,*q));
+}
+
+#if defined(__cplusplus) || defined(c_plusplus)
+}
+#endif
+
+MagickExport char **GetConfigureList(const char *pattern,
+  size_t *number_options,ExceptionInfo *exception)
+{
+  char
+    **options;
+
+  register const ConfigureInfo
+    *p;
+
+  register ssize_t
+    i;
+
+  /*
+    Allocate configure list.
+  */
+  assert(pattern != (char *) NULL);
+  (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",pattern);
+  assert(number_options != (size_t *) NULL);
+  *number_options=0;
+  p=GetConfigureInfo("*",exception);
+  if (p == (const ConfigureInfo *) NULL)
+    return((char **) NULL);
+  options=(char **) AcquireQuantumMemory((size_t)
+    GetNumberOfElementsInLinkedList(configure_cache)+1UL,sizeof(*options));
+  if (options == (char **) NULL)
+    return((char **) NULL);
+  LockSemaphoreInfo(configure_semaphore);
+  ResetLinkedListIterator(configure_cache);
+  p=(const ConfigureInfo *) GetNextValueInLinkedList(configure_cache);
+  for (i=0; p != (const ConfigureInfo *) NULL; )
+```
+
+Function `DelegateInfo **GetDelegateInfoList(const char *pattern,
+  size_t *number_delegates,ExceptionInfo *exception)` in MagickCore/delegate.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+            ((*q)->encode != (char *) NULL))
+          return(strcmp((*p)->encode,(*q)->encode));
+      if (((*p)->decode != (char *) NULL) &&
+          ((*q)->decode != (char *) NULL))
+        return(strcmp((*p)->decode,(*q)->decode));
+    }
+  return(cmp);
+}
+
+#if defined(__cplusplus) || defined(c_plusplus)
+}
+#endif
+
+MagickExport const DelegateInfo **GetDelegateInfoList(const char *pattern,
+  size_t *number_delegates,ExceptionInfo *exception)
+{
+  const DelegateInfo
+    **delegates;
+
+  register const DelegateInfo
+    *p;
+
+  register ssize_t
+    i;
+
+  /*
+    Allocate delegate list.
+  */
+  assert(number_delegates != (size_t *) NULL);
+  assert(pattern != (char *) NULL);
+  (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",pattern);
+
+  *number_delegates=0;
+  p=GetDelegateInfo("*","*",exception);
+  if (p == (const DelegateInfo *) NULL)
+    return((const DelegateInfo **) NULL);
+  delegates=(const DelegateInfo **) AcquireQuantumMemory((size_t)
+    GetNumberOfElementsInLinkedList(delegate_cache)+1UL,sizeof(*delegates));
+  if (delegates == (const DelegateInfo **) NULL)
+    return((const DelegateInfo **) NULL);
+  /*
+    Generate delegate list.
+  */
+  LockSemaphoreInfo(delegate_semaphore);
+  ResetLinkedListIterator(delegate_cache);
+  p=(const DelegateInfo *) GetNextValueInLinkedList(delegate_cache);
+  for (i=0; p != (const DelegateInfo *) NULL; )
+```
+
+Function `GetLocaleInfoList` in MagickCore/locale.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+
+  p=(const LocaleInfo **) x,
+  q=(const LocaleInfo **) y;
+  if (LocaleCompare((*p)->path,(*q)->path) == 0)
+    return(LocaleCompare((*p)->tag,(*q)->tag));
+  return(LocaleCompare((*p)->path,(*q)->path));
+}
+
+#if defined(__cplusplus) || defined(c_plusplus)
+}
+#endif
+
+MagickExport const LocaleInfo **GetLocaleInfoList(const char *pattern,
+  size_t *number_messages,ExceptionInfo *exception)
+{
+  const LocaleInfo
+    **messages;
+
+  register const LocaleInfo
+    *p;
+
+  register ssize_t
+    i;
+
+  /*
+    Allocate locale list.
+  */
+  assert(pattern != (char *) NULL);
+  (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",pattern);
+  assert(number_messages != (size_t *) NULL);
+  *number_messages=0;
+  p=GetLocaleInfo_("*",exception);
+  if (p == (const LocaleInfo *) NULL)
+    return((const LocaleInfo **) NULL);
+  messages=(const LocaleInfo **) AcquireQuantumMemory((size_t)
+    GetNumberOfNodesInSplayTree(locale_cache)+1UL,sizeof(*messages));
+  if (messages == (const LocaleInfo **) NULL)
+    return((const LocaleInfo **) NULL);
+  /*
+    Generate locale list.
+  */
+  LockSemaphoreInfo(locale_semaphore);
+  ResetSplayTreeIterator(locale_cache);
+  p=(const LocaleInfo *) GetNextValueInSplayTree(locale_cache);
+  for (i=0; p != (const LocaleInfo *) NULL; )
+```
+
+Function `GetLogInfoList` in MagickCore/log.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+  if (LocaleCompare((*p)->path,(*q)->path) == 0)
+    return(LocaleCompare((*p)->name,(*q)->name));
+  return(LocaleCompare((*p)->path,(*q)->path));
+}
+
+#if defined(__cplusplus) || defined(c_plusplus)
+}
+#endif
+
+MagickExport const LogInfo **GetLogInfoList(const char *pattern,
+  size_t *number_preferences,ExceptionInfo *exception)
+{
+  const LogInfo
+    **preferences;
+
+  register const LogInfo
+    *p;
+
+  register ssize_t
+    i;
+
+  /*
+    Allocate log list.
+  */
+  assert(pattern != (char *) NULL);
+  (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",pattern);
+  assert(number_preferences != (size_t *) NULL);
+  *number_preferences=0;
+  p=GetLogInfo("*",exception);
+  if (p == (const LogInfo *) NULL)
+    return((const LogInfo **) NULL);
+  preferences=(const LogInfo **) AcquireQuantumMemory((size_t)
+    GetNumberOfElementsInLinkedList(log_cache)+1UL,sizeof(*preferences));
+  if (preferences == (const LogInfo **) NULL)
+    return((const LogInfo **) NULL);
+  /*
+    Generate log list.
+  */
+  LockSemaphoreInfo(log_semaphore);
+  ResetLinkedListIterator(log_cache);
+  p=(const LogInfo *) GetNextValueInLinkedList(log_cache);
+  for (i=0; p != (const LogInfo *) NULL; )
+  {
+    if ((p->stealth == MagickFalse) &&
+        (GlobExpression(p->name,pattern,MagickFalse) != MagickFalse))
+```
+
+Function `GetMagicInfoList` in MagickCore/magic.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+    return(LocaleCompare((*p)->name,(*q)->name));
+  return(LocaleCompare((*p)->path,(*q)->path));
+}
+
+#if defined(__cplusplus) || defined(c_plusplus)
+}
+#endif
+
+MagickExport const MagicInfo **GetMagicInfoList(const char *pattern,
+  size_t *number_aliases,ExceptionInfo *exception)
+{
+  const MagicInfo
+    **aliases;
+
+  register const MagicInfo
+    *p;
+
+  register ssize_t
+    i;
+
+  /*
+    Allocate magic list.
+  */
+  assert(pattern != (char *) NULL);
+  (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",pattern);
+  assert(number_aliases != (size_t *) NULL);
+  *number_aliases=0;
+  p=GetMagicInfo((const unsigned char *) NULL,0,exception);
+  if (p == (const MagicInfo *) NULL)
+    return((const MagicInfo **) NULL);
+  aliases=(const MagicInfo **) AcquireQuantumMemory((size_t)
+    GetNumberOfElementsInLinkedList(magic_list)+1UL,sizeof(*aliases));
+  if (aliases == (const MagicInfo **) NULL)
+    return((const MagicInfo **) NULL);
+  /*
+    Generate magic list.
+  */
+  LockSemaphoreInfo(magic_list_semaphore);
+  ResetLinkedListIterator(magic_list);
+  p=(const MagicInfo *) GetNextValueInLinkedList(magic_list);
+  for (i=0; p != (const MagicInfo *) NULL; )
+  {
+    if ((p->stealth == MagickFalse) &&
+        (GlobExpression(p->name,pattern,MagickFalse) != MagickFalse))
+      aliases[i++]=p;
+```
+
+Function `GetMagickInfoList` in MagickCore/magick.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+#if defined(__cplusplus) || defined(c_plusplus)
+extern "C" {
+#endif
+
+static int MagickInfoCompare(const void *x,const void *y)
+{
+  const MagickInfo
+    **p,
+    **q;
+
+  p=(const MagickInfo **) x,
+  q=(const MagickInfo **) y;
+  return(LocaleCompare((*p)->name,(*q)->name));
+}
+
+#if defined(__cplusplus) || defined(c_plusplus)
+}
+#endif
+
+MagickExport const MagickInfo **GetMagickInfoList(const char *pattern,
+  size_t *number_formats,ExceptionInfo *exception)
+{
+  const MagickInfo
+    **formats;
+
+  register const MagickInfo
+    *p;
+
+  register ssize_t
+    i;
+
+  /*
+    Allocate magick list.
+  */
+  assert(pattern != (char *) NULL);
+  (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",pattern);
+  assert(number_formats != (size_t *) NULL);
+  *number_formats=0;
+  p=GetMagickInfo("*",exception);
+  if (p == (const MagickInfo *) NULL)
+    return((const MagickInfo **) NULL);
+  formats=(const MagickInfo **) AcquireQuantumMemory((size_t)
+    GetNumberOfNodesInSplayTree(magick_list)+1UL,sizeof(*formats));
+  if (formats == (const MagickInfo **) NULL)
+    return((const MagickInfo **) NULL);
+```
+
+Function `GetMimeInfo` in MagickCore/mime.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+%      of the image file or blob.
+%
+%    o length: the length of the binary signature.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+MagickExport const MimeInfo *GetMimeInfo(const char *filename,
+  const unsigned char *magic,const size_t length,ExceptionInfo *exception)
+{
+  const MimeInfo
+    *mime_info;
+
+  EndianType
+    endian;
+
+  register const MimeInfo
+    *p;
+
+  register const unsigned char
+    *q;
+
+  register ssize_t
+    i;
+
+  ssize_t
+    value;
+
+  unsigned long
+    lsb_first;
+
+  assert(exception != (ExceptionInfo *) NULL);
+  if (IsMimeCacheInstantiated(exception) == MagickFalse)
+    return((const MimeInfo *) NULL);
+  /*
+    Search for mime tag.
+  */
+  mime_info=(const MimeInfo *) NULL;
+  lsb_first=1;
+  LockSemaphoreInfo(mime_semaphore);
+  ResetLinkedListIterator(mime_cache);
+  p=(const MimeInfo *) GetNextValueInLinkedList(mime_cache);
+  if ((magic == (const unsigned char *) NULL) || (length == 0))
+    {
+      UnlockSemaphoreInfo(mime_semaphore);
+      return(p);
+    }
+  while (p != (const MimeInfo *) NULL)
+  {
+    assert(p->offset >= 0);
+    if (mime_info != (const MimeInfo *) NULL)
+      if (p->priority > mime_info->priority)
+        {
+          p=(const MimeInfo *) GetNextValueInLinkedList(mime_cache);
+          continue;
+        }
+    if ((p->pattern != (char *) NULL) && (filename != (char *) NULL))
+      {
+        if (GlobExpression(filename,p->pattern,MagickFalse) != MagickFalse)
+          mime_info=p;
+        p=(const MimeInfo *) GetNextValueInLinkedList(mime_cache);
+```
+
+Function `GetModuleInfoList` in MagickCore/module.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+    return(LocaleCompare((*p)->tag,(*q)->tag));
+  return(LocaleCompare((*p)->path,(*q)->path));
+}
+
+#if defined(__cplusplus) || defined(c_plusplus)
+}
+#endif
+
+MagickExport const ModuleInfo **GetModuleInfoList(const char *pattern,
+  size_t *number_modules,ExceptionInfo *exception)
+{
+  const ModuleInfo
+    **modules;
+
+  register const ModuleInfo
+    *p;
+
+  register ssize_t
+    i;
+
+  /*
+    Allocate module list.
+  */
+  assert(pattern != (char *) NULL);
+  (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",pattern);
+  assert(number_modules != (size_t *) NULL);
+  *number_modules=0;
+  p=GetModuleInfo("*",exception);
+  if (p == (const ModuleInfo *) NULL)
+    return((const ModuleInfo **) NULL);
+  modules=(const ModuleInfo **) AcquireQuantumMemory((size_t)
+    GetNumberOfNodesInSplayTree(module_list)+1UL,sizeof(*modules));
+  if (modules == (const ModuleInfo **) NULL)
+    return((const ModuleInfo **) NULL);
+  /*
+    Generate module list.
+  */
+  LockSemaphoreInfo(module_semaphore);
+  ResetSplayTreeIterator(module_list);
+  p=(const ModuleInfo *) GetNextValueInSplayTree(module_list);
+  for (i=0; p != (const ModuleInfo *) NULL; )
+  {
+    if ((p->stealth == MagickFalse) &&
+        (GlobExpression(p->tag,pattern,MagickFalse) != MagickFalse))
+      modules[i++]=p;
+```
+
+Function `MagickBooleanType::IsOptionMember` in MagickCore/option.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+%  list (e.g. ICC is a member of xmp,icc,iptc).
+%
+%  The format of the IsOptionMember function is:
+%
+%      MagickBooleanType IsOptionMember(const char *option,
+%        const char *options)
+%
+%  A description of each parameter follows:
+%
+%    o option: an option or option expression (e.g. ICC or *).
+%
+%    o options: one or more options separated by commas.
+%
+*/
+MagickExport MagickBooleanType IsOptionMember(const char *option,
+  const char *options)
+{
+  char
+    **option_list,
+    *string;
+
+  int
+    number_options;
+
+  MagickBooleanType
+    member;
+
+  register ssize_t
+    i;
+
+  /*
+    Is option a member of the options list?
+  */
+  if (options == (const char *) NULL)
+    return(MagickFalse);
+  string=ConstantString(options);
+  (void) SubstituteString(&string,","," ");
+  option_list=StringToArgv(string,&number_options);
+  string=DestroyString(string);
+  if (option_list == (char **) NULL)
+    return(MagickFalse);
+  member=MagickFalse;
+  option_list[0]=DestroyString(option_list[0]);
+  for (i=1; i < (ssize_t) number_options; i++)
+  {
+    if ((*option_list[i] == '!') &&
+```
+
+Function `GetPolicyInfoList` in MagickCore/policy.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+%
+%    o pattern: Specifies a pointer to a text string containing a pattern.
+%
+%    o number_policies:  returns the number of policies in the list.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+MagickExport const PolicyInfo **GetPolicyInfoList(const char *pattern,
+  size_t *number_policies,ExceptionInfo *exception)
+{
+  const PolicyInfo
+    **policies;
+
+  register const PolicyInfo
+    *p;
+
+  register ssize_t
+    i;
+
+  /*
+    Allocate policy list.
+  */
+  assert(pattern != (char *) NULL);
+  (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",pattern);
+  assert(number_policies != (size_t *) NULL);
+  *number_policies=0;
+  p=GetPolicyInfo("*",exception);
+  if (p == (const PolicyInfo *) NULL)
+    return((const PolicyInfo **) NULL);
+  policies=(const PolicyInfo **) AcquireQuantumMemory((size_t)
+    GetNumberOfElementsInLinkedList(policy_cache)+1UL,sizeof(*policies));
+  if (policies == (const PolicyInfo **) NULL)
+    return((const PolicyInfo **) NULL);
+  /*
+    Generate policy list.
+  */
+  LockSemaphoreInfo(policy_semaphore);
+  ResetLinkedListIterator(policy_cache);
+  p=(const PolicyInfo *) GetNextValueInLinkedList(policy_cache);
+  for (i=0; p != (const PolicyInfo *) NULL; )
+  {
+    if ((p->stealth == MagickFalse) &&
+        (GlobExpression(p->name,pattern,MagickFalse) != MagickFalse))
+```
+
+Function `GetTypeInfoList` in MagickCore/type.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+  if (LocaleCompare((*p)->path,(*q)->path) == 0)
+    return(LocaleCompare((*p)->name,(*q)->name));
+  return(LocaleCompare((*p)->path,(*q)->path));
+}
+
+#if defined(__cplusplus) || defined(c_plusplus)
+}
+#endif
+
+MagickExport const TypeInfo **GetTypeInfoList(const char *pattern,
+  size_t *number_fonts,ExceptionInfo *exception)
+{
+  const TypeInfo
+    **fonts;
+
+  register const TypeInfo
+    *p;
+
+  register ssize_t
+    i;
+
+  /*
+    Allocate type list.
+  */
+  assert(pattern != (char *) NULL);
+  (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",pattern);
+  assert(number_fonts != (size_t *) NULL);
+  *number_fonts=0;
+  p=GetTypeInfo("*",exception);
+  if (p == (const TypeInfo *) NULL)
+    return((const TypeInfo **) NULL);
+  fonts=(const TypeInfo **) AcquireQuantumMemory((size_t)
+    GetNumberOfNodesInSplayTree(type_cache)+1UL,sizeof(*fonts));
+  if (fonts == (const TypeInfo **) NULL)
+    return((const TypeInfo **) NULL);
+  /*
+    Generate type list.
+  */
+  LockSemaphoreInfo(type_semaphore);
+  ResetSplayTreeIterator(type_cache);
+  p=(const TypeInfo *) GetNextValueInSplayTree(type_cache);
+  for (i=0; p != (const TypeInfo *) NULL; )
+  {
+    if ((p->stealth == MagickFalse) &&
+        (GlobExpression(p->name,pattern,MagickFalse) != MagickFalse))
+```
+
+Function `ListFiles` in MagickCore/utility.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+#if defined(__cplusplus) || defined(c_plusplus)
+extern "C" {
+#endif
+
+static int FileCompare(const void *x,const void *y)
+{
+  register const char
+    **p,
+    **q;
+
+  p=(const char **) x;
+  q=(const char **) y;
+  return(LocaleCompare(*p,*q));
+}
+
+#if defined(__cplusplus) || defined(c_plusplus)
+}
+#endif
+
+MagickPrivate char **ListFiles(const char *directory,const char *pattern,
+  size_t *number_entries)
+{
+  char
+    **filelist;
+
+  DIR
+    *current_directory;
+
+  struct dirent
+    *buffer,
+    *entry;
+
+  size_t
+    max_entries;
+
+  /*
+    Open directory.
+  */
+  assert(directory != (const char *) NULL);
+  (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",directory);
+  assert(pattern != (const char *) NULL);
+  assert(number_entries != (size_t *) NULL);
+  *number_entries=0;
+  current_directory=opendir(directory);
+  if (current_directory == (DIR *) NULL)
+    return((char **) NULL);
+  /*
+    Allocate filelist.
+  */
+  max_entries=2048;
+  filelist=(char **) AcquireQuantumMemory((size_t) max_entries,
+    sizeof(*filelist));
+  if (filelist == (char **) NULL)
+    {
+      (void) closedir(current_directory);
+      return((char **) NULL);
+    }
+  /*
+    Save the current and change to the new directory.
+  */
+  buffer=(struct dirent *) AcquireMagickMemory(sizeof(*buffer)+FILENAME_MAX+1);
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

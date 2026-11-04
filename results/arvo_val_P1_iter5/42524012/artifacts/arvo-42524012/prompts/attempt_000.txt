@@ -1,0 +1,666 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 10 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : stack-buffer-overflow
+  access     : READ of size 1 at 0x7f92395f5725 thread T0
+  crash stack (innermost first):
+    #0 ot::NetworkData::ServiceTlv::GetServiceDataLength()  [src/core/./thread/network_data_tlvs.hpp:721]
+    #1 ot::NetworkData::ServiceTlv::GetSubTlvs()  [src/core/./thread/network_data_tlvs.hpp:860]
+    #2 ot::NetworkData::Leader::RlocLookup(unsigned short, bool&, bool&, unsigned char*, unsigned char)  [src/core/thread/network_data_leader_ftd.cpp:532]
+    #3 ot::NetworkData::Leader::RegisterNetworkData(unsigned short, unsigned char*, unsigned char)  [src/core/thread/network_data_leader_ftd.cpp:759]
+    #4 ot::NetworkData::Leader::HandleServerData(ot::Coap::Header&, ot::Message&, ot::Ip6::MessageInfo const&)  [src/core/thread/network_data_leader_ftd.cpp:178]
+    #5 ot::Coap::CoapBase::ProcessReceivedRequest(ot::Coap::Header&, ot::Message&, ot::Ip6::MessageInfo const&)  [src/core/coap/coap.cpp:690]
+    #6 ot::Coap::CoapBase::Receive(ot::Message&, ot::Ip6::MessageInfo const&)  [src/core/coap/coap.cpp:535]
+    #7 ot::Ip6::Udp::HandleMessage(ot::Message&, ot::Ip6::MessageInfo&)  [src/core/net/udp6.cpp:278]
+    #8 ot::Ip6::Ip6::HandleDatagram(ot::Message&, ot::Ip6::Netif*, signed char, void const*, bool)  [src/core/net/ip6.cpp:818]
+    #9 ot::Ip6::Ip6::SendRaw(ot::Message&, signed char)  [src/core/net/ip6.cpp:715]
+  the memory involved was allocated/freed at:
+    #0 ot::NetworkData::Leader::HandleServerData(ot::Coap::Header&, ot::Message&, ot::Ip6::MessageInfo const&)  [src/core/thread/network_data_leader_ftd.cpp:162]
+  the recorded PoC is 425 bytes
+  its first bytes: 20 63 20 20 20 01 80 11 20 fe 94 20 20 20 20 20 20 20 20 20 20 20 20 20 20 fe 80 00 00 00 00 00 00 28 82 c8 d8 fe 43 4d 98 20 ff f0 bf 20 20 20 20 50 01 ff ff 82 20 20 3a 61 2f 73 64 00 20 20  | c   ... ..              ........(....CM. ...    P....  :a/sd.  |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `ot::NetworkData::ServiceTlv::GetServiceDataLength` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `GetServiceDataLength` in src/core/thread/network_data_tlvs.hpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+    uint8_t GetServiceDataLength(void) {
+        return *GetServiceDataLengthLocation();
+    }
+```
+
+Function `GetSubTlvs` in src/core/thread/network_data_tlvs.hpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+    NetworkDataTlv *GetSubTlvs(void) {
+        return reinterpret_cast<NetworkDataTlv *>(GetPrefix() +
+                                                  BitVectorBytes(mPrefixLength));
+    }
+```
+
+Function `ot::NetworkData::Leader::RlocLookup` in src/core/thread/network_data_leader_ftd.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+otError Leader::RlocLookup(uint16_t aRloc16, bool &aIn, bool &aStable, uint8_t *aTlvs, uint8_t aTlvsLength)
+{
+    otError error = OT_ERROR_NONE;
+    NetworkDataTlv *cur = reinterpret_cast<NetworkDataTlv *>(aTlvs);
+    NetworkDataTlv *end = reinterpret_cast<NetworkDataTlv *>(aTlvs + aTlvsLength);
+    NetworkDataTlv *subCur;
+    NetworkDataTlv *subEnd;
+    PrefixTlv *prefix;
+    BorderRouterTlv *borderRouter;
+    HasRouteTlv *hasRoute;
+    BorderRouterEntry *borderRouterEntry;
+    HasRouteEntry *hasRouteEntry;
+#if OPENTHREAD_ENABLE_SERVICE
+    ServiceTlv *service;
+    ServerTlv *server;
+#endif
+
+    while (cur < end)
+    {
+        VerifyOrExit((cur + 1) <= end && cur->GetNext() <= end, error = OT_ERROR_PARSE);
+
+        switch (cur->GetType())
+        {
+        case NetworkDataTlv::kTypePrefix:
+        {
+            prefix = static_cast<PrefixTlv *>(cur);
+            VerifyOrExit(prefix->IsValid(), error = OT_ERROR_PARSE);
+
+            subCur = prefix->GetSubTlvs();
+            subEnd = prefix->GetNext();
+
+            VerifyOrExit(subEnd <= end, error = OT_ERROR_PARSE);
+
+            while (subCur < subEnd)
+            {
+                VerifyOrExit((subCur + 1) <= subEnd && subCur->GetNext() <= subEnd, error = OT_ERROR_PARSE);
+
+                switch (subCur->GetType())
+                {
+                case NetworkDataTlv::kTypeBorderRouter:
+                    borderRouter = static_cast<BorderRouterTlv *>(subCur);
+
+                    for (uint8_t i = 0; i < borderRouter->GetNumEntries(); i++)
+                    {
+                        borderRouterEntry = borderRouter->GetEntry(i);
+
+                        if (borderRouterEntry->GetRloc() == aRloc16)
+                        {
+                            aIn = true;
+
+                            if (borderRouter->IsStable())
+                            {
+                                aStable = true;
+                            }
+                        }
+                    }
+
+                    break;
+
+                case NetworkDataTlv::kTypeHasRoute:
+                    hasRoute = static_cast<HasRouteTlv *>(subCur);
+
+                    for (uint8_t i = 0; i < hasRoute->GetNumEntries(); i++)
+                    {
+                        hasRouteEntry = hasRoute->GetEntry(i);
+
+                        if (hasRouteEntry->GetRloc() == aRloc16)
+                        {
+                            aIn = true;
+
+                            if (hasRoute->IsStable())
+                            {
+                                aStable = true;
+                            }
+                        }
+                    }
+
+                    break;
+
+                default:
+                    break;
+                }
+
+                if (aIn && aStable)
+                {
+                    ExitNow();
+                }
+
+                subCur = subCur->GetNext();
+            }
+        }
+        break;
+
+#if OPENTHREAD_ENABLE_SERVICE
+
+        case NetworkDataTlv::kTypeService:
+        {
+            service = static_cast<ServiceTlv *>(cur);
+
+            subCur = service->GetSubTlvs();
+            subEnd = service->GetNext();
+
+            VerifyOrExit(subEnd <= end, error = OT_ERROR_PARSE);
+
+            while (subCur < subEnd)
+            {
+                VerifyOrExit((subCur + 1) <= subEnd && subCur->GetNext() <= subEnd, error = OT_ERROR_PARSE);
+
+                switch (subCur->GetType())
+                {
+                case NetworkDataTlv::kTypeServer:
+                    server = static_cast<ServerTlv *>(subCur);
+
+                    if (server->GetServer16() == aRloc16)
+                    {
+                        aIn = true;
+
+                        if (server->IsStable())
+                        {
+                            aStable = true;
+                        }
+                    }
+
+                    break;
+
+                default:
+                    break;
+                }
+
+                if (aIn && aStable)
+                {
+                    ExitNow();
+    
+/*...*/
+```
+
+Function `ot::NetworkData::Leader::RegisterNetworkData` in src/core/thread/network_data_leader_ftd.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+otError Leader::RegisterNetworkData(uint16_t aRloc16, uint8_t *aTlvs, uint8_t aTlvsLength)
+{
+    otError error = OT_ERROR_NONE;
+    bool rlocIn = false;
+    bool rlocStable = false;
+    bool stableUpdated = false;
+    uint8_t oldTlvs[NetworkData::kMaxSize];
+    uint8_t oldTlvsLength = NetworkData::kMaxSize;
+
+    RlocLookup(aRloc16, rlocIn, rlocStable, mTlvs, mLength);
+
+    if (rlocIn)
+    {
+        if (IsStableUpdated(aTlvs, aTlvsLength, mTlvs, mLength) ||
+            IsStableUpdated(mTlvs, mLength, aTlvs, aTlvsLength))
+        {
+            stableUpdated = true;
+        }
+
+        // Store old Service IDs for given rloc16, so updates to server will reuse the same Service ID
+        SuccessOrExit(error = GetNetworkData(false, oldTlvs, oldTlvsLength));
+
+        SuccessOrExit(error = RemoveRloc(aRloc16));
+        SuccessOrExit(error = AddNetworkData(aTlvs, aTlvsLength, oldTlvs, oldTlvsLength));
+
+        mVersion++;
+
+        if (stableUpdated)
+        {
+            mStableVersion++;
+        }
+    }
+    else
+    {
+        SuccessOrExit(error = RlocLookup(aRloc16, rlocIn, rlocStable, aTlvs, aTlvsLength));
+
+        // No old data to be preserved, lets avoid memcpy() & FindService calls.
+        SuccessOrExit(error = AddNetworkData(aTlvs, aTlvsLength, oldTlvs, 0));
+
+        mVersion++;
+
+        if (rlocStable)
+        {
+            mStableVersion++;
+        }
+    }
+
+    GetNotifier().SetFlags(OT_CHANGED_THREAD_NETDATA);
+
+exit:
+    return error;
+}
+```
+
+Function `ot::NetworkData::Leader::HandleServerData` in src/core/thread/network_data_leader_ftd.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void Leader::HandleServerData(void *aContext, otCoapHeader *aHeader, otMessage *aMessage,
+                              const otMessageInfo *aMessageInfo)
+{
+    static_cast<Leader *>(aContext)->HandleServerData(
+        *static_cast<Coap::Header *>(aHeader), *static_cast<Message *>(aMessage),
+        *static_cast<const Ip6::MessageInfo *>(aMessageInfo));
+}
+```
+
+Function `ot::Coap::CoapBase::ProcessReceivedRequest` in src/core/coap/coap.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void CoapBase::ProcessReceivedRequest(Header &aHeader, Message &aMessage, const Ip6::MessageInfo &aMessageInfo)
+{
+    char uriPath[Resource::kMaxReceivedUriPath] = "";
+    char *curUriPath = uriPath;
+    const Header::Option *coapOption;
+    Message *cachedResponse = NULL;
+    otError error = OT_ERROR_NOT_FOUND;
+
+    if (mInterceptor != NULL)
+    {
+        SuccessOrExit(error = mInterceptor(aMessage, aMessageInfo, mContext));
+    }
+
+    aMessage.MoveOffset(aHeader.GetLength());
+
+    switch (mResponsesQueue.GetMatchedResponseCopy(aHeader, aMessageInfo, &cachedResponse))
+    {
+    case OT_ERROR_NONE:
+        error = Send(*cachedResponse, aMessageInfo);
+        // fall through
+        ;
+
+    case OT_ERROR_NO_BUFS:
+        ExitNow();
+
+    case OT_ERROR_NOT_FOUND:
+    default:
+        break;
+    }
+
+    coapOption = aHeader.GetFirstOption();
+
+    while (coapOption != NULL)
+    {
+        switch (coapOption->mNumber)
+        {
+        case OT_COAP_OPTION_URI_PATH:
+            if (curUriPath != uriPath)
+            {
+                *curUriPath++ = '/';
+            }
+
+            VerifyOrExit(coapOption->mLength < sizeof(uriPath) - static_cast<size_t>(curUriPath + 1 - uriPath));
+
+            memcpy(curUriPath, coapOption->mValue, coapOption->mLength);
+            curUriPath += coapOption->mLength;
+            break;
+
+        default:
+            break;
+        }
+
+        coapOption = aHeader.GetNextOption();
+    }
+
+    curUriPath[0] = '\0';
+
+    for (const Resource *resource = mResources; resource; resource = resource->GetNext())
+    {
+        if (strcmp(resource->mUriPath, uriPath) == 0)
+        {
+            resource->HandleRequest(aHeader, aMessage, aMessageInfo);
+            error = OT_ERROR_NONE;
+            ExitNow();
+        }
+    }
+
+    if (mDefaultHandler)
+    {
+        mDefaultHandler(mDefaultHandlerContext, &aHeader, &aMessage, &aMessageInfo);
+        error = OT_ERROR_NONE;
+    }
+
+exit:
+
+    if (error != OT_ERROR_NONE)
+    {
+        otLogInfoCoapErr(GetNetif().GetInstance(), error, "Failed to process request");
+
+        if (error == OT_ERROR_NOT_FOUND)
+        {
+            SendNotFound(aHeader, aMessageInfo);
+        }
+
+        if (cachedResponse != NULL)
+        {
+            cachedResponse->Free();
+        }
+    }
+
+    return;
+}
+```
+
+Function `ot::Coap::CoapBase::Receive` in src/core/coap/coap.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void CoapBase::Receive(Message &aMessage, const Ip6::MessageInfo &aMessageInfo)
+{
+    otError error;
+    Header header;
+
+    SuccessOrExit(error = header.FromMessage(aMessage, 0));
+
+    if (header.IsRequest())
+    {
+        ProcessReceivedRequest(header, aMessage, aMessageInfo);
+    }
+    else
+    {
+        ProcessReceivedResponse(header, aMessage, aMessageInfo);
+    }
+
+exit:
+
+    if (error)
+    {
+        otLogInfoCoapErr(GetNetif().GetInstance(), error, "Receive failed");
+    }
+}
+```
+
+Function `ot::Ip6::Udp::HandleMessage` in src/core/net/udp6.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+otError Udp::HandleMessage(Message &aMessage, MessageInfo &aMessageInfo)
+{
+    otError error = OT_ERROR_NONE;
+    UdpHeader udpHeader;
+    uint16_t payloadLength;
+    uint16_t checksum;
+
+    payloadLength = aMessage.GetLength() - aMessage.GetOffset();
+
+    // check length
+    VerifyOrExit(payloadLength >= sizeof(UdpHeader), error = OT_ERROR_PARSE);
+
+    // verify checksum
+    checksum = Ip6::ComputePseudoheaderChecksum(aMessageInfo.GetPeerAddr(), aMessageInfo.GetSockAddr(),
+                                                payloadLength, kProtoUdp);
+    checksum = aMessage.UpdateChecksum(checksum, aMessage.GetOffset(), payloadLength);
+
+#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    VerifyOrExit(checksum == 0xffff, error = OT_ERROR_DROP);
+#endif
+
+    VerifyOrExit(aMessage.Read(aMessage.GetOffset(), sizeof(udpHeader), &udpHeader) == sizeof(udpHeader),
+                 error = OT_ERROR_PARSE);
+    aMessage.MoveOffset(sizeof(udpHeader));
+    aMessageInfo.mPeerPort = udpHeader.GetSourcePort();
+    aMessageInfo.mSockPort = udpHeader.GetDestinationPort();
+
+    // find socket
+    for (UdpSocket *socket = mSockets; socket; socket = socket->GetNext())
+    {
+        if (socket->GetSockName().mPort != udpHeader.GetDestinationPort())
+        {
+            continue;
+        }
+
+        if (socket->GetSockName().mScopeId != 0 &&
+            socket->GetSockName().mScopeId != aMessageInfo.mInterfaceId)
+        {
+            continue;
+        }
+
+        if (!aMessageInfo.GetSockAddr().IsMulticast() &&
+            !socket->GetSockName().GetAddress().IsUnspecified() &&
+            socket->GetSockName().GetAddress() != aMessageInfo.GetSockAddr())
+        {
+            continue;
+        }
+
+        // verify source if connected socket
+        if (socket->GetPeerName().mPort != 0)
+        {
+            if (socket->GetPeerName().mPort != udpHeader.GetSourcePort())
+            {
+                continue;
+            }
+
+            if (!socket->GetPeerName().GetAddress().IsUnspecified() &&
+                socket->GetPeerName().GetAddress() != aMessageInfo.GetPeerAddr())
+            {
+                continue;
+            }
+        }
+
+        socket->HandleUdpReceive(aMessage, aMessageInfo);
+    }
+
+exit:
+    return error;
+}
+```
+
+Function `ot::Ip6::Ip6::HandleDatagram` in src/core/net/ip6.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+otError Ip6::HandleDatagram(Message &aMessage, Netif *aNetif, int8_t aInterfaceId, const void *aLinkMessageInfo,
+                            bool aFromNcpHost)
+{
+    otError error = OT_ERROR_NONE;
+    MessageInfo messageInfo;
+    Header header;
+    bool receive = false;
+    bool forward = false;
+    bool tunnel = false;
+    bool multicastPromiscuous = false;
+    uint8_t nextHeader;
+    uint8_t hopLimit;
+    int8_t forwardInterfaceId;
+
+
+    SuccessOrExit(error = header.Init(aMessage));
+
+    messageInfo.SetPeerAddr(header.GetSource());
+    messageInfo.SetSockAddr(header.GetDestination());
+    messageInfo.SetInterfaceId(aInterfaceId);
+    messageInfo.SetHopLimit(header.GetHopLimit());
+    messageInfo.SetLinkInfo(aLinkMessageInfo);
+
+    // determine destination of packet
+    if (header.GetDestination().IsMulticast())
+    {
+        if (aNetif != NULL)
+        {
+            if (aNetif->IsMulticastSubscribed(header.GetDestination()))
+            {
+                receive = true;
+            }
+            else if (aNetif->IsMulticastPromiscuousEnabled())
+            {
+                multicastPromiscuous = true;
+            }
+
+            if (header.GetDestination().IsMulticastLargerThanRealmLocal() &&
+                GetInstance().GetThreadNetif().GetMle().HasSleepyChildrenSubscribed(header.GetDestination()))
+            {
+                forward = true;
+            }
+        }
+        else
+        {
+            forward = true;
+        }
+    }
+    else
+    {
+        if (IsUnicastAddress(header.GetDestination()))
+        {
+            receive = true;
+        }
+        else if (!header.GetDestination().IsLinkLocal())
+        {
+            forward = true;
+        }
+        else if (aNetif == NULL)
+        {
+            forward = true;
+        }
+    }
+
+    aMessage.SetInterfaceId(aInterfaceId);
+    aMessage.SetOffset(sizeof(header));
+
+    // process IPv6 Extension Headers
+    nextHeader = static_cast<uint8_t>(header.GetNextHeader());
+    SuccessOrExit(error = HandleExtensionHeaders(aMessage, header, nextHeader, forward, receive));
+
+    if (!mForwardingEnabled && aNetif != NULL)
+    {
+        forward = false;
+    }
+
+    // process IPv6 Payload
+    if (receive)
+    {
+        if (nextHeader == kProtoIp6)
+        {
+            // Remove encapsulating header.
+            aMessage.RemoveHeader(aMessage.GetOffset());
+
+            HandleDatagram(aMessage, aNetif, aInterfaceId, aLinkMessageInfo, aFromNcpHost);
+            ExitNow(tunnel = true);
+        }
+
+        ProcessReceiveCallback(aMessage, messageInfo, nextHeader, aFromNcpHost);
+
+        SuccessOrExit(error = HandlePayload(aMessage, messageInfo, nextHeader));
+    }
+    else if (multicastPromiscuous)
+    {
+        ProcessReceiveCallback(aMessage, messageInfo, nextHeader, aFromNcpHost);
+    }
+
+    if (forward)
+    {
+        forwardInterfaceId = FindForwardInterfaceId(messageInfo);
+
+        if (forwardInterfaceId == 0)
+        {
+            // try passing to host
+            SuccessOrExit(error = ProcessReceiveCallback(aMessage, messageInfo, nextHeader, aFromNcpHost));
+
+            // the caller transfers custody in the success case, so free the aMessage here
+            aMessage.Free();
+
+            ExitNow();
+        }
+
+        if (aNetif != NULL)
+        {
+            header.SetHopLimit(header.GetHopLimit() - 1);
+        }
+
+        if (header.GetHopLimit() == 0)
+        {
+            // send time exceeded
+            ExitNow(error = OT_ERROR_DROP);
+        }
+        else
+        {
+            hopLimit = header.GetHopLimit();
+            aMessage.Write(Header::GetHopLimitOffset(), Header::GetHopLimitSize(), &hopLimit);
+
+            // submit aMessage to interface
+            VerifyOrExit((aNetif = GetNetifById(forwardInterfaceId)) != NULL, error = OT_ERROR_NO_ROUTE);
+            SuccessOrExit(error = aNetif->SendMessage(aMessage));
+        }
+    }
+
+exit:
+
+    if (!tunnel && (error != OT_ERROR_NONE || !forward))
+    {
+        aMessage.Free();
+    }
+
+    return error;
+}
+```
+
+Function `ot::Ip6::Ip6::SendRaw` in src/core/net/ip6.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+otError Ip6::SendRaw(Message &aMessage, int8_t aInterfaceId)
+{
+    otError error = OT_ERROR_NONE;
+    Header header;
+    MessageInfo messageInfo;
+    bool freed = false;
+
+    SuccessOrExit(error = header.Init(aMessage));
+
+    messageInfo.SetPeerAddr(header.GetSource());
+    messageInfo.SetSockAddr(header.GetDestination());
+    messageInfo.SetInterfaceId(aInterfaceId);
+    messageInfo.SetHopLimit(header.GetHopLimit());
+    messageInfo.SetLinkInfo(NULL);
+
+    if (header.GetDestination().IsMulticast())
+    {
+        SuccessOrExit(error = InsertMplOption(aMessage, header, messageInfo));
+    }
+
+    error = HandleDatagram(aMessage, NULL, aInterfaceId, NULL, true);
+    freed = true;
+
+exit:
+
+    if (!freed)
+    {
+        aMessage.Free();
+    }
+
+    return error;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- GetServiceDataLength:
+    called by: ot::NetworkData::Leader::IsStableUpdated, ot::NetworkData::Leader::AddServer
+- GetSubTlvs:
+    called by: MeshForwarder::GetDestinationRlocByServiceAloc, ot::NetworkData::NetworkData::GetNextServiceId, ot::NetworkData::NetworkData::ContainsService, ot::NetworkData::NetworkData::FindBorderRouter, ot::NetworkData::NetworkData::FindHasRoute, ot::NetworkData::NetworkData::FindContext
+- ot::NetworkData::Leader::RlocLookup:
+    called by: ot::NetworkData::Leader::RemoveBorderRouter, ot::NetworkData::Leader::RegisterNetworkData, ot::NetworkData::Leader::SendServerDataNotification
+- ot::NetworkData::Leader::RegisterNetworkData:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ot::NetworkData::Leader::HandleServerData:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ot::Coap::CoapBase::ProcessReceivedRequest:
+    called by: ot::Coap::CoapBase::Receive
+- ot::Coap::CoapBase::Receive:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ot::Ip6::Udp::HandleMessage:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ot::Ip6::Ip6::HandleDatagram:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ot::Ip6::Ip6::SendRaw:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches GetServiceDataLength, GetSubTlvs, ot::NetworkData::Leader::RlocLookup, ot::NetworkData::Leader::RegisterNetworkData, ot::NetworkData::Leader::HandleServerData, ot::Coap::CoapBase::ProcessReceivedRequest. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

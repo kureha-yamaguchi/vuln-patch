@@ -1,0 +1,275 @@
+## Bug A
+
+Project: mruby  (original fuzz target mruby_fuzzer)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 mrb_byte_hash_step  /src/mruby/src/string.c:1685
+  #1 mrb_byte_hash  /src/mruby/src/string.c:1695
+  #2 mrb_str_hash  /src/mruby/src/string.c:1702
+  #3 mrb_str_hash_m  /src/mruby/src/string.c:1715
+  #4 mrb_vm_exec /src/mruby/src/vm.c
+  #5 mrb_vm_run  /src/mruby/src/vm.c:1303
+  #6 mrb_run  /src/mruby/src/vm.c:3120
+  #7 mrb_funcall_with_block  /src/mruby/src/vm.c:698
+  #8 mrb_funcall_argv  /src/mruby/src/vm.c:709
+  #9 obj_hash_code  /src/mruby/src/hash.c:345
+  #10 ib_it_init  /src/mruby/src/hash.c:645
+  #11 ht_set_without_ib_adjustment  /src/mruby/src/hash.c:855
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-use-after-free on address 0x60b000003ed0 at pc 0x000000611593 bp 0x7f5697a15cd0 sp 0x7f5697a15cc8
+READ of size 1 at 0x60b000003ed0 thread T0
+SCARINESS: 40 (1-byte-read-heap-use-after-free)
+    #0 0x611592 in mrb_byte_hash_step /src/mruby/src/string.c:1685:23
+    #1 0x611592 in mrb_byte_hash /src/mruby/src/string.c:1695:10
+    #2 0x611592 in mrb_str_hash /src/mruby/src/string.c:1702:10
+    #3 0x611592 in mrb_str_hash_m /src/mruby/src/string.c:1715:17
+    #4 0x661e88 in mrb_vm_exec /src/mruby/src/vm.c
+    #5 0x64f10c in mrb_vm_run /src/mruby/src/vm.c:1303:12
+    #6 0x649ce2 in mrb_run /src/mruby/src/vm.c:3120:10
+    #7 0x649ce2 in mrb_funcall_with_block /src/mruby/src/vm.c:698:13
+    #8 0x6486e2 in mrb_funcall_argv /src/mruby/src/vm.c:709:10
+    #9 0x6a100c in obj_hash_code /src/mruby/src/hash.c:345:5
+    #10 0x6a100c in ib_it_init /src/mruby/src/hash.c:645:31
+    #11 0x6a33c6 in ht_set_without_ib_adjustment /src/mruby/src/hash.c:855:3
+    #12 0x6a33c6 in ht_set /src/mruby/src/hash.c:897:3
+    #13 0x6a266c in ar_set /src/mruby/src/hash.c:536:11
+    #14 0x69d95e in h_set /src/mruby/src/hash.c:1013:3
+    #15 0x69d95e in mrb_hash_set /src/mruby/src/hash.c:1246:3
+    #16 0x69f143 in mrb_hash_aset /src/mruby/src/hash.c:1566:3
+    #17 0x661e88 in mrb_vm_exec /src/mruby/src/vm.c
+    #18 0x64f10c in mrb_vm_run /src/mruby/src/vm.c:1303:12
+    #19 0x64bfd8 in mrb_top_run /src/mruby/src/vm.c
+    #20 0x5c8121 in mrb_load_exec /src/mruby/mrbgems/mruby-compiler/core/parse.y:6917:7
+    #21 0x5c93a6 in mrb_load_nstring_cxt /src/mruby/mrbgems/mruby-compiler/core/parse.y:6989:10
+    #22 0x5c955b in mrb_load_string_cxt /src/mruby/mrbgems/mruby-compiler/core/parse.y:7001:10
+    #23 0x5c955b in mrb_load_string /src/mruby/mrbgems/mruby-compiler/core/parse.y:7007:10
+    #24 0x56d8ef in LLVMFuzzerTestOneInput /src/mruby/oss-fuzz/mruby_fuzzer.c:14:5
+    #25 0x43f2a3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #26 0x42aa02 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #27 0x4302ac in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #28 0x4597e2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #29 0x7fdef0c43082 in __libc_start_main (/lib/x86_64
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The hashing path assumes an RString’s backing bytes remain live while a user-defined Hash key’s `hash` method executes Ruby code. The PoC violates that lifetime assumption: incremental GC frees the backing allocation of a string that the nested `String#hash` call subsequently reads.
+  H1: mrb_hash_get — A lookup with a user-defined key can invoke its Ruby hash method through a different Hash operation than the observed insertion, creating the same GC-sensitive interval before a nested String#hash.
+  H2: mrb_hash_rehash — Rehashing can call user-defined hash methods for keys already stored in a Hash. Those callbacks may allocate and hash strings, but this path does not enter through the observed new-key insertion site.
+  H3: ar_set — The small-Hash array representation performs key comparisons through a different insertion path. A user-defined comparison can run Ruby code and hash a string while candidate keys and their storage mu
+  H4: obj_hash_code — Its direct MRB_TT_STRING branch hashes string storage without the Ruby key callback seen in the crash. It is a separate branch to test for the same assumption that a string’s backing bytes are still l
+  H5: mrb_obj_ceqq — This parallel site in src/kernel.c dispatches user-defined === methods through mrb_funcall_argv. Such a callback can re-enter String#hash after GC activity, testing whether values used across that sep
+  H6: const_get — This parallel site in src/variable.c invokes user-defined const_missing through mrb_funcall_argv. It provides another callback boundary where GC can run before nested string hashing.
+  H7: mrb_load_nstring_cxt — This public compiler entry point executes source with an explicit length instead of obtaining it through strlen, providing a distinct entry route to the same nested Hash callback and string-hashing st
+
+## Harness (vp_harness_10)
+
+```c
+#include <stdlib.h>
+#include <string.h>
+#include <mruby.h>
+#include <mruby/compile.h>
+
+#include <stdint.h>
+#include <stdio.h>
+
+static const char prefix[] =
+    "class RehashFuzzKey\n"
+    "  def initialize(blob, count)\n"
+    "    @blob = blob\n"
+    "    @count = count\n"
+    "    @armed = false\n"
+    "  end\n"
+    "  def arm\n"
+    "    @blob = @blob + @blob\n"
+    "    @armed = true\n"
+    "  end\n"
+    "  def hash\n"
+    "    return 7 unless @armed\n"
+    "    s = @blob.dup\n"
+    "    allocations = []\n"
+    "    i = 0\n"
+    "    while i < @count\n"
+    "      allocations << (s + i.to_s)\n"
+    "      i += 1\n"
+    "    end\n"
+    "    GC.start\n"
+    "    s.hash\n"
+    "  end\n"
+    "  def eql?(other)\n"
+    "    equal?(other)\n"
+    "  end\n"
+    "end\n"
+    "h = {}\n"
+    "i = 0\n"
+    "while i < 24\n"
+    "  h[i] = i\n"
+    "  i += 1\n"
+    "end\n"
+    "key = RehashFuzzKey.new(\"";
+
+static const char suffix[] =
+    ")\n"
+    "h[key] = 1\n"
+    "key.arm\n"
+    "h.rehash\n";
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    static const char hex[] = "0123456789abcdef";
+    char *code, *source, *p;
+    char count[4];
+    size_t blob_len, available, offset, source_len, i;
+    mrb_state *mrb;
+    int count_len;
+
+    if (size < 5 || size > 32768) return 0;
+
+    /* Preserve the reference target's complete bytes-to-source mapping. */
+    code = malloc(size + 1);
+    if (!code) return 0;
+    memcpy(code, data, size);
+    code[size] = '\0';
+
+    /* The full byte ranges select allocation pressure, string length, and
+       the starting position of a window in the fuzz input. */
+    blob_len = data[1];
+    available = size - 4;
+    offset = (((size_t)data[2] << 8) | data[3]) % available;
+    count_len = snprintf(count, sizeof(count), "%u", (unsigned)data[0]);
+
+    source_len = sizeof(prefix) - 1 + 4 * blob_len +
+                 2 + (size_t)count_len + sizeof(suffix) - 1;
+    source = malloc(source_len + 1);
+    if (!source) {
+        free(code);
+        return 0;
+    }
+
+    p = source;
+    memcpy(p, prefix, sizeof(prefix) - 1);
+    p += sizeof(prefix) - 1;
+    for (i = 0; i < blob_len; ++i) {
+        uint8_t byte = data[4 + (offset + i) % available];
+        *p++ = '\\';
+        *p++ = 'x';
+        *p++ = hex[byte >> 4];
+        *p++ = hex[byte & 15];
+    }
+    *p++ = '"';
+    *p++ = ',';
+    memcpy(p, count, (size_t)count_len);
+    p += count_len;
+    memcpy(p, suffix, sizeof(suffix) - 1);
+    p += sizeof(suffix) - 1;
+    *p = '\0';
+
+    mrb = mrb_open();
+    if (mrb) {
+        /* Exercise an existing object key through Hash#rehash before
+           executing the unmodified PoC-shaped source. */
+        mrb_load_exec(mrb, mrb_parse_nstring(mrb, source,
+                                             (size_t)(p - source), NULL),
+                      NULL);
+        if (mrb->exc) mrb->exc = NULL;
+        mrb_load_string(mrb, code);
+        mrb_close(mrb);
+    }
+
+    free(source);
+    free(code);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-use-after-free@mt_get
+Stack (project frames, innermost first):
+  mt_get  /src/mruby/src/class.c:146
+  mrb_vm_find_method  /src/mruby/src/class.c:1790
+  mrb_vm_exec  /src/mruby/src/vm.c:1793
+  mrb_vm_run  /src/mruby/src/vm.c:1303
+  mrb_run  /src/mruby/src/vm.c:3120
+  mrb_funcall_with_block  /src/mruby/src/vm.c:698
+  mrb_funcall_argv  /src/mruby/src/vm.c:709
+  obj_hash_code  /src/mruby/src/hash.c:345
+  ib_it_init  /src/mruby/src/hash.c:645
+  ib_init  /src/mruby/src/hash.c:772
+  ht_init  /src/mruby/src/hash.c:794
+  ar_set  /src/mruby/src/hash.c:535
+
+Sanitizer report:
+```
+==1347==ERROR: AddressSanitizer: heap-use-after-free on address 0x602000047894 at pc 0x0000006331cf bp 0x7fda96ad6a00 sp 0x7fda96ad69f8
+READ of size 4 at 0x602000047894 thread T0
+SCARINESS: 45 (4-byte-read-heap-use-after-free)
+    #0 0x6331ce in mt_get /src/mruby/src/class.c:146:10
+    #1 0x6331ce in mrb_vm_find_method /src/mruby/src/class.c:1790:21
+    #2 0x599daa in mrb_vm_exec /src/mruby/src/vm.c:1793:11
+    #3 0x58745c in mrb_vm_run /src/mruby/src/vm.c:1303:12
+    #4 0x582032 in mrb_run /src/mruby/src/vm.c:3120:10
+    #5 0x582032 in mrb_funcall_with_block /src/mruby/src/vm.c:698:13
+    #6 0x580a32 in mrb_funcall_argv /src/mruby/src/vm.c:709:10
+    #7 0x66d48c in obj_hash_code /src/mruby/src/hash.c:345:5
+    #8 0x66d48c in ib_it_init /src/mruby/src/hash.c:645:31
+    #9 0x66870e in ib_init /src/mruby/src/hash.c:772:3
+    #10 0x66870e in ht_init /src/mruby/src/hash.c:794:3
+    #11 0x66eada in ar_set /src/mruby/src/hash.c:535:11
+    #12 0x669dde in h_set /src/mruby/src/hash.c:1013:3
+    #13 0x669dde in mrb_hash_set /src/mruby/src/hash.c:1246:3
+    #14 0x66b5c3 in mrb_hash_aset /src/mruby/src/hash.c:1566:3
+    #15 0x59a1d8 in mrb_vm_exec /src/mruby/src/vm.c
+    #16 0x58745c in mrb_vm_run /src/mruby/src/vm.c:1303:12
+    #17 0x584328 in mrb_top_run /src/mruby/src/vm.c
+    #18 0x5e5a41 in mrb_load_exec /src/mruby/mrbgems/mruby-compiler/core/parse.y:6917:7
+    #19 0x5e6cc6 in mrb_load_nstring_cxt /src/mruby/mrbgems/mruby-compiler/core/parse.y:6989:10
+    #20 0x5e6e7b in mrb_load_string_cxt /src/mruby/mrbgems/mruby-compiler/core/parse.y:7001:10
+    #21 0x5e6e7b in mrb_load_string /src/mruby/mrbgems/mruby-compiler/core/parse.y:7007:10
+    #22 0x56dda8 in LLVMFuzzerTestOneInput /src/mruby/oss-fuzz/mruby_fuzzer.c:108:9
+    #23 0x43f2a3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #24 0x43ea8a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #25 0x440159 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:757:19
+    #26 0x440e25 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:895:5
+    #27 0x43018f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #28 0x4597e2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #29 0x7fb0f39c5082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #30 0x420bcd in _start (/out/mruby_fuzzer+0x420bcd)
+
+DEDUP_TOKEN: mt_get--mrb_vm_find_method--mrb_vm_exec
+0x602000047894 is located 4 bytes inside of 16-byte region [0x602000047890,0x6020000478a0)
+freed by thread T0 here:
+    #0 0x530192 in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:52:3
+    #1 0x56e0e3 in mrb_default_allocf /src/mruby/src/state.c:65:5
+    #2 0x65dbdd in mrb_free /src/mruby/src/gc.c:253:3
+    #3 0x62977d in mt_free /src/mruby/src/class.c:243:3
+    #4 0x62977d in mrb_gc_free_mt /src/mruby/src/class.c:316:14
+    #5 0x661d04 in obj_free /src/mruby/src/gc.c:764:5
+    #6 0x66262c in incremental_sweep_phase /src/mruby/src/gc.c:1133:11
+    #7 0x66262c in incremental_gc /src/mruby/src/gc.c:1199:20
+    #8 0x65d101 in incremental_gc_finish /src/mruby/src/gc.c:1215:5
+    #9 0x65d101 in mrb_full_gc /src/mruby/src/gc.c:1315:3
+    #10 0x660716 in mrb_objspace_each_objects /src/mruby/src/gc.c:1589:3
+    #11 0x6f8837 in mrb_class_subclasses /src/mruby/mrbgems/mruby-class-ext/src/class.c:108:5
+    #12 0x59a1d8 in mrb_vm_exec /src/mruby/src/vm.c
+    #13 0x58745c in mrb_vm_run /src/mruby/src/vm.c:1303:12
+    #14 0x584328 in mrb_top_run /src/mruby/src/vm.c
+    #15 0x5e5a41 in mrb_loa
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"unrelated","confidence":0.92,"reason":"The crash reads a freed class method table in mt_get; the allocation was freed during GC triggered by mrb_class_subclasses. Although the lookup occurs inside the same Hash key callback path as A, it does not involve String#hash or the lifetime of an RString’s backing bytes."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.92,
+ "reason": "The crash reads a freed class method table in mt_get; the allocation was freed during GC triggered by mrb_class_subclasses. Although the lookup occurs inside the same Hash key callback path as A, it does not involve String#hash or the lifetime of an RString\u2019s backing bytes.",
+ "signature": "AddressSanitizer:heap-use-after-free@mt_get",
+ "harness": "vp_harness_10",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

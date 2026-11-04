@@ -1,0 +1,184 @@
+```json
+{
+  "root_cause": "dispatch() assumes that every pos0 in a jump-link chain is the operand offset of a jump that genjmp/genjmp2 really emitted and that is still inside s->iseq[0..pc). It therefore reads PEEK_S(s->iseq+pos0) and follows the stored 16-bit link without checking it. Peephole optimisation in the emit/genjmp path (rewinding s->pc to lastpc, dropping or folding a jump whose condition is a constant or a just-loaded value) and nested condition chains can leave stale or non-jump positions in the chain. The garbage link then points past the iseq allocation, and the walk reads out of bounds.",
+  "controlled_by": [
+    "Ruby source text passed to mrb_load_string (NUL-terminated copy of the fuzz bytes)",
+    "conditional constructs whose condition is a literal or a peephole-foldable instruction (nil/true/false/integer, `1*1`, `x =~ y`, `&=` op-assign)",
+    "while/until/if/unless modifiers, `and`/`or`/`||=`/`&&=`, and their nesting depth",
+    "the instruction preceding the conditional jump (the lastpc/peephole state of codegen_scope)",
+    "iseq size and capacity at the moment the chain is walked (the realloc boundary in emit_B/codegen_realloc)",
+    "lexer-level oddities in the PoC (~ operators, comments) that shape the AST"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "codegen",
+      "why": "NODE_WHILE/NODE_UNTIL, and loop_pop via dispatch_linked, walk the break/next chain recorded in loopinfo. A constant loop condition lets genjmp2 rewind pc, so a chain entry recorded earlier may now lie at or beyond pc.",
+      "route": "LLVMFuzzerTestOneInput -> mrb_load_string(src) -> mrb_load_exec -> mrb_generate_code -> codegen(NODE_WHILE) -> loop_pop -> dispatch_linked -> dispatch",
+      "variant": "while/until loop with constant or foldable condition plus break inside (e.g. `while 1; break if nil; end`)",
+      "scaffold": "Same raw-string harness as the PoC. The fuzzer owns the loop body and condition. Optionally prepend nothing so the PoC still maps."
+    },
+    {
+      "site": "codegen",
+      "why": "NODE_AND/NODE_OR/NODE_OP_ASGN(||=, &&=) build chains with genjmp2(JMPIF/JMPNOT) and then dispatch. Nested short-circuit chains combined with a peephole on a constant left operand can corrupt the link.",
+      "route": "mrb_load_string -> codegen(NODE_OR/NODE_AND/NODE_OP_ASGN) -> dispatch",
+      "variant": "short-circuit boolean expressions and op-assign, deeply nested, with literal operands",
+      "scaffold": "Raw Ruby source. The fuzzer owns operand literals and nesting."
+    },
+    {
+      "site": "codegen",
+      "why": "NODE_IF/NODE_UNLESS/ternary call genjmp_if/jmpnot and then dispatch(pos). When the condition is a literal that the jump generator folds, the returned pos may not be a real jump operand.",
+      "route": "mrb_load_string -> codegen(NODE_IF) -> dispatch",
+      "variant": "if/unless/ternary with nil/true/false/integer condition, modifier form",
+      "scaffold": "Raw source. The fuzzer owns the condition and branches."
+    },
+    {
+      "site": "codegen",
+      "why": "NODE_RESCUE chains JMPIF links for multiple exception classes (pos2), JMP links (pos1, exend), and noexc. A rescue class list containing literals or splats under a peephole could leave a bad link that dispatch/dispatch_linked follow.",
+      "route": "mrb_load_string -> codegen(NODE_RESCUE) -> dispatch_linked(pos2/exend)",
+      "variant": "begin/rescue with multiple rescue clauses and class lists, including `*splat`",
+      "scaffold": "Raw source `begin;...;rescue A,*b,C => e;...;rescue;...;else;...;end`. The fuzzer owns the clauses."
+    },
+    {
+      "site": "codegen",
+      "why": "NODE_CASE builds a chain of JMPIF per `when` value and an end-chain. When values are literals or splats, the same unchecked link walk happens.",
+      "route": "mrb_load_string -> codegen(NODE_CASE) -> dispatch_linked",
+      "variant": "case/when with many literal and splat when-values, with or without a case subject",
+      "scaffold": "Raw source `case x; when 1,2,*a; ...; else; end`. The fuzzer owns the when lists."
+    },
+    {
+      "site": "gen_call",
+      "why": "Safe navigation `&.` records skip = genjmp2_0(OP_JMPNIL) after gen_move. gen_move's peephole can rewrite or remove the previous instruction, so skip may be stale when dispatch(s, skip) runs.",
+      "route": "mrb_load_string -> codegen(NODE_SCALL) -> gen_call(safe=1) -> dispatch",
+      "variant": "safe-navigation calls on literal receivers, chained, including attr assignment `a&.b = c` (gen_assignment path)",
+      "scaffold": "Raw source `nil&.foo(1)&.bar = 2`. The fuzzer owns receivers and arguments."
+    },
+    {
+      "site": "lambda_body",
+      "why": "dispatch(s, pos+i*3+1) assumes a fixed 3-byte JMP layout in the optional-argument jump table. It also calls dispatch(jmpif_key_p/jmp_def_set) for keyword defaults built with genjmp2_0, which may be folded.",
+      "route": "mrb_load_string -> codegen(NODE_DEF/NODE_LAMBDA/NODE_BLOCK) -> lambda_body -> dispatch",
+      "variant": "method/lambda/block with optional args and keyword args having default values (`def f(a=1,b=nil,k: true)`)",
+      "scaffold": "Raw source defining methods or lambdas. The fuzzer owns the count and content of default expressions."
+    },
+    {
+      "site": "codegen",
+      "why": "The same chain walk with an iseq large enough that offsets approach INT16_MAX. codegen_error fires only after offset > INT16_MAX, and a truncated newpos can point outside iseq.",
+      "route": "mrb_load_string -> codegen(NODE_IF/WHILE with huge body) -> dispatch",
+      "variant": "very large conditional or loop bodies (generated code size about 32 KiB)",
+      "scaffold": "Raw source. The harness may repeat the fuzz body N times inside a while/if wrapper, with N taken from the last byte, to inflate the body."
+    },
+    {
+      "site": "mrb_load_irep_cxt",
+      "why": "Parallel entry point. Code compiled with no_exec and dumped (mrb_dump_irep) carries the jump offsets that dispatch wrote. If a corrupted chain left bad JMP operands without crashing, loading and running that irep executes jumps to out-of-range pcs.",
+      "route": "mrbc_context_new + c->no_exec=TRUE -> mrb_load_nstring_cxt(data,size,c) -> mrb_dump_irep -> mrb_load_irep_cxt(bin) -> VM",
+      "variant": "compile-only, dump, reload irep",
+      "scaffold": "Harness creates an mrbc_context with no_exec, compiles the fuzz bytes as-is, then dumps the irep to a buffer and reloads it. The fuzzer owns only the source."
+    },
+    {
+      "site": "mrb_load_proc",
+      "why": "Parallel entry point. It executes a proc produced by mrb_generate_code directly. A stale jump link that dispatch overwrote or left unpatched produces JMP targets outside iseq, which the VM follows unchecked.",
+      "route": "mrb_parse_nstring(data,size,c) -> mrb_generate_code -> mrb_load_proc",
+      "variant": "direct parse plus generate plus run, bypassing mrb_load_exec",
+      "scaffold": "Harness calls the parser and codegen APIs directly on (data,size), then mrb_load_proc. The fuzzer owns the source."
+    },
+    {
+      "site": "mrb_load_exec",
+      "why": "The same codegen path, reached with a mrbc_context that has keep_lv and a filename set. Repeated loads in one mrb_state share local-variable scope, which changes lv_idx/gen_move peepholes and therefore the jump folding.",
+      "route": "mrbc_context_new, mrbc_filename, keep_lv -> mrb_load_nstring_cxt(data, size, c) called twice -> mrb_generate_code -> codegen -> dispatch",
+      "variant": "context-driven re-entrant compilation (REPL-style)",
+      "scaffold": "Harness loads the fuzz bytes once via mrb_load_string (PoC mapping), then again through mrb_load_nstring_cxt with a persistent context. The fuzzer owns the source."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "dispatch() assumes that every pos0 in a jump-link chain is the operand offset of a jump that genjmp/genjmp2 really emitted and that is still inside s->iseq[0..pc). It therefore reads PEEK_S(s->iseq+pos0) and follows the stored 16-bit link without checking it. Peephole optimisation in the emit/genjmp path (rewinding s->pc to lastpc, dropping or folding a jump whose condition is a constant or a just-loaded value) and nested condition chains can leave stale or non-jump positions in the chain. The garbage link then points past the iseq allocation, and the walk reads out of bounds.",
+ "controlled_by": [
+  "Ruby source text passed to mrb_load_string (NUL-terminated copy of the fuzz bytes)",
+  "conditional constructs whose condition is a literal or a peephole-foldable instruction (nil/true/false/integer, `1*1`, `x =~ y`, `&=` op-assign)",
+  "while/until/if/unless modifiers, `and`/`or`/`||=`/`&&=`, and their nesting depth",
+  "the instruction preceding the conditional jump (the lastpc/peephole state of codegen_scope)",
+  "iseq size and capacity at the moment the chain is walked (the realloc boundary in emit_B/codegen_realloc)",
+  "lexer-level oddities in the PoC (~ operators, comments) that shape the AST"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "codegen",
+   "why": "NODE_WHILE/NODE_UNTIL, and loop_pop via dispatch_linked, walk the break/next chain recorded in loopinfo. A constant loop condition lets genjmp2 rewind pc, so a chain entry recorded earlier may now lie at or beyond pc.",
+   "route": "LLVMFuzzerTestOneInput -> mrb_load_string(src) -> mrb_load_exec -> mrb_generate_code -> codegen(NODE_WHILE) -> loop_pop -> dispatch_linked -> dispatch",
+   "variant": "while/until loop with constant or foldable condition plus break inside (e.g. `while 1; break if nil; end`)",
+   "scaffold": "Same raw-string harness as the PoC. The fuzzer owns the loop body and condition. Optionally prepend nothing so the PoC still maps."
+  },
+  {
+   "site": "codegen",
+   "why": "NODE_AND/NODE_OR/NODE_OP_ASGN(||=, &&=) build chains with genjmp2(JMPIF/JMPNOT) and then dispatch. Nested short-circuit chains combined with a peephole on a constant left operand can corrupt the link.",
+   "route": "mrb_load_string -> codegen(NODE_OR/NODE_AND/NODE_OP_ASGN) -> dispatch",
+   "variant": "short-circuit boolean expressions and op-assign, deeply nested, with literal operands",
+   "scaffold": "Raw Ruby source. The fuzzer owns operand literals and nesting."
+  },
+  {
+   "site": "codegen",
+   "why": "NODE_IF/NODE_UNLESS/ternary call genjmp_if/jmpnot and then dispatch(pos). When the condition is a literal that the jump generator folds, the returned pos may not be a real jump operand.",
+   "route": "mrb_load_string -> codegen(NODE_IF) -> dispatch",
+   "variant": "if/unless/ternary with nil/true/false/integer condition, modifier form",
+   "scaffold": "Raw source. The fuzzer owns the condition and branches."
+  },
+  {
+   "site": "codegen",
+   "why": "NODE_RESCUE chains JMPIF links for multiple exception classes (pos2), JMP links (pos1, exend), and noexc. A rescue class list containing literals or splats under a peephole could leave a bad link that dispatch/dispatch_linked follow.",
+   "route": "mrb_load_string -> codegen(NODE_RESCUE) -> dispatch_linked(pos2/exend)",
+   "variant": "begin/rescue with multiple rescue clauses and class lists, including `*splat`",
+   "scaffold": "Raw source `begin;...;rescue A,*b,C => e;...;rescue;...;else;...;end`. The fuzzer owns the clauses."
+  },
+  {
+   "site": "codegen",
+   "why": "NODE_CASE builds a chain of JMPIF per `when` value and an end-chain. When values are literals or splats, the same unchecked link walk happens.",
+   "route": "mrb_load_string -> codegen(NODE_CASE) -> dispatch_linked",
+   "variant": "case/when with many literal and splat when-values, with or without a case subject",
+   "scaffold": "Raw source `case x; when 1,2,*a; ...; else; end`. The fuzzer owns the when lists."
+  },
+  {
+   "site": "gen_call",
+   "why": "Safe navigation `&.` records skip = genjmp2_0(OP_JMPNIL) after gen_move. gen_move's peephole can rewrite or remove the previous instruction, so skip may be stale when dispatch(s, skip) runs.",
+   "route": "mrb_load_string -> codegen(NODE_SCALL) -> gen_call(safe=1) -> dispatch",
+   "variant": "safe-navigation calls on literal receivers, chained, including attr assignment `a&.b = c` (gen_assignment path)",
+   "scaffold": "Raw source `nil&.foo(1)&.bar = 2`. The fuzzer owns receivers and arguments."
+  },
+  {
+   "site": "lambda_body",
+   "why": "dispatch(s, pos+i*3+1) assumes a fixed 3-byte JMP layout in the optional-argument jump table. It also calls dispatch(jmpif_key_p/jmp_def_set) for keyword defaults built with genjmp2_0, which may be folded.",
+   "route": "mrb_load_string -> codegen(NODE_DEF/NODE_LAMBDA/NODE_BLOCK) -> lambda_body -> dispatch",
+   "variant": "method/lambda/block with optional args and keyword args having default values (`def f(a=1,b=nil,k: true)`)",
+   "scaffold": "Raw source defining methods or lambdas. The fuzzer owns the count and content of default expressions."
+  },
+  {
+   "site": "codegen",
+   "why": "The same chain walk with an iseq large enough that offsets approach INT16_MAX. codegen_error fires only after offset > INT16_MAX, and a truncated newpos can point outside iseq.",
+   "route": "mrb_load_string -> codegen(NODE_IF/WHILE with huge body) -> dispatch",
+   "variant": "very large conditional or loop bodies (generated code size about 32 KiB)",
+   "scaffold": "Raw source. The harness may repeat the fuzz body N times inside a while/if wrapper, with N taken from the last byte, to inflate the body."
+  },
+  {
+   "site": "mrb_load_irep_cxt",
+   "why": "Parallel entry point. Code compiled with no_exec and dumped (mrb_dump_irep) carries the jump offsets that dispatch wrote. If a corrupted chain left bad JMP operands without crashing, loading and running that irep executes jumps to out-of-range pcs.",
+   "route": "mrbc_context_new + c->no_exec=TRUE -> mrb_load_nstring_cxt(data,size,c) -> mrb_dump_irep -> mrb_load_irep_cxt(bin) -> VM",
+   "variant": "compile-only, dump, reload irep",
+   "scaffold": "Harness creates an mrbc_context with no_exec, compiles the fuzz bytes as-is, then dumps the irep to a buffer and reloads it. The fuzzer owns only the source."
+  },
+  {
+   "site": "mrb_load_proc",
+   "why": "Parallel entry point. It executes a proc produced by mrb_generate_code directly. A stale jump link that dispatch overwrote or left unpatched produces JMP targets outside iseq, which the VM follows unchecked.",
+   "route": "mrb_parse_nstring(data,size,c) -> mrb_generate_code -> mrb_load_proc",
+   "variant": "direct parse plus generate plus run, bypassing mrb_load_exec",
+   "scaffold": "Harness calls the parser and codegen APIs directly on (data,size), then mrb_load_proc. The fuzzer owns the source."
+  },
+  {
+   "site": "mrb_load_exec",
+   "why": "The same codegen path, reached with a mrbc_context that has keep_lv and a filename set. Repeated loads in one mrb_state share local-variable scope, which changes lv_idx/gen_move peepholes and therefore the jump folding.",
+   "route": "mrbc_context_new, mrbc_filename, keep_lv -> mrb_load_nstring_cxt(data, size, c) called twice -> mrb_generate_code -> codegen -> dispatch",
+   "variant": "context-driven re-entrant compilation (REPL-style)",
+   "scaffold": "Harness loads the fuzz bytes once via mrb_load_string (PoC mapping), then again through mrb_load_nstring_cxt with a persistent context. The fuzzer owns the source."
+  }
+ ]
+}

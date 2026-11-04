@@ -1,0 +1,166 @@
+{
+  "root_cause": "operandmismatch compares two byte arrays using check_count as the loop bound while only guarding against table_length with an off-by-one (i > table_length rather than i >= table_length), and it reads linetable[i]/table[i] under the assumption that both buffers are at least check_count long. When the standard-opcode count (check_count) read from the line-table header exceeds the actual bytes available in the section, the loop reads past the end of the heap-allocated .debug_line buffer.",
+  "controlled_by": [
+    "standard_opcode_count field (check_count) in the .debug_line line-table prologue",
+    "opcode_base / opcode length table region in the prologue (table and table_length)",
+    "total_length / prologue_length fields controlling line_ptr_end and the amount of data mapped",
+    "DW_AT_stmt_list line_offset into .debug_line",
+    "size of the loaded .debug_line section (dss_size) allocated by elf_load_nolibelf_section"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "operandmismatch",
+      "why": "The same off-by-one bound check (i > table_length instead of >=) and the unchecked linetable[i]/table[i] reads are exercised by every caller that passes a check_count derived from the untrusted header; reaching it through _dwarf_internal_srclines rather than dwarf_srcfiles is a distinct unhardened path.",
+      "route": "dwarf_init_path/dwarf_elf_init on the (data,size) ELF, iterate CUs to a DIE, then call dwarf_srclines_b / dwarf_srclines to reach _dwarf_internal_srclines -> _dwarf_read_line_table_header -> operandmismatch",
+      "variant": "same as PoC (ELF with .debug_line, DWARF line v2/v4 prologue)",
+      "scaffold": "Keep the PoC's ELF container and .debug_line section; fuzzer owns standard_opcode_count and opcode table bytes. Harness adds dwarf_srclines_b call after locating the CU DIE."
+    },
+    {
+      "site": "_dwarf_read_line_table_header",
+      "why": "This is the function that reads the standard_opcode_count and builds the table/linetable pointers passed to operandmismatch; it trusts check_count against total_length without clamping to the actual remaining section bytes before the comparison loop.",
+      "route": "dwarf_srcfiles (PoC path) or dwarf_srclines_b; mutate the prologue so standard_opcode_count is large and opcode_base table is short",
+      "variant": "DWARF line version 2/3/4 prologue (same as PoC)",
+      "scaffold": "PoC ELF + .debug_line; set version field to 2 or 4; fuzzer owns prologue_length, opcode_base, standard_opcode_count."
+    },
+    {
+      "site": "_dwarf_read_line_table_header",
+      "why": "The DWARF v5 branch reads address_size, segment_selector_size and the directory/file entry-format tables through the same header without reconciling check_count/opcode counts with remaining bytes; the v5 path reaches the same operandmismatch comparison via a different set of reads.",
+      "route": "dwarf_srcfiles or dwarf_srclines_b on an ELF whose .debug_line unit declares version 5",
+      "variant": "DWARF line table version 5 (PoC is v2/v4)",
+      "scaffold": "ELF + .debug_line with the 2-byte version field set to 5, followed by address_size and segment_selector_size bytes and a minimal directory/file entry-format table; fuzzer owns entry counts and opcode counts so the harness must emit the v5 prologue layout."
+    },
+    {
+      "site": "_dwarf_internal_printlines",
+      "why": "Another caller of _dwarf_read_line_table_header feeding an untrusted check_count into operandmismatch; a fix only applied along the srcfiles path would leave this printlines path overflowing.",
+      "route": "dwarf_init -> locate CU DIE -> dwarf_srclines_dealloc path or print line entries via dwarf_srclines_b with DW_DLV mode that routes through _dwarf_internal_printlines",
+      "variant": "same ELF/.debug_line, line-detail printing mode",
+      "scaffold": "PoC ELF + .debug_line; harness calls the line-printing entry (dwarf_srclines_b with line_version/detail producing _dwarf_internal_printlines); fuzzer owns opcode table."
+    },
+    {
+      "site": "_dwarf_internal_srclines",
+      "why": "Direct caller of _dwarf_read_line_table_header besides dwarf_srcfiles; reaches operandmismatch with the same unchecked count via dwarf_srclines_b/dwarf_srclines_two_level_from_die.",
+      "route": "dwarf_init on PoC bytes, get CU DIE, call dwarf_srclines_b then dwarf_srclines_from_linecontext",
+      "variant": "same as PoC",
+      "scaffold": "PoC ELF + .debug_line section unchanged; harness invokes dwarf_srclines_b; fuzzer mutates standard_opcode_count."
+    },
+    {
+      "site": "_dwarf_add_to_files_list",
+      "why": "A sibling callee inside _dwarf_read_line_table_header that consumes file-entry data counted by header fields; the same assumption that header-declared counts fit within remaining section bytes is made when iterating file entries, so a short section overruns here too.",
+      "route": "dwarf_srcfiles on an ELF whose .debug_line prologue declares more file/directory entries than the section provides",
+      "variant": "same as PoC, with an inflated file-entry count",
+      "scaffold": "PoC ELF + .debug_line; fuzzer owns the directory/file-entry count ULEBs and the entry payloads following the opcode table."
+    },
+    {
+      "site": "_dwarf_decode_line_string_form",
+      "why": "Called from the v5 header/file-entry decoding to read strings whose length/offset come from the header; it trusts those offsets against the line section bounds, an equivalent unchecked-length-field assumption as operandmismatch.",
+      "route": "dwarf_srcfiles or dwarf_srclines_b on a v5 line table with directory/file entry formats using DW_FORM_line_strp/string",
+      "variant": "DWARF line v5 with LNCT string forms",
+      "scaffold": "ELF with .debug_line version 5 plus .debug_line_str/.debug_str sections; entry-format table referencing string forms; fuzzer owns the form codes and string offsets."
+    },
+    {
+      "site": "_dwarf_decode_line_udata_form",
+      "why": "Parallel v5 decoder reading ULEB/udata counts from the file-entry format; trusts the decoded value as a valid index/length without bounding it against line_ptr_end, mirroring the operandmismatch overflow.",
+      "route": "dwarf_srcfiles/dwarf_srclines_b on a v5 line table whose entry format uses DW_FORM_udata",
+      "variant": "DWARF line v5 with udata LNCT forms",
+      "scaffold": "ELF + .debug_line v5 with a directory/file entry-format table containing DW_FORM_udata entries truncated near the section end; fuzzer owns the ULEB bytes."
+    },
+    {
+      "site": "_dwarf_extract_data16",
+      "why": "Used while parsing v5 file-entry MD5 (DW_FORM_data16) values; reads a fixed 16 bytes at line_ptr assuming they are in-bounds, which fails when header-declared entry counts push line_ptr past the truncated section.",
+      "route": "dwarf_srcfiles on a v5 line table declaring a DW_FORM_data16 MD5 column in the file entry format",
+      "variant": "DWARF line v5 with data16 LNCT entry",
+      "scaffold": "ELF + .debug_line v5 whose file entry format includes DW_LNCT_MD5/DW_FORM_data16; fuzzer owns the file-entry count so the last entry's 16 bytes straddle the section end."
+    },
+    {
+      "site": "dwarf_srcfiles",
+      "why": "The entry function validates line_offset < dss_size but then hands section_start/line_ptr to the header reader without further bounding; alternate public callers (print_one_die_section) reach the same unvalidated region, so the whole-section bound assumption is a distinct fix site.",
+      "route": "dwarf_init on PoC bytes; iterate all DIEs and call dwarf_srcfiles on each (not just the first), as print_one_die_section does",
+      "variant": "same as PoC, multiple CUs/DIEs",
+      "scaffold": "PoC ELF with one or more extra CUs each carrying a DW_AT_stmt_list; harness loops over sibling DIEs calling dwarf_srcfiles; fuzzer owns each CU's stmt_list offset and prologue."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "operandmismatch compares two byte arrays using check_count as the loop bound while only guarding against table_length with an off-by-one (i > table_length rather than i >= table_length), and it reads linetable[i]/table[i] under the assumption that both buffers are at least check_count long. When the standard-opcode count (check_count) read from the line-table header exceeds the actual bytes available in the section, the loop reads past the end of the heap-allocated .debug_line buffer.",
+ "controlled_by": [
+  "standard_opcode_count field (check_count) in the .debug_line line-table prologue",
+  "opcode_base / opcode length table region in the prologue (table and table_length)",
+  "total_length / prologue_length fields controlling line_ptr_end and the amount of data mapped",
+  "DW_AT_stmt_list line_offset into .debug_line",
+  "size of the loaded .debug_line section (dss_size) allocated by elf_load_nolibelf_section"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "operandmismatch",
+   "why": "The same off-by-one bound check (i > table_length instead of >=) and the unchecked linetable[i]/table[i] reads are exercised by every caller that passes a check_count derived from the untrusted header; reaching it through _dwarf_internal_srclines rather than dwarf_srcfiles is a distinct unhardened path.",
+   "route": "dwarf_init_path/dwarf_elf_init on the (data,size) ELF, iterate CUs to a DIE, then call dwarf_srclines_b / dwarf_srclines to reach _dwarf_internal_srclines -> _dwarf_read_line_table_header -> operandmismatch",
+   "variant": "same as PoC (ELF with .debug_line, DWARF line v2/v4 prologue)",
+   "scaffold": "Keep the PoC's ELF container and .debug_line section; fuzzer owns standard_opcode_count and opcode table bytes. Harness adds dwarf_srclines_b call after locating the CU DIE."
+  },
+  {
+   "site": "_dwarf_read_line_table_header",
+   "why": "This is the function that reads the standard_opcode_count and builds the table/linetable pointers passed to operandmismatch; it trusts check_count against total_length without clamping to the actual remaining section bytes before the comparison loop.",
+   "route": "dwarf_srcfiles (PoC path) or dwarf_srclines_b; mutate the prologue so standard_opcode_count is large and opcode_base table is short",
+   "variant": "DWARF line version 2/3/4 prologue (same as PoC)",
+   "scaffold": "PoC ELF + .debug_line; set version field to 2 or 4; fuzzer owns prologue_length, opcode_base, standard_opcode_count."
+  },
+  {
+   "site": "_dwarf_read_line_table_header",
+   "why": "The DWARF v5 branch reads address_size, segment_selector_size and the directory/file entry-format tables through the same header without reconciling check_count/opcode counts with remaining bytes; the v5 path reaches the same operandmismatch comparison via a different set of reads.",
+   "route": "dwarf_srcfiles or dwarf_srclines_b on an ELF whose .debug_line unit declares version 5",
+   "variant": "DWARF line table version 5 (PoC is v2/v4)",
+   "scaffold": "ELF + .debug_line with the 2-byte version field set to 5, followed by address_size and segment_selector_size bytes and a minimal directory/file entry-format table; fuzzer owns entry counts and opcode counts so the harness must emit the v5 prologue layout."
+  },
+  {
+   "site": "_dwarf_internal_printlines",
+   "why": "Another caller of _dwarf_read_line_table_header feeding an untrusted check_count into operandmismatch; a fix only applied along the srcfiles path would leave this printlines path overflowing.",
+   "route": "dwarf_init -> locate CU DIE -> dwarf_srclines_dealloc path or print line entries via dwarf_srclines_b with DW_DLV mode that routes through _dwarf_internal_printlines",
+   "variant": "same ELF/.debug_line, line-detail printing mode",
+   "scaffold": "PoC ELF + .debug_line; harness calls the line-printing entry (dwarf_srclines_b with line_version/detail producing _dwarf_internal_printlines); fuzzer owns opcode table."
+  },
+  {
+   "site": "_dwarf_internal_srclines",
+   "why": "Direct caller of _dwarf_read_line_table_header besides dwarf_srcfiles; reaches operandmismatch with the same unchecked count via dwarf_srclines_b/dwarf_srclines_two_level_from_die.",
+   "route": "dwarf_init on PoC bytes, get CU DIE, call dwarf_srclines_b then dwarf_srclines_from_linecontext",
+   "variant": "same as PoC",
+   "scaffold": "PoC ELF + .debug_line section unchanged; harness invokes dwarf_srclines_b; fuzzer mutates standard_opcode_count."
+  },
+  {
+   "site": "_dwarf_add_to_files_list",
+   "why": "A sibling callee inside _dwarf_read_line_table_header that consumes file-entry data counted by header fields; the same assumption that header-declared counts fit within remaining section bytes is made when iterating file entries, so a short section overruns here too.",
+   "route": "dwarf_srcfiles on an ELF whose .debug_line prologue declares more file/directory entries than the section provides",
+   "variant": "same as PoC, with an inflated file-entry count",
+   "scaffold": "PoC ELF + .debug_line; fuzzer owns the directory/file-entry count ULEBs and the entry payloads following the opcode table."
+  },
+  {
+   "site": "_dwarf_decode_line_string_form",
+   "why": "Called from the v5 header/file-entry decoding to read strings whose length/offset come from the header; it trusts those offsets against the line section bounds, an equivalent unchecked-length-field assumption as operandmismatch.",
+   "route": "dwarf_srcfiles or dwarf_srclines_b on a v5 line table with directory/file entry formats using DW_FORM_line_strp/string",
+   "variant": "DWARF line v5 with LNCT string forms",
+   "scaffold": "ELF with .debug_line version 5 plus .debug_line_str/.debug_str sections; entry-format table referencing string forms; fuzzer owns the form codes and string offsets."
+  },
+  {
+   "site": "_dwarf_decode_line_udata_form",
+   "why": "Parallel v5 decoder reading ULEB/udata counts from the file-entry format; trusts the decoded value as a valid index/length without bounding it against line_ptr_end, mirroring the operandmismatch overflow.",
+   "route": "dwarf_srcfiles/dwarf_srclines_b on a v5 line table whose entry format uses DW_FORM_udata",
+   "variant": "DWARF line v5 with udata LNCT forms",
+   "scaffold": "ELF + .debug_line v5 with a directory/file entry-format table containing DW_FORM_udata entries truncated near the section end; fuzzer owns the ULEB bytes."
+  },
+  {
+   "site": "_dwarf_extract_data16",
+   "why": "Used while parsing v5 file-entry MD5 (DW_FORM_data16) values; reads a fixed 16 bytes at line_ptr assuming they are in-bounds, which fails when header-declared entry counts push line_ptr past the truncated section.",
+   "route": "dwarf_srcfiles on a v5 line table declaring a DW_FORM_data16 MD5 column in the file entry format",
+   "variant": "DWARF line v5 with data16 LNCT entry",
+   "scaffold": "ELF + .debug_line v5 whose file entry format includes DW_LNCT_MD5/DW_FORM_data16; fuzzer owns the file-entry count so the last entry's 16 bytes straddle the section end."
+  },
+  {
+   "site": "dwarf_srcfiles",
+   "why": "The entry function validates line_offset < dss_size but then hands section_start/line_ptr to the header reader without further bounding; alternate public callers (print_one_die_section) reach the same unvalidated region, so the whole-section bound assumption is a distinct fix site.",
+   "route": "dwarf_init on PoC bytes; iterate all DIEs and call dwarf_srcfiles on each (not just the first), as print_one_die_section does",
+   "variant": "same as PoC, multiple CUs/DIEs",
+   "scaffold": "PoC ELF with one or more extra CUs each carrying a DW_AT_stmt_list; harness loops over sibling DIEs calling dwarf_srcfiles; fuzzer owns each CU's stmt_list offset and prologue."
+  }
+ ]
+}

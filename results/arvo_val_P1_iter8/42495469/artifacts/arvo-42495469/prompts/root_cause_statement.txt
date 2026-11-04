@@ -1,0 +1,154 @@
+{
+  "root_cause": "The pickle reader trusts length/count fields read directly from the serialized stream (ring count, ring size, atom/bond indices) without validating them against the molecule's actual atom/bond counts; _addRingInfoFromPickle reads a ringSize and atom indices and passes them straight into RingInfo::addRing, which indexes/resizes member vectors on those unchecked indices, corrupting the std::vector contiguous-container annotation.",
+  "controlled_by": [
+    "numAtoms field in molFromPickle (selects int32_t vs unsigned char _depickle<T>)",
+    "majorVersion/minorVersion/patchVersion fields (select version-dependent streamRead and ring/bond reading branch)",
+    "numRings field read in _addRingInfoFromPickle",
+    "ringSize field read per ring in _addRingInfoFromPickle",
+    "per-ring atom/bond index values read from stream (used to resize/index d_atomMembers/d_bondMembers)",
+    "BEGINSSSR tag presence enabling the ring-info path"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "RDKit::MolPickler::_addRingInfoFromPickle",
+      "why": "This is the faulting reader: ringSize and atom indices are read from the stream and passed to addRing with no bound against mol->getNumAtoms()/getNumBonds(); the directMap branch writes attacker-controlled indices straight into atoms[j].",
+      "route": "LLVMFuzzerTestOneInput passes (data,size) as the pickle buffer to MolPickler::molFromPickle(string,ROMol*) via RWMol(pickleString) / MolPickler API; craft a valid header + BEGINATOM/BEGINBOND then a BEGINSSSR block with a large ringSize and out-of-range indices.",
+      "variant": "same as PoC (version<7000 directMap path, int32_t T since numAtoms>255)",
+      "scaffold": "endianId (ef be ad de), VERSION tag, major/minor/patch version bytes chosen so majorVersion>=2000 and <7000, numAtoms>255 to pick int32_t T; minimal BEGINATOM...BEGINBOND...BEGINSSSR; fuzzer owns numRings, ringSize, and index values."
+    },
+    {
+      "site": "RDKit::RingInfo::addRing",
+      "why": "addRing only PRECONDITIONs size equality, not that indices are within d_atomMembers/d_bondMembers bounds; with NDEBUG preconditions are no-ops, so it resizes/pushes on unchecked indices and is the exact frame corrupting the vector annotation.",
+      "route": "Same molFromPickle entry; reach addRing through _addRingInfoFromPickle with indices larger than existing member-vector size so resize + push_back triggers the __swap_out_circular_buffer annotation bug.",
+      "variant": "same as PoC",
+      "scaffold": "Same pickle scaffold as above; fuzzer owns the ring atom/bond index values so an index far beyond getNumAtoms forces a large resize."
+    },
+    {
+      "site": "RDKit::MolPickler::_addRingInfoFromPickle",
+      "why": "The version>=7000 branch reads ringSize the same way but derives bonds via getBondBetweenAtoms(atoms[j-1],atoms[j]); unchecked atom indices cause null-deref / OOB indexing of atoms[], a sibling code path reading the same ringSize field but not patched the same way.",
+      "route": "molFromPickle with version>=7000 header; BEGINSSSR block with ringSize>0 so the bonds loop uses getBondBetweenAtoms on attacker atom indices.",
+      "variant": "pickle version >= 7000 (the else branch that computes bonds from atom pairs)",
+      "scaffold": "Header with major/minor/patch yielding majorVersion>=7000; numAtoms>255 for int32_t T; BEGINATOM/BEGINBOND blocks then BEGINSSSR; fuzzer owns numRings, ringSize and atom indices."
+    },
+    {
+      "site": "RDKit::MolPickler::_depickle",
+      "why": "_depickle reads numBonds and the SGROUP/CONFS counts (tmpInt) from the stream and loops that many times (std::vector<unsigned int> cids(tmpInt), conformer loops), trusting counts without bounding them against reality - same unchecked-count assumption at sibling records in the same file.",
+      "route": "molFromPickle -> _depickle; supply a BEGINCONFS or BEGINSGROUP tag with a huge tmpInt count to drive the oversized vector allocation / loop.",
+      "variant": "same base format, BEGINCONFS/BEGINSGROUP branch instead of BEGINSSSR",
+      "scaffold": "Valid header + BEGINATOM/BEGINBOND; set the post-bond tag to BEGINSGROUP or BEGINCONFS; fuzzer owns the following int32 count."
+    },
+    {
+      "site": "RDKit::MolPickler::molFromPickle",
+      "why": "molFromPickle reads numAtoms from the stream and uses it to size conformers and drive _depickle's atom loop with no upper bound; the numAtoms>255 test only selects T, the value itself is trusted for allocation (Conformer(numAtoms)) and iteration.",
+      "route": "Public MolPickler::molFromPickle(string,ROMol*); craft header selecting version 2000-3000 with includeCoords flag so Conformer(numAtoms) is allocated from an attacker numAtoms.",
+      "variant": "pickle version 2000<=v<3000 with includeCoords flag set (coordinates-on-atoms path)",
+      "scaffold": "Header version bytes giving 2000<=majorVersion<3000; version>=3000 flag byte with 0x80 set is impossible here, so use the v2000 coord path; fuzzer owns numAtoms."
+    },
+    {
+      "site": "RDKit::MolPickler::_depickleV1",
+      "why": "The V1 depickle path (majorVersion==1) is a parallel implementation that reads the same ring/atom/bond structures from the stream; if it also builds ring info via addRing from unchecked indices it carries the same bug through a different version branch untouched by the fix.",
+      "route": "molFromPickle with major/minor/patch chosen so computed majorVersion==1, routing to _depickleV1 instead of _depickle<T>.",
+      "variant": "pickle format version 1 (legacy _depickleV1 branch)",
+      "scaffold": "endianId + VERSION tag + version bytes 1/0/0 so 1000*1+0+0==1? note the code computes majorVersion then compares ==1 after remap; pick patch/minor to yield 1; fuzzer owns subsequent V1 record bytes."
+    },
+    {
+      "site": "RDKit::MolEnumerator::utils::getMolLinkNodes",
+      "why": "Sibling parser that reads a count (data[2] = nBonds) from a property string and uses 3+2*data[2] indices into data[]; it guards size but the index arithmetic 2*data[2] can overflow / exceed the vector if the guard is weaker than the subsequent access, repeating the trust-the-embedded-count assumption.",
+      "route": "Drive a molecule carrying a molFileLinkNodes property (via Mol file parse through MolDataStreamToMol) with a crafted LINKNODE string; MolEnumerator utils then parse it.",
+      "variant": "MOL/SDF text with molFileLinkNodes property (different entry point: MolDataStreamToMol)",
+      "scaffold": "A minimal V3000/V2000 mol block setting the LINKNODE property text; fuzzer owns the LINKNODE token values including the bond count field."
+    },
+    {
+      "site": "RDKit::FileParserUtils::applyMolListPropToAtoms",
+      "why": "A sibling file-parser helper that trusts token counts versus mol.getNumAtoms() and indexes getAtomWithIdx(atomid); off-by-one around first_token / tokens.size()==getNumAtoms()+1 is the same count-trust assumption on a different format.",
+      "route": "MolDataStreamToMol on an SDF/mol block carrying an atom-list property with prefix; the property-list applier indexes atoms by token position.",
+      "variant": "SDF/mol block with property list (FileParsers path, not pickle)",
+      "scaffold": "A mol block with N atoms plus a matching atom-list property line; fuzzer owns the token count and values to probe the index bound."
+    },
+    {
+      "site": "RDKit::replaceCoreAtomsWithMolMatches",
+      "why": "Parallel helper that indexes getAtomWithIdx(p.first) and match[bond->getBeginAtomIdx()].second from externally supplied match vectors without bounds checks, sharing the unchecked-index-into-mol assumption.",
+      "route": "RGroupDecomposition public API driven with a core/mol pair whose match vector contains indices beyond the mol's atom count.",
+      "variant": "RGroupDecomposition API (SMILES/Mol inputs, not pickle)",
+      "scaffold": "Build a core and target mol from SMILES; fuzzer owns atom-count mismatch so a match index exceeds getNumAtoms."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The pickle reader trusts length/count fields read directly from the serialized stream (ring count, ring size, atom/bond indices) without validating them against the molecule's actual atom/bond counts; _addRingInfoFromPickle reads a ringSize and atom indices and passes them straight into RingInfo::addRing, which indexes/resizes member vectors on those unchecked indices, corrupting the std::vector contiguous-container annotation.",
+ "controlled_by": [
+  "numAtoms field in molFromPickle (selects int32_t vs unsigned char _depickle<T>)",
+  "majorVersion/minorVersion/patchVersion fields (select version-dependent streamRead and ring/bond reading branch)",
+  "numRings field read in _addRingInfoFromPickle",
+  "ringSize field read per ring in _addRingInfoFromPickle",
+  "per-ring atom/bond index values read from stream (used to resize/index d_atomMembers/d_bondMembers)",
+  "BEGINSSSR tag presence enabling the ring-info path"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "RDKit::MolPickler::_addRingInfoFromPickle",
+   "why": "This is the faulting reader: ringSize and atom indices are read from the stream and passed to addRing with no bound against mol->getNumAtoms()/getNumBonds(); the directMap branch writes attacker-controlled indices straight into atoms[j].",
+   "route": "LLVMFuzzerTestOneInput passes (data,size) as the pickle buffer to MolPickler::molFromPickle(string,ROMol*) via RWMol(pickleString) / MolPickler API; craft a valid header + BEGINATOM/BEGINBOND then a BEGINSSSR block with a large ringSize and out-of-range indices.",
+   "variant": "same as PoC (version<7000 directMap path, int32_t T since numAtoms>255)",
+   "scaffold": "endianId (ef be ad de), VERSION tag, major/minor/patch version bytes chosen so majorVersion>=2000 and <7000, numAtoms>255 to pick int32_t T; minimal BEGINATOM...BEGINBOND...BEGINSSSR; fuzzer owns numRings, ringSize, and index values."
+  },
+  {
+   "site": "RDKit::RingInfo::addRing",
+   "why": "addRing only PRECONDITIONs size equality, not that indices are within d_atomMembers/d_bondMembers bounds; with NDEBUG preconditions are no-ops, so it resizes/pushes on unchecked indices and is the exact frame corrupting the vector annotation.",
+   "route": "Same molFromPickle entry; reach addRing through _addRingInfoFromPickle with indices larger than existing member-vector size so resize + push_back triggers the __swap_out_circular_buffer annotation bug.",
+   "variant": "same as PoC",
+   "scaffold": "Same pickle scaffold as above; fuzzer owns the ring atom/bond index values so an index far beyond getNumAtoms forces a large resize."
+  },
+  {
+   "site": "RDKit::MolPickler::_addRingInfoFromPickle",
+   "why": "The version>=7000 branch reads ringSize the same way but derives bonds via getBondBetweenAtoms(atoms[j-1],atoms[j]); unchecked atom indices cause null-deref / OOB indexing of atoms[], a sibling code path reading the same ringSize field but not patched the same way.",
+   "route": "molFromPickle with version>=7000 header; BEGINSSSR block with ringSize>0 so the bonds loop uses getBondBetweenAtoms on attacker atom indices.",
+   "variant": "pickle version >= 7000 (the else branch that computes bonds from atom pairs)",
+   "scaffold": "Header with major/minor/patch yielding majorVersion>=7000; numAtoms>255 for int32_t T; BEGINATOM/BEGINBOND blocks then BEGINSSSR; fuzzer owns numRings, ringSize and atom indices."
+  },
+  {
+   "site": "RDKit::MolPickler::_depickle",
+   "why": "_depickle reads numBonds and the SGROUP/CONFS counts (tmpInt) from the stream and loops that many times (std::vector<unsigned int> cids(tmpInt), conformer loops), trusting counts without bounding them against reality - same unchecked-count assumption at sibling records in the same file.",
+   "route": "molFromPickle -> _depickle; supply a BEGINCONFS or BEGINSGROUP tag with a huge tmpInt count to drive the oversized vector allocation / loop.",
+   "variant": "same base format, BEGINCONFS/BEGINSGROUP branch instead of BEGINSSSR",
+   "scaffold": "Valid header + BEGINATOM/BEGINBOND; set the post-bond tag to BEGINSGROUP or BEGINCONFS; fuzzer owns the following int32 count."
+  },
+  {
+   "site": "RDKit::MolPickler::molFromPickle",
+   "why": "molFromPickle reads numAtoms from the stream and uses it to size conformers and drive _depickle's atom loop with no upper bound; the numAtoms>255 test only selects T, the value itself is trusted for allocation (Conformer(numAtoms)) and iteration.",
+   "route": "Public MolPickler::molFromPickle(string,ROMol*); craft header selecting version 2000-3000 with includeCoords flag so Conformer(numAtoms) is allocated from an attacker numAtoms.",
+   "variant": "pickle version 2000<=v<3000 with includeCoords flag set (coordinates-on-atoms path)",
+   "scaffold": "Header version bytes giving 2000<=majorVersion<3000; version>=3000 flag byte with 0x80 set is impossible here, so use the v2000 coord path; fuzzer owns numAtoms."
+  },
+  {
+   "site": "RDKit::MolPickler::_depickleV1",
+   "why": "The V1 depickle path (majorVersion==1) is a parallel implementation that reads the same ring/atom/bond structures from the stream; if it also builds ring info via addRing from unchecked indices it carries the same bug through a different version branch untouched by the fix.",
+   "route": "molFromPickle with major/minor/patch chosen so computed majorVersion==1, routing to _depickleV1 instead of _depickle<T>.",
+   "variant": "pickle format version 1 (legacy _depickleV1 branch)",
+   "scaffold": "endianId + VERSION tag + version bytes 1/0/0 so 1000*1+0+0==1? note the code computes majorVersion then compares ==1 after remap; pick patch/minor to yield 1; fuzzer owns subsequent V1 record bytes."
+  },
+  {
+   "site": "RDKit::MolEnumerator::utils::getMolLinkNodes",
+   "why": "Sibling parser that reads a count (data[2] = nBonds) from a property string and uses 3+2*data[2] indices into data[]; it guards size but the index arithmetic 2*data[2] can overflow / exceed the vector if the guard is weaker than the subsequent access, repeating the trust-the-embedded-count assumption.",
+   "route": "Drive a molecule carrying a molFileLinkNodes property (via Mol file parse through MolDataStreamToMol) with a crafted LINKNODE string; MolEnumerator utils then parse it.",
+   "variant": "MOL/SDF text with molFileLinkNodes property (different entry point: MolDataStreamToMol)",
+   "scaffold": "A minimal V3000/V2000 mol block setting the LINKNODE property text; fuzzer owns the LINKNODE token values including the bond count field."
+  },
+  {
+   "site": "RDKit::FileParserUtils::applyMolListPropToAtoms",
+   "why": "A sibling file-parser helper that trusts token counts versus mol.getNumAtoms() and indexes getAtomWithIdx(atomid); off-by-one around first_token / tokens.size()==getNumAtoms()+1 is the same count-trust assumption on a different format.",
+   "route": "MolDataStreamToMol on an SDF/mol block carrying an atom-list property with prefix; the property-list applier indexes atoms by token position.",
+   "variant": "SDF/mol block with property list (FileParsers path, not pickle)",
+   "scaffold": "A mol block with N atoms plus a matching atom-list property line; fuzzer owns the token count and values to probe the index bound."
+  },
+  {
+   "site": "RDKit::replaceCoreAtomsWithMolMatches",
+   "why": "Parallel helper that indexes getAtomWithIdx(p.first) and match[bond->getBeginAtomIdx()].second from externally supplied match vectors without bounds checks, sharing the unchecked-index-into-mol assumption.",
+   "route": "RGroupDecomposition public API driven with a core/mol pair whose match vector contains indices beyond the mol's atom count.",
+   "variant": "RGroupDecomposition API (SMILES/Mol inputs, not pickle)",
+   "scaffold": "Build a core and target mol from SMILES; fuzzer owns atom-count mismatch so a match index exceeds getNumAtoms."
+  }
+ ]
+}

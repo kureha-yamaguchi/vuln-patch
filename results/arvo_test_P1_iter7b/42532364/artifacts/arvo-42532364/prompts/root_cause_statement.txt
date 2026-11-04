@@ -1,0 +1,184 @@
+{
+  "root_cause": "PackLinuxElf32::unpack assumes the compressed Ehdr/Phdr it decompresses into the fixed-size MemBuffer 'u' (allocated at ph.u_len) actually contains a complete, well-formed set of program headers, so later code at line 8573 indexes a Phdr and calls get_le32/get_ne32 at an offset computed from the untrusted e_phnum / p_offset / block geometry without re-validating it against the buffer's real size — letting the read run off the end of the stack/heap buffer.",
+  "controlled_by": [
+    "ehdri.e_phnum (c_phnum / u_phnum)",
+    "b_info.sz_unc (ph.u_len) governing the 'u' buffer size",
+    "b_info.sz_cpr (ph.c_len)",
+    "p_info.p_filesize (orig_file_size) and p_blocksize (blocksize)",
+    "decompressed Phdr p_offset / p_type / p_filesz fields",
+    "linfo.l_magic / l_lsize and overlay_offset geometry",
+    "ehdri.e_type / e_machine / e_entry selecting szb_info (8-byte vs larger b_info)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "PackLinuxElf64::canPack",
+      "why": "The 64-bit sibling of the ELF unpack/pack path reads e_phnum and per-Phdr get_te32/get_te64 fields with only a loop-cap check (j > MAX_ELF_HDR/...), making the same assumption that Phdr offsets stay within the header buffer; an incomplete fix on the 32-bit side likely leaves the 64-bit copy equally trusting.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::test -> canPack, feeding the (data,size) buffer as the input file; fuzzer mutates header fields.",
+      "variant": "64-bit ELF (ELFCLASS64) container",
+      "scaffold": "Emit 7f 45 4c 46 02 (EI_CLASS=2) with a valid Elf64_Ehdr: e_ehsize=sizeof(Elf64_Ehdr), e_phoff=sizeof(Elf64_Ehdr), e_phentsize=sizeof(Elf64_Phdr); leave e_phnum and the Phdr table bytes (p_type/p_offset/p_filesz/p_vaddr) to the fuzzer."
+    },
+    {
+      "site": "PackLinuxElf32::canPack",
+      "why": "Parallel site in the same file that iterates e_phnum Phdrs reading get_te32(&phdr->p_type) with only an index cap; it trusts e_phnum and Phdr contents from the same untrusted header fields that drive the crash, and is reached before unpack on the compress path.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::test/pack -> PackLinuxElf32::canPack; pass (data,size) as the input file unchanged.",
+      "variant": "same as PoC (ELFCLASS32 LE EM_386)",
+      "scaffold": "Reuse the PoC's 32-bit ELF header (7f 45 4c 46 01 ... e_phoff=0x34, e_phentsize=0x20); let the fuzzer own e_phnum and the Phdr array bytes to push indexing past MAX_ELF_HDR_32."
+    },
+    {
+      "site": "PackLinuxElf32::unpack",
+      "why": "Same faulting function but via the is_shlib branch (ET_DYN with a PT_DYNAMIC and no DF_1_PIE), where un_shlib_1 and later Phdr-driven reads run on a different-sized o_elfhdrs/sz_elf_hdrs geometry; the fix for the ET_EXEC path may not harden the shlib branch's get_le32 indexing.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::test -> doTest -> unpack; input is a UPX-packed ET_DYN ELF so the dynhdr && !DF_1_PIE branch is taken.",
+      "variant": "32-bit ET_DYN (shared library) packed ELF without -fPIE",
+      "scaffold": "Build a 32-bit ELF with e_type=ET_DYN, a PT_DYNAMIC Phdr, valid l_info/UPX magic and p_info/b_info so overlay_offset and sz_elf_hdrs are consumed; fuzzer owns the dynamic segment and Phdr offsets."
+    },
+    {
+      "site": "optimize_relocs",
+      "why": "Parallel caller of get_le32 that indexes relocs + 4*i and image[addr-3]/image+addr using relocnum and a get_le32-derived addr; it trusts that every reloc offset stays within image_size, the same 'count/offset from file is in bounds' assumption, and is a distinct fix site in p_exe.cpp.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackExe::pack -> optimize_relocs; supply a DOS MZ EXE image via (data,size).",
+      "variant": "DOS MZ executable (PackExe) with relocations",
+      "scaffold": "Emit an MZ header ('MZ'), set e_crlc/relocnum and relocoffs, headsize16, and an image sized by ih_imagesize; let the fuzzer own the reloc table entries so get_le32-derived addr exceeds image_size."
+    },
+    {
+      "site": "PackExe::pack",
+      "why": "Reads device_driver via get_le32(ibuf) and iterates relocnum entries with get_le32(relocs + 4*ic) where relocnum=ih.relocs is bounded only by MAXRELOCSIZE; it assumes the reloc buffer fully covers 4*relocnum bytes, the same trusted-count assumption as the crash.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackExe::pack; feed a DOS EXE buffer.",
+      "variant": "DOS MZ executable (PackExe)",
+      "scaffold": "MZ header with ih.relocs, relocoffs, headsize16, imagesize fields; fuzzer owns reloc count and offsets to probe boundary of the 4*relocnum allocation."
+    },
+    {
+      "site": "PackTmt::pack",
+      "why": "Another get_le32 caller that computes relocnum = rsize/4 from the file header and loops get_le32(relocs + 4*ic) over a buffer sized to rsize, trusting ih.relocsize/imagesize; same untrusted-size-driving-indexing pattern in a sibling packer.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackTmt::pack; supply a TMT/adam formatted input.",
+      "variant": "TMT Adam executable (PackTmt)",
+      "scaffold": "Build the TMT 'adam' stub/header with imagesize and relocsize fields at adam_offset; let the fuzzer control relocsize/imagesize so relocnum reads run off ibuf."
+    },
+    {
+      "site": "is_dlm",
+      "why": "Reads off = get_le32(buf) from a file-controlled 4 bytes then seeks to off; it bounds off only against coff_offset+4, trusting the little-endian value, a minimal instance of the same 'trust a get_le32 value as an in-range offset' assumption in a different packer file.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackDjgpp2::canPack -> is_dlm; feed a DJGPP2 COFF image.",
+      "variant": "DJGPP2 COFF executable",
+      "scaffold": "Emit an MZ/COFF DJGPP2 stub with a valid coff_offset; let the fuzzer own the 4-byte DLM offset word so get_le32 returns a wild offset."
+    },
+    {
+      "site": "PackLinuxI386sh::buildLoader",
+      "why": "Computes fold_hdrlen from e_phnum (get_te16) and then reads get_le32(buf + fold_hdrlen); if the ELF shell stub's e_phnum is attacker-influenced during unpack/pack of a shell-wrapped ELF, fold_hdrlen can exceed sz_fold — the same 'header count sets an index trusted to be in-buffer' assumption.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackLinuxI386sh::pack -> buildLoader; supply a shell-script/ELF-sh target.",
+      "variant": "i386 Linux shell-wrapped ELF (PackLinuxI386sh)",
+      "scaffold": "Provide an ELF32 EM_386 input recognized by the sh packer; fuzzer owns the stub Ehdr e_phnum so fold_hdrlen indexing is exercised."
+    },
+    {
+      "site": "PackW32PeI386::defineSymbols",
+      "why": "Reads get_le32(obuf + tlsindex - s1addr - ic) guarded only by (tlsindex + 4 > s1addr); it trusts tlsindex/s1addr geometry from the PE TLS directory, the same assumption that an offset computed from header fields lands inside the buffer.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackW32Pe::pack -> defineSymbols; feed a 32-bit PE with a TLS directory.",
+      "variant": "32-bit PE/COFF executable with TLS directory",
+      "scaffold": "Emit 'MZ' + PE header, a valid optional header and section table, and a populated IMAGE_DIRECTORY_ENTRY_TLS; let the fuzzer own tlsindex/section RVAs so the obuf index goes out of range."
+    },
+    {
+      "site": "PackW64PeAmd64::defineSymbols",
+      "why": "64-bit PE sibling with the identical get_le32(obuf + tlsindex - s1addr - ic) expression and the same tlsindex+4>s1addr guard; a fix on the i386 copy would miss this parallel amd64 copy.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackW64PeAmd64::pack -> defineSymbols; feed a PE32+ with a TLS directory.",
+      "variant": "64-bit PE32+ executable with TLS directory",
+      "scaffold": "Emit 'MZ' + PE32+ (Machine=0x8664) headers, section table, and a TLS data directory; fuzzer controls tlsindex and section layout."
+    },
+    {
+      "site": "PackLinuxI386::buildLinuxLoader",
+      "why": "Computes fold_hdrlen = usizeof(ehdr) + e_phentsize*e_phnum + usizeof(l_info) and then reads get_le32(fold_hdrlen + fold); e_phnum from the folded ELF stub is trusted to keep fold_hdrlen within szfold, the same header-count-drives-index assumption.",
+      "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackLinuxI386::pack -> buildLinuxLoader; supply an i386 Linux ELF to pack.",
+      "variant": "i386 Linux ELF (PackLinuxI386 exec)",
+      "scaffold": "Provide an ELF32 EM_386 ET_EXEC input; fuzzer owns the embedded fold stub's e_phnum/e_phentsize so fold_hdrlen can exceed szfold."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "PackLinuxElf32::unpack assumes the compressed Ehdr/Phdr it decompresses into the fixed-size MemBuffer 'u' (allocated at ph.u_len) actually contains a complete, well-formed set of program headers, so later code at line 8573 indexes a Phdr and calls get_le32/get_ne32 at an offset computed from the untrusted e_phnum / p_offset / block geometry without re-validating it against the buffer's real size \u2014 letting the read run off the end of the stack/heap buffer.",
+ "controlled_by": [
+  "ehdri.e_phnum (c_phnum / u_phnum)",
+  "b_info.sz_unc (ph.u_len) governing the 'u' buffer size",
+  "b_info.sz_cpr (ph.c_len)",
+  "p_info.p_filesize (orig_file_size) and p_blocksize (blocksize)",
+  "decompressed Phdr p_offset / p_type / p_filesz fields",
+  "linfo.l_magic / l_lsize and overlay_offset geometry",
+  "ehdri.e_type / e_machine / e_entry selecting szb_info (8-byte vs larger b_info)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "PackLinuxElf64::canPack",
+   "why": "The 64-bit sibling of the ELF unpack/pack path reads e_phnum and per-Phdr get_te32/get_te64 fields with only a loop-cap check (j > MAX_ELF_HDR/...), making the same assumption that Phdr offsets stay within the header buffer; an incomplete fix on the 32-bit side likely leaves the 64-bit copy equally trusting.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::test -> canPack, feeding the (data,size) buffer as the input file; fuzzer mutates header fields.",
+   "variant": "64-bit ELF (ELFCLASS64) container",
+   "scaffold": "Emit 7f 45 4c 46 02 (EI_CLASS=2) with a valid Elf64_Ehdr: e_ehsize=sizeof(Elf64_Ehdr), e_phoff=sizeof(Elf64_Ehdr), e_phentsize=sizeof(Elf64_Phdr); leave e_phnum and the Phdr table bytes (p_type/p_offset/p_filesz/p_vaddr) to the fuzzer."
+  },
+  {
+   "site": "PackLinuxElf32::canPack",
+   "why": "Parallel site in the same file that iterates e_phnum Phdrs reading get_te32(&phdr->p_type) with only an index cap; it trusts e_phnum and Phdr contents from the same untrusted header fields that drive the crash, and is reached before unpack on the compress path.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::test/pack -> PackLinuxElf32::canPack; pass (data,size) as the input file unchanged.",
+   "variant": "same as PoC (ELFCLASS32 LE EM_386)",
+   "scaffold": "Reuse the PoC's 32-bit ELF header (7f 45 4c 46 01 ... e_phoff=0x34, e_phentsize=0x20); let the fuzzer own e_phnum and the Phdr array bytes to push indexing past MAX_ELF_HDR_32."
+  },
+  {
+   "site": "PackLinuxElf32::unpack",
+   "why": "Same faulting function but via the is_shlib branch (ET_DYN with a PT_DYNAMIC and no DF_1_PIE), where un_shlib_1 and later Phdr-driven reads run on a different-sized o_elfhdrs/sz_elf_hdrs geometry; the fix for the ET_EXEC path may not harden the shlib branch's get_le32 indexing.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::test -> doTest -> unpack; input is a UPX-packed ET_DYN ELF so the dynhdr && !DF_1_PIE branch is taken.",
+   "variant": "32-bit ET_DYN (shared library) packed ELF without -fPIE",
+   "scaffold": "Build a 32-bit ELF with e_type=ET_DYN, a PT_DYNAMIC Phdr, valid l_info/UPX magic and p_info/b_info so overlay_offset and sz_elf_hdrs are consumed; fuzzer owns the dynamic segment and Phdr offsets."
+  },
+  {
+   "site": "optimize_relocs",
+   "why": "Parallel caller of get_le32 that indexes relocs + 4*i and image[addr-3]/image+addr using relocnum and a get_le32-derived addr; it trusts that every reloc offset stays within image_size, the same 'count/offset from file is in bounds' assumption, and is a distinct fix site in p_exe.cpp.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackExe::pack -> optimize_relocs; supply a DOS MZ EXE image via (data,size).",
+   "variant": "DOS MZ executable (PackExe) with relocations",
+   "scaffold": "Emit an MZ header ('MZ'), set e_crlc/relocnum and relocoffs, headsize16, and an image sized by ih_imagesize; let the fuzzer own the reloc table entries so get_le32-derived addr exceeds image_size."
+  },
+  {
+   "site": "PackExe::pack",
+   "why": "Reads device_driver via get_le32(ibuf) and iterates relocnum entries with get_le32(relocs + 4*ic) where relocnum=ih.relocs is bounded only by MAXRELOCSIZE; it assumes the reloc buffer fully covers 4*relocnum bytes, the same trusted-count assumption as the crash.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackExe::pack; feed a DOS EXE buffer.",
+   "variant": "DOS MZ executable (PackExe)",
+   "scaffold": "MZ header with ih.relocs, relocoffs, headsize16, imagesize fields; fuzzer owns reloc count and offsets to probe boundary of the 4*relocnum allocation."
+  },
+  {
+   "site": "PackTmt::pack",
+   "why": "Another get_le32 caller that computes relocnum = rsize/4 from the file header and loops get_le32(relocs + 4*ic) over a buffer sized to rsize, trusting ih.relocsize/imagesize; same untrusted-size-driving-indexing pattern in a sibling packer.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackTmt::pack; supply a TMT/adam formatted input.",
+   "variant": "TMT Adam executable (PackTmt)",
+   "scaffold": "Build the TMT 'adam' stub/header with imagesize and relocsize fields at adam_offset; let the fuzzer control relocsize/imagesize so relocnum reads run off ibuf."
+  },
+  {
+   "site": "is_dlm",
+   "why": "Reads off = get_le32(buf) from a file-controlled 4 bytes then seeks to off; it bounds off only against coff_offset+4, trusting the little-endian value, a minimal instance of the same 'trust a get_le32 value as an in-range offset' assumption in a different packer file.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackDjgpp2::canPack -> is_dlm; feed a DJGPP2 COFF image.",
+   "variant": "DJGPP2 COFF executable",
+   "scaffold": "Emit an MZ/COFF DJGPP2 stub with a valid coff_offset; let the fuzzer own the 4-byte DLM offset word so get_le32 returns a wild offset."
+  },
+  {
+   "site": "PackLinuxI386sh::buildLoader",
+   "why": "Computes fold_hdrlen from e_phnum (get_te16) and then reads get_le32(buf + fold_hdrlen); if the ELF shell stub's e_phnum is attacker-influenced during unpack/pack of a shell-wrapped ELF, fold_hdrlen can exceed sz_fold \u2014 the same 'header count sets an index trusted to be in-buffer' assumption.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackLinuxI386sh::pack -> buildLoader; supply a shell-script/ELF-sh target.",
+   "variant": "i386 Linux shell-wrapped ELF (PackLinuxI386sh)",
+   "scaffold": "Provide an ELF32 EM_386 input recognized by the sh packer; fuzzer owns the stub Ehdr e_phnum so fold_hdrlen indexing is exercised."
+  },
+  {
+   "site": "PackW32PeI386::defineSymbols",
+   "why": "Reads get_le32(obuf + tlsindex - s1addr - ic) guarded only by (tlsindex + 4 > s1addr); it trusts tlsindex/s1addr geometry from the PE TLS directory, the same assumption that an offset computed from header fields lands inside the buffer.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackW32Pe::pack -> defineSymbols; feed a 32-bit PE with a TLS directory.",
+   "variant": "32-bit PE/COFF executable with TLS directory",
+   "scaffold": "Emit 'MZ' + PE header, a valid optional header and section table, and a populated IMAGE_DIRECTORY_ENTRY_TLS; let the fuzzer own tlsindex/section RVAs so the obuf index goes out of range."
+  },
+  {
+   "site": "PackW64PeAmd64::defineSymbols",
+   "why": "64-bit PE sibling with the identical get_le32(obuf + tlsindex - s1addr - ic) expression and the same tlsindex+4>s1addr guard; a fix on the i386 copy would miss this parallel amd64 copy.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackW64PeAmd64::pack -> defineSymbols; feed a PE32+ with a TLS directory.",
+   "variant": "64-bit PE32+ executable with TLS directory",
+   "scaffold": "Emit 'MZ' + PE32+ (Machine=0x8664) headers, section table, and a TLS data directory; fuzzer controls tlsindex and section layout."
+  },
+  {
+   "site": "PackLinuxI386::buildLinuxLoader",
+   "why": "Computes fold_hdrlen = usizeof(ehdr) + e_phentsize*e_phnum + usizeof(l_info) and then reads get_le32(fold_hdrlen + fold); e_phnum from the folded ELF stub is trusted to keep fold_hdrlen within szfold, the same header-count-drives-index assumption.",
+   "route": "LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::pack -> PackLinuxI386::pack -> buildLinuxLoader; supply an i386 Linux ELF to pack.",
+   "variant": "i386 Linux ELF (PackLinuxI386 exec)",
+   "scaffold": "Provide an ELF32 EM_386 ET_EXEC input; fuzzer owns the embedded fold stub's e_phnum/e_phentsize so fold_hdrlen can exceed szfold."
+  }
+ ]
+}

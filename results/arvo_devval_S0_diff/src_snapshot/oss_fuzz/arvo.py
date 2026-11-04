@@ -1,0 +1,497 @@
+"""ARVO backend: run the sibling-bug pipeline INSIDE an ``n132/arvo:<id>-vul``
+(or ``-fix``) image.
+
+ARVO (https://github.com/n132/ARVO) ships one Docker image per reproducible
+OSS-Fuzz bug, holding the project source at the vulnerable (or fixed) commit
+under ``/src``, the built fuzz target under ``/out``, the PoC at ``/tmp/poc``,
+and an ``arvo`` script whose ``compile`` subcommand re-runs the project's own
+OSS-Fuzz ``build.sh``. That is everything ``HarnessCampaign`` needs, so this
+module duck-types the subset of :class:`oss_fuzz.ossfuzz.OssFuzz` the campaign
+calls — ``plan_harness``, ``build_harness``, ``stock_build_error``,
+``run_fuzzer`` plus the ``last_build_*`` attributes — against the local
+filesystem instead of helper.py + Docker. The run itself is launched by
+``benchmarks.arvo_variant.modal_app`` (a Modal Sandbox per case) or by hand
+inside ``docker run -it n132/arvo:<id>-vul``.
+
+Only the *overwrite* placement exists here: the image's fuzz target was built
+from a harness source somewhere under ``/src`` by the project's own build, so
+replacing that file and running ``arvo compile`` is the one route that is known
+to produce a binary with the project's real include paths and libraries.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field, asdict
+from typing import List, Optional
+
+from oss_fuzz.bugclass import BugClass, ORACLE_SANITIZER
+from oss_fuzz.crash_evidence import reached_functions
+from oss_fuzz.ossfuzz import (
+    Checkout, HarnessPlacement, RunOutcome, crash_signature, finding_oracle,
+    incidental_finding, _looks_like_crash, _ARTIFACT_PREFIXES,
+    _build_error_excerpt, _infra_error, _built_since, _HARNESS_DEF_RE,
+    _HARNESS_EXTS, _MAX_HARNESS_SCAN_BYTES)
+
+# Directories under /src that are fuzzing engines or toolchains, never the
+# project. They all define LLVMFuzzerTestOneInput somewhere (tests, drivers), so
+# a harness search that does not skip them picks the wrong file.
+TOOL_DIRS = frozenset({"libfuzzer", "afl", "aflplusplus", "honggfuzz",
+                       "llvm-project", "centipede", "fuzztest", "libprotobuf-mutator"})
+
+# What /bin/arvo exports before running the target (copied from the script in
+# the image, 2026-10-29). Reproduced here so a harness run from this module sees
+# the same sanitizer behaviour the PoC replay did.
+SANITIZER_ENV = {
+    "ASAN_OPTIONS": ("alloc_dealloc_mismatch=0:allocator_may_return_null=1:"
+                     "allocator_release_to_os_interval_ms=500:"
+                     "check_malloc_usable_size=0:detect_container_overflow=1:"
+                     "detect_odr_violation=0:detect_leaks=0:"
+                     "detect_stack_use_after_return=1:fast_unwind_on_fatal=0:"
+                     "handle_abort=1:handle_segv=1:handle_sigill=1:"
+                     "max_uar_stack_size_log=16:print_scariness=1:"
+                     "quarantine_size_mb=10:strict_memcmp=1:symbolize=1:"
+                     "use_sigaltstack=1:dedup_token_length=3"),
+    "MSAN_OPTIONS": "print_stats=1:symbolize=1:dedup_token_length=3",
+    "UBSAN_OPTIONS": ("print_stacktrace=1:print_summary=1:"
+                      "silence_unsigned_overflow=1:symbolize=1:"
+                      "dedup_token_length=3"),
+}
+# /bin/arvo's FUZZER_ARGS.
+DEFAULT_FUZZER_ARGS = ["-rss_limit_mb=2560", "-timeout=25"]
+
+_FRAME_RE = re.compile(
+    r"#\d+\s+0x[0-9a-fA-F]+\s+in\s+(\S.*?)\s+(/src/[^\s:]+):(\d+)")
+
+
+@dataclass
+class ArvoCase:
+    """One row of ARVO-Meta's ``arvo.db`` (release v3.0.0)."""
+    local_id: int
+    project: str
+    fuzz_target: str
+    sanitizer: str = "asan"
+    language: str = "c++"
+    crash_type: Optional[str] = None
+    crash_output: str = ""
+    fix_commit: Optional[str] = None
+    repo_addr: Optional[str] = None
+    patch_url: Optional[str] = None
+    report: Optional[str] = None
+    fuzz_engine: str = "libfuzzer"
+
+    @property
+    def vul_image(self) -> str:
+        return f"n132/arvo:{self.local_id}-vul"
+
+    @property
+    def fix_image(self) -> str:
+        return f"n132/arvo:{self.local_id}-fix"
+
+    @property
+    def crash_state(self) -> List[str]:
+        """Project frames of the recorded crash, innermost first, as names."""
+        out: List[str] = []
+        for m in _FRAME_RE.finditer(self.crash_output or ""):
+            name, path = m.group(1), m.group(2)
+            if "/llvm-project/" in path or "compiler-rt" in path:
+                continue
+            name = name.split("(")[0].strip()
+            if name and name not in out:
+                out.append(name)
+        return out[:12]
+
+    @classmethod
+    def from_db(cls, db_path: str, local_id: int) -> "ArvoCase":
+        con = sqlite3.connect(db_path)
+        try:
+            cur = con.execute(
+                "select localId, project, fuzz_target, sanitizer, language, "
+                "crash_type, crash_output, fix_commit, repo_addr, patch_url, "
+                "report, fuzz_engine from arvo where localId=?", (local_id,))
+            row = cur.fetchone()
+        finally:
+            con.close()
+        if row is None:
+            raise KeyError(f"no ARVO case {local_id} in {db_path}")
+        return cls(local_id=row[0], project=row[1], fuzz_target=row[2],
+                   sanitizer=row[3] or "asan", language=row[4] or "c++",
+                   crash_type=row[5], crash_output=row[6] or "",
+                   fix_commit=row[7], repo_addr=row[8], patch_url=row[9],
+                   report=row[10], fuzz_engine=row[11] or "libfuzzer")
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=1)
+
+    @classmethod
+    def from_json(cls, text: str) -> "ArvoCase":
+        d = json.loads(text)
+        return cls(**{k: d[k] for k in cls.__dataclass_fields__ if k in d})
+
+
+@dataclass
+class ArvoTarget:
+    """A ``CveTarget`` stand-in, so prompts/ and artifacts/ need no changes."""
+    cve_id: str
+    osv_id: str
+    project: str
+    language: Optional[str] = None
+    main_repo: Optional[str] = None
+    fixed_commit: Optional[str] = None
+    fuzz_target: Optional[str] = None
+    sanitizer: Optional[str] = None
+    reproducer_url: Optional[str] = None
+    summary: str = ""
+    crash_type: Optional[str] = None
+    crash_state: List[str] = field(default_factory=list)
+    report_url: Optional[str] = None
+    published: str = ""
+    introduced_commit: Optional[str] = None
+    references: List[str] = field(default_factory=list)
+
+    @classmethod
+    def from_case(cls, case: ArvoCase) -> "ArvoTarget":
+        return cls(cve_id="", osv_id=f"arvo-{case.local_id}",
+                   project=case.project, language=case.language,
+                   main_repo=case.repo_addr, fixed_commit=case.fix_commit,
+                   fuzz_target=case.fuzz_target,
+                   sanitizer=_sanitizer_name(case.sanitizer),
+                   crash_type=case.crash_type, crash_state=case.crash_state,
+                   report_url=case.report,
+                   summary=f"ARVO case {case.local_id} ({case.project}, "
+                           f"{case.crash_type or 'unknown crash type'})")
+
+
+def _sanitizer_name(short: str) -> str:
+    return {"asan": "address", "msan": "memory", "ubsan": "undefined"}.get(
+        (short or "asan").lower(), short)
+
+
+def project_dir(src_root: str, project: str) -> str:
+    """Where the project's own source lives under /src.
+
+    OSS-Fuzz Dockerfiles clone into ``$SRC/<name>`` and set it as WORKDIR, and
+    ``build.sh`` assumes that cwd (muparser's runs ``cmake .``). The name is
+    usually the OSS-Fuzz project name; when it is not, take the largest
+    non-tool directory that has a .git — the clone — and fail loudly otherwise.
+    """
+    direct = os.path.join(src_root, project)
+    if os.path.isdir(direct):
+        return direct
+    cands = []
+    for name in sorted(os.listdir(src_root)):
+        p = os.path.join(src_root, name)
+        if not os.path.isdir(p) or name in TOOL_DIRS or name.startswith("."):
+            continue
+        has_git = os.path.isdir(os.path.join(p, ".git"))
+        size = sum(len(f) for _, _, f in os.walk(p))
+        cands.append((has_git, size, p))
+    if not cands:
+        raise FileNotFoundError(f"no project directory under {src_root}")
+    cands.sort(reverse=True)
+    return cands[0][2]
+
+
+def find_harness_source(src_root: str, fuzz_target: Optional[str]
+                        ) -> Optional[str]:
+    """Path relative to ``src_root`` of the source that defines
+    LLVMFuzzerTestOneInput for ``fuzz_target``, skipping engine dirs."""
+    hits: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(src_root):
+        rel_dir = os.path.relpath(dirpath, src_root)
+        top = rel_dir.split(os.sep)[0]
+        if top in TOOL_DIRS:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        for fn in filenames:
+            if not fn.endswith(_HARNESS_EXTS):
+                continue
+            full = os.path.join(dirpath, fn)
+            try:
+                if os.path.getsize(full) > _MAX_HARNESS_SCAN_BYTES:
+                    continue
+                with open(full, errors="ignore") as fh:
+                    if not _HARNESS_DEF_RE.search(fh.read()):
+                        continue
+            except OSError:
+                continue
+            hits.append(os.path.relpath(full, src_root))
+    if not hits:
+        return None
+    tgt = (fuzz_target or "").lower()
+
+    def rank(rel: str):
+        stem = os.path.splitext(os.path.basename(rel))[0].lower()
+        return (0 if stem == tgt else 1 if tgt and tgt in stem else
+                2 if tgt and stem in tgt else 3,
+                rel.count(os.sep), len(rel), rel)
+    return min(hits, key=rank)
+
+
+class ArvoRunner:
+    """The OssFuzz-shaped backend for one ARVO image, used in-container."""
+
+    def __init__(self, case: ArvoCase, *, src_root: str = "/src",
+                 out_dir: str = "/out", poc_path: str = "/tmp/poc",
+                 artifacts=None, compile_timeout: int = 3600,
+                 label: str = "vuln", dry_run: bool = False,
+                 compile_cmd: Optional[str] = None):
+        self.case = case
+        self.src_root = src_root
+        self.out_dir = out_dir
+        self.poc_path = poc_path
+        self.artifacts = artifacts
+        self.compile_timeout = compile_timeout
+        self.dry_run = dry_run
+        # The command that re-runs the project's own OSS-Fuzz build in
+        # ``project_dir``. ARVO images ship ``arvo compile``; an OSS-Fuzz
+        # builder image (e.g. inside an OSS-CRS run module) uses the stock
+        # ``compile`` script. Settable per call or via VP_COMPILE_CMD, so
+        # callers that construct the runner without the argument
+        # (run_poc.py) can still be pointed at another build command.
+        self.compile_cmd = (compile_cmd
+                            or os.environ.get("VP_COMPILE_CMD")
+                            or "arvo compile")
+        self.last_build_stderr: str = ""
+        self.last_build_infra_error: Optional[str] = None
+        self.last_build_seconds: float = 0.0
+        self.project_dir = project_dir(src_root, case.project)
+        self.checkout = Checkout(label=label, path=src_root,
+                                 commit=self._git_head(self.project_dir))
+
+    # -- facts ---------------------------------------------------------------
+    @staticmethod
+    def _git_head(path: str) -> str:
+        try:
+            return subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
+                                  capture_output=True, text=True,
+                                  timeout=30).stdout.strip() or "unknown"
+        except (OSError, subprocess.SubprocessError):
+            return "unknown"
+
+    @property
+    def binary(self) -> str:
+        return os.path.join(self.out_dir, self.case.fuzz_target)
+
+    def plan_harness(self, project: str, checkout: Checkout,
+                     fuzz_target: Optional[str], ext: str,
+                     mode: str = "auto", base_harness: Optional[str] = None
+                     ) -> Optional[HarnessPlacement]:
+        rel = base_harness or find_harness_source(self.src_root,
+                                                  fuzz_target or self.case.fuzz_target)
+        if rel is None:
+            return None
+        return HarnessPlacement(
+            mode="overwrite", ext=os.path.splitext(rel)[1] or ext,
+            rel_path=rel, target_name=self.case.fuzz_target, cribbable=False,
+            reason="ARVO image: the project's own build compiles this file "
+                   f"into /out/{self.case.fuzz_target}")
+
+    # -- build -----------------------------------------------------------------
+    def _compile(self, tag: str) -> tuple:
+        """Run ``self.compile_cmd`` in the project directory. (ok, combined log)."""
+        if self.dry_run:
+            return True, ""
+        started = time.time()
+        try:
+            proc = subprocess.run(
+                ["bash", "-lc", self.compile_cmd], cwd=self.project_dir,
+                capture_output=True, text=True, errors="replace",
+                timeout=self.compile_timeout)
+            rc, log = proc.returncode, proc.stdout + "\n" + proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            rc = -1
+            log = ((exc.stdout or b"").decode(errors="replace")
+                   if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+            log += f"\n[{self.compile_cmd} timed out after {self.compile_timeout}s]"
+        self.last_build_seconds = time.time() - started
+        if self.artifacts is not None:
+            self.artifacts.record_build_log(tag, log)
+        return rc == 0, log
+
+    def build_harness(self, project: str, checkout: Checkout,
+                      harness_name: str, harness_source: str, ext: str,
+                      sanitizer: str, placement: Optional[HarnessPlacement] = None
+                      ) -> Optional[str]:
+        self.last_build_stderr = ""
+        self.last_build_infra_error = None
+        if placement is None or placement.rel_path is None:
+            self.last_build_infra_error = "no harness source to overwrite"
+            return None
+        path = os.path.join(self.src_root, placement.rel_path)
+        print(f"  overwriting {placement.rel_path} -> {self.compile_cmd} -> "
+              f"/out/{placement.target_name}")
+        original: Optional[str] = None
+        try:
+            if not self.dry_run:
+                try:
+                    with open(path, errors="ignore") as fh:
+                        original = fh.read()
+                    with open(path, "w") as fh:
+                        fh.write(harness_source)
+                except OSError as exc:
+                    self.last_build_infra_error = (
+                        f"cannot overwrite {placement.rel_path}: {exc}")
+                    return None
+            started = time.time()
+            ok, log = self._compile(f"build_{harness_name}")
+        finally:
+            if original is not None:
+                try:
+                    with open(path, "w") as fh:
+                        fh.write(original)
+                except OSError:
+                    print(f"  WARNING: could not restore {placement.rel_path}")
+        if self.dry_run:
+            return self.binary
+        if not ok:
+            infra = _infra_error(log)
+            if infra:
+                self.last_build_infra_error = infra
+            self.last_build_stderr = _build_error_excerpt(log)
+            print(f"  build failed in {self.last_build_seconds:.0f}s")
+            return None
+        if not _built_since(self.binary, started):
+            self.last_build_infra_error = (
+                f"arvo compile succeeded but /out/{self.case.fuzz_target} was "
+                "not rebuilt; the overwritten file is not what the build "
+                "compiles into that target")
+            return None
+        print(f"  built in {self.last_build_seconds:.0f}s")
+        return self.binary
+
+    def stock_build_error(self, project: str, checkout: Checkout,
+                          sanitizer: str) -> Optional[str]:
+        ok, log = self._compile("stock_build")
+        if ok:
+            return None
+        return ("the project's own build fails in this image before any "
+                "harness is involved:\n" + _build_error_excerpt(log))
+
+    # -- run -------------------------------------------------------------------
+    def _env(self) -> dict:
+        env = dict(os.environ)
+        env.update(SANITIZER_ENV)
+        return env
+
+    def _fresh_corpus(self, seeds: Optional[str]) -> Optional[str]:
+        if not seeds or not os.path.isdir(seeds):
+            return None
+        dest = tempfile.mkdtemp(prefix="vp-corpus-")
+        for name in os.listdir(seeds):
+            src = os.path.join(seeds, name)
+            if os.path.isfile(src):
+                shutil.copyfile(src, os.path.join(dest, name))
+        return dest
+
+    def run_fuzzer(self, project: str, harness_name: str, seconds: int,
+                   sanitizer: str, corpus: Optional[str] = None,
+                   bug_class: Optional[BugClass] = None,
+                   log_tag: Optional[str] = None,
+                   seeds: Optional[str] = None) -> RunOutcome:
+        binary = os.path.join(self.out_dir, harness_name)
+        artdir = tempfile.mkdtemp(prefix="vp-art-")
+        work = None
+        if not corpus and seeds:
+            corpus, work = self._fresh_corpus(seeds), True
+        if not corpus:
+            corpus = tempfile.mkdtemp(prefix="vp-corpus-")
+            work = True
+        cmd = [binary, f"-max_total_time={seconds}", "-print_final_stats=1",
+               f"-artifact_prefix={artdir}/"] + DEFAULT_FUZZER_ARGS
+        if bug_class:
+            cmd += bug_class.libfuzzer_flags()
+        cmd.append(corpus)
+        started = time.time()
+        timed_out = False
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  errors="replace", env=self._env(),
+                                  cwd=self.out_dir, timeout=seconds + 120)
+            rc, out, err = proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            rc = -1
+            out = (exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes)
+                   else (exc.stdout or ""))
+            err = (exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes)
+                   else (exc.stderr or ""))
+        except OSError as exc:
+            rc, out, err = 127, "", f"cannot run {binary}: {exc}"
+        finally:
+            if work and corpus:
+                shutil.rmtree(corpus, ignore_errors=True)
+        tag = log_tag or f"fuzz_{harness_name}"
+        self._log_run(tag, cmd, rc, out, err)
+        return self._outcome(rc, out, err, timed_out, artdir, tag, bug_class,
+                             started)
+
+    def reproduce(self, harness_name: Optional[str] = None,
+                  testcase: Optional[str] = None,
+                  tag: str = "poc_replay") -> RunOutcome:
+        """Run the PoC through the (stock or rebuilt) target once."""
+        binary = os.path.join(self.out_dir, harness_name or self.case.fuzz_target)
+        testcase = testcase or self.poc_path
+        artdir = tempfile.mkdtemp(prefix="vp-art-")
+        cmd = [binary, f"-artifact_prefix={artdir}/"] + DEFAULT_FUZZER_ARGS + [testcase]
+        started = time.time()
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  errors="replace", env=self._env(),
+                                  cwd=self.out_dir, timeout=600)
+            rc, out, err = proc.returncode, proc.stdout, proc.stderr
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            rc, out, err, timed_out = -1, "", "replay timed out", True
+        except OSError as exc:
+            rc, out, err, timed_out = 127, "", f"cannot run {binary}: {exc}", False
+        self._log_run(tag, cmd, rc, out, err)
+        return self._outcome(rc, out, err, timed_out, artdir, tag, None, started)
+
+    def _log_run(self, tag: str, cmd: List[str], rc: int, out: str,
+                 err: str) -> None:
+        if self.artifacts is None:
+            return
+        self.artifacts.record_fuzz_log(tag, " ".join(cmd), rc, out, err)
+
+    def _outcome(self, rc: int, out: str, err: str, timed_out: bool,
+                 artdir: str, tag: str, bug_class: Optional[BugClass],
+                 since: float) -> RunOutcome:
+        combined = f"{out}\n{err}"
+        artifact = None
+        try:
+            found = [os.path.join(artdir, f) for f in os.listdir(artdir)
+                     if f.startswith(_ARTIFACT_PREFIXES)
+                     and _built_since(os.path.join(artdir, f), since)]
+            found.sort(key=os.path.getmtime, reverse=True)
+            artifact = found[0] if found else None
+        except OSError:
+            pass
+        reason = None if timed_out else _looks_like_crash(rc, combined)
+        found_by = None if timed_out else finding_oracle(combined)
+        if artifact and reason is None:
+            reason = f"crash artifact: {os.path.basename(artifact)}"
+            found_by = found_by or ORACLE_SANITIZER
+        if reason is not None:
+            why = incidental_finding(combined, bug_class)
+            if why:
+                print(f"  not counted as a finding: {why}")
+                reason = found_by = artifact = None
+        triggered = reason is not None
+        if triggered and artifact and self.artifacts is not None:
+            kept = self.artifacts.record_crash_input(tag, artifact)
+            artifact = kept or artifact
+        return RunOutcome(
+            triggered=triggered, timed_out=timed_out, returncode=rc,
+            stdout=out, stderr=err, crash_reason=reason,
+            signature=crash_signature(combined) if triggered else None,
+            artifact_path=artifact, found_by=found_by if triggered else None,
+            reached=(reached_functions(combined) if "#0 0x" in combined else []),
+        )

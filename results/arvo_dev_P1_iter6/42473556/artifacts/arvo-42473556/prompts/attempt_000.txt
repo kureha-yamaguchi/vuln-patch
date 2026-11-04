@@ -1,0 +1,1136 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 4 at 0x619000001d70 thread T0
+  crash stack (innermost first):
+    #0 ReadJP2Image  [coders/jp2.c:463]
+    #1 ReadImage  [MagickCore/constitute.c:500]
+    #2 BlobToImage  [MagickCore/blob.c:469]
+    #3 Magick::Image::read(Magick::Blob const&)  [Magick++/lib/Image.cpp:4015]
+  the memory involved was allocated/freed at:
+    #0 opj_aligned_alloc_n  [src/lib/openjp2/opj_malloc.c:61]
+    #1 opj_aligned_malloc  [src/lib/openjp2/opj_malloc.c:209]
+    #2 opj_alloc_tile_component_data  [src/lib/openjp2/tcd.c:694]
+    #3 opj_tcd_decode_tile  [src/lib/openjp2/tcd.c:1530]
+    #4 opj_j2k_decode_tile  [src/lib/openjp2/j2k.c:8938]
+    #5 opj_j2k_decode_tiles  [src/lib/openjp2/j2k.c:10725]
+  the recorded PoC is 87 bytes
+  its first bytes: ff 4f ff 51 00 2f 20 20 00 00 08 20 00 00 08 00 00 00 04 20 00 00 00 20 20 20 20 20 20 20 20 20 00 00 02 20 00 00 00 20 00 03 8b 01 01 8b ff 20 8b 20 20 ff 5c 00 03 20 ff 52 00 0c 00 00 20 20  |.O.Q./  ... ....... ...         ... ... ....... .  .\.. .R....  |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `ReadJP2Image` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `ReadJP2Image` in coders/jp2.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+  image=(Image *) context;
+  count=WriteBlob(image,(ssize_t) length,(unsigned char *) buffer);
+  return((OPJ_SIZE_T) count);
+}
+
+static Image *ReadJP2Image(const ImageInfo *image_info,ExceptionInfo *exception)
+{
+  const char
+    *option;
+
+  Image
+    *image;
+
+  int
+    jp2_status;
+
+  MagickBooleanType
+    status;
+
+  opj_codec_t
+    *jp2_codec;
+
+  opj_codestream_index_t
+    *codestream_index = (opj_codestream_index_t *) NULL;
+
+  opj_dparameters_t
+    parameters;
+
+  opj_image_t
+    *jp2_image;
+
+  opj_stream_t
+    *jp2_stream;
+
+  register ssize_t
+    i;
+
+  ssize_t
+    y;
+
+  unsigned char
+    sans[4];
+
+  /*
+    Open image file.
+  */
+  assert(image_info != (const ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  if (image_info->debug != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  assert(exception != (ExceptionInfo *) NULL);
+  assert(exception->signature == MagickCoreSignature);
+  image=AcquireImage(image_info,exception);
+  status=OpenBlob(image_info,image,ReadBinaryBlobMode,exception);
+  if (status == MagickFalse)
+    {
+      image=DestroyImageList(image);
+      return((Image *) NULL);
+    }
+  /*
+    Initialize JP2 codec.
+  */
+  if (ReadBlob(image,4,sans) != 4)
+    {
+      image=DestroyImageList(image);
+      return((Image *) NULL);
+    }
+  (void) SeekBlob(image,SEEK_SET,0);
+  if (LocaleCompare(image_info->magick,"JPT") == 0)
+    jp2_codec=opj_create_decompress(OPJ_CODEC_JPT);
+  else
+    if (IsJ2K(sans,4) != MagickFalse)
+      jp2_codec=opj_create_decompress(OPJ_CODEC_J2K);
+    else
+      jp2_codec=opj_create_decompress(OPJ_CODEC_JP2);
+  opj_set_warning_handler(jp2_codec,JP2WarningHandler,exception);
+  opj_set_error_handler(jp2_codec,JP2ErrorHandler,exception);
+  opj_set_default_decoder_parameters(&parameters);
+  option=GetImageOption(image_info,"jp2:reduce-factor");
+  if (option != (const char *) NULL)
+    parameters.cp_reduce=StringToInteger(option);
+  option=GetImageOption(image_info,"jp2:quality-layers");
+  if (option != (const char *) NULL)
+    parameters.cp_layer=StringToInteger(option);
+  if (opj_setup_decoder(jp2_codec,&parameters) == 0)
+    {
+      opj_destroy_codec(jp2_codec);
+      ThrowReaderException(DelegateError,"UnableToManageJP2Stream");
+    }
+  jp2_stream=opj_stream_create(OPJ_J2K_STREAM_CHUNK_SIZE,1);
+  opj_stream_set_read_function(jp2_stream,JP2ReadHandler);
+  opj_stream_set_write_function(jp2_stream,JP2WriteHandler);
+  opj_stream_set_seek_function(jp2_stream,JP2SeekHandler);
+  opj_stream_set_skip_function(jp2_stream,JP2SkipHandler);
+  opj_stream_set_user_data(jp2_stream,image,NULL);
+  opj_stream_set_user_data_length(jp2_stream,GetBlobSize(image));
+  if (opj_read_header(jp2_stream,jp2_codec,&jp2_image) == 0)
+    {
+      opj_stream_destroy(jp2_stream);
+      opj_destroy_codec(jp2_codec);
+      ThrowReaderException(DelegateError,"UnableToDecodeImageFile");
+    }
+  jp2_status=1;
+  if ((image->columns != 0) && (image->rows != 0))
+    {
+      /*
+        Extract an area from the image.
+      */
+      jp2_status=opj_set_decode_area(jp2_codec,jp2_image,
+        (OPJ_INT32) image->extract_info.x,(OPJ_INT32) image->extract_info.y,
+        (OPJ_INT32) (image->extract_info.x+(ssize_t) image->columns),
+        (OPJ_INT32) (image->extract_info.y+(ssize_t) image->rows));
+      if (jp2_status == 0)
+        {
+          opj_stream_destroy(jp2_stream);
+          opj_destroy_codec(jp2_codec);
+          opj_image_destroy(jp2_image);
+          ThrowReaderException(DelegateError,"UnableToDecodeImageFile");
+        }
+    }
+   if ((image_info->number_scenes != 0) && (image_info->scene != 0))
+    jp2_status=opj_get_decoded_tile(jp2_codec,jp2_stream,jp2_image,
+      (unsigned int) image_info->scene-1);
+  else
+    if (image->ping == MagickFalse)
+      {
+        jp2_status=opj_decode(jp2_codec,jp2_stream,jp2_image);
+        if (jp2_status != 0)
+          jp2_status=opj_end_decompress(jp2_codec,jp2_stream);
+      }
+  if (jp2_status == 0)
+    {
+      opj_s
+/*...*/
+```
+
+Function `ReadImage` in MagickCore/constitute.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+%      this structure.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+MagickExport Image *ReadImage(const ImageInfo *image_info,
+  ExceptionInfo *exception)
+{
+  char
+    filename[MagickPathExtent],
+    magick[MagickPathExtent],
+    magick_filename[MagickPathExtent];
+
+  const char
+    *value;
+
+  const DelegateInfo
+    *delegate_info;
+
+  const MagickInfo
+    *magick_info;
+
+  DecodeImageHandler
+    *decoder;
+
+  ExceptionInfo
+    *sans_exception;
+
+  GeometryInfo
+    geometry_info;
+
+  Image
+    *image,
+    *next;
+
+  ImageInfo
+    *read_info;
+
+  MagickStatusType
+    flags;
+
+  /*
+    Determine image type from filename prefix or suffix (e.g. image.jpg).
+  */
+  assert(image_info != (ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  assert(image_info->filename != (char *) NULL);
+  if (image_info->debug != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  assert(exception != (ExceptionInfo *) NULL);
+  read_info=CloneImageInfo(image_info);
+  (void) CopyMagickString(magick_filename,read_info->filename,MagickPathExtent);
+  (void) SetImageInfo(read_info,0,exception);
+  (void) CopyMagickString(filename,read_info->filename,MagickPathExtent);
+  (void) CopyMagickString(magick,read_info->magick,MagickPathExtent);
+  /*
+    Call appropriate image reader based on image type.
+  */
+  sans_exception=AcquireExceptionInfo();
+  magick_info=GetMagickInfo(read_info->magick,sans_exception);
+  sans_exception=DestroyExceptionInfo(sans_exception);
+  if (magick_info != (const MagickInfo *) NULL)
+    {
+      PolicyDomain
+        domain;
+
+      PolicyRights
+        rights;
+
+      domain=CoderPolicyDomain;
+      rights=ReadPolicyRights;
+      if (IsRightsAuthorized(domain,rights,magick_info->module) == MagickFalse)
+        {
+          errno=EPERM;
+          (void) ThrowMagickException(exception,GetMagickModule(),PolicyError,
+            "NotAuthorized","`%s'",read_info->filename);
+          read_info=DestroyImageInfo(read_info);
+          return((Image *) NULL);
+        }
+      if (GetMagickEndianSupport(magick_info) == MagickFalse)
+        read_info->endian=UndefinedEndian;
+      else
+        if ((image_info->endian == UndefinedEndian) &&
+            (GetMagickRawSupport(magick_info) != MagickFalse))
+          {
+            unsigned long
+              lsb_first;
+
+            lsb_first=1;
+            read_info->endian=(*(char *) &lsb_first) == 1 ? LSBEndian :
+              MSBEndian;
+         }
+    }
+  if ((magick_info != (const MagickInfo *) NULL) &&
+      (GetMagickDecoderSeekableStream(magick_info) != MagickFalse))
+    {
+      MagickBooleanType
+        status;
+
+      image=AcquireImage(read_info,exception);
+      (void) CopyMagickString(image->filename,read_info->filename,
+        MagickPathExtent);
+      status=OpenBlob(image_info,image,ReadBinaryBlobMode,exception);
+      if (status == MagickFalse)
+        {
+          read_info=DestroyImageInfo(read_info);
+          image=DestroyImage(image);
+          return((Image *) NULL);
+        }
+      if (IsBlobSeekable(image) == MagickFalse)
+        {
+          /*
+            Coder requires a seekable stream.
+          */
+          *read_info->filename='\0';
+          status=ImageToFile(image,read_info->filename,exception);
+          if (status == MagickFalse)
+            {
+              (void) CloseBlob(image);
+              read_info=DestroyImageInfo(read_info);
+              image=DestroyImage(image);
+              return((Image *) NULL);
+            }
+          read_info->temporary=MagickTrue;
+        }
+      (void) CloseBlob(image);
+      image=DestroyImage(image);
+    }
+  image=NewImageList();
+  decoder=GetImageDecoder(magick_info);
+  if (decoder == (DecodeImageHandler *) NULL)
+    {
+      delegate_info=GetDelegateInfo(read_info->magick,(char *) NULL,exception);
+      if (delegate_info == (const DelegateInfo *) NULL)
+        {
+          (void) SetImageInfo(read_info,0,exception);
+          (void) CopyMagi
+/*...*/
+```
+
+Function `BlobToImage` in MagickCore/blob.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+%
+%    o blob: the address of a character stream in one of the image formats
+%      understood by ImageMagick.
+%
+%    o length: This size_t integer reflects the length in bytes of the blob.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+MagickExport Image *BlobToImage(const ImageInfo *image_info,const void *blob,
+  const size_t length,ExceptionInfo *exception)
+{
+  const MagickInfo
+    *magick_info;
+
+  Image
+    *image;
+
+  ImageInfo
+    *blob_info,
+    *clone_info;
+
+  MagickBooleanType
+    status;
+
+  assert(image_info != (ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  if (image_info->debug != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  assert(exception != (ExceptionInfo *) NULL);
+  if ((blob == (const void *) NULL) || (length == 0))
+    {
+      (void) ThrowMagickException(exception,GetMagickModule(),BlobError,
+        "ZeroLengthBlobNotPermitted","`%s'",image_info->filename);
+      return((Image *) NULL);
+    }
+  blob_info=CloneImageInfo(image_info);
+  blob_info->blob=(void *) blob;
+  blob_info->length=length;
+  if (*blob_info->magick == '\0')
+    (void) SetImageInfo(blob_info,0,exception);
+  magick_info=GetMagickInfo(blob_info->magick,exception);
+  if (magick_info == (const MagickInfo *) NULL)
+    {
+      (void) ThrowMagickException(exception,GetMagickModule(),
+        MissingDelegateError,"NoDecodeDelegateForThisImageFormat","`%s'",
+        blob_info->magick);
+      blob_info=DestroyImageInfo(blob_info);
+      return((Image *) NULL);
+    }
+  if (GetMagickBlobSupport(magick_info) != MagickFalse)
+    {
+      char
+        filename[MagickPathExtent];
+
+      /*
+        Native blob support for this image format.
+      */
+      (void) CopyMagickString(filename,blob_info->filename,MagickPathExtent);
+      (void) FormatLocaleString(blob_info->filename,MagickPathExtent,"%s:%s",
+        blob_info->magick,filename);
+      image=ReadImage(blob_info,exception);
+      if (image != (Image *) NULL)
+        (void) DetachBlob(image->blob);
+      blob_info=DestroyImageInfo(blob_info);
+      return(image);
+    }
+  /*
+    Write blob to a temporary file on disk.
+  */
+  blob_info->blob=(void *) NULL;
+  blob_info->length=0;
+  *blob_info->filename='\0';
+  status=BlobToFile(blob_info->filename,blob,length,exception);
+  if (status == MagickFalse)
+    {
+      (void) RelinquishUniqueFileResource(blob_info->filename);
+      blob_info=DestroyImageInfo(blob_info);
+      return((Image *) NULL);
+    }
+  clone_info=CloneImageInfo(blob_info);
+  (void) FormatLocaleString(clone_info->filename,MagickPathExtent,"%s:%s",
+    blob_info->magick,blob_info->filename);
+  image=ReadImage(clone_info,exception);
+  if (image != (Image *) NULL)
+    {
+      Image
+        *images;
+
+      /*
+        Restore original filenames and image format.
+      */
+      for (images=GetFirstImageInList(image); images != (Image *) NULL; )
+      {
+        (void) CopyMagickString(images->filename,image_info->filename,
+          MagickPathExtent);
+        (void) CopyMagickString(images->magick_filename,image_info->filename,
+          MagickPathExtent);
+        (void) CopyMagickString(images->magick,magick_info->name,
+```
+
+Function `Magick::Image::read(const Blob &blob_)` in Magick++/lib/Image.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void Magick::Image::read(const Blob &blob_)
+{
+  MagickCore::Image
+    *newImage;
+
+  GetPPException;
+  newImage=BlobToImage(imageInfo(),static_cast<const void *>(blob_.data()),
+    blob_.length(),exceptionInfo);
+  read(newImage,exceptionInfo);
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- ReadImage:
+    called by: XMagickCommand, XAnimateImages, RenderPostscript, BlobToImage, CustomStreamToImage, ReadImages
+- BlobToImage:
+    called by: ReadInlineImage, MagickBooleanType::ClipImagePath, MagickBooleanType::MagickReadImageBlob, ReadCLIPBOARDImage, ReadEPTImage, ReadICONImage
+- Magick::Image::read(const Blob &blob_):
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ReadJP2Image:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches ReadImage, BlobToImage, Magick::Image::read(const Blob &blob_), ReadJP2Image. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `XCompositeImage` in MagickCore/display.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+%
+%  A description of each parameter follows:
+%
+%    o display: Specifies a connection to an X server;  returned from
+%      XOpenDisplay.
+%
+%    o resource_info: Specifies a pointer to a X11 XResourceInfo structure.
+%
+%    o windows: Specifies a pointer to a XWindows structure.
+%
+%    o image: the image; returned from ReadImage.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+static MagickBooleanType XCompositeImage(Display *display,
+  XResourceInfo *resource_info,XWindows *windows,Image *image,
+  ExceptionInfo *exception)
+{
+  static char
+    displacement_geometry[MagickPathExtent] = "30x30",
+    filename[MagickPathExtent] = "\0";
+
+  static const char
+    *CompositeMenu[] =
+    {
+      "Operators",
+      "Dissolve",
+      "Displace",
+      "Help",
+      "Dismiss",
+      (char *) NULL
+    };
+
+  static CompositeOperator
+    compose = CopyCompositeOp;
+
+  static const ModeType
+    CompositeCommands[] =
+    {
+      CompositeOperatorsCommand,
+      CompositeDissolveCommand,
+      CompositeDisplaceCommand,
+      CompositeHelpCommand,
+      CompositeDismissCommand
+    };
+
+  char
+    text[MagickPathExtent];
+
+  Cursor
+    cursor;
+
+  Image
+    *composite_image;
+
+  int
+    entry,
+    id,
+    x,
+    y;
+```
+
+Function `MagickBooleanType::DrawPrimitive` in MagickCore/draw.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+        (fabs(q.y-point.y) >= DrawEpsilon))
+      (void) LogMagickEvent(DrawEvent,GetMagickModule(),
+        "      %.20g: %.18g,%.18g",(double) coordinates,point.x,point.y);
+    else
+      (void) LogMagickEvent(DrawEvent,GetMagickModule(),
+        "      %.20g: %g %g (duplicate)",(double) coordinates,point.x,point.y);
+    q=point;
+    coordinates--;
+    if (coordinates > 0)
+      continue;
+    if ((fabs(p.x-point.x) >= DrawEpsilon) ||
+        (fabs(p.y-point.y) >= DrawEpsilon))
+      (void) LogMagickEvent(DrawEvent,GetMagickModule(),"    end last (%.20g)",
+        (double) coordinates);
+    else
+      (void) LogMagickEvent(DrawEvent,GetMagickModule(),"    end open (%.20g)",
+        (double) coordinates);
+  }
+}
+
+MagickExport MagickBooleanType DrawPrimitive(Image *image,
+  const DrawInfo *draw_info,const PrimitiveInfo *primitive_info,
+  ExceptionInfo *exception)
+{
+  CacheView
+    *image_view;
+
+  MagickStatusType
+    status;
+
+  register ssize_t
+    i,
+    x;
+
+  ssize_t
+    y;
+
+  if (image->debug != MagickFalse)
+    {
+      (void) LogMagickEvent(DrawEvent,GetMagickModule(),
+        "  begin draw-primitive");
+      (void) LogMagickEvent(DrawEvent,GetMagickModule(),
+        "    affine: %g,%g,%g,%g,%g,%g",draw_info->affine.sx,
+        draw_info->affine.rx,draw_info->affine.ry,draw_info->affine.sy,
+        draw_info->affine.tx,draw_info->affine.ty);
+    }
+  if ((IsGrayColorspace(image->colorspace) != MagickFalse) &&
+      ((IsPixelInfoGray(&draw_info->fill) == MagickFalse) ||
+       (IsPixelInfoGray(&draw_info->stroke) == MagickFalse)))
+    (void) SetImageColorspace(image,sRGBColorspace,exception);
+  status=MagickTrue;
+  x=(ssize_t) ceil(primitive_info->point.x-0.5);
+  y=(ssize_t) ceil(primitive_info->point.y-0.5);
+  image_view=AcquireAuthenticCacheView(image,exception);
+  switch (primitive_info->primitive)
+  {
+    case AlphaPrimitive:
+    {
+      if (image->alpha_trait == UndefinedPixelTrait)
+        (void) SetImageAlphaChannel(image,OpaqueAlphaChannel,exception);
+      switch (primitive_info->method)
+```
+
+Function `PreviewImage` in MagickCore/effect.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+%
+%      Image *PreviewImages(const Image *image,const PreviewType preview,
+%        ExceptionInfo *exception)
+%
+%  A description of each parameter follows:
+%
+%    o image: the image.
+%
+%    o preview: the image processing operation.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+MagickExport Image *PreviewImage(const Image *image,const PreviewType preview,
+  ExceptionInfo *exception)
+{
+#define NumberTiles  9
+#define PreviewImageTag  "Preview/Image"
+#define DefaultPreviewGeometry  "204x204+10+10"
+
+  char
+    factor[MagickPathExtent],
+    label[MagickPathExtent];
+
+  double
+    degrees,
+    gamma,
+    percentage,
+    radius,
+    sigma,
+    threshold;
+
+  extern const char
+    DefaultTileFrame[];
+
+  Image
+    *images,
+    *montage_image,
+    *preview_image,
+    *thumbnail;
+
+  ImageInfo
+    *preview_info;
+
+  MagickBooleanType
+    proceed;
+
+  MontageInfo
+    *montage_info;
+
+  QuantizeInfo
+    quantize_info;
+
+  RectangleInfo
+    geometry;
+
+  register ssize_t
+    i,
+    x;
+
+  size_t
+```
+
+Function `MontageImageList` in MagickCore/montage.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+  montage_image=MontageImageList(image_info,montage_info,images,exception);
+  image_info=DestroyImageInfo(image_info);
+  return(montage_image);
+}
+
+MagickExport Image *MontageImageList(const ImageInfo *image_info,
+  const MontageInfo *montage_info,const Image *images,ExceptionInfo *exception)
+{
+#define MontageImageTag  "Montage/Image"
+#define TileImageTag  "Tile/Image"
+
+  char
+    tile_geometry[MagickPathExtent],
+    *title;
+
+  const char
+    *value;
+
+  DrawInfo
+    *draw_info;
+
+  FrameInfo
+    frame_info;
+
+  Image
+    *image,
+    **image_list,
+    **master_list,
+    *montage,
+    *texture,
+    *tile_image,
+    *thumbnail;
+
+  ImageInfo
+    *clone_info;
+
+  MagickBooleanType
+    concatenate,
+    proceed,
+    status;
+
+  MagickOffsetType
+    tiles;
+
+  MagickProgressMonitor
+    progress_monitor;
+
+  MagickStatusType
+    flags;
+
+  register ssize_t
+    i;
+
+  RectangleInfo
+    bounds,
+    geometry,
+    extract_info;
+
+  size_t
+    border_width,
+    extent,
+```
+
+Function `RunOpenCLBenchmark` in MagickCore/opencl.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+
+static double RunOpenCLBenchmark(MagickBooleanType is_cpu)
+{
+  AccelerateTimer
+    timer;
+
+  ExceptionInfo
+    *exception;
+
+  Image
+    *inputImage;
+
+  ImageInfo
+    *imageInfo;
+
+  size_t
+    i;
+
+  exception=AcquireExceptionInfo();
+  imageInfo=AcquireImageInfo();
+  CloneString(&imageInfo->size,"2048x1536");
+  CopyMagickString(imageInfo->filename,"xc:none",MagickPathExtent);
+  inputImage=ReadImage(imageInfo,exception);
+
+  InitAccelerateTimer(&timer);
+
+  for (i=0; i<=2; i++)
+  {
+    Image
+      *bluredImage,
+      *resizedImage,
+      *unsharpedImage;
+
+    if (i > 0)
+      StartAccelerateTimer(&timer);
+
+    bluredImage=BlurImage(inputImage,10.0f,3.5f,exception);
+    unsharpedImage=UnsharpMaskImage(bluredImage,2.0f,2.0f,50.0f,10.0f,
+      exception);
+    resizedImage=ResizeImage(unsharpedImage,640,480,LanczosFilter,
+      exception);
+
+    /* 
+      We need this to get a proper performance benchmark, the operations
+      are executed asynchronous.
+    */
+    if (is_cpu == MagickFalse)
+      {
+        CacheInfo
+          *cache_info;
+
+        cache_info=(CacheInfo *) resizedImage->cache;
+        if (cache_info->opencl != (MagickCLCacheInfo) NULL)
+          openCL_library->clWaitForEvents(cache_info->opencl->event_count,
+            cache_info->opencl->events);
+      }
+
+    if (i > 0)
+      StopAccelerateTimer(&timer);
+
+    if (bluredImage != (Image *) NULL)
+```
+
+Function `ReadStream` in MagickCore/stream.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%
+%  ReadStream() makes the image pixels available to a user supplied callback
+%  method immediately upon reading a scanline with the ReadImage() method.
+%
+%  The format of the ReadStream() method is:
+%
+%      Image *ReadStream(const ImageInfo *image_info,StreamHandler stream,
+%        ExceptionInfo *exception)
+%
+%  A description of each parameter follows:
+%
+%    o image_info: the image info.
+%
+%    o stream: a callback method.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+MagickExport Image *ReadStream(const ImageInfo *image_info,StreamHandler stream,
+  ExceptionInfo *exception)
+{
+  CacheMethods
+    cache_methods;
+
+  Image
+    *image;
+
+  ImageInfo
+    *read_info;
+
+  /*
+    Stream image pixels.
+  */
+  assert(image_info != (ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  if (image_info->debug != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  assert(exception != (ExceptionInfo *) NULL);
+  assert(exception->signature == MagickCoreSignature);
+  read_info=CloneImageInfo(image_info);
+  read_info->cache=AcquirePixelCache(0);
+  GetPixelCacheMethods(&cache_methods);
+  cache_methods.get_virtual_pixel_handler=GetVirtualPixelStream;
+  cache_methods.get_virtual_pixels_handler=GetVirtualPixelsStream;
+  cache_methods.get_virtual_metacontent_from_handler=
+    GetVirtualMetacontentFromStream;
+  cache_methods.get_authentic_pixels_handler=GetAuthenticPixelsStream;
+  cache_methods.queue_authentic_pixels_handler=QueueAuthenticPixelsStream;
+```
+
+Function `XMakeImageLSBFirst` in MagickCore/xwindow.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+    Restore cursor.
+  */
+  (void) XCheckDefineCursor(display,window->id,window->cursor);
+  return(MagickTrue);
+}
+
+
+/*
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%                                                                             %
+%                                                                             %
+%                                                                             %
++   X M a k e I m a g e L S B F i r s t                                       %
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%
+%  XMakeImageLSBFirst() initializes the pixel data of an X11 Image. The X image
+%  pixels are copied in least-significant bit and byte first order.  The
+%  server's scanline pad is respected.  Rather than using one or two general
+%  cases, many special cases are found here to help speed up the image
+%  conversion.
+%
+%  The format of the XMakeImageLSBFirst method is:
+%
+%      void XMakeImageLSBFirst(Display *display,XWindows *windows,
+%        ExceptionInfo *exception)
+%
+%  A description of each parameter follows:
+%
+%    o resource_info: Specifies a pointer to a X11 XResourceInfo structure.
+%
+%    o window: Specifies a pointer to a XWindowInfo structure.
+%
+%    o image: the image.
+%
+%    o ximage: Specifies a pointer to a XImage structure;  returned from
+%      XCreateImage.
+%
+%    o matte_image: Specifies a pointer to a XImage structure;  returned from
+%      XCreateImage.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+static void XMakeImageLSBFirst(const XResourceInfo *resource_info,
+  const XWindowInfo *window,Image *image,XImage *ximage,XImage *matte_image,
+  ExceptionInfo *exception)
+{
+  CacheView
+    *canvas_view;
+
+  Image
+    *canvas;
+
+  int
+    y;
+
+  register const Quantum
+    *p;
+```
+
+Function `MagickBooleanType::DisplayImageCommand` in MagickWand/display.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+}
+
+WandExport MagickBooleanType DisplayImageCommand(ImageInfo *image_info,
+  int argc,char **argv,char **wand_unused(metadata),ExceptionInfo *exception)
+{
+#if defined(MAGICKCORE_X11_DELEGATE)
+#define DestroyDisplay() \
+{ \
+  if ((state & ExitState) == 0) \
+    DestroyXResources(); \
+  if (display != (Display *) NULL) \
+    { \
+      XCloseDisplay(display); \
+      display=(Display *) NULL; \
+    } \
+  XDestroyResourceInfo(&resource_info); \
+  DestroyImageStack(); \
+  if (image_marker != (size_t *) NULL) \
+    image_marker=(size_t *) RelinquishMagickMemory(image_marker); \
+  for (i=0; i < (ssize_t) argc; i++) \
+    argv[i]=DestroyString(argv[i]); \
+  argv=(char **) RelinquishMagickMemory(argv); \
+}
+#define ThrowDisplayException(asperity,tag,option) \
+{ \
+  (void) ThrowMagickException(exception,GetMagickModule(),asperity,tag,"`%s'", \
+    option); \
+  DestroyDisplay(); \
+  return(MagickFalse); \
+}
+#define ThrowDisplayInvalidArgumentException(option,argument) \
+{ \
+  (void) ThrowMagickException(exception,GetMagickModule(),OptionError, \
+    "InvalidArgument","'%s': %s",option,argument); \
+  DestroyDisplay(); \
+  return(MagickFalse); \
+}
+
+  char
+    *resource_value,
+    *server_name;
+
+  const char
+    *option;
+
+  Display
+    *display;
+
+  Image
+    *image;
+
+  ImageStack
+    image_stack[MaxImageStackDepth+1];
+
+  MagickBooleanType
+    fire,
+    nostdin,
+    pend,
+    respect_parenthesis;
+
+  MagickStatusType
+```
+
+Function `MagickBooleanType::MagickReadImage` in MagickWand/magick-image.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+%   M a g i c k R o t a t i o n a l B l u r I m a g e                         %
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%
+%  MagickRotationalBlurImage() rotational blurs an image.
+%
+%  The format of the MagickRotationalBlurImage method is:
+%
+%      MagickBooleanType MagickRotationalBlurImage(MagickWand *wand,
+%        const double angle)
+%
+%  A description of each parameter follows:
+%
+%    o wand: the magick wand.
+%
+%    o angle: the angle of the blur in degrees.
+%
+*/
+WandExport MagickBooleanType MagickRotationalBlurImage(MagickWand *wand,
+  const double angle)
+```
+
+Function `GetImageCache` in MagickWand/mogrify.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+
+static inline Image *GetImageCache(const ImageInfo *image_info,const char *path,
+  ExceptionInfo *exception)
+{
+  char
+    key[MagickPathExtent];
+
+  ExceptionInfo
+    *sans_exception;
+
+  Image
+    *image;
+
+  ImageInfo
+    *read_info;
+
+  /*
+    Read an image into a image cache (for repeated usage) if not already in
+    cache.  Then return the image that is in the cache.
+  */
+  (void) FormatLocaleString(key,MagickPathExtent,"cache:%s",path);
+  sans_exception=AcquireExceptionInfo();
+  image=(Image *) GetImageRegistry(ImageRegistryType,key,sans_exception);
+  sans_exception=DestroyExceptionInfo(sans_exception);
+  if (image != (Image *) NULL)
+    return(image);
+  read_info=CloneImageInfo(image_info);
+  (void) CopyMagickString(read_info->filename,path,MagickPathExtent);
+  image=ReadImage(read_info,exception);
+```
+
+Function `ReadCALSImage` in coders/cals.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+static Image *ReadCALSImage(const ImageInfo *image_info,
+  ExceptionInfo *exception)
+{
+  char
+    filename[MagickPathExtent],
+    header[MagickPathExtent],
+    message[MagickPathExtent];
+
+  FILE
+    *file;
+
+  Image
+    *image;
+
+  ImageInfo
+    *read_info;
+
+  int
+    c,
+    unique_file;
+
+  MagickBooleanType
+    status;
+
+  register ssize_t
+    i;
+
+  unsigned long
+    density,
+    direction,
+    height,
+    orientation,
+    pel_path,
+    type,
+    width;
+
+  /*
+    Open image file.
+  */
+  assert(image_info != (const ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  if (image_info->debug != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  assert(exception != (ExceptionInfo *) NULL);
+  assert(exception->signature == MagickCoreSignature);
+  image=AcquireImage(image_info,exception);
+  status=OpenBlob(image_info,image,ReadBinaryBlobMode,exception);
+  if (status == MagickFalse)
+    {
+      image=DestroyImageList(image);
+      return((Image *) NULL);
+    }
+  /*
+    Read CALS header.
+  */
+  (void) memset(header,0,sizeof(header));
+```
+
+Function `ReadCLIPImage` in coders/clip.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+static Image *ReadCLIPImage(const ImageInfo *image_info,
+  ExceptionInfo *exception)
+{
+  Image
+    *image;
+
+  ImageInfo
+    *read_info;
+
+  /*
+    Initialize Image structure.
+  */
+  assert(image_info != (const ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  if (image_info->debug != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  assert(exception != (ExceptionInfo *) NULL);
+  assert(exception->signature == MagickCoreSignature);
+  read_info=CloneImageInfo(image_info);
+  SetImageInfoBlob(read_info,(void *) NULL,0);
+  (void) CopyMagickString(read_info->magick,"MIFF",MagickPathExtent);
+  image=ReadImage(read_info,exception);
+  read_info=DestroyImageInfo(read_info);
+  if (image != (Image *) NULL)
+    {
+      Image
+        *clip_image;
+
+      (void) ClipImage(image,exception);
+      clip_image=GetImageMask(image,WritePixelMask,exception);
+      if (clip_image == (Image *) NULL)
+        ThrowReaderException(CoderError,"ImageDoesNotHaveAClipMask");
+      image=DestroyImage(image);
+      image=clip_image;
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

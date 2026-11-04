@@ -1,0 +1,336 @@
+## Bug A
+
+Project: gdal  (original fuzz target gdal_translate_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 GTiffDataset::IsBlockAvailable  /src/gdal/gdal/frmts/gtiff/geotiff.cpp:9232
+  #1 GTiffRasterBand::IGetDataCoverageStatus  /src/gdal/gdal/frmts/gtiff/geotiff.cpp:4046
+  #2 GDALDatasetCopyWholeRaster  /src/gdal/gdal/gcore/rasterio.cpp:4089
+  #3 GTiffDataset::CreateCopy  /src/gdal/gdal/frmts/gtiff/geotiff.cpp:17018
+  #4 GDALDriver::CreateCopy  /src/gdal/gdal/gcore/gdaldriver.cpp:834
+  #5 GDALCreateCopy  /src/gdal/gdal/gcore/gdaldriver.cpp:881
+  #6 GDALTranslate  /src/gdal/gdal/apps/gdal_translate_lib.cpp:903
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000084f8 at pc 0x00000059e816 bp 0x7f23c736c2d0 sp 0x7f23c736c2c8
+READ of size 8 at 0x6020000084f8 thread T0
+SCARINESS: 23 (8-byte-read-heap-buffer-overflow)
+    #0 0x59e815 in GTiffDataset::IsBlockAvailable(int, unsigned long long*, unsigned long long*) /src/gdal/gdal/frmts/gtiff/geotiff.cpp:9232:25
+    #1 0x5ad989 in GTiffRasterBand::IGetDataCoverageStatus(int, int, int, int, int, double*) /src/gdal/gdal/frmts/gtiff/geotiff.cpp:4046:25
+    #2 0xce0c5f in GDALDatasetCopyWholeRaster /src/gdal/gdal/gcore/rasterio.cpp:4089:66
+    #3 0x5f9527 in GTiffDataset::CreateCopy(char const*, GDALDataset*, int, char**, int (*)(double, char const*, void*), void*) /src/gdal/gdal/frmts/gtiff/geotiff.cpp:17018:16
+    #4 0xc5852c in GDALDriver::CreateCopy(char const*, GDALDataset*, int, char**, int (*)(double, char const*, void*), void*) /src/gdal/gdal/gcore/gdaldriver.cpp:834:19
+    #5 0xc58945 in GDALCreateCopy /src/gdal/gdal/gcore/gdaldriver.cpp:881:9
+    #6 0xf196a4 in GDALTranslate /src/gdal/gdal/apps/gdal_translate_lib.cpp:903:18
+    #7 0x521991 in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:102:43
+    #8 0x54adb9 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:460:13
+    #9 0x54b5ea in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:399:3
+    #10 0x522526 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:268:6
+    #11 0x52d690 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:683:9
+    #12 0x521b38 in main /src/libfuzzer/FuzzerMain.cpp:20:10
+    #13 0x7f3037e9f82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #14 0x428358 in _start (/out/gdal_translate_fuzzer+0x428358)
+
+DEDUP_TOKEN: GTiffDataset::IsBlockAvailable(int, unsigned long long*, unsigned long long*)--GTiffRasterBand::IGetDataCoverageStatus(int, int, int, int, int, double*)--GDALDatasetCopyWholeRaster
+0x6020000084f8 is located 0 bytes to the right of 8-byte region [0x6020000084f0,0x6020000084f8)
+allocated by thread T0 here:
+    #0 0x4e6f48 in __interceptor_malloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:67
+    #1 0xa6d178 in TIFFReadDirEntryLong8ArrayWithLimit /src/gdal/gdal/frmts/gtiff/libtiff/tif_dirread.c:1936:16
+    #2 0xa6e3b7 in TIFFFetchStripThing /src/gda
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): IsBlockAvailable assumes that when the optimized DEFER_STRILE_LOAD path validates nBlockId against td_stripoffset_entry.tdir_count / td_stripbytecount_entry.tdir_count, the actually-allocated td_stripoffset / td_stripbytecount arrays (sized by td_nstrips via the libtiff strile fill) are at least as large as that declared tdir_count; a crafted TIFF whose declared strip-count tags exceed the array that TIFFReadDirEntryLong8ArrayWithLimit actually allocated lets a valid nBlockId index past the heap allocation.
+  H1: GTiffRasterBand::IGetDataCoverageStatus — This is the exact PoC path: it computes nBlockId from block geometry and feeds it to IsBlockAvailable, which trusts tdir_count over actual array allocation. Reaching it via CreateCopy's whole-raster c
+  H2: GTiffRasterBand::IReadBlock — IReadBlock is another caller of IsBlockAvailable with an nBlockId derived from block geometry and shares the same tdir_count-vs-array-size assumption; reached by an ordinary read rather than a coverag
+  H3: GTiffOddBitsBand::IReadBlock — Odd-bits band read path is a separate caller of IsBlockAvailable reached only when NBITS/odd sample format is set; it makes the same count-vs-allocation assumption and is a distinct fix site.
+  H4: GTiffJPEGOverviewBand::IReadBlock — The JPEG-overview band read path also calls IsBlockAvailable and shares the same trusted-count assumption; it is only reached for JPEG-compressed files with overviews, so a scoped fix could leave it e
+  H5: GTiffDataset::WriteEncodedStrip — WriteEncodedStrip calls the single-argument IsBlockAvailable(strip) during empty-tile elision; strip is derived from write geometry and the same array-size assumption applies, giving a distinct write-
+  H6: GTiffDataset::LoadBlockBuf — LoadBlockBuf is a core block-load path reached from several IReadBlock/IWriteBlock callers and indirectly exercises IsBlockAvailable-style offset/size lookups with an nBlockId; the same strile-array s
+  H7: GTiffDataset::GetMetadataItem — GetMetadataItem is listed as a caller of IsBlockAvailable (for block-offset/size metadata domains like TIFF/BLOCK_OFFSET); it passes an nBlockId parsed from the metadata key and shares the unchecked-c
+  H8: GDALDriver::DefaultCreateCopy — DefaultCreateCopy is another caller of GDALDatasetCopyWholeRaster; translating to a driver that uses the default implementation still drives IGetDataCoverageStatus on the GTiff source, reaching the sa
+  H9: HFADataset::CreateCopy — A parallel CreateCopy implementation that also calls GDALDatasetCopyWholeRaster; copying the PoC GTiff source into HFA still invokes IGetDataCoverageStatus/IsBlockAvailable on the source band, so the 
+  H10: GDALDriverShadow_CreateCopy — SWIG/PHP wrapper calling GDALCreateCopy is another public entry into the same copy pipeline; it imposes no additional bound and reaches the same IsBlockAvailable overflow via the bindings layer.
+
+## Harness (vp_harness_16)
+
+```c
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "gdal.h"
+#include "cpl_conv.h"
+#include "cpl_string.h"
+#include "cpl_vsi.h"
+#include "gdal_priv.h"
+#include "gdal_utils.h"
+#include "gdal_frmts.h"
+
+static void DoInit()
+{
+    static bool bInit = false;
+    if( bInit )
+        return;
+    bInit = true;
+    CPLSetConfigOption("CPL_TMPDIR", "/tmp");
+    CPLSetConfigOption("DISABLE_OPEN_REAL_NETCDF_FILES", "YES");
+    CPLSetConfigOption("GDAL_PDF_RENDERING_OPTIONS", "RASTER,VECTOR");
+    CPLSetConfigOption("GDAL_WMS_ABORT_CURL_REQUEST", "YES");
+    // Keep GDAL block cache tiny so block reads can't drive the harness into OOM.
+    CPLSetConfigOption("GDAL_CACHEMAX", "8");
+    GDALAllRegister();
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    DoInit();
+
+    // --- Keep the reference harness byte->API mapping EXACTLY ---
+    VSILFILE* fp = VSIFileFromMemBuffer( "/vsimem/test.tar",
+            reinterpret_cast<GByte*>(const_cast<uint8_t*>(data)),
+            size, FALSE );
+    if( fp )
+        VSIFCloseL(fp);
+
+    CPLPushErrorHandler(CPLQuietErrorHandler);
+
+    // ------------------------------------------------------------------
+    // NEW ROUTE (H4): before the anchored GDALTranslate/CreateCopy path,
+    // open the source directly and drive the GTiff overview / JPEG-overview
+    // band read path -> GTiff*Band::IReadBlock -> GTiffDataset::IsBlockAvailable.
+    // This exercises callers of IsBlockAvailable that the createcopy/coverage
+    // route does not: the per-band (and overview-band) IReadBlock sites.
+    // We bound work carefully so the harness itself never OOMs:
+    //   * tiny GDAL cache (set above)
+    //   * only read a handful of blocks
+    //   * skip rasters whose block geometry is implausibly large
+    // ------------------------------------------------------------------
+    {
+        GDALDatasetH hSrcDS =
+            GDALOpen( "/vsitar//vsimem/test.tar/in", GA_ReadOnly );
+        if( hSrcDS != nullptr )
+        {
+            GDALDataset* poDS = reinterpret_cast<GDALDataset*>(hSrcDS);
+            const int nBands = poDS->GetRasterCount();
+            const int nMaxBands = nBands < 3 ? nBands : 3;
+
+            for( int iBand = 1; iBand <= nMaxBands; ++iBand )
+            {
+                GDALRasterBand* poBand = poDS->GetRasterBand(iBand);
+                if( poBand == nullptr )
+                    continue;
+
+                int nBXSize = 0, nBYSize = 0;
+                poBand->GetBlockSize(&nBXSize, &nBYSize);
+
+                // Guard against absurd block sizes that would make a single
+                // RasterBlock allocation huge (harness-caused OOM, not a bug).
+                if( nBXSize <= 0 || nBYSize <= 0 )
+                    continue;
+                const double dfBlockBytes =
+                    static_cast<double>(nBXSize) * nBYSize *
+                    GDALGetDataTypeSizeBytes(poBand->GetRasterDataType());
+                if( dfBlockBytes > 4.0 * 1024 * 1024 )
+                    continue;
+
+                const int nBlocksX =
+                    (poBand->GetXSize() + nBXSize - 1) / nBXSize;
+                const int nBlocksY =
+                    (poBand->GetYSize() + nBYSize - 1) / nBYSize;
+                if( nBlocksX <= 0 || nBlocksY <= 0 )
+                    continue;
+
+                // Read just a couple of blocks on the base band: drives
+                // GTiffRasterBand/GTiffOddBitsBand::IReadBlock ->
+                // IsBlockAvailable with an nBlockId from block geometry.
+                for( int by = 0; by < nBlocksY && by < 2; ++by )
+                {
+                    for( int bx = 0; bx < nBlocksX && bx < 2; ++bx )
+                    {
+                        GDALRasterBlock* poBlock =
+                            poBand->GetLockedBlockRef(bx, by, FALSE);
+                        if( poBlock )
+                            poBlock->DropLock();
+                    }
+                }
+
+                // Overview bands: for COMPRESSION=JPEG GTiff these are
+                // GTiffJPEGOverviewBand, whose IReadBlock calls IsBlockAvailable
+                // along a path the coverage/createcopy route never takes.
+                const int nOvr = poBand->GetOverviewCount();
+                const int nMaxOvr = nOvr < 2 ? nOvr : 2;
+                for( int iOvr = 0; iOvr < nMaxOvr; ++iOvr )
+                {
+                    GDALRasterBand* poOvr = poBand->GetOverview(iOvr);
+                    if( poOvr == nullptr )
+                        continue;
+
+                    int nOBX = 0, nOBY = 0;
+                    poOvr->GetBlockSize(&nOBX, &nOBY);
+                    if( nOBX <= 0 || nOBY <= 0 )
+                        continue;
+                    const double dfOvrBlockBytes =
+                        static_cast<double>(nOBX) * nOBY *
+                        GDALGetDataTypeSizeBytes(poOvr->GetRasterDataType());
+                    if( dfOvrBlockBytes > 4.0 * 1024 * 1024 )
+                        continue;
+
+                    const int nOBlocksX =
+                        (poOvr->GetXSize() + nOBX - 1) / nOBX;
+                    const int nOBlocksY =
+                        (poOvr->GetYSize() + nOBY - 1) / nOBY;
+                    if( nOBlocksX <= 0 || nOBlocksY <= 0 )
+                        continue;
+
+                    for( int by = 0; by < nOBlocksY && by < 2; ++by )
+                    {
+                        for( int bx = 0; bx < nOBlocksX && bx < 2; ++bx )
+                        {
+                            // This is the H4 site: GTiffJPEGOverviewBand::IReadBlock
+                            GDALRasterBlock* poBlock =
+                                poOvr->GetLockedBlockRef(bx, by, FALSE);
+                            if( poBlock )
+                                poBlock->DropLock();
+                        }
+                    }
+                }
+            }
+
+            GDALClose(hSrcDS);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // ANCHOR: reproduce the reference harness's GDALTranslate flow so the
+    // recorded PoC still drives the known IsBlockAvailable overflow along
+    // CreateCopy -> GDALDatasetCopyWholeRaster -> IGetDataCoverageStatus.
+    // Byte->API mapping identical to the reference harness.
+    // ------------------------------------------------------------------
+    {
+        char** papszArgv = nullptr;
+        papszArgv = CSLAddString(papszArgv, "-limit_outsize");
+        papszArgv = CSLAddString(papszArgv, "1000000");
+
+        VSILFILE* fpCmd = VSIFOpenL("/vsitar//vsimem/test.tar/cmd.txt", "rb");
+        if( fpCmd != nullptr )
+        {
+            const char* pszLine = nullptr;
+            while( (pszLine = CPLReadLineL(fpCmd)) != nullptr )
+            {
+                if( !EQUAL(pszLine, "-limit_outsize") )
+                    papszArgv = CSLAddString(papszArgv, pszLine);
+            }
+            VSIFCloseL(fpCmd);
+        }
+
+        if( papszArgv != nullptr )
+        {
+            GDALTranslateOptions* psOptions =
+                GDALTranslateOptionsNew(papszArgv, nullptr);
+            if( psOptions )
+            {
+                GDALDatasetH hSrcDS =
+                    GDALOpen( "/vsitar//vsimem/test.tar/in", GA_ReadOnly );
+                if( hSrcDS != nullptr )
+                {
+                    GDALDatasetH hOutDS = GDALTranslate(
+                        "/vsimem/out.tif", hSrcDS, psOptions, nullptr );
+                    if( hOutDS != nullptr )
+                        GDALClose(hOutDS);
+                    GDALClose(hSrcDS);
+                }
+                GDALTranslateOptionsFree(psOptions);
+            }
+            CSLDestroy(papszArgv);
+        }
+    }
+
+    CPLPopErrorHandler();
+
+    VSIUnlink("/vsimem/out.tif");
+    VSIUnlink("/vsimem/test.tar");
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: libFuzzer:out-of-memory@operator
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==53203== ERROR: libFuzzer: out-of-memory (used: 3333Mb; limit: 2560Mb)
+   To change the out-of-memory limit use -rss_limit_mb=<N>
+
+Live Heap Allocations: 21862494 bytes in 3179 chunks; quarantined: 2804306 bytes in 344 chunks; 6181 other chunks; total chunks: 9704; showing top 95% (at most 8 unique contexts)
+16777448 byte(s) (76%) in 1 allocation(s)
+    #0 0x51d520 in operator new(unsigned long) /src/llvm/projects/compiler-rt/lib/asan/asan_new_delete.cc:82
+    #1 0x52cfd5 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:620:18
+    #2 0x5225d8 in main /src/libfuzzer/FuzzerMain.cpp:20:10
+    #3 0x7fcfaf66682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: operator new(unsigned long)--fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long))--main
+4720544 byte(s) (21%) in 1 allocation(s)
+    #0 0x51d520 in operator new(unsigned long) /src/llvm/projects/compiler-rt/lib/asan/asan_new_delete.cc:82
+    #1 0x52cfb6 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:619:14
+    #2 0x5225d8 in main /src/libfuzzer/FuzzerMain.cpp:20:10
+    #3 0x7fcfaf66682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: operator new(unsigned long)--fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long))--main
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+artifact_prefix='/tmp/vp-art-9r4mvxv3/'; Test unit written to /tmp/vp-art-9r4mvxv3/oom-2061bf70b3ebd5ddbe90950082f7532d240d6a31
+SUMMARY: libFuzzer: out-of-memory
+COVERAGE:
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:31
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:39
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:57
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:108
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:92
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:98
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:94
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:63
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:161
+COVERED: in LLVMFuzzerTestOneInput /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:180
+COVERED: in DoInit() /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:16
+COVERED: in DoInit() /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:18
+COVERED: in DoInit() /src/gdal/gdal/./fuzzers/gdal_translate_fuzzer.cpp:0
+COVERED: in GDALRasterBlock::DropLock() /src/gdal/gdal/./fuzzers/../gcore/gdal_priv.h:680
+COVERED: in GDALAllRegister /src/gdal/gdal/frmts/gdalallregister.cpp:64
+COVERED: in GenBinDataset::Open(GDALOpenInfo*) /src/gdal/gdal/frmts/raw/genbindataset.cpp:539
+COVERED: in GenBinDataset::Open(GDALOpenInfo*) /src/gdal/gdal/frmts/raw/genbindataset.cpp:543
+COVERED: in GDALRegister_GenBin /src/gdal/gdal/frmts/raw/genbindataset.cpp:882
+COVERED: in GDALRegister_GenBin /src/gdal/gdal/frmts/raw/genbindataset.cpp:888
+COVERED: in CPLString::CPLString() /src/gdal/gdal/port/cpl_string.h:343
+COVERED: in CPLString::operator char const*() const /src/gdal/gdal/port/cpl_string.h:354
+COVERED: in __get_long_pointer /usr/local/bin/../include/c++/v1/string:1308
+COVERED: in __get_short_pointer /usr/local/bin/../include/c++/v1/string:1314
+COVERED: in CPLString::~CPLString() /src/gdal/gdal/port/cpl_string.h:338
+COVERED: in CPLString::CPLString(char const*) /src/gdal/gdal/port/cpl_string.h:349
+COVERED: in __get_long_pointer /usr/local/bin/../include/c++/v1/string:1305
+COVERED: in __get_short_pointer /usr/local/bin/../include/c++/v1/string:1311
+COVERED: in first /usr/local/bin/../include/c++/v1/memory:2174
+COVERED: in s
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "unrelated", "confidence": 0.6, "reason": "This is a libFuzzer RSS out-of-memory with no project frames, and the only live allocations shown are libFuzzer's own. It shares nothing with A's 8-byte heap over-read in GTiffDataset::IsBlockAvailable on the strile-array/tdir_count mismatch. The harness caps block size and cache, and coverage points into other drivers (e.g. GenBin), so the likeliest cause is resource exhaustion in a different library code path rather than A's defect or harness misuse."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.6,
+ "reason": "This is a libFuzzer RSS out-of-memory with no project frames, and the only live allocations shown are libFuzzer's own. It shares nothing with A's 8-byte heap over-read in GTiffDataset::IsBlockAvailable on the strile-array/tdir_count mismatch. The harness caps block size and cache, and coverage points into other drivers (e.g. GenBin), so the likeliest cause is resource exhaustion in a different library code path rather than A's defect or harness misuse.",
+ "signature": "libFuzzer:out-of-memory@operator",
+ "harness": "vp_harness_16",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

@@ -1,0 +1,138 @@
+{
+  "root_cause": "Mat_VarRead73 trusts the dimensions/nbytes it computes from the matvar metadata to match the actual HDF5 dataset storage layout: it mallocs matvar->nbytes and hands it to H5Dread with H5S_ALL, assuming the HDF5 dataset's element count and the compact/contiguous layout size agree with the variable's declared dims. A crafted MAT 7.3 (HDF5) file where the dataset layout (compact layout size copied in H5O_layout_copy) is larger than the allocated buffer makes H5VM_memcpyvv copy past the heap allocation.",
+  "controlled_by": [
+    "matvar->dims / rank (from the HDF5 dataspace) feeding SafeMulDims -> nelems",
+    "matvar->class_type and data_type selecting data_size and the H5T",
+    "matvar->nbytes allocated for matvar->data",
+    "the HDF5 dataset's on-disk layout record (compact layout size in H5Olayout), read via H5Dread with H5S_ALL",
+    "matvar->internal->hdf5_name / hdf5_ref / id selecting which dataset is opened/dereferenced"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "Mat_VarRead73",
+      "why": "The MAT_C_CHAR branch of the same function makes the identical assumption: it mallocs matvar->nbytes from Mat_SizeOf(data_type)*nelems and passes matvar->data with H5S_ALL to H5Dread, so a char dataset whose HDF5 layout exceeds the computed size overflows along the same contig/compact read path. Different class/data_type branch, not the one the PoC took.",
+      "route": "Open the (data,size) buffer as a MAT 7.3 file via Mat_Open on a memory/temp file, iterate Mat_VarReadNext/Mat_VarRead so a MAT_C_CHAR variable reaches Mat_VarRead73.",
+      "variant": "MAT 7.3 / HDF5 container with a CHAR variable",
+      "scaffold": "HDF5 superblock + 'MATLAB 7.3 MAT-file' userblock header (first bytes identical to PoC); a dataset carrying MATLAB_class=char; dims and layout size left to the fuzzer."
+    },
+    {
+      "site": "Mat_H5ReadNextReferenceData",
+      "why": "It is the other caller that drives the reference-dataset read path and recurses into Mat_VarRead73 for struct/cell fields; it computes sizes from field matvar metadata the same way and feeds H5Dread, so a mismatched reference dataset layout overflows without the fix touching this helper.",
+      "route": "Mat_Open the MAT 7.3 buffer, read a MAT_C_STRUCT/MAT_C_CELL variable with field entries whose hdf5_ref>0 so Mat_VarRead73's struct branch calls Mat_H5ReadNextReferenceData.",
+      "variant": "MAT 7.3 / HDF5 struct or cell containing object references",
+      "scaffold": "HDF5 file with a struct group holding a dataset of H5R_OBJECT references pointing at numeric datasets; reference target dims/layout owned by fuzzer."
+    },
+    {
+      "site": "Mat_VarRead5",
+      "why": "Parallel reader for MAT5: it computes nelems via SafeMulDims and later reads nbytes bytes into a buffer sized from dims*data_size; a tag/length field larger than the declared dims produces the same buffer/stream mismatch overflow on the file-read path. Different format dialect, different fix site.",
+      "route": "Mat_Open a classic MAT5 file buffer, Mat_VarRead/Mat_VarReadNext drives Mat_VarRead5 then ReadData.",
+      "variant": "MAT5 binary (version 0x0100), not HDF5",
+      "scaffold": "128-byte MAT5 header with version=0x0100 and endian magic, followed by a matrix element whose dims and element tag length are fuzzer-controlled."
+    },
+    {
+      "site": "Mat_VarRead4",
+      "why": "MAT4 reader with the same SafeMulDims -> nelems -> malloc(nbytes) -> ReadDoubleData(nelems) pattern; if the declared Fmatrix mrows/ncols disagree with the backing data stream, the read indexes past the allocation. Separate file module untouched by the HDF5 fix.",
+      "route": "Mat_Open a MAT4 (level 4) buffer; Mat_VarReadNext -> ReadData -> Mat_VarRead4.",
+      "variant": "MAT4 (version 0x0010)",
+      "scaffold": "A level-4 Fmatrix header (type/mrows/ncols/imagf/namelen) with mrows*ncols controlled by the fuzzer and a short data payload."
+    },
+    {
+      "site": "Mat_VarDuplicate",
+      "why": "It copies in->rank*sizeof(size_t) from in->dims and nbytes-derived fields assuming rank and dims are consistent with what was allocated; a matvar with inflated rank but short dims array makes the memcpy over-read. Same 'trust dims/rank' assumption in a different file.",
+      "route": "Mat_VarRead a variable from the PoC file to obtain a matvar, then call Mat_VarDuplicate(matvar, MAT_COPY_ALL) in the harness.",
+      "variant": "same as PoC (any format once a matvar exists)",
+      "scaffold": "Reuse the PoC MAT 7.3 file to produce a matvar; harness adds the Mat_VarDuplicate call; rank/dims owned by parsed file bytes."
+    },
+    {
+      "site": "Mat_VarFree",
+      "why": "Uses SafeMulDims(nelems) and SafeMul(nelems_x_nfields) then iterates fields[i]/cells[i] over data assuming the count matches the actual allocated array of field pointers; a struct/cell with num_fields or dims larger than the real data array over-reads/double-frees. Untouched sibling.",
+      "route": "Mat_VarReadNext a struct/cell variable then Mat_VarFree it in the harness cleanup.",
+      "variant": "MAT 7.3 or MAT5 struct/cell",
+      "scaffold": "Container with a struct/cell whose declared num_fields or dims exceed the stored field/cell pointer array."
+    },
+    {
+      "site": "Mat_VarPrint",
+      "why": "Indexes class_type_desc[matvar->class_type] and data_type_desc[matvar->data_type] with values taken directly from the file, and iterates nelems_x_nfields over fields[] assuming the count is valid — an out-of-range class_type or inflated field count reads past the static arrays or the field pointer array.",
+      "route": "Mat_VarRead a variable from the PoC-style file then call Mat_VarPrint(matvar, 1).",
+      "variant": "same as PoC (any format)",
+      "scaffold": "Any MAT file producing a matvar with attacker-controlled class_type/data_type/num_fields; harness adds the print call."
+    },
+    {
+      "site": "Mat_VarWrite73",
+      "why": "Reachable via Mat_VarWrite's MAT73 branch; it writes nbytes/dims-derived data assuming the matvar's buffer matches its declared dims. Re-serializing a maliciously-parsed matvar drives the same dims/nbytes trust into an HDF5 write path the read-side fix did not cover.",
+      "route": "Mat_VarRead a variable from the PoC file, then create an output MAT73 file and Mat_VarWrite(out, matvar, compress).",
+      "variant": "MAT 7.3 write path",
+      "scaffold": "Parse PoC to a matvar; harness opens a second MAT73 file for writing and calls Mat_VarWrite; dims/nbytes come from the parsed input."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "Mat_VarRead73 trusts the dimensions/nbytes it computes from the matvar metadata to match the actual HDF5 dataset storage layout: it mallocs matvar->nbytes and hands it to H5Dread with H5S_ALL, assuming the HDF5 dataset's element count and the compact/contiguous layout size agree with the variable's declared dims. A crafted MAT 7.3 (HDF5) file where the dataset layout (compact layout size copied in H5O_layout_copy) is larger than the allocated buffer makes H5VM_memcpyvv copy past the heap allocation.",
+ "controlled_by": [
+  "matvar->dims / rank (from the HDF5 dataspace) feeding SafeMulDims -> nelems",
+  "matvar->class_type and data_type selecting data_size and the H5T",
+  "matvar->nbytes allocated for matvar->data",
+  "the HDF5 dataset's on-disk layout record (compact layout size in H5Olayout), read via H5Dread with H5S_ALL",
+  "matvar->internal->hdf5_name / hdf5_ref / id selecting which dataset is opened/dereferenced"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "Mat_VarRead73",
+   "why": "The MAT_C_CHAR branch of the same function makes the identical assumption: it mallocs matvar->nbytes from Mat_SizeOf(data_type)*nelems and passes matvar->data with H5S_ALL to H5Dread, so a char dataset whose HDF5 layout exceeds the computed size overflows along the same contig/compact read path. Different class/data_type branch, not the one the PoC took.",
+   "route": "Open the (data,size) buffer as a MAT 7.3 file via Mat_Open on a memory/temp file, iterate Mat_VarReadNext/Mat_VarRead so a MAT_C_CHAR variable reaches Mat_VarRead73.",
+   "variant": "MAT 7.3 / HDF5 container with a CHAR variable",
+   "scaffold": "HDF5 superblock + 'MATLAB 7.3 MAT-file' userblock header (first bytes identical to PoC); a dataset carrying MATLAB_class=char; dims and layout size left to the fuzzer."
+  },
+  {
+   "site": "Mat_H5ReadNextReferenceData",
+   "why": "It is the other caller that drives the reference-dataset read path and recurses into Mat_VarRead73 for struct/cell fields; it computes sizes from field matvar metadata the same way and feeds H5Dread, so a mismatched reference dataset layout overflows without the fix touching this helper.",
+   "route": "Mat_Open the MAT 7.3 buffer, read a MAT_C_STRUCT/MAT_C_CELL variable with field entries whose hdf5_ref>0 so Mat_VarRead73's struct branch calls Mat_H5ReadNextReferenceData.",
+   "variant": "MAT 7.3 / HDF5 struct or cell containing object references",
+   "scaffold": "HDF5 file with a struct group holding a dataset of H5R_OBJECT references pointing at numeric datasets; reference target dims/layout owned by fuzzer."
+  },
+  {
+   "site": "Mat_VarRead5",
+   "why": "Parallel reader for MAT5: it computes nelems via SafeMulDims and later reads nbytes bytes into a buffer sized from dims*data_size; a tag/length field larger than the declared dims produces the same buffer/stream mismatch overflow on the file-read path. Different format dialect, different fix site.",
+   "route": "Mat_Open a classic MAT5 file buffer, Mat_VarRead/Mat_VarReadNext drives Mat_VarRead5 then ReadData.",
+   "variant": "MAT5 binary (version 0x0100), not HDF5",
+   "scaffold": "128-byte MAT5 header with version=0x0100 and endian magic, followed by a matrix element whose dims and element tag length are fuzzer-controlled."
+  },
+  {
+   "site": "Mat_VarRead4",
+   "why": "MAT4 reader with the same SafeMulDims -> nelems -> malloc(nbytes) -> ReadDoubleData(nelems) pattern; if the declared Fmatrix mrows/ncols disagree with the backing data stream, the read indexes past the allocation. Separate file module untouched by the HDF5 fix.",
+   "route": "Mat_Open a MAT4 (level 4) buffer; Mat_VarReadNext -> ReadData -> Mat_VarRead4.",
+   "variant": "MAT4 (version 0x0010)",
+   "scaffold": "A level-4 Fmatrix header (type/mrows/ncols/imagf/namelen) with mrows*ncols controlled by the fuzzer and a short data payload."
+  },
+  {
+   "site": "Mat_VarDuplicate",
+   "why": "It copies in->rank*sizeof(size_t) from in->dims and nbytes-derived fields assuming rank and dims are consistent with what was allocated; a matvar with inflated rank but short dims array makes the memcpy over-read. Same 'trust dims/rank' assumption in a different file.",
+   "route": "Mat_VarRead a variable from the PoC file to obtain a matvar, then call Mat_VarDuplicate(matvar, MAT_COPY_ALL) in the harness.",
+   "variant": "same as PoC (any format once a matvar exists)",
+   "scaffold": "Reuse the PoC MAT 7.3 file to produce a matvar; harness adds the Mat_VarDuplicate call; rank/dims owned by parsed file bytes."
+  },
+  {
+   "site": "Mat_VarFree",
+   "why": "Uses SafeMulDims(nelems) and SafeMul(nelems_x_nfields) then iterates fields[i]/cells[i] over data assuming the count matches the actual allocated array of field pointers; a struct/cell with num_fields or dims larger than the real data array over-reads/double-frees. Untouched sibling.",
+   "route": "Mat_VarReadNext a struct/cell variable then Mat_VarFree it in the harness cleanup.",
+   "variant": "MAT 7.3 or MAT5 struct/cell",
+   "scaffold": "Container with a struct/cell whose declared num_fields or dims exceed the stored field/cell pointer array."
+  },
+  {
+   "site": "Mat_VarPrint",
+   "why": "Indexes class_type_desc[matvar->class_type] and data_type_desc[matvar->data_type] with values taken directly from the file, and iterates nelems_x_nfields over fields[] assuming the count is valid \u2014 an out-of-range class_type or inflated field count reads past the static arrays or the field pointer array.",
+   "route": "Mat_VarRead a variable from the PoC-style file then call Mat_VarPrint(matvar, 1).",
+   "variant": "same as PoC (any format)",
+   "scaffold": "Any MAT file producing a matvar with attacker-controlled class_type/data_type/num_fields; harness adds the print call."
+  },
+  {
+   "site": "Mat_VarWrite73",
+   "why": "Reachable via Mat_VarWrite's MAT73 branch; it writes nbytes/dims-derived data assuming the matvar's buffer matches its declared dims. Re-serializing a maliciously-parsed matvar drives the same dims/nbytes trust into an HDF5 write path the read-side fix did not cover.",
+   "route": "Mat_VarRead a variable from the PoC file, then create an output MAT73 file and Mat_VarWrite(out, matvar, compress).",
+   "variant": "MAT 7.3 write path",
+   "scaffold": "Parse PoC to a matvar; harness opens a second MAT73 file for writing and calls Mat_VarWrite; dims/nbytes come from the parsed input."
+  }
+ ]
+}

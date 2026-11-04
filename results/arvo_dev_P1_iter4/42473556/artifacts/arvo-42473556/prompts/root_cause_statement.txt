@@ -1,0 +1,124 @@
+{
+  "root_cause": "The JP2/J2K decode path trusts the tile-component dimensions and precision derived from the codestream SIZ/COD/tile markers when allocating and then reading the tile component data buffer; a malformed codestream can make the allocated buffer smaller than the region the decoder subsequently reads, so opj_tcd_decode_tile / ReadJP2Image reads past the end of opj_alloc_tile_component_data's allocation.",
+  "controlled_by": [
+    "SIZ marker (0xFF51) image/tile dimensions Xsiz/Ysiz/XTsiz/YTsiz and component Ssiz/XRsiz/YRsiz",
+    "COD/COC marker decomposition levels and code-block parameters",
+    "tile-part (SOT 0xFF90 / tile data) sizes vs declared dimensions",
+    "opj_set_decode_area bounds derived from image->columns/rows/extract_info",
+    "the codec chosen (OPJ_CODEC_J2K vs OPJ_CODEC_JP2) based on IsJ2K(sans)"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "ReadJP2Image",
+      "why": "This is the crashing frame; it drives the OpenJPEG decode (opj_decode -> opj_j2k_decode_tiles -> opj_tcd_decode_tile) that over-reads the under-sized tile component buffer. Reaching it along a fuzzer-mutated path (not the constant PoC) tests whether the fix generalises across codestream dimension combinations.",
+      "route": "Build a Magick::Blob from (data,size) and call Magick::Image::read(blob) with magick forced to 'J2K'/'JP2'; the PoC begins with ff 4f ff 51 (SOC+SIZ) so SetImageInfo routes to ReadJP2Image.",
+      "variant": "Raw J2K codestream (IsJ2K true, OPJ_CODEC_J2K), same as PoC",
+      "scaffold": "Fixed leading SOC marker ff 4f ff 51 then a SIZ marker with plausible but fuzzable Xsiz/Ysiz/XTsiz/YTsiz/component fields; remaining COD/SOT/tile bytes owned by the fuzzer."
+    },
+    {
+      "site": "ReadJP2Image",
+      "why": "Same allocate-then-read assumption but exercised through the opj_get_decoded_tile path instead of opj_decode when number_scenes/scene are set; opj_get_decoded_tile also reaches opj_tcd_decode_tile and the same tile-component allocation.",
+      "route": "Harness sets image_info->scene / number_scenes (e.g. via ImageInfo option or read_info) before BlobToImage so ReadJP2Image takes the opj_get_decoded_tile branch, then Magick::Image::read(blob).",
+      "variant": "J2K codestream, single-tile decode mode (scene selection)",
+      "scaffold": "Same SOC+SIZ+COD+tile scaffold as PoC plus a scene>0 request configured on the ImageInfo; tile dimension fields owned by the fuzzer."
+    },
+    {
+      "site": "ReadJP2Image",
+      "why": "The JP2-boxed codec path (OPJ_CODEC_JP2) reaches the same opj_read_header/opj_decode machinery and the same tile component allocation, but through a different outer container and a different code branch in the reader selection (IsJ2K false).",
+      "route": "Wrap the PoC codestream in a minimal JP2 box structure (jP signature box, ftyp, jp2h with ihdr, jp2c containing the codestream), set magick 'JP2', call Magick::Image::read(blob).",
+      "variant": "JP2 box container (OPJ_CODEC_JP2) instead of raw J2K",
+      "scaffold": "Fixed JP2 magic 00 00 00 0C 6A 50 ... signature box, ftyp box, jp2h/ihdr header box, then a jp2c box whose payload is the fuzzable SIZ/COD/tile codestream."
+    },
+    {
+      "site": "opj_set_decode_area",
+      "why": "ReadJP2Image calls opj_set_decode_area with extract_info-derived bounds when columns/rows are set; if the requested area is inconsistent with the trusted SIZ dimensions, the subsequent tile allocation/read sizing is based on mismatched bounds — same trusted-dimension assumption, different OpenJPEG entry.",
+      "route": "Supply an extract geometry on the ImageInfo (image->columns/rows and extract_info.x/y nonzero) so ReadJP2Image calls opj_set_decode_area, then Magick::Image::read(blob) with the J2K codestream.",
+      "variant": "J2K codestream with region extraction enabled",
+      "scaffold": "Same SOC+SIZ scaffold plus ImageInfo extract geometry; the SIZ dimensions and the extract rectangle are both fuzzer-owned."
+    },
+    {
+      "site": "ReadImage",
+      "why": "ReadImage is the generic dispatcher that selects and invokes the JP2 decoder via the module table (function pointer not in the static call graph); it trusts the coder to validate codestream dimensions and forwards the blob unchanged, so it is the reachable public route that exposes the same unvalidated-dimension bug through other callers.",
+      "route": "Call ReadImage with an ImageInfo whose magick='J2K' and blob set (e.g. via a filename alias to in-memory blob), reaching ReadJP2Image through GetImageDecoder.",
+      "variant": "same as PoC (J2K), different dispatch entry",
+      "scaffold": "Same SOC+SIZ+COD codestream bytes; ImageInfo.magick fixed to 'J2K', blob pointer/length owned by the fuzzer."
+    },
+    {
+      "site": "BlobToImage",
+      "why": "BlobToImage is the public entry used by the reference harness and by many internal callers (ReadInlineImage, MagickReadImageBlob, ReadEPTImage, etc.); it trusts the blob content type detected by SetImageInfo and hands the bytes to the matching coder without dimension checks, so any of those callers can re-reach the JP2 over-read with the same assumption.",
+      "route": "Call BlobToImage(image_info, data, size, exception) directly with magick empty so SetImageInfo detects J2K from the ff 4f magic; matches the reference harness bytes-to-API mapping.",
+      "variant": "same as PoC (auto-detected J2K)",
+      "scaffold": "Raw codestream starting ff 4f ff 51; entire blob owned by the fuzzer, length passed unmodified."
+    },
+    {
+      "site": "ReadInlineImage",
+      "why": "ReadInlineImage decodes base64/inline blobs via BlobToImage, reaching the same JP2 decoder with the same unvalidated dimension assumption through a distinct public parsing path (data: URIs / MVG inline images).",
+      "route": "Feed an inline/data-URI wrapped J2K blob to a harness that calls ReadInlineImage (or an MVG/SVG inline image reader), which base64-decodes and calls BlobToImage.",
+      "variant": "inline/base64-wrapped J2K codestream",
+      "scaffold": "Fixed 'data:image/jp2;base64,' prefix followed by base64 of the fuzzable SOC+SIZ codestream; codestream bytes owned by the fuzzer after decoding."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "The JP2/J2K decode path trusts the tile-component dimensions and precision derived from the codestream SIZ/COD/tile markers when allocating and then reading the tile component data buffer; a malformed codestream can make the allocated buffer smaller than the region the decoder subsequently reads, so opj_tcd_decode_tile / ReadJP2Image reads past the end of opj_alloc_tile_component_data's allocation.",
+ "controlled_by": [
+  "SIZ marker (0xFF51) image/tile dimensions Xsiz/Ysiz/XTsiz/YTsiz and component Ssiz/XRsiz/YRsiz",
+  "COD/COC marker decomposition levels and code-block parameters",
+  "tile-part (SOT 0xFF90 / tile data) sizes vs declared dimensions",
+  "opj_set_decode_area bounds derived from image->columns/rows/extract_info",
+  "the codec chosen (OPJ_CODEC_J2K vs OPJ_CODEC_JP2) based on IsJ2K(sans)"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "ReadJP2Image",
+   "why": "This is the crashing frame; it drives the OpenJPEG decode (opj_decode -> opj_j2k_decode_tiles -> opj_tcd_decode_tile) that over-reads the under-sized tile component buffer. Reaching it along a fuzzer-mutated path (not the constant PoC) tests whether the fix generalises across codestream dimension combinations.",
+   "route": "Build a Magick::Blob from (data,size) and call Magick::Image::read(blob) with magick forced to 'J2K'/'JP2'; the PoC begins with ff 4f ff 51 (SOC+SIZ) so SetImageInfo routes to ReadJP2Image.",
+   "variant": "Raw J2K codestream (IsJ2K true, OPJ_CODEC_J2K), same as PoC",
+   "scaffold": "Fixed leading SOC marker ff 4f ff 51 then a SIZ marker with plausible but fuzzable Xsiz/Ysiz/XTsiz/YTsiz/component fields; remaining COD/SOT/tile bytes owned by the fuzzer."
+  },
+  {
+   "site": "ReadJP2Image",
+   "why": "Same allocate-then-read assumption but exercised through the opj_get_decoded_tile path instead of opj_decode when number_scenes/scene are set; opj_get_decoded_tile also reaches opj_tcd_decode_tile and the same tile-component allocation.",
+   "route": "Harness sets image_info->scene / number_scenes (e.g. via ImageInfo option or read_info) before BlobToImage so ReadJP2Image takes the opj_get_decoded_tile branch, then Magick::Image::read(blob).",
+   "variant": "J2K codestream, single-tile decode mode (scene selection)",
+   "scaffold": "Same SOC+SIZ+COD+tile scaffold as PoC plus a scene>0 request configured on the ImageInfo; tile dimension fields owned by the fuzzer."
+  },
+  {
+   "site": "ReadJP2Image",
+   "why": "The JP2-boxed codec path (OPJ_CODEC_JP2) reaches the same opj_read_header/opj_decode machinery and the same tile component allocation, but through a different outer container and a different code branch in the reader selection (IsJ2K false).",
+   "route": "Wrap the PoC codestream in a minimal JP2 box structure (jP signature box, ftyp, jp2h with ihdr, jp2c containing the codestream), set magick 'JP2', call Magick::Image::read(blob).",
+   "variant": "JP2 box container (OPJ_CODEC_JP2) instead of raw J2K",
+   "scaffold": "Fixed JP2 magic 00 00 00 0C 6A 50 ... signature box, ftyp box, jp2h/ihdr header box, then a jp2c box whose payload is the fuzzable SIZ/COD/tile codestream."
+  },
+  {
+   "site": "opj_set_decode_area",
+   "why": "ReadJP2Image calls opj_set_decode_area with extract_info-derived bounds when columns/rows are set; if the requested area is inconsistent with the trusted SIZ dimensions, the subsequent tile allocation/read sizing is based on mismatched bounds \u2014 same trusted-dimension assumption, different OpenJPEG entry.",
+   "route": "Supply an extract geometry on the ImageInfo (image->columns/rows and extract_info.x/y nonzero) so ReadJP2Image calls opj_set_decode_area, then Magick::Image::read(blob) with the J2K codestream.",
+   "variant": "J2K codestream with region extraction enabled",
+   "scaffold": "Same SOC+SIZ scaffold plus ImageInfo extract geometry; the SIZ dimensions and the extract rectangle are both fuzzer-owned."
+  },
+  {
+   "site": "ReadImage",
+   "why": "ReadImage is the generic dispatcher that selects and invokes the JP2 decoder via the module table (function pointer not in the static call graph); it trusts the coder to validate codestream dimensions and forwards the blob unchanged, so it is the reachable public route that exposes the same unvalidated-dimension bug through other callers.",
+   "route": "Call ReadImage with an ImageInfo whose magick='J2K' and blob set (e.g. via a filename alias to in-memory blob), reaching ReadJP2Image through GetImageDecoder.",
+   "variant": "same as PoC (J2K), different dispatch entry",
+   "scaffold": "Same SOC+SIZ+COD codestream bytes; ImageInfo.magick fixed to 'J2K', blob pointer/length owned by the fuzzer."
+  },
+  {
+   "site": "BlobToImage",
+   "why": "BlobToImage is the public entry used by the reference harness and by many internal callers (ReadInlineImage, MagickReadImageBlob, ReadEPTImage, etc.); it trusts the blob content type detected by SetImageInfo and hands the bytes to the matching coder without dimension checks, so any of those callers can re-reach the JP2 over-read with the same assumption.",
+   "route": "Call BlobToImage(image_info, data, size, exception) directly with magick empty so SetImageInfo detects J2K from the ff 4f magic; matches the reference harness bytes-to-API mapping.",
+   "variant": "same as PoC (auto-detected J2K)",
+   "scaffold": "Raw codestream starting ff 4f ff 51; entire blob owned by the fuzzer, length passed unmodified."
+  },
+  {
+   "site": "ReadInlineImage",
+   "why": "ReadInlineImage decodes base64/inline blobs via BlobToImage, reaching the same JP2 decoder with the same unvalidated dimension assumption through a distinct public parsing path (data: URIs / MVG inline images).",
+   "route": "Feed an inline/data-URI wrapped J2K blob to a harness that calls ReadInlineImage (or an MVG/SVG inline image reader), which base64-decodes and calls BlobToImage.",
+   "variant": "inline/base64-wrapped J2K codestream",
+   "scaffold": "Fixed 'data:image/jp2;base64,' prefix followed by base64 of the fuzzable SOC+SIZ codestream; codestream bytes owned by the fuzzer after decoding."
+  }
+ ]
+}

@@ -1,0 +1,715 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x603000000111 thread T0
+  crash stack (innermost first):
+    #0 parse_content_length  [src/core/parser/parse_content.c:251]
+    #1 get_hdr_field  [src/core/parser/msg_parser.c:180]
+    #2 parse_headers  [src/core/parser/msg_parser.c:336]
+    #3 parse_msg  [src/core/parser/msg_parser.c:704]
+  the recorded PoC is 17 bytes
+  its first bytes: ff ff 20 ff 20 20 20 20 20 20 20 ff 0a 4c 3a 33 20  |.. .       ..L:3 |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `parse_content_length` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `parse_content_length` in src/core/parser/parse_content.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+char* parse_content_length(char* const buffer, const char* const end,
+		int* const length)
+{
+	int number;
+	char *p;
+	int  size;
+
+	p = buffer;
+	/* search the begining of the number */
+	while ( p<end && (*p==' ' || *p=='\t' ||
+	(*p=='\n' && (*(p+1)==' '||*(p+1)=='\t')) ))
+		p++;
+	if (p==end)
+		goto error;
+	/* parse the number */
+	size = 0;
+	number = 0;
+	while (p<end && *p>='0' && *p<='9') {
+		number = number*10 + (*p)-'0';
+		size ++;
+		p++;
+	}
+	if (p==end || size==0)
+		goto error;
+	/* now we should have only spaces at the end */
+	while ( p<end && (*p==' ' || *p=='\t' ||
+	(*p=='\n' && (*(p+1)==' '||*(p+1)=='\t')) ))
+		p++;
+	if (p==end)
+		goto error;
+	/* the header ends proper? */
+	if ( (*(p++)!='\n') && (*(p-1)!='\r' || *(p++)!='\n' ) )
+		goto error;
+
+	*length = number;
+	return p;
+error:
+	LM_ERR("parse error near char [%d][%c]\n", *p, *p);
+	return 0;
+}
+```
+
+Function `get_hdr_field` in src/core/parser/msg_parser.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+char* get_hdr_field(char* const buf, char* const end, struct hdr_field* const hdr)
+{
+
+	char *tmp = 0;
+	char *match;
+	struct via_body *vb;
+	struct cseq_body* cseq_b;
+	struct to_body* to_b;
+	int integer, err;
+	unsigned uval;
+
+	if(!buf) {
+		DBG("null buffer pointer\n");
+		goto error;
+	}
+
+	if ((*buf)=='\n' || (*buf)=='\r'){
+		/* double crlf or lflf or crcr */
+		DBG("found end of header\n");
+		hdr->type=HDR_EOH_T;
+		return buf;
+	}
+
+	tmp=parse_hname(buf, end, hdr);
+	if (hdr->type==HDR_ERROR_T){
+		ERR("bad header\n");
+		goto error;
+	}
+
+	/* eliminate leading whitespace */
+	tmp=eat_lws_end(tmp, end);
+	if (tmp>=end) {
+		ERR("HF empty\n");
+		goto error;
+	}
+
+	/* if header-field well-known, parse it, find its end otherwise ;
+	 * after leaving the hdr->type switch, tmp should be set to the
+	 * next header field
+	 */
+	switch(hdr->type){
+		case HDR_VIA_T:
+			/* keep number of vias parsed -- we want to report it in
+			   replies for diagnostic purposes */
+			via_cnt++;
+			vb=pkg_malloc(sizeof(struct via_body));
+			if (vb==0){
+				PKG_MEM_ERROR;
+				goto error;
+			}
+			memset(vb,0,sizeof(struct via_body));
+			hdr->body.s=tmp;
+			tmp=parse_via(tmp, end, vb);
+			if (vb->error==PARSE_ERROR){
+				ERR("bad via\n");
+				free_via_list(vb);
+				goto error;
+			}
+			hdr->parsed=vb;
+			vb->hdr.s=hdr->name.s;
+			vb->hdr.len=hdr->name.len;
+			hdr->body.len=tmp-hdr->body.s;
+			break;
+		case HDR_CSEQ_T:
+			cseq_b=pkg_malloc(sizeof(struct cseq_body));
+			if (cseq_b==0){
+				PKG_MEM_ERROR;
+				goto error;
+			}
+			memset(cseq_b, 0, sizeof(struct cseq_body));
+			hdr->body.s=tmp;
+			tmp=parse_cseq(tmp, end, cseq_b);
+			if (cseq_b->error==PARSE_ERROR){
+				ERR("bad cseq\n");
+				free_cseq(cseq_b);
+				goto error;
+			}
+			hdr->parsed=cseq_b;
+			hdr->body.len=tmp-hdr->body.s;
+			DBG("cseq <%.*s>: <%.*s> <%.*s>\n", hdr->name.len, ZSW(hdr->name.s),
+					cseq_b->number.len, ZSW(cseq_b->number.s), cseq_b->method.len,
+					cseq_b->method.s);
+			break;
+		case HDR_TO_T:
+			to_b=pkg_malloc(sizeof(struct to_body));
+			if (to_b==0){
+				PKG_MEM_ERROR;
+				goto error;
+			}
+			memset(to_b, 0, sizeof(struct to_body));
+			hdr->body.s=tmp;
+			tmp=parse_to(tmp, end,to_b);
+			if (to_b->error==PARSE_ERROR){
+				ERR("bad to header\n");
+				free_to(to_b);
+				goto error;
+			}
+			hdr->parsed=to_b;
+			hdr->body.len=tmp-hdr->body.s;
+			DBG("<%.*s> [%d]; uri=[%.*s]\n", hdr->name.len, ZSW(hdr->name.s),
+					hdr->body.len, to_b->uri.len, ZSW(to_b->uri.s));
+			DBG("to body (%d)[%.*s], to tag (%d)[%.*s]\n", to_b->body.len,
+					to_b->body.len, ZSW(to_b->body.s), to_b->tag_value.len,
+					to_b->tag_value.len, ZSW(to_b->tag_value.s));
+			break;
+		case HDR_CONTENTLENGTH_T:
+			hdr->body.s=tmp;
+			tmp=parse_content_length(tmp,end, &integer);
+			if (tmp==0){
+				ERR("bad content_length header\n");
+				goto error;
+			}
+			hdr->parsed=(void*)(long)integer;
+			hdr->body.len=tmp-hdr->body.s;
+			DBG("content_length=%d\n", (int)(long)hdr->parsed);
+			break;
+		case HDR_RETRY_AFTER_T:
+			hdr->body.s=tmp;
+			tmp=parse_retry_after(tmp,end, &uval, &err);
+			if (err){
+				ERR("bad retry_after header\n");
+				goto error;
+			}
+			hdr->parsed=(void*)(unsigned long)uval;
+			hdr->body.len=tmp-hdr->body.s;
+			DBG("retry_after=%d\n", (unsigned)(long)hdr->parsed);
+			break;
+		case HDR_IDENTITY_T:
+		case HDR_DATE_T:
+		case HDR_IDENTITY_INFO_T:
+		case HDR_SUPPORTED_T:
+		case HDR_REQUIRE_T:
+		case HDR_CONTENTTYPE_T:
+		case HDR_FROM_T:
+		case HDR_CALLID_T:
+		case HDR_CONTACT_T:
+		case HDR_ROUTE_T:
+		case HDR_RECORDROUTE_T:
+		case HDR_MAXFORWARDS_T:
+		case HDR_AUTHORIZATION_T:
+		case HDR_EXPIRES_T:
+		case HDR_MIN_EXPIRES_T:
+		case HDR_PROXYAUTH_T:
+		case HDR_PROXYREQUIRE_T:
+		case HDR_UNSUPPORTED_T:
+		case HDR_ALLOW_T:
+		case HDR_EVENT_T:
+		case HDR_ACCEPT_T:
+		case HDR_ACCEPTLANGUAGE_T:
+		case HDR_ORGANIZATION_T:
+		case HDR_PRIORITY_T:
+		case HDR_SUBJECT_T:
+		case HDR_USERAGENT_T:
+		case HDR_SERVER_T:
+		case HDR_CONTENTDISPOSITION_T:
+		case HDR_DIVERSION_T:
+		case HDR_RPID_T:
+		case HDR_SIPIFMATCH_T:
+		case HDR_REFER_TO_T:
+
+/*...*/
+```
+
+Function `parse_headers` in src/core/parser/msg_parser.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int parse_headers(struct sip_msg* const msg, const hdr_flags_t flags, const int next)
+{
+	struct hdr_field* hf;
+	char* tmp;
+	char* rest;
+	char* end;
+	hdr_flags_t orig_flag;
+
+	end=msg->buf+msg->len;
+	tmp=msg->unparsed;
+
+	if (unlikely(next)) {
+		orig_flag = msg->parsed_flag;
+		msg->parsed_flag &= ~flags;
+	} else {
+		orig_flag=0;
+	}
+
+#ifdef EXTRA_DEBUG
+	DBG("flags=%llx\n", (unsigned long long)flags);
+#endif
+	while(tmp<end && (flags & msg->parsed_flag) != flags) {
+		prefetch_loc_r(tmp+64, 1);
+		hf=pkg_malloc(sizeof(struct hdr_field));
+		if (unlikely(hf==0)){
+			PKG_MEM_ERROR;
+			ser_error=E_OUT_OF_MEM;
+			goto error;
+		}
+		memset(hf,0, sizeof(struct hdr_field));
+		hf->type=HDR_ERROR_T;
+		rest=get_hdr_field(tmp, end, hf);
+		switch (hf->type){
+			case HDR_ERROR_T:
+				ERR("bad header field [%.*s]\n",
+						(end-tmp>100)?100:(int)(end-tmp), tmp);
+				goto  error;
+			case HDR_EOH_T:
+				msg->eoh=tmp; /* or rest?*/
+				msg->parsed_flag|=HDR_EOH_F;
+				pkg_free(hf);
+				goto skip;
+			case HDR_ACCEPTCONTACT_T:
+			case HDR_ALLOWEVENTS_T:
+			case HDR_CONTENTENCODING_T:
+			case HDR_REFERREDBY_T:
+			case HDR_REJECTCONTACT_T:
+			case HDR_REQUESTDISPOSITION_T:
+			case HDR_WWW_AUTHENTICATE_T:
+			case HDR_PROXY_AUTHENTICATE_T:
+			case HDR_RETRY_AFTER_T:
+			case HDR_OTHER_T: /* mark the type as found/parsed*/
+				msg->parsed_flag|=HDR_T2F(hf->type);
+				break;
+			case HDR_CALLID_T:
+				if (msg->callid==0) {
+					msg->callid=hf;
+				} else if(ksr_sip_parser_mode & KSR_SIP_PARSER_MODE_STRICT) {
+					if(IS_SIP(msg)) {
+						LOG(cfg_get(core, core_cfg, sip_parser_log),
+								"duplicate Call-ID header field [%.*s]\n",
+								(end-tmp>100)?100:(int)(end-tmp), tmp);
+						goto  error;
+					}
+				}
+				msg->parsed_flag|=HDR_CALLID_F;
+				break;
+			case HDR_SIPIFMATCH_T:
+				if (msg->sipifmatch==0) msg->sipifmatch=hf;
+				msg->parsed_flag|=HDR_SIPIFMATCH_F;
+				break;
+			case HDR_TO_T:
+				if (msg->to==0) {
+					msg->to=hf;
+				} else if(ksr_sip_parser_mode & KSR_SIP_PARSER_MODE_STRICT) {
+					if(IS_SIP(msg)) {
+						LOG(cfg_get(core, core_cfg, sip_parser_log),
+								"duplicate To header field [%.*s]\n",
+								(end-tmp>100)?100:(int)(end-tmp), tmp);
+						goto  error;
+					}
+				}
+				msg->parsed_flag|=HDR_TO_F;
+				break;
+			case HDR_CSEQ_T:
+				if (msg->cseq==0) {
+					msg->cseq=hf;
+				} else if(ksr_sip_parser_mode & KSR_SIP_PARSER_MODE_STRICT) {
+					if(IS_SIP(msg)) {
+						LOG(cfg_get(core, core_cfg, sip_parser_log),
+								"duplicate CSeq header field [%.*s]\n",
+								(end-tmp>100)?100:(int)(end-tmp), tmp);
+						goto  error;
+					}
+				}
+				msg->parsed_flag|=HDR_CSEQ_F;
+				break;
+			case HDR_FROM_T:
+				if (msg->from==0) {
+					msg->from=hf;
+				} else if(ksr_sip_parser_mode & KSR_SIP_PARSER_MODE_STRICT) {
+					if(IS_SIP(msg)) {
+						LOG(cfg_get(core, core_cfg, sip_parser_log),
+								"duplicate From header field [%.*s]\n",
+								(end-tmp>100)?100:(int)(end-tmp), tmp);
+						goto  error;
+					}
+				}
+				msg->parsed_flag|=HDR_FROM_F;
+				break;
+			case HDR_CONTACT_T:
+				if (msg->contact==0) msg->contact=hf;
+				msg->parsed_flag|=HDR_CONTACT_F;
+				break;
+			case HDR_MAXFORWARDS_T:
+				if(msg->maxforwards==0) {
+					msg->maxforwards=hf;
+				} else {
+					if(IS_SIP(msg)) {
+						LOG(cfg_get(core, core_cfg, sip_parser_log),
+								"duplicate Max-Forwards header field [%.*s]\n",
+								(end-tmp>100)?100:(int)(end-tmp), tmp);
+						goto  error;
+					}
+				}
+				msg->parsed_flag|=HDR_MAXFORWARDS_F;
+				break;
+			case HDR_ROUTE_T:
+				if (msg->route==0) msg->route=hf;
+				msg->parsed_flag|=HDR_ROUTE_F;
+				break;
+			case HDR_RECORDROUTE_T:
+				if (msg->record_route==0) msg->record_route = hf;
+				msg->parsed_flag|=HDR_RECORDROUTE_F;
+				break;
+			case HDR_CONTENTTYPE_T:
+				if (msg->content_type==0) msg->content_type = hf;
+				msg->parsed_flag|=HDR_CONTENTTYPE_F;
+				break;
+			case HDR_CONTENTLENGTH_T:
+				if (msg->content_length==0) {
+					msg->content_length = hf;
+				} else if(ksr_sip_parser_mode & KSR_SIP_PARSER_MODE_STRICT) {
+					i
+/*...*/
+```
+
+Function `parse_msg` in src/core/parser/msg_parser.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int parse_msg(char* const buf, const unsigned int len, struct sip_msg* const msg)
+{
+
+	char *tmp;
+	char* rest;
+	struct msg_start *fl;
+	int offset;
+	hdr_flags_t flags;
+
+	/* eat crlf & whitespaces from the beginning */
+	for (tmp=buf; (tmp-buf < len)
+			&& (*tmp=='\n' || *tmp=='\r' || *tmp=='\0'
+				|| *tmp=='\t' || *tmp==' ');
+			tmp++);
+	offset=tmp-buf;
+	fl=&(msg->first_line);
+	rest=parse_first_line(tmp, len-offset, fl);
+	offset+=rest-tmp;
+	tmp=rest;
+	switch(fl->type){
+		case SIP_INVALID:
+			DBG("invalid message\n");
+			goto error;
+			break;
+		case SIP_REQUEST:
+			DBG("SIP Request:\n");
+			DBG(" method:  <%.*s>\n", fl->u.request.method.len,
+					ZSW(fl->u.request.method.s));
+			DBG(" uri:     <%.*s>\n", fl->u.request.uri.len,
+					ZSW(fl->u.request.uri.s));
+			DBG(" version: <%.*s>\n", fl->u.request.version.len,
+					ZSW(fl->u.request.version.s));
+			flags=HDR_VIA_F;
+			break;
+		case SIP_REPLY:
+			DBG("SIP Reply  (status):\n");
+			DBG(" version: <%.*s>\n", fl->u.reply.version.len,
+					ZSW(fl->u.reply.version.s));
+			DBG(" status:  <%.*s>\n", fl->u.reply.status.len,
+					ZSW(fl->u.reply.status.s));
+			DBG(" reason:  <%.*s>\n", fl->u.reply.reason.len,
+					ZSW(fl->u.reply.reason.s));
+			/* flags=HDR_VIA | HDR_VIA2; */
+			/* we don't try to parse VIA2 for local messages; -Jiri */
+			flags=HDR_VIA_F;
+			break;
+		default:
+			DBG("unknown type %d\n", fl->type);
+			goto error;
+	}
+	msg->unparsed=tmp;
+	/*find first Via: */
+	if (parse_headers(msg, flags, 0)==-1) goto error;
+
+#ifdef EXTRA_DEBUG
+	/* dump parsed data */
+	if (msg->via1){
+		DBG("first via: <%.*s/%.*s/%.*s> <%.*s:%.*s(%d)>",
+				msg->via1->name.len, ZSW(msg->via1->name.s),
+				msg->via1->version.len, ZSW(msg->via1->version.s),
+				msg->via1->transport.len, ZSW(msg->via1->transport.s),
+				msg->via1->host.len, ZSW(msg->via1->host.s),
+				msg->via1->port_str.len, ZSW(msg->via1->port_str.s),
+				msg->via1->port);
+		if (msg->via1->params.s)
+			DBG(";<%.*s>", msg->via1->params.len, ZSW(msg->via1->params.s));
+		if (msg->via1->comment.s)
+			DBG(" <%.*s>", msg->via1->comment.len, ZSW(msg->via1->comment.s));
+		DBG ("\n");
+	}
+	if (msg->via2){
+		DBG("second via: <%.*s/%.*s/%.*s> <%.*s:%.*s(%d)>",
+				msg->via2->name.len, ZSW(msg->via2->name.s),
+				msg->via2->version.len, ZSW(msg->via2->version.s),
+				msg->via2->transport.len, ZSW(msg->via2->transport.s),
+				msg->via2->host.len, ZSW(msg->via2->host.s),
+				msg->via2->port_str.len, ZSW(msg->via2->port_str.s),
+				msg->via2->port);
+		if (msg->via2->params.s)
+			DBG(";<%.*s>", msg->via2->params.len, ZSW(msg->via2->params.s));
+		if (msg->via2->comment.s)
+			DBG(" <%.*s>", msg->via2->comment.len, ZSW(msg->via2->comment.s));
+		DBG ("\n");
+	}
+#endif
+
+
+#ifdef EXTRA_DEBUG
+	DBG("exiting parse_msg\n");
+#endif
+
+	return 0;
+
+error:
+	/* more debugging, msg->orig is/should be null terminated*/
+	LOG(cfg_get(core, core_cfg, sip_parser_log), "ERROR: parse_msg: message=<%.*s>\n",
+			(int)msg->len, ZSW(msg->buf));
+	return -1;
+}
+```
+
+The include block of kamailio/misc/fuzz/fuzz_parse_msg.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include "../parser/sdp/sdp.h"
+#include "../parser/parse_uri.c"
+#include "../parser/parse_hname2.h"
+#include "../parser/contact/parse_contact.h"
+#include "../parser/parse_refer_to.h"
+#include "../parser/parse_ppi_pai.h"
+#include "../parser/parse_privacy.h"
+#include "../parser/parse_diversion.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (kamailio/misc/fuzz/fuzz_parse_msg.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+#include "../parser/sdp/sdp.h"
+#include "../parser/parse_uri.c"
+#include "../parser/parse_hname2.h"
+#include "../parser/contact/parse_contact.h"
+#include "../parser/parse_refer_to.h"
+#include "../parser/parse_ppi_pai.h"
+#include "../parser/parse_privacy.h"
+#include "../parser/parse_diversion.h"
+
+int LLVMFuzzerInitialize(int *argc, char ***argv) {
+    ksr_hname_init_index();
+    return 0;
+}
+
+int
+LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    sip_msg_t orig_inv = { };
+    orig_inv.buf = (char*)data;
+    orig_inv.len = size;
+    if (parse_msg(orig_inv.buf, orig_inv.len, &orig_inv) < 0) {
+        goto cleanup;
+    }
+  
+    parse_sdp(&orig_inv);
+
+    parse_headers(&orig_inv, HDR_TO_F, 0);
+
+    parse_contact_header(&orig_inv);
+
+    parse_refer_to_header(&orig_inv);
+
+    parse_to_header(&orig_inv);
+
+    parse_pai_header(&orig_inv);
+    
+    parse_diversion_header(&orig_inv);
+
+    parse_privacy(&orig_inv);
+
+cleanup:
+    free_sip_msg(&orig_inv);
+
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'uncovered functions to steer toward' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- char* parse_content_length(char* const buffer, const char* const end, int* const length)  [crash-frame, src/core/parser/parse_content.c:214]
+- char* get_hdr_field(char* const buf, char* const end, struct hdr_field* const hdr)  [crash-frame, src/core/parser/msg_parser.c:73]
+- int parse_headers(struct sip_msg* const msg, const hdr_flags_t flags, const int next)  [crash-frame, src/core/parser/msg_parser.c:305]
+- int parse_msg(char* const buf, const unsigned int len, struct sip_msg* const msg)  [crash-frame, src/core/parser/msg_parser.c:652]
+- int encode_header(struct sip_msg *sipmsg,struct hdr_field *hdr,unsigned char *payload,int paylen)  [route-in, src/modules/seas/encode_header.c:91, no existing target reaches it]
+- void subs_cback_func(struct cell *t, int cb_type, struct tmcb_params *ps)  [route-in, src/modules/pua/send_subscribe.c:279, no existing target reaches it]
+- int force_capture_callid (struct sip_msg *msg, struct _sipcapture_object *sco)  [route-in, src/modules/sipcapture/sipcapture.c:439, no existing target reaches it]
+- int sr_hdr_add(sip_msg_t *msg, str *sname, str *sbody)  [route-in, src/core/data_lump.c:750, no existing target reaches it]
+- int get_to_uid(str* uid, struct sip_msg* msg)  [route-in, src/core/id.c:123, no existing target reaches it]
+- int sip_msg_update_buffer(sip_msg_t *msg, str *obuf)  [route-in, src/core/msg_translator.c:3267, no existing target reaches it]
+- int build_sip_msg_from_buf(struct sip_msg *msg, char *buf, int len, unsigned int id)  [route-in, src/core/msg_translator.c:3244, no existing target reaches it]
+- int receive_msg(char *buf, unsigned int len, receive_info_t *rcv_info)  [route-in, src/core/receive.c:291, no existing target reaches it]
+- int _cfgt_parse_msg(sip_msg_t *msg)  [route-in, src/modules/cfgt/cfgt_int.c:637, no existing target reaches it]
+- static int isc_check_session_desc(ims_spt *spt, struct sip_msg *msg)  [route-in, src/modules/ims_isc/checker.c:140, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void log_callid_set(sip_msg_t *msg)  [route-in, src/core/dprint.c:815, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int do_forward_reply(struct sip_msg* msg, int mode)  [route-in, src/core/forward.c:736, internal linkage — reach it, do not call it, no existing target reaches it]
+- static sr_kemi_xval_t* sr_kemi_hdr_get_mode(sip_msg_t *msg, str *hname, int idx, int rmode)  [route-in, src/core/kemi.c:2552, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int faked_msg_init_new(sip_msg_t *fmsg)  [route-in, src/core/fmsg.c:54, internal linkage — reach it, do not call it, no existing target reaches it]
+- char *parse_via( char *buffer, const char *const end, struct via_body *const vbody)  [depth 1, src/core/parser/parse_via.c:1337]
+- void free_via_list(struct via_body *vb)  [depth 1, src/core/parser/parse_via.c:2732]
+- char *parse_cseq(char *const buf, const char *const end, struct cseq_body *const cb)  [depth 1, src/core/parser/parse_cseq.c:38]
+- void free_cseq(struct cseq_body *const cb)  [depth 1, src/core/parser/parse_cseq.c:97]
+- char *parse_to(char *const buffer, const char *const end, struct to_body *const to_b)  [depth 1, src/core/parser/parse_to.c:38]
+- void free_to(struct to_body *const tb)  [depth 1, src/core/parser/parse_addr_spec.c:902]
+- char* parse_retry_after(char* const buf, const char* const end, unsigned* const after, int* const err)  [depth 1, src/core/parser/parse_retry_after.c:37]
+- void clean_hdr_field(struct hdr_field* const hf)  [depth 1, src/core/parser/hf.c:53]
+- char* parse_first_line(char* buffer, unsigned int len, struct msg_start* fl)  [depth 1, src/core/parser/parse_fline.c:50]
+- inline static char* eat_lws_end(const char* p, const char* pend)  [depth 1, src/core/parser/parser_f.h:48, internal linkage — reach it, do not call it]
+- static inline char* q_memchr(char* p, int c, unsigned int size)  [depth 1, src/core/ut.h:416, internal linkage — reach it, do not call it]
+- int parse_method_name(const str* const s, enum request_method* const method)  [depth 2, src/core/parser/parse_methods.c:54]
+- char *parse_addr_spec(char *const buffer, const char *const end, struct to_body *const to_b, const int allow_comma_sep)  [depth 2, src/core/parser/parse_addr_spec.c:570]
+- void free_to_params(struct to_body *const tb)  [depth 2, src/core/parser/parse_addr_spec.c:889]
+- void free_allow_header(struct hdr_field* hf)  [depth 2, src/core/parser/parse_allow.c:126]
+- void free_credentials(auth_body_t** _b)  [depth 2, src/core/parser/digest/digest.c:98]
+- void free_contact(contact_body_t** _c)  [depth 2, src/core/parser/contact/parse_contact.c:98]
+- void free_disposition( struct disposition **disp)  [depth 2, src/core/parser/parse_disposition.c:342]
+- void free_date(struct date_body *db)  [depth 2, src/core/parser/parse_date.c:196]
+- void free_event(event_t** _e)  [depth 2, src/core/parser/parse_event.c:175]
+- void free_expires(exp_body_t** _e)  [depth 2, src/core/parser/parse_expires.c:133]
+- void free_identityinfo(struct identityinfo_body *ii_b)  [depth 2, src/core/parser/parse_identityinfo.c:356]
+- void free_identity(struct identity_body *ib)  [depth 2, src/core/parser/parse_identity.c:176]
+- int free_pai_ppi_body(p_id_body_t *pid_b)  [depth 2, src/core/parser/parse_ppi_pai.c:99]
+- void free_rr(rr_t** _r)  [depth 2, src/core/parser/parse_rr.c:206]
+- void hdr_free_parsed(void **h_parsed)  [depth 2, src/core/parser/hf.c:237]
+- void free_sipifmatch(str** _e)  [depth 2, src/core/parser/parse_sipifmatch.c:104]
+- void free_subscription_state(subscription_state_t**ss)  [depth 2, src/core/parser/parse_subscription_state.c:36]
+- else IFISMETHOD( CANCEL, 'C') else IFISMETHOD( ACK, 'A' ) else IFISMETHOD( BYE, 'B' ) else IFISMETHOD( INFO, 'I' ) else IFISMETHOD( REGISTER, 'R') else IFISMETHOD( SUBSCRIBE, 'S') else IFISMETHOD( NOTIFY, 'N') else IFISMETHOD( MESSAGE, 'M') else IFISMETHOD( OPTIONS, 'O') else IFISMETHOD( PRACK, 'P')...  [depth 2, src/core/parser/parse_fline.c:114]
+- static /*inline*/ char *parse_via_param(char *const p, const char *const end, unsigned char *const pstate, unsigned char *const psaved_state, struct via_param *const param, const struct via_body *vb)  [depth 2, src/core/parser/parse_via.c:181, internal linkage — reach it, do not call it]
+- static inline unsigned short str2s(const char* s, unsigned int len, int *err)  [depth 2, src/core/ut.h:173, internal linkage — reach it, do not call it]
+- static inline void free_via_param_list(struct via_param *vp)  [depth 2, src/core/parser/parse_via.c:2721, internal linkage — reach it, do not call it]
+- inline static char* eat_token_end(const char* p, const char* pend)  [depth 2, src/core/parser/parser_f.h:63, internal linkage — reach it, do not call it]
+- inline static char* eat_space_end(const char* p, const char* pend)  [depth 2, src/core/parser/parser_f.h:42, internal linkage — reach it, do not call it]
+- void free_allow_body(struct allow_body **ab)  [depth 3, src/core/parser/parse_allow.c:117]
+- void free_contacts(contact_t** _c)  [depth 3, src/core/parser/contact/contact.c:293]
+- void free_params(param_t *_p)  [depth 3, src/core/parser/parse_param.c:647]
+- static char *parse_to_param(char *const buffer, const char *const end, struct to_body *const to_b, const int allow_comma_sep, int *const returned_status)  [depth 3, src/core/parser/parse_addr_spec.c:86, internal linkage — reach it, do not call it]
+- static inline void do_free_rr(rr_t** _r, int _shm)  [depth 3, src/core/parser/parse_rr.c:184, internal linkage — reach it, do not call it]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- int build_sip_msg_from_buf(struct sip_msg *msg, char *buf, int len, unsigned int id)  [route-in, src/core/msg_translator.c:3244, no existing target reaches it]
+- void clean_hdr_field(struct hdr_field* const hf)  [depth 1, src/core/parser/hf.c:53]
+- inline static char* eat_lws_end(const char* p, const char* pend)  [depth 1, src/core/parser/parser_f.h:48, internal linkage — reach it, do not call it]
+- inline static char* eat_space_end(const char* p, const char* pend)  [depth 2, src/core/parser/parser_f.h:42, internal linkage — reach it, do not call it]
+- inline static char* eat_token_end(const char* p, const char* pend)  [depth 2, src/core/parser/parser_f.h:63, internal linkage — reach it, do not call it]
+- void free_to(struct to_body *const tb)  [depth 1, src/core/parser/parse_addr_spec.c:902]
+- void free_to_params(struct to_body *const tb)  [depth 2, src/core/parser/parse_addr_spec.c:889]
+- void free_via_list(struct via_body *vb)  [depth 1, src/core/parser/parse_via.c:2732]
+- char* get_hdr_field(char* const buf, char* const end, struct hdr_field* const hdr)  [crash-frame, src/core/parser/msg_parser.c:73]
+- char *parse_addr_spec(char *const buffer, const char *const end, struct to_body *const to_b, const int allow_comma_sep)  [depth 2, src/core/parser/parse_addr_spec.c:570]
+- char* parse_content_length(char* const buffer, const char* const end, int* const length)  [crash-frame, src/core/parser/parse_content.c:214]
+- char* parse_first_line(char* buffer, unsigned int len, struct msg_start* fl)  [depth 1, src/core/parser/parse_fline.c:50]
+- int parse_headers(struct sip_msg* const msg, const hdr_flags_t flags, const int next)  [crash-frame, src/core/parser/msg_parser.c:305]
+- int parse_msg(char* const buf, const unsigned int len, struct sip_msg* const msg)  [crash-frame, src/core/parser/msg_parser.c:652]
+- char *parse_to(char *const buffer, const char *const end, struct to_body *const to_b)  [depth 1, src/core/parser/parse_to.c:38]
+- static char *parse_to_param(char *const buffer, const char *const end, struct to_body *const to_b, const int allow_comma_sep, int *const returned_status)  [depth 3, src/core/parser/parse_addr_spec.c:86, internal linkage — reach it, do not call it]
+- char *parse_via( char *buffer, const char *const end, struct via_body *const vbody)  [depth 1, src/core/parser/parse_via.c:1337]
+- static inline char* q_memchr(char* p, int c, unsigned int size)  [depth 1, src/core/ut.h:416, internal linkage — reach it, do not call it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@parse_content_length
+Uncovered functions to steer toward:
+- int encode_header(struct sip_msg *sipmsg,struct hdr_field *hdr,unsigned char *payload,int paylen)  [route-in, src/modules/seas/encode_header.c:91, no existing target reaches it]
+- void subs_cback_func(struct cell *t, int cb_type, struct tmcb_params *ps)  [route-in, src/modules/pua/send_subscribe.c:279, no existing target reaches it]
+- int force_capture_callid (struct sip_msg *msg, struct _sipcapture_object *sco)  [route-in, src/modules/sipcapture/sipcapture.c:439, no existing target reaches it]
+- int sr_hdr_add(sip_msg_t *msg, str *sname, str *sbody)  [route-in, src/core/data_lump.c:750, no existing target reaches it]
+- int get_to_uid(str* uid, struct sip_msg* msg)  [route-in, src/core/id.c:123, no existing target reaches it]
+- int sip_msg_update_buffer(sip_msg_t *msg, str *obuf)  [route-in, src/core/msg_translator.c:3267, no existing target reaches it]
+- int receive_msg(char *buf, unsigned int len, receive_info_t *rcv_info)  [route-in, src/core/receive.c:291, no existing target reaches it]
+- int _cfgt_parse_msg(sip_msg_t *msg)  [route-in, src/modules/cfgt/cfgt_int.c:637, no existing target reaches it]
+- static int isc_check_session_desc(ims_spt *spt, struct sip_msg *msg)  [route-in, src/modules/ims_isc/checker.c:140, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void log_callid_set(sip_msg_t *msg)  [route-in, src/core/dprint.c:815, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int do_forward_reply(struct sip_msg* msg, int mode)  [route-in, src/core/forward.c:736, internal linkage — reach it, do not call it, no existing target reaches it]
+- static sr_kemi_xval_t* sr_kemi_hdr_get_mode(sip_msg_t *msg, str *hname, int idx, int rmode)  [route-in, src/core/kemi.c:2552, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int faked_msg_init_new(sip_msg_t *fmsg)  [route-in, src/core/fmsg.c:54, internal linkage — reach it, do not call it, no existing target reaches it]
+- char *parse_cseq(char *const buf, const char *const end, struct cseq_body *const cb)  [depth 1, src/core/parser/parse_cseq.c:38]
+- void free_cseq(struct cseq_body *const cb)  [depth 1, src/core/parser/parse_cseq.c:97]
+- char* parse_retry_after(char* const buf, const char* const end, unsigned* const after, int* const err)  [depth 1, src/core/parser/parse_retry_after.c:37]
+- int parse_method_name(const str* const s, enum request_method* const method)  [depth 2, src/core/parser/parse_methods.c:54]
+- void free_allow_header(struct hdr_field* hf)  [depth 2, src/core/parser/parse_allow.c:126]
+- void free_credentials(auth_body_t** _b)  [depth 2, src/core/parser/digest/digest.c:98]
+- void free_contact(contact_body_t** _c)  [depth 2, src/core/parser/contact/parse_contact.c:98]
+- void free_disposition( struct disposition **disp)  [depth 2, src/core/parser/parse_disposition.c:342]
+- void free_date(struct date_body *db)  [depth 2, src/core/parser/parse_date.c:196]
+- void free_event(event_t** _e)  [depth 2, src/core/parser/parse_event.c:175]
+- void free_expires(exp_body_t** _e)  [depth 2, src/core/parser/parse_expires.c:133]
+- void free_identityinfo(struct identityinfo_body *ii_b)  [depth 2, src/core/parser/parse_identityinfo.c:356]
+- void free_identity(struct identity_body *ib)  [depth 2, src/core/parser/parse_identity.c:176]
+- int free_pai_ppi_body(p_id_body_t *pid_b)  [depth 2, src/core/parser/parse_ppi_pai.c:99]
+- void free_rr(rr_t** _r)  [depth 2, src/core/parser/parse_rr.c:206]
+- void hdr_free_parsed(void **h_parsed)  [depth 2, src/core/parser/hf.c:237]
+- void free_sipifmatch(str** _e)  [depth 2, src/core/parser/parse_sipifmatch.c:104]
+- void free_subscription_state(subscription_state_t**ss)  [depth 2, src/core/parser/parse_subscription_state.c:36]
+- else IFISMETHOD( CANCEL, 'C') else IFISMETHOD( ACK, 'A' ) else IFISMETHOD( BYE, 'B' ) else IFISMETHOD( INFO, 'I' ) else IFISMETHOD( REGISTER, 'R') else IFISMETHOD( SUBSCRIBE, 'S') else IFISMETHOD( NOTIFY, 'N') else IFISMETHOD( MESSAGE, 'M') else IFISMETHOD( OPTIONS, 'O') else IFISMETHOD( PRACK, 'P')...  [depth 2, src/core/parser/parse_fline.c:114]
+- static /*inline*/ char *parse_via_param(char *const p, const char *const end, unsigned char *const pstate, unsigned char *const psaved_state, struct via_param *const param, const struct via_body *vb)  [depth 2, src/core/parser/parse_via.c:181, internal linkage — reach it, do not call it]
+- static inline unsigned short str2s(const char* s, unsigned int len, int *err)  [depth 2, src/core/ut.h:173, internal linkage — reach it, do not call it]
+- static inline void free_via_param_list(struct via_param *vp)  [depth 2, src/core/parser/parse_via.c:2721, internal linkage — reach it, do not call it]
+- void free_allow_body(struct allow_body **ab)  [depth 3, src/core/parser/parse_allow.c:117]
+- void free_contacts(contact_t** _c)  [depth 3, src/core/parser/contact/contact.c:293]
+- void free_params(param_t *_p)  [depth 3, src/core/parser/parse_param.c:647]
+- static inline void do_free_rr(rr_t** _r, int _shm)  [depth 3, src/core/parser/parse_rr.c:184, internal linkage — reach it, do not call it]
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- parse_content_length:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_headers -> get_hdr_field -> parse_content_length
+    called by: get_hdr_field, isc_check_session_desc, encode_header
+- get_hdr_field:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_headers -> get_hdr_field
+    called by: parse_headers, subs_cback_func, force_capture_callid
+- parse_headers:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_headers
+    called by: LLVMFuzzerTestOneInput, sr_hdr_add, log_callid_set, do_forward_reply, get_to_uid, sr_kemi_hdr_get_mode
+- parse_msg:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_msg
+    called by: LLVMFuzzerTestOneInput, faked_msg_init_new, sip_msg_update_buffer, build_sip_msg_from_buf, receive_msg, _cfgt_parse_msg
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the uncovered list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_parse_msg.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: ksr_hname_init_index, parse_msg, parse_headers, free_sip_msg, build_sip_msg_from_buf, size, sip_msg_update_buffer, parse_content_length, get_hdr_field, copy, parse_first_line, clean_hdr_field, parse_sdp, parse_to_header. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'uncovered functions to steer toward' or from another public entry point into the same region, and make it a real route, not a decorative extra call.

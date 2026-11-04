@@ -1,0 +1,147 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 10 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : attempting double-free on 0x604000000110 in thread T0
+  crash stack (innermost first):
+    #0 dwg_free  [src/free.c:1553]
+  the memory involved was allocated/freed at:
+    #0 dwg_free_preR13_header_vars  [src/./header_variables_r11.spec:252]
+    #1 dwg_free  [src/free.c:1505]
+    #2 dwg_new_ref  [src/decode.c:4027]
+    #3 dwg_add_handleref  [src/dwg.c:2019]
+    #4 dwg_add_Document  [src/dwg_api.c:22338]
+    #5 decode_preR13  [src/decode_r11.c:669]
+  the recorded PoC is 58 bytes
+  its first bytes: 41 43 31 30 31 30 20 ff ff ff ff 20 ff ff ff ff 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20  |AC1010 .... ....                                          |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `dwg_free` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `dwg_free` in src/free.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void
+dwg_free (Dwg_Data *dwg)
+{
+  BITCODE_BL i;
+  if (dwg)
+    {
+      pdat.version = dwg->header.version;
+      pdat.from_version = dwg->header.from_version;
+      if (dwg->opts)
+        {
+          loglevel = dwg->opts & DWG_OPTS_LOGLEVEL;
+          pdat.opts = dwg->opts;
+        }
+#ifdef USE_TRACING
+      /* Before starting, set the logging level, but only do so once.  */
+      if (!env_var_checked_p)
+        {
+          char *probe = getenv ("LIBREDWG_TRACE");
+          if (probe)
+            loglevel = atoi (probe);
+          env_var_checked_p = 1;
+        }
+#endif /* USE_TRACING */
+      LOG_INFO ("\n============\ndwg_free\n")
+      // copied table fields have duplicate pointers, but are freed only once
+      for (i = 0; i < dwg->num_objects; ++i)
+        {
+          if (!dwg_obj_is_control (&dwg->object[i]))
+            dwg_free_object (&dwg->object[i]);
+        }
+      if (dwg->header.version < R_13)
+        dwg_free_preR13_header_vars (dwg);
+      else
+        dwg_free_header_vars (dwg);
+      dwg_free_summaryinfo (dwg);
+      FREE_IF (dwg->thumbnail.chain);
+      if (dwg->header.section_infohdr.num_desc)
+        {
+          for (i = 0; i < dwg->header.section_infohdr.num_desc; ++i)
+            FREE_IF (dwg->header.section_info[i].sections);
+          FREE_IF (dwg->header.section_info);
+        }
+      dwg_free_appinfo (dwg);
+      dwg_free_filedeplist (dwg);
+      dwg_free_security (dwg);
+      dwg_free_acds (dwg);
+
+      FREE_IF (dwg->vbaproject.unknown_bits);
+      FREE_IF (dwg->revhistory.histories);
+      FREE_IF (dwg->appinfohistory.unknown_bits);
+      //FREE_IF (dwg->objfreespace...);
+      FREE_IF (dwg->Template.description);
+      FREE_IF (dwg->header.section);
+      for (i = 0; i < dwg->second_header.num_handlers; i++)
+        FREE_IF (dwg->second_header.handlers[i].data);
+      // auxheader has no strings
+      for (i = 0; i < dwg->num_objects; ++i)
+        {
+          if (dwg_obj_is_control (&dwg->object[i]))
+            dwg_free_object (&dwg->object[i]);
+        }
+      if (dwg->num_classes && dwg->dwg_class)
+        {
+          for (i = 0; i < dwg->num_classes; ++i)
+            {
+              FREE_IF (dwg->dwg_class[i].appname);
+              FREE_IF (dwg->dwg_class[i].cppname);
+              FREE_IF (dwg->dwg_class[i].dxfname);
+              if (dwg->header.from_version >= R_2007)
+                FREE_IF (dwg->dwg_class[i].dxfname_u);
+            }
+        }
+      FREE_IF (dwg->dwg_class);
+      if (dwg->object_ref)
+        {
+          LOG_HANDLE ("free %d global refs\n", dwg->num_object_refs)
+          for (i = 0; i < dwg->num_object_refs; ++i)
+            {
+              //LOG_HANDLE ("free ref %d\n", i)
+              FREE_IF (dwg->object_ref[i]);
+            }
+        }
+      FREE_IF (dwg->object_ref);
+      for (i = 0; i < dwg->num_acis_sab_hdl; ++i)
+        {
+          FREE_IF (dwg->acis_sab_hdl[i]);
+        }
+      FREE_IF (dwg->acis_sab_hdl);
+      FREE_IF (dwg->object);
+      if (dwg->object_map)
+        {
+          hash_free (dwg->object_map);
+          dwg->object_map = NULL;
+        }
+      dwg->num_objects = dwg->num_classes = dwg->num_object_refs = 0;
+#undef FREE_IF
+    }
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- dwg_free:
+    called by: main, bmp_free_dwg
+No existing target reaches dwg_free. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

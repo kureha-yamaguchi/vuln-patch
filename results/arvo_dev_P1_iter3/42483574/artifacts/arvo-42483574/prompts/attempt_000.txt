@@ -1,0 +1,574 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+
+Give between 3 and 5 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 36 at 0x6040000008b3 thread T0
+  crash stack (innermost first):
+    #0 hts_md5_update /src/htslib/md5.c
+    #1 cram_decode_slice  [cram/cram_decode.c:2292]
+    #2 cram_decode_slice_mt  [cram/cram_decode.c:2786]
+    #3 cram_next_slice  [cram/cram_decode.c:3172]
+    #4 cram_get_seq  [cram/cram_decode.c:3269]
+    #5 cram_get_bam_seq  [cram/cram_decode.c:3331]
+    #6 sam_read1  [sam.c:2895]
+    #7 view_sam  [test/fuzz/hts_open_fuzzer.c:73]
+  the memory involved was allocated/freed at:
+    #0 cram_read_block  [cram/cram_io.c:951]
+    #1 cram_read_slice  [cram/cram_io.c:3838]
+    #2 cram_next_slice  [cram/cram_decode.c:3129]
+    #3 cram_get_seq  [cram/cram_decode.c:3269]
+    #4 cram_get_bam_seq  [cram/cram_decode.c:3331]
+    #5 sam_read1  [sam.c:2895]
+  the recorded PoC is 342 bytes
+  its first bytes: 43 52 41 4d 02 00 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 ff 20 93 20 80 20 20 ff 20 20 20 20 ff 20 20 20 20 20 20 20 20 01 00 00 20 20 09 09 00 00 00 00 20 20 20  |CRAM..                       . . .  .    .        ...  ......   |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `hts_md5_update /src/htslib/md5.c` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `cram_decode_slice` in cram/cram_decode.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int cram_decode_slice(cram_fd *fd, cram_container *c, cram_slice *s,
+                      sam_hdr_t *sh) {
+    cram_block *blk = s->block[0];
+    int32_t bf, ref_id;
+    unsigned char cf;
+    int out_sz, r = 0;
+    int rec;
+    char *seq = NULL, *qual = NULL;
+    int unknown_rg = -1;
+    int embed_ref;
+    char **refs = NULL;
+    uint32_t ds;
+    sam_hrecs_t *bfd = sh->hrecs;
+
+    if (cram_dependent_data_series(fd, c->comp_hdr, s) != 0)
+        return -1;
+
+    ds = s->data_series;
+
+    blk->bit = 7; // MSB first
+
+    // Study the blocks and estimate approx sizes to preallocate.
+    // This looks to speed up decoding by around 8-9%.
+    // We can always shrink back down at the end if we overestimated.
+    // However it's likely that this also saves memory as own growth
+    // factor (*=1.5) is never applied.
+    {
+        int qsize, nsize, q_id;
+        cram_decode_estimate_sizes(c->comp_hdr, s, &qsize, &nsize, &q_id);
+        //fprintf(stderr, "qsize=%d nsize=%d\n", qsize, nsize);
+
+        if (qsize && (ds & CRAM_RL)) BLOCK_RESIZE_EXACT(s->seqs_blk, qsize+1);
+        if (qsize && (ds & CRAM_RL)) BLOCK_RESIZE_EXACT(s->qual_blk, qsize+1);
+        if (nsize && (ds & CRAM_NS)) BLOCK_RESIZE_EXACT(s->name_blk, nsize+1);
+
+        // To do - consider using q_id here to usurp the quality block and
+        // avoid a memcpy during decode.
+        // Specifically when quality is an external block uniquely used by
+        // DS_QS only, then we can set s->qual_blk directly to this
+        // block and save the codec->decode() calls. (Approx 3% cpu saving)
+    }
+
+    /* Look for unknown RG, added as last by Java CRAM? */
+    if (bfd->nrg > 0 &&
+        bfd->rg[bfd->nrg-1].name != NULL &&
+        !strcmp(bfd->rg[bfd->nrg-1].name, "UNKNOWN"))
+        unknown_rg = bfd->nrg-1;
+
+    if (blk->content_type != CORE)
+        return -1;
+
+    if (s->crecs)
+        free(s->crecs);
+    if (!(s->crecs = malloc(s->hdr->num_records * sizeof(*s->crecs))))
+        return -1;
+
+    ref_id = s->hdr->ref_seq_id;
+    embed_ref = s->hdr->ref_base_id >= 0 ? 1 : 0;
+
+    if (ref_id >= 0) {
+        if (embed_ref) {
+            cram_block *b;
+            if (s->hdr->ref_base_id < 0) {
+                hts_log_error("No reference specified and no embedded reference is available"
+                              " at #%d:%"PRId64"-%"PRId64, ref_id, s->hdr->ref_seq_start,
+                              s->hdr->ref_seq_start + s->hdr->ref_seq_span-1);
+                return -1;
+            }
+            b = cram_get_block_by_id(s, s->hdr->ref_base_id);
+            if (!b)
+                return -1;
+            if (cram_uncompress_block(b) != 0)
+                return -1;
+            s->ref = (char *)BLOCK_DATA(b);
+            s->ref_start = s->hdr->ref_seq_start;
+            s->ref_end   = s->hdr->ref_seq_start + s->hdr->ref_seq_span-1;
+            if (s->ref_end - s->ref_start > b->uncomp_size) {
+                hts_log_error("Embedded reference is too small at #%d:%d-%d",
+                              ref_id, s->ref_start, s->ref_end);
+                return -1;
+            }
+        } else if (!c->comp_hdr->no_ref) {
+            //// Avoid Java cramtools bug by loading entire reference seq
+            //s->ref = cram_get_ref(fd, s->hdr->ref_seq_id, 1, 0);
+            //s->ref_start = 1;
+
+            if (fd->required_fields & SAM_SEQ) {
+                s->ref =
+                cram_get_ref(fd, s->hdr->ref_seq_id,
+                             s->hdr->ref_seq_start,
+                             s->hdr->ref_seq_start + s->hdr->ref_seq_span -1);
+            }
+            s->ref_start = s->hdr->ref_seq_start;
+            s->ref_end   = s->hdr->ref_seq_start + s->hdr->ref_seq_span-1;
+
+            /* Sanity check */
+            if (s->ref_start < 0) {
+                hts_log_warning("Slice starts before base 1"
+                                " at #%d:%"PRId64"-%"PRId64, ref_id, s->hdr->ref_seq_start,
+                                s->hdr->ref_seq_start + s->hdr->ref_seq_span-1);
+/*...*/
+```
+
+Function `cram_decode_slice_mt` in cram/cram_decode.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int cram_decode_slice_mt(cram_fd *fd, cram_container *c, cram_slice *s,
+                         sam_hdr_t *bfd) {
+    cram_decode_job *j;
+    int nonblock;
+
+    if (!fd->pool)
+        return cram_decode_slice(fd, c, s, bfd);
+
+    if (!(j = malloc(sizeof(*j))))
+        return -1;
+
+    j->fd = fd;
+    j->c  = c;
+    j->s  = s;
+    j->h  = bfd;
+
+    nonblock = hts_tpool_process_sz(fd->rqueue) ? 1 : 0;
+
+    if (-1 == hts_tpool_dispatch2(fd->pool, fd->rqueue, cram_decode_slice_thread,
+                                  j, nonblock)) {
+        /* Would block */
+        fd->job_pending = j;
+    } else {
+        fd->job_pending = NULL;
+    }
+
+    // flush too
+    return 0;
+}
+```
+
+Function `cram_next_slice` in cram/cram_decode.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static cram_slice *cram_next_slice(cram_fd *fd, cram_container **cp) {
+    cram_container *c_curr;  // container being consumed via cram_get_seq()
+    cram_slice *s_curr = NULL;
+
+    // Populate the first container if unknown.
+    if (!(c_curr = fd->ctr)) {
+        if (!(c_curr = cram_first_slice(fd)))
+            return NULL;
+    }
+
+    // Discard previous slice
+    if ((s_curr = c_curr->slice)) {
+        c_curr->slice = NULL;
+        cram_free_slice(s_curr);
+        s_curr = NULL;
+    }
+
+    // If we've consumed all slices in this container, also discard
+    // the container too.
+    if (c_curr->curr_slice == c_curr->max_slice) {
+        if (fd->ctr == c_curr)
+            fd->ctr = NULL;
+        if (fd->ctr_mt == c_curr)
+            fd->ctr_mt = NULL;
+        cram_free_container(c_curr);
+        c_curr = NULL;
+    }
+
+    if (!fd->ctr_mt)
+        fd->ctr_mt = c_curr;
+
+    // Fetch the next slice (and the container if necessary).
+    //
+    // If single threaded this loop bails out as soon as it finds
+    // a slice in range.  In this case c_next and c_curr end up being
+    // the same thing.
+    //
+    // If multi-threaded, we loop until we have filled out
+    // thread pool input queue.  Here c_next and c_curr *may* differ, as
+    // can fd->ctr and fd->ctr_mt.
+    for (;;) {
+        cram_container *c_next = fd->ctr_mt;
+        cram_slice *s_next = NULL;
+
+        // Next slice; either from the last job we failed to push
+        // to the input queue or via more I/O.
+        if (fd->job_pending) {
+            cram_decode_job *j = (cram_decode_job *)fd->job_pending;
+            c_next = j->c;
+            s_next = j->s;
+            free(fd->job_pending);
+            fd->job_pending = NULL;
+        } else if (!fd->ooc) {
+        empty_container:
+            if (!c_next || c_next->curr_slice_mt == c_next->max_slice) {
+                // new container
+                for(;;) {
+                    if (!(c_next = cram_read_container(fd))) {
+                        if (fd->pool) {
+                            fd->ooc = 1;
+                            break;
+                        }
+
+                        return NULL;
+                    }
+                    c_next->curr_slice_mt = c_next->curr_slice;
+
+                    if (c_next->length != 0)
+                        break;
+
+                    cram_free_container(c_next);
+                }
+                if (fd->ooc)
+                    break;
+
+                /* Skip containers not yet spanning our range */
+                if (fd->range.refid != -2 && c_next->ref_seq_id != -2) {
+                    // ref_id beyond end of range; bail out
+                    if (c_next->ref_seq_id != fd->range.refid) {
+                        cram_free_container(c_next);
+                        fd->ctr_mt = NULL;
+                        fd->ooc = 1;
+                        break;
+                    }
+
+                    // position beyond end of range; bail out
+                    if (c_next->ref_seq_start > fd->range.end) {
+                        cram_free_container(c_next);
+                        fd->ctr_mt = NULL;
+                        fd->ooc = 1;
+                        break;
+                    }
+
+                    // before start of range; skip to next container
+                    if (c_next->ref_seq_start + c_next->ref_seq_span-1 <
+                        fd->range.start) {
+                        c_next->curr_slice_mt = c_next->max_slice;
+                        cram_seek(fd, c_next->length, SEEK_CUR);
+                        cram_free_container(c_next);
+                        c_next = NULL;
+                        continue;
+                    }
+                }
+
+                // Container is valid range, so remember it for restarting
+                // this function.
+                fd->ctr_mt = c_next;
+
+                if (!(c_next->comp_hdr_block = cram_read_block(fd)))
+                    return NULL;
+                if (c_next->comp_hdr_block->content_type != COMPRE
+/*...*/
+```
+
+Function `cram_get_seq` in cram/cram_decode.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+cram_record *cram_get_seq(cram_fd *fd) {
+    cram_container *c;
+    cram_slice *s;
+
+    for (;;) {
+        c = fd->ctr;
+        if (c && c->slice && c->slice->curr_rec < c->slice->max_rec) {
+            s = c->slice;
+        } else {
+            if (!(s = cram_next_slice(fd, &c)))
+                return NULL;
+            continue; /* In case slice contains no records */
+        }
+
+        // No need to lock here as get_seq is running in the main thread,
+        // which is also the same one that does the range modifications.
+        if (fd->range.refid != -2) {
+            if (fd->range.refid == -1 && s->crecs[s->curr_rec].ref_id != -1) {
+                // Special case when looking for unmapped blocks at end.
+                // If these are mixed in with mapped data (c->ref_id == -2)
+                // then we need skip until we find the unmapped data, if at all
+                s->curr_rec++;
+                continue;
+            }
+            if (s->crecs[s->curr_rec].ref_id < fd->range.refid &&
+                s->crecs[s->curr_rec].ref_id != -1) {
+                // Looking for a mapped read, but not there yet.  Special case
+                // as -1 (unmapped) shouldn't be considered < refid.
+                s->curr_rec++;
+                continue;
+            }
+
+            if (s->crecs[s->curr_rec].ref_id != fd->range.refid) {
+                fd->eof = 1;
+                cram_free_slice(s);
+                c->slice = NULL;
+                return NULL;
+            }
+
+            if (fd->range.refid != -1 && s->crecs[s->curr_rec].apos > fd->range.end) {
+                fd->eof = 1;
+                cram_free_slice(s);
+                c->slice = NULL;
+                return NULL;
+            }
+
+            if (fd->range.refid != -1 && s->crecs[s->curr_rec].aend < fd->range.start) {
+                s->curr_rec++;
+                continue;
+            }
+        }
+
+        break;
+    }
+
+    fd->ctr = c;
+    c->slice = s;
+    return &s->crecs[s->curr_rec++];
+}
+```
+
+Function `cram_get_bam_seq` in cram/cram_decode.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int cram_get_bam_seq(cram_fd *fd, bam_seq_t **bam) {
+    cram_record *cr;
+    cram_container *c;
+    cram_slice *s;
+
+    if (!(cr = cram_get_seq(fd)))
+        return -1;
+
+    c = fd->ctr;
+    s = c->slice;
+
+    return cram_to_bam(fd->header, fd, s, cr, s->curr_rec-1, bam);
+}
+```
+
+Function `sam_read1` in sam.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int sam_read1(htsFile *fp, sam_hdr_t *h, bam1_t *b)
+{
+    switch (fp->format.format) {
+    case bam: {
+        int r = bam_read1(fp->fp.bgzf, b);
+        if (h && r >= 0) {
+            if (b->core.tid  >= h->n_targets || b->core.tid  < -1 ||
+                b->core.mtid >= h->n_targets || b->core.mtid < -1) {
+                errno = ERANGE;
+                return -3;
+            }
+        }
+        return r;
+        }
+
+    case cram: {
+        int ret = cram_get_bam_seq(fp->fp.cram, &b);
+        if (ret < 0)
+            return cram_eof(fp->fp.cram) ? -1 : -2;
+
+        if (bam_tag2cigar(b, 1, 1) < 0)
+            return -2;
+        return ret;
+    }
+
+    case sam: {
+        // Consume 1st line after header parsing as it wasn't using peek
+        if (fp->line.l != 0) {
+            int ret = sam_parse1(&fp->line, h, b);
+            fp->line.l = 0;
+            return ret;
+        }
+
+        if (fp->state) {
+            SAM_state *fd = (SAM_state *)fp->state;
+
+            if (fp->format.compression == bgzf && fp->fp.bgzf->seeked) {
+                // We don't support multi-threaded SAM parsing with seeks yet.
+                int ret;
+                if ((ret = sam_state_destroy(fp)) < 0) {
+                    errno = -ret;
+                    return -2;
+                }
+                if (bgzf_seek(fp->fp.bgzf, fp->fp.bgzf->seeked, SEEK_SET) < 0)
+                    return -1;
+                fp->fp.bgzf->seeked = 0;
+                goto err_recover;
+            }
+
+            if (!fd->h) {
+                fd->h = h;
+                fd->h->ref_count++;
+                // Ensure hrecs is initialised now as we don't want multiple
+                // threads trying to do this simultaneously.
+                if (!fd->h->hrecs && sam_hdr_fill_hrecs(fd->h) < 0)
+                    return -2;
+
+                // We can only do this once we've got a header
+                if (pthread_create(&fd->dispatcher, NULL, sam_dispatcher_read, fp) != 0)
+                    return -2;
+            }
+
+            if (fd->h != h) {
+                hts_log_error("SAM multi-threaded decoding does not support changing header");
+                return -1;
+            }
+
+            sp_bams *gb = fd->curr_bam;
+            if (!gb) {
+                if (fd->errcode) {
+                    // Incase reader failed
+                    errno = fd->errcode;
+                    return -2;
+                }
+                hts_tpool_result *r = hts_tpool_next_result_wait(fd->q);
+                if (!r)
+                    return -2;
+                fd->curr_bam = gb = (sp_bams *)hts_tpool_result_data(r);
+                hts_tpool_delete_result(r, 0);
+            }
+            if (!gb)
+                return fd->errcode ? -2 : -1;
+            bam1_t *b_array = (bam1_t *)gb->bams;
+            if (fd->curr_idx < gb->nbams)
+                if (!bam_copy1(b, &b_array[fd->curr_idx++]))
+                    return -2;
+            if (fd->curr_idx == gb->nbams) {
+                pthread_mutex_lock(&fd->lines_m);
+                gb->next = fd->bams;
+                fd->bams = gb;
+                pthread_mutex_unlock(&fd->lines_m);
+
+                fd->curr_bam = NULL;
+                fd->curr_idx = 0;
+            }
+
+            return 0;
+
+        } else  {
+            int ret;
+        err_recover:
+
+            ret = hts_getline(fp, KS_SEP_LINE, &fp->line);
+            if (ret < 0) return ret;
+
+            ret = sam_parse1(&fp->line, h, b);
+            fp->line.l = 0;
+            if (ret < 0) {
+                hts_log_warning("Parse error at line %lld", (long long)fp->lineno);
+                if (h->ignore_sam_err) goto err_recover;
+            }
+            return ret;
+        }
+    }
+
+    case empty_format:
+        errno = EPIPE;
+        return -3;
+
+    default:
+        errno = EFTYPE;
+        return -3;
+    }
+}
+```
+
+Function `view_sam` in htsfile.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void view_sam(samFile *in, const char *filename)
+{
+    bam1_t *b = NULL;
+    sam_hdr_t *hdr = NULL;
+    samFile *out = NULL;
+
+    hdr = sam_hdr_read(in);
+    if (hdr == NULL) {
+        errno = 0; error("reading headers from \"%s\" failed", filename);
+        goto clean;
+    }
+
+    out = dup_stdout("w");
+    if (out == NULL) { error("reopening standard output failed"); goto clean; }
+
+    if (show_headers) {
+        if (sam_hdr_write(out, hdr) != 0) {
+            error("writing headers to standard output failed");
+            goto clean;
+        }
+    }
+
+    if (mode == view_all) {
+        int ret;
+
+        b = bam_init1();
+        if (b == NULL) { error("can't create record"); goto clean; }
+
+        while ((ret = sam_read1(in, hdr, b)) >= 0) {
+            if (sam_write1(out, hdr, b) < 0) {
+                error("writing to standard output failed");
+                goto clean;
+            }
+        }
+
+        if (ret < -1) { error("reading \"%s\" failed", filename); goto clean; }
+    }
+
+ clean:
+    sam_hdr_destroy(hdr);
+    bam_destroy1(b);
+    if (out) hts_close(out);
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- hts_md5_update /src/htslib/md5.c:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- cram_decode_slice:
+    called by: cram_decode_slice_thread, cram_decode_slice_mt, cram_index_build_multiref
+- cram_decode_slice_mt:
+    called by: cram_next_slice
+- cram_get_seq:
+    called by: cram_get_bam_seq
+- cram_get_bam_seq:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- sam_read1:
+    called by: view_sam, sam_index
+- cram_next_slice:
+    called by: cram_get_seq
+- view_sam:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches hts_md5_update /src/htslib/md5.c, cram_decode_slice, cram_decode_slice_mt, cram_get_seq, cram_get_bam_seq, sam_read1. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>"},
+    ...
+  ]
+}

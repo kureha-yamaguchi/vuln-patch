@@ -1,0 +1,126 @@
+```json
+{
+  "root_cause": "MqttClient_WaitType and MqttClient_HandlePacket assume that the caller-supplied packet_obj (here &unsubscribe->ack, a small MqttUnsubscribeAck embedded in the heap MqttUnsubscribe) has the struct type of whatever packet type the broker actually sent. When the matching logic accepts a received packet of a different type (for example a SUBACK, PUBLISH, CONNACK or PUBACK-family packet whose type or packet_id is taken as a match), MqttClient_DecodePacket casts the object to the larger struct. Its first write, the 1-byte `p_xxx->protocol_level = client->protocol_level`, then lands past the end of the allocation. Nothing checks that the received packet type equals the type the object was allocated for.",
+  "controlled_by": [
+    "received fixed-header type nibble (byte 0 >> 4) of the packet returned by MqttPacket_Read via the fuzzer-fed network callbacks",
+    "received packet_id (variable header), compared against wait_packet_id",
+    "wait_type / packet_obj chosen by the public API being called (Unsubscribe, Subscribe, Ping, Connect, Publish, Auth)",
+    "client->protocol_level (v3.1.1 vs v5), which gates the protocol_level write and props decoding",
+    "the stat field of the packet object (BEGIN / WAIT / READ / READ_PAYLOAD) on re-entry"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "MqttClient_Subscribe",
+      "why": "It passes &subscribe->ack (MqttSubscribeAck) to WaitType with wait_type SUBSCRIBE_ACK. A received PUBLISH or CONNACK that gets matched is decoded by DecodePacket into this object as the wrong, larger struct, without any size or type check.",
+      "route": "Fuzzer-fed network callbacks -> MqttClient_Init -> MqttClient_Connect (CONNACK from fuzz bytes) -> MqttClient_Subscribe with a heap-allocated MqttSubscribe. The reply stream is fuzz bytes whose first packet is a different type with a matching packet_id.",
+      "variant": "same as PoC (v3.1.1 / v5 per build), subscribe operation instead of unsubscribe",
+      "scaffold": "Keep the reference harness byte-to-operation mapping and the mock net read/write callbacks feeding data. Allocate MqttSubscribe on the heap so ASan sees overflow past the ack. The fuzzer owns the reply packet bytes (type nibble, remaining length, packet_id, payload)."
+    },
+    {
+      "site": "MqttClient_Ping_ex",
+      "why": "MqttPing is the smallest packet object, yet it is given to WaitType as packet_obj. Any other packet type routed to it overflows immediately in DecodePacket, which performs the same unchecked cast.",
+      "route": "Connect -> MqttClient_Ping_ex(client, heap MqttPing*). The fuzz reply carries a non-PINGRESP type such as SUBACK or PUBLISH.",
+      "variant": "ping keep-alive path",
+      "scaffold": "Mock network as in the reference harness, with MqttPing allocated by new/XMALLOC. Fuzzer owns the reply fixed header and body so a larger-struct packet type is selected."
+    },
+    {
+      "site": "MqttClient_WaitMessage_ex",
+      "why": "This path calls WaitType with packet_obj set to the user message struct and wait_type 0/ANY, so DecodePacket switches on whatever type arrives; a mismatch between the object type and the packet-type struct used for XMEMSET/protocol_level write is unchecked.",
+      "route": "Connect then MqttClient_WaitMessage_ex(client, timeout). Fuzz bytes supply an arbitrary incoming packet.",
+      "variant": "generic receive / server-push path, same dialect as PoC",
+      "scaffold": "Reference harness mock transport; call WaitMessage_ex after a successful connect. Fuzzer owns every byte of the pushed packet including type nibble and remaining-length varint."
+    },
+    {
+      "site": "MqttClient_Publish_ex",
+      "why": "WaitType is invoked with &publish->resp (MqttPublishResp) expecting a PUBACK/PUBREC. A matched SUBACK/CONNACK/PUBLISH is cast to the larger struct in DecodePacket; the first protocol_level/packet_id write can run past the resp object.",
+      "route": "Connect -> MqttClient_Publish_ex with a heap MqttPublish at QoS1/QoS2. Reply stream is fuzz-controlled and sends a wrong-type ack with matching packet_id.",
+      "variant": "QoS1/QoS2 publish ack path",
+      "scaffold": "Mock net callbacks; allocate MqttPublish on heap, set QoS>=1. Fuzzer owns the ack packet type, remaining length, packet_id."
+    },
+    {
+      "site": "MqttClient_Connect",
+      "why": "WaitType is called with &connect->ack (MqttConnectAck). CONNACK is one of the larger structs, so a received PUBLISH/PINGRESP/PUBACK that matches is cast up or memset over a smaller object, with no type-equality guard before the write.",
+      "route": "Primary entry: MqttClient_Connect(client, MqttConnect*) with a heap-allocated connect struct, broker reply = fuzz bytes whose first packet is not CONNACK.",
+      "variant": "connect handshake path, v5 enables the props decode branch too",
+      "scaffold": "Reference harness transport feeding the connect reply; allocate MqttConnect on the heap. Fuzzer owns the reply packet's type nibble and body; for v5 include the property-length varint."
+    },
+    {
+      "site": "MqttClient_Auth",
+      "why": "v5-only AUTH path gives &auth packet_obj to WaitType with wait_type AUTH. DecodePacket's AUTH/other cases assign protocol_level and decode props into the object; a mismatched packet type overflows the auth struct the same way.",
+      "route": "Build with WOLFMQTT_V5, Connect -> MqttClient_Auth(client, MqttAuth*). Fuzz reply sends a non-AUTH type.",
+      "variant": "WOLFMQTT_V5 AUTH exchange",
+      "scaffold": "Mock transport; compile v5; heap-allocate MqttAuth. Fuzzer owns reply type, remaining length and v5 property bytes."
+    },
+    {
+      "site": "MqttClient_HandlePacket",
+      "why": "In the PUBLISH_* case it declares a stack MqttPublishResp and passes it to DecodePacket, but packet_type is taken from the wire; if the real packet is PUBLISH or SUBACK the decode treats the resp object as a larger struct and MqttDecode_* writes beyond it. Same unchecked wire-type assumption, reachable via WaitType's READ state.",
+      "route": "Any WaitType caller (Unsubscribe/Subscribe/Publish) where *mms_stat reaches MQTT_MSG_READ and HandlePacket is dispatched with a wire packet_type differing from the handler's assumed struct.",
+      "variant": "same as PoC, but exercising the HandlePacket PUBLISH-REC/REL dispatch branch",
+      "scaffold": "Reference harness; drive a publish/subscribe op whose reply first decodes to a PUBREC/PUBREL so the READ->HandlePacket path runs. Fuzzer owns the reply type and packet_id."
+    }
+  ]
+}
+```
+
+---- parsed ----
+{
+ "root_cause": "MqttClient_WaitType and MqttClient_HandlePacket assume that the caller-supplied packet_obj (here &unsubscribe->ack, a small MqttUnsubscribeAck embedded in the heap MqttUnsubscribe) has the struct type of whatever packet type the broker actually sent. When the matching logic accepts a received packet of a different type (for example a SUBACK, PUBLISH, CONNACK or PUBACK-family packet whose type or packet_id is taken as a match), MqttClient_DecodePacket casts the object to the larger struct. Its first write, the 1-byte `p_xxx->protocol_level = client->protocol_level`, then lands past the end of the allocation. Nothing checks that the received packet type equals the type the object was allocated for.",
+ "controlled_by": [
+  "received fixed-header type nibble (byte 0 >> 4) of the packet returned by MqttPacket_Read via the fuzzer-fed network callbacks",
+  "received packet_id (variable header), compared against wait_packet_id",
+  "wait_type / packet_obj chosen by the public API being called (Unsubscribe, Subscribe, Ping, Connect, Publish, Auth)",
+  "client->protocol_level (v3.1.1 vs v5), which gates the protocol_level write and props decoding",
+  "the stat field of the packet object (BEGIN / WAIT / READ / READ_PAYLOAD) on re-entry"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "MqttClient_Subscribe",
+   "why": "It passes &subscribe->ack (MqttSubscribeAck) to WaitType with wait_type SUBSCRIBE_ACK. A received PUBLISH or CONNACK that gets matched is decoded by DecodePacket into this object as the wrong, larger struct, without any size or type check.",
+   "route": "Fuzzer-fed network callbacks -> MqttClient_Init -> MqttClient_Connect (CONNACK from fuzz bytes) -> MqttClient_Subscribe with a heap-allocated MqttSubscribe. The reply stream is fuzz bytes whose first packet is a different type with a matching packet_id.",
+   "variant": "same as PoC (v3.1.1 / v5 per build), subscribe operation instead of unsubscribe",
+   "scaffold": "Keep the reference harness byte-to-operation mapping and the mock net read/write callbacks feeding data. Allocate MqttSubscribe on the heap so ASan sees overflow past the ack. The fuzzer owns the reply packet bytes (type nibble, remaining length, packet_id, payload)."
+  },
+  {
+   "site": "MqttClient_Ping_ex",
+   "why": "MqttPing is the smallest packet object, yet it is given to WaitType as packet_obj. Any other packet type routed to it overflows immediately in DecodePacket, which performs the same unchecked cast.",
+   "route": "Connect -> MqttClient_Ping_ex(client, heap MqttPing*). The fuzz reply carries a non-PINGRESP type such as SUBACK or PUBLISH.",
+   "variant": "ping keep-alive path",
+   "scaffold": "Mock network as in the reference harness, with MqttPing allocated by new/XMALLOC. Fuzzer owns the reply fixed header and body so a larger-struct packet type is selected."
+  },
+  {
+   "site": "MqttClient_WaitMessage_ex",
+   "why": "This path calls WaitType with packet_obj set to the user message struct and wait_type 0/ANY, so DecodePacket switches on whatever type arrives; a mismatch between the object type and the packet-type struct used for XMEMSET/protocol_level write is unchecked.",
+   "route": "Connect then MqttClient_WaitMessage_ex(client, timeout). Fuzz bytes supply an arbitrary incoming packet.",
+   "variant": "generic receive / server-push path, same dialect as PoC",
+   "scaffold": "Reference harness mock transport; call WaitMessage_ex after a successful connect. Fuzzer owns every byte of the pushed packet including type nibble and remaining-length varint."
+  },
+  {
+   "site": "MqttClient_Publish_ex",
+   "why": "WaitType is invoked with &publish->resp (MqttPublishResp) expecting a PUBACK/PUBREC. A matched SUBACK/CONNACK/PUBLISH is cast to the larger struct in DecodePacket; the first protocol_level/packet_id write can run past the resp object.",
+   "route": "Connect -> MqttClient_Publish_ex with a heap MqttPublish at QoS1/QoS2. Reply stream is fuzz-controlled and sends a wrong-type ack with matching packet_id.",
+   "variant": "QoS1/QoS2 publish ack path",
+   "scaffold": "Mock net callbacks; allocate MqttPublish on heap, set QoS>=1. Fuzzer owns the ack packet type, remaining length, packet_id."
+  },
+  {
+   "site": "MqttClient_Connect",
+   "why": "WaitType is called with &connect->ack (MqttConnectAck). CONNACK is one of the larger structs, so a received PUBLISH/PINGRESP/PUBACK that matches is cast up or memset over a smaller object, with no type-equality guard before the write.",
+   "route": "Primary entry: MqttClient_Connect(client, MqttConnect*) with a heap-allocated connect struct, broker reply = fuzz bytes whose first packet is not CONNACK.",
+   "variant": "connect handshake path, v5 enables the props decode branch too",
+   "scaffold": "Reference harness transport feeding the connect reply; allocate MqttConnect on the heap. Fuzzer owns the reply packet's type nibble and body; for v5 include the property-length varint."
+  },
+  {
+   "site": "MqttClient_Auth",
+   "why": "v5-only AUTH path gives &auth packet_obj to WaitType with wait_type AUTH. DecodePacket's AUTH/other cases assign protocol_level and decode props into the object; a mismatched packet type overflows the auth struct the same way.",
+   "route": "Build with WOLFMQTT_V5, Connect -> MqttClient_Auth(client, MqttAuth*). Fuzz reply sends a non-AUTH type.",
+   "variant": "WOLFMQTT_V5 AUTH exchange",
+   "scaffold": "Mock transport; compile v5; heap-allocate MqttAuth. Fuzzer owns reply type, remaining length and v5 property bytes."
+  },
+  {
+   "site": "MqttClient_HandlePacket",
+   "why": "In the PUBLISH_* case it declares a stack MqttPublishResp and passes it to DecodePacket, but packet_type is taken from the wire; if the real packet is PUBLISH or SUBACK the decode treats the resp object as a larger struct and MqttDecode_* writes beyond it. Same unchecked wire-type assumption, reachable via WaitType's READ state.",
+   "route": "Any WaitType caller (Unsubscribe/Subscribe/Publish) where *mms_stat reaches MQTT_MSG_READ and HandlePacket is dispatched with a wire packet_type differing from the handler's assumed struct.",
+   "variant": "same as PoC, but exercising the HandlePacket PUBLISH-REC/REL dispatch branch",
+   "scaffold": "Reference harness; drive a publish/subscribe op whose reply first decodes to a PUBREC/PUBREL so the READ->HandlePacket path runs. Fuzzer owns the reply type and packet_id."
+  }
+ ]
+}

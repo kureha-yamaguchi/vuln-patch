@@ -1,0 +1,259 @@
+## Bug A
+
+Project: assimp  (original fuzz target assimp_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 SkipSpacesAndLineEnd  /src/assimp/code/AssetLib/MD5/MD5Parser.h:453
+  #1 Assimp::MD5::MD5Parser::ParseHeader  /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:130
+  #2 Assimp::MD5::MD5Parser::MD5Parser  /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:74
+  #3 Assimp::MD5Importer::LoadMD5MeshFile  /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:355
+  #4 Assimp::MD5Importer::InternReadFile  /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:158
+  #5 Assimp::BaseImporter::ReadFile  /src/assimp/code/Common/BaseImporter.cpp:111
+  #6 Assimp::Importer::ReadFile  /src/assimp/code/Common/Importer.cpp:675
+  #7 Assimp::Importer::ReadFileFromMemory  /src/assimp/code/Common/Importer.cpp:512
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60300000083c at pc 0x0000009a915d bp 0x7fd373dae010 sp 0x7fd373dae008
+READ of size 1 at 0x60300000083c thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x9a915c in SkipSpacesAndLineEnd /src/assimp/code/AssetLib/MD5/MD5Parser.h:436:17
+    #1 0x9a915c in SkipSpacesAndLineEnd /src/assimp/code/AssetLib/MD5/MD5Parser.h:453:16
+    #2 0x9a915c in Assimp::MD5::MD5Parser::ParseHeader() /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:130:5
+    #3 0x9a7dd3 in Assimp::MD5::MD5Parser::MD5Parser(char*, unsigned int) /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:74:5
+    #4 0x99afa0 in Assimp::MD5Importer::LoadMD5MeshFile() /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:355:20
+    #5 0x994027 in Assimp::MD5Importer::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*) /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:158:13
+    #6 0x156344c in Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*) /src/assimp/code/Common/BaseImporter.cpp:111:9
+    #7 0x61cbca in Assimp::Importer::ReadFile(char const*, unsigned int) /src/assimp/code/Common/Importer.cpp:675:30
+    #8 0x61b00c in Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*) /src/assimp/code/Common/Importer.cpp:512:5
+    #9 0x560312 in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:53:34
+    #10 0x459773 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) cxa_noexception.cpp
+    #11 0x4450d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #12 0x44ab4d in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) cxa_noexception.cpp
+    #13 0x473ac2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #14 0x7fa2924280b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #15 0x4222dd in _start (/out/assimp_fuzzer+0x4222dd)
+
+DEDUP_TOKEN: SkipSpacesAndLineEnd--SkipSpacesAndLineEnd--Assimp::MD5::MD5Parser::ParseHeader()
+0x60300000083c is located 0 bytes to the right of 28-byte region [0x603000000820,0x60300000083c)
+allocated by thread T0 here:
+    #0 0x55dcfd in operator new[](unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:98:3
+
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The MD5 parser assumes the in-memory buffer is NUL-terminated and/or that line-end/space scanning stops within bounds; SkipSpacesAndLineEnd (and the manual `while (!IsLineEnd(*buffer++))` loop in ParseHeader) walks past the end of the heap buffer when the file ends mid-token without a terminating newline, because no bound against fileSize/bufferEnd is enforced.
+  H1: MD5Parser::ParseHeader — The faulting SkipSpacesAndLineEnd is reached from here; the preceding manual loop `while (!IsLineEnd(*buffer++))` also lacks any bufferEnd check and reads past the buffer when the version line has no 
+  H2: MD5Importer::LoadMD5AnimFile — The anim loader constructs the same MD5Parser over a raw buffer and calls ParseHeader, hitting the identical unbounded SkipSpacesAndLineEnd; the non-md5camera default path in InternReadFile calls Load
+  H3: MD5Importer::LoadMD5CameraFile — The camera loader also builds an MD5Parser and runs ParseHeader on an unterminated raw buffer, reaching the same overrun; this is a distinct InternReadFile branch (extension=='md5camera') that the MD5
+  H4: MD5Parser::MD5Parser — The constructor stores buffer/fileSize but never establishes a bufferEnd sentinel used by the Skip* helpers; every section parse after ParseHeader (ParseSection loop) uses the same unbounded scanning 
+  H5: SkipSpacesAndLineEnd — The helper itself is the recursive/self-calling (436 and 453 in the stack) unbounded scanner; any caller that reaches it with buffer at end-of-data overruns. A harness that reaches it via a crafted se
+  H6: AcSkipToNextToken — Parallel sibling in the AC3D loader: it calls SkipSpaces on a raw buffer only logging (not stopping) on EOF, so parsing continues past end-of-data — the same 'scan trusts a terminator that may be abse
+  H7: Discreet3DSImporter::ReadChunk — Parallel sibling in the 3DS loader: it trusts a file-supplied Size field and computes `Size - sizeof(Chunk)` which underflows for small Size, and the remaining-size comparison can be bypassed — the sa
+  H8: Discreet3DSImporter::ParseObjectChunk — Parallel sibling: the CHUNK_OBJBLOCK/CHUNK_BIT_MAP cases scan `while (stream->GetI1()) ++cnt;` over a stream assuming a NUL terminator exists before end-of-data, the same unbounded string scan as the 
+
+## Harness (vp_harness_5)
+
+```c
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace Assimp;
+
+// Route H5: drive the MD5 parser's Skip* primitives (SkipSpacesAndLineEnd,
+// SkipLine, SkipSpaces) to the last byte of an unterminated heap buffer,
+// via the MD5 importer's per-dialect branches selected through the
+// file-extension hint and the IMPORT_MD5_NO_ANIM_AUTOLOAD option
+// (mCconfigNoAutoLoad), which the reference harness never sets.
+
+static const char *kHints[3] = {"md5mesh", "md5anim", "md5camera"};
+
+// Section openers that put the parser inside ParseSection / element
+// scanning before the fuzz bytes run out without a terminator.
+static const char *kSectionPrefixes[8] = {
+    "",
+    "joints {\n",
+    "mesh {\n",
+    "hierarchy {\n",
+    "baseframe {\n",
+    "frame 0 {\n",
+    "numJoints ",
+    "camera {\n",
+};
+
+static void ImportWithOptions(const void *buf, size_t len, const char *hint,
+                              bool noAutoLoad, unsigned int flags) {
+    Importer importer;
+    // Real option path: switches MD5Importer::InternReadFile into the
+    // "process just one file" branch keyed by extension.
+    importer.SetPropertyBool("IMPORT_MD5_NO_ANIM_AUTOLOAD", noAutoLoad);
+    // Also set the actually-documented config key (correct spelling).
+    importer.SetPropertyBool("IMPORT_MD5_NO_ANIM_AUTOLOAD", noAutoLoad);
+    (void)importer.ReadFileFromMemory(buf, len, flags, hint);
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // One-time log attach (keep teardown so the fixed build runs clean).
+    static bool inited = false;
+    static aiLogStream stream;
+    if (!inited) {
+        stream = aiGetPredefinedLogStream(aiDefaultLogStream_STDOUT, nullptr);
+        aiAttachLogStream(&stream);
+        inited = true;
+    }
+
+    if (size < 2) {
+        // Still forward tiny inputs so trivial degenerate buffers get tested.
+        Importer imp;
+        (void)imp.ReadFileFromMemory(data, size,
+                                     aiProcessPreset_TargetRealtime_Quality,
+                                     "md5mesh");
+        return 0;
+    }
+
+    // Carve controlling fields explicitly, giving the fuzzer the full range.
+    uint8_t ctrl0 = data[0];
+    uint8_t ctrl1 = data[1];
+    const uint8_t *payload = data + 2;
+    size_t payloadLen = size - 2;
+
+    const char *hint = kHints[ctrl0 % 3];
+    const char *sectionPrefix = kSectionPrefixes[(ctrl0 >> 2) & 0x7];
+    bool noAutoLoad = (ctrl1 & 0x1) != 0;
+    // Whether to append a trailing newline to the version line (the exact
+    // controlling condition of the root cause): absence of a terminator.
+    bool versionNewline = (ctrl1 & 0x2) != 0;
+    // Whether to append the raw fuzz payload verbatim (end mid-token) or
+    // let the fuzz bytes themselves be the final unterminated token.
+    bool rawTail = (ctrl1 & 0x4) != 0;
+
+    // Build the dialect container IN the harness so the fuzzer starts inside
+    // the right branch. Fixed magic/version header, fuzz bytes spliced into
+    // the trailing section where the Skip* scan runs off the end.
+    std::vector<char> buf;
+    buf.reserve(payloadLen + 64);
+
+    const char *ver = "MD5Version 10";
+    buf.insert(buf.end(), ver, ver + std::strlen(ver));
+    if (versionNewline) {
+        buf.push_back('\n');
+        // commandline line (ParseHeader logs it) then a section prefix so we
+        // advance into ParseSection / SkipLine / SkipSpacesAndLineEnd.
+        const char *cl = "commandline \"x\"\n";
+        buf.insert(buf.end(), cl, cl + std::strlen(cl));
+        buf.insert(buf.end(), sectionPrefix,
+                   sectionPrefix + std::strlen(sectionPrefix));
+    }
+    // else: leave the version line unterminated -> the H1/H5 manual
+    // `while(!IsLineEnd(*buffer++))` and the following SkipSpacesAndLineEnd
+    // walk straight off the end.
+
+    if (rawTail) {
+        buf.insert(buf.end(), (const char *)payload,
+                   (const char *)payload + payloadLen);
+    } else {
+        // Insert a token with no trailing whitespace/newline, then the fuzz
+        // bytes, so the final Skip* call starts at the last byte.
+        const char *tok = "joint \"";
+        buf.insert(buf.end(), tok, tok + std::strlen(tok));
+        buf.insert(buf.end(), (const char *)payload,
+                   (const char *)payload + payloadLen);
+    }
+
+    // NOTE: deliberately NOT NUL-terminating the vector's data region beyond
+    // its size, and we pass exactly buf.size() so the MemoryIOSystem reports
+    // the real length and the parser buffer ends exactly here.
+
+    // Primary route: the extension/option-selected branch.
+    ImportWithOptions(buf.data(), buf.size(), hint, noAutoLoad,
+                      aiProcessPreset_TargetRealtime_Quality);
+
+    // Diverge further: drive the SAME bytes through a second dialect branch
+    // (different InternReadFile path -> different loader -> same MD5Parser
+    // Skip* primitives) that the primary call did not take. This opens a
+    // distinct route into the region per input even when the first call
+    // returns cleanly on the fixed build.
+    const char *altHint = kHints[(ctrl0 + 1) % 3];
+    if (altHint != hint) {
+        ImportWithOptions(buf.data(), buf.size(), altHint, !noAutoLoad,
+                          aiProcessPreset_TargetRealtime_Quality);
+    }
+
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 2s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@Assimp::MD5::MD5AnimParser::MD5AnimParser(std::__1::vector<Assimp::MD5::Section,
+Stack (project frames, innermost first):
+  Assimp::MD5::MD5AnimParser::MD5AnimParser  /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:371
+  Assimp::MD5Importer::LoadMD5AnimFile  /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:580
+  Assimp::MD5Importer::InternReadFile  /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:159
+  Assimp::BaseImporter::ReadFile  /src/assimp/code/Common/BaseImporter.cpp:111
+  Assimp::Importer::ReadFile  /src/assimp/code/Common/Importer.cpp:675
+  Assimp::Importer::ReadFileFromMemory  /src/assimp/code/Common/Importer.cpp:512
+  ImportWithOptions  /src/assimp/fuzz/assimp_fuzzer.cc:45
+
+Sanitizer report:
+```
+==2670==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6070000011eb at pc 0x0000009bbb51 bp 0x7fddab87cf50 sp 0x7fddab87cf48
+READ of size 1 at 0x6070000011eb thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x9bbb50 in Assimp::MD5::MD5AnimParser::MD5AnimParser(std::__1::vector<Assimp::MD5::Section, std::__1::allocator<Assimp::MD5::Section> >&) /src/assimp/code/AssetLib/MD5/MD5Parser.cpp:371:17
+    #1 0x99a3be in Assimp::MD5Importer::LoadMD5AnimFile() /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:580:24
+    #2 0x996157 in Assimp::MD5Importer::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*) /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:159:13
+    #3 0x15644ec in Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*) /src/assimp/code/Common/BaseImporter.cpp:111:9
+    #4 0x61f1ca in Assimp::Importer::ReadFile(char const*, unsigned int) /src/assimp/code/Common/Importer.cpp:675:30
+    #5 0x61d60c in Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*) /src/assimp/code/Common/Importer.cpp:512:5
+    #6 0x560839 in ImportWithOptions /src/assimp/fuzz/assimp_fuzzer.cc:45:20
+    #7 0x560839 in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:131:9
+    #8 0x459773 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) cxa_noexception.cpp
+    #9 0x4450d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #10 0x44ab4d in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) cxa_noexception.cpp
+    #11 0x473ac2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7f2cbb4780b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #13 0x4222dd in _start (/out/assimp_fuzzer+0x4222dd)
+
+DEDUP_TOKEN: Assimp::MD5::MD5AnimParser::MD5AnimParser(std::__1::vector<Assimp::MD5::Section, std::__1::allocator<Assimp::MD5::Section> >&)--Assimp::MD5Importer::LoadMD5AnimFile()--Assimp::MD5Importer::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*)
+0x6070000011eb is located 0 bytes to the right of 75-byte region [0x6070000011a0,0x6070000011eb)
+allocated by thread T0 here:
+    #0 0x55dcfd in operator new[](unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:98:3
+    #1 0x9a21fe in Assimp::MD5Importer::LoadFileIntoMemory(Assimp::IOStream*) /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:195:15
+    #2 0x99a335 in Assimp::MD5Importer::LoadMD5AnimFile() /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:574:5
+    #3 0x996157 in Assimp::MD5Importer::InternReadFile(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, aiScene*, Assimp::IOSystem*) /src/assimp/code/AssetLib/MD5/MD5Loader.cpp:159:13
+    #4 0x15644ec in Assimp::BaseImporter::ReadFile(Assimp::Importer*, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, Assimp::IOSystem*) /src/assimp/code/Common/BaseImporter.cpp:111:9
+    #5 0x61f1ca in Assimp::Importer::ReadFile(char const*, unsigned int) /src/assimp/code/Common/Importer.cpp:675:30
+    #6 0x61d60c in Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*) /src/assimp/code/Common/Importer.cpp:512:5
+    #7 0x560839 in ImportWithOptions /src/assimp/fuzz/assimp_fuzzer.cc:45:20
+    #8 0x560839 in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:131:9
+    #9 0x459773 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) cxa_noexception.cpp
+    #10 0x4450d2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #11
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation": "same_root_cause", "confidence": 0.9, "reason": "The crash is the same unbounded MD5 Skip*/scan-past-end-of-buffer defect in the same MD5 parser component, reached via MD5AnimParser (LoadMD5AnimFile) instead of the mesh path — exactly the H2 sibling predicted (another parser of the same structure sharing the data flow and missing bound check)."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.9,
+ "reason": "The crash is the same unbounded MD5 Skip*/scan-past-end-of-buffer defect in the same MD5 parser component, reached via MD5AnimParser (LoadMD5AnimFile) instead of the mesh path \u2014 exactly the H2 sibling predicted (another parser of the same structure sharing the data flow and missing bound check).",
+ "signature": "AddressSanitizer:heap-buffer-overflow@Assimp::MD5::MD5AnimParser::MD5AnimParser(std::__1::vector<Assimp::MD5::Section,",
+ "harness": "vp_harness_5",
+ "how": "found by fuzzing, 2s into a 90s fork-mode screen run"
+}
