@@ -57,23 +57,51 @@ _load_dotenv()
 
 
 # --- LLM ------------------------------------------------------------------
-# Backend precedence: Azure OpenAI (if AZURE_OPENAI_API_KEY is set) >
-# OpenAI direct (if OPENAI_API_KEY is set) > local Ollama/LM-Studio server.
+# Backend selection. LLM_BACKEND picks explicitly ('openai' | 'anthropic' |
+# 'azure' | 'local'). When unset, the first backend with a key wins, in this
+# order: OpenAI direct > Anthropic > Azure OpenAI > local Ollama/LM-Studio
+# server. (OpenAI first since 2026-10-29: the project's default key.)
 # LOCAL_LLM_MODEL can override the model in all modes; --model on the CLI
 # overrides it further at runtime.
+_ANTHROPIC_KEY = os.getenv('ANTHROPIC_API_KEY')
 _AZURE_KEY  = os.getenv('AZURE_OPENAI_API_KEY')
 _OPENAI_KEY = os.getenv('OPENAI_API_KEY')
+_BACKEND = (os.getenv('LLM_BACKEND') or '').strip().lower()
+if not _BACKEND:
+    _BACKEND = ('openai' if _OPENAI_KEY else 'anthropic' if _ANTHROPIC_KEY
+                else 'azure' if _AZURE_KEY else 'local')
+if _BACKEND not in ('openai', 'anthropic', 'azure', 'local'):
+    raise ValueError(f'LLM_BACKEND={_BACKEND!r}; expected openai|anthropic|azure|local')
+LLM_BACKEND = _BACKEND
+# Default OpenAI model: the newest GA GPT-5 line this key can see
+# (2026-10-29: gpt-5.5). Reasoning-model request shape (effort, no sampling).
+OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'gpt-5.5')
+
+# Anthropic (Claude) backend. Put the key in the repo-root `.env` as
+# ANTHROPIC_API_KEY=sk-ant-... (gitignored; loaded by _load_dotenv above).
+# Thinking is always on for the current Claude models; depth is steered by
+# ANTHROPIC_EFFORT ('low' | 'medium' | 'high' | 'xhigh' | 'max').
+USE_ANTHROPIC     = _BACKEND == 'anthropic' and bool(_ANTHROPIC_KEY)
+ANTHROPIC_API_KEY = _ANTHROPIC_KEY
+ANTHROPIC_MODEL   = os.getenv('ANTHROPIC_MODEL', 'claude-opus-5-5')
+ANTHROPIC_EFFORT  = os.getenv('ANTHROPIC_EFFORT', 'high')
 
 # Azure-specific settings. Only meaningful when AZURE_OPENAI_API_KEY is set.
 # On Azure the request's `model` field carries the *deployment* name, which
 # frequently (but not always) matches the underlying model name.
-USE_AZURE              = bool(_AZURE_KEY)
+USE_AZURE              = _BACKEND == 'azure' and bool(_AZURE_KEY)
 AZURE_OPENAI_API_KEY     = _AZURE_KEY
 AZURE_OPENAI_ENDPOINT    = os.getenv('AZURE_OPENAI_ENDPOINT', 'https://vuln-patch-resource.cognitiveservices.azure.com/')
 AZURE_OPENAI_API_VERSION = os.getenv('AZURE_OPENAI_API_VERSION', '2024-12-01-preview')
 AZURE_OPENAI_DEPLOYMENT  = os.getenv('AZURE_OPENAI_DEPLOYMENT', 'gpt-5.4')
 
-if USE_AZURE:
+if USE_ANTHROPIC:
+    # The shared names are populated so call sites keep working unchanged;
+    # HarnessGenerator constructs an anthropic.Anthropic client from them.
+    LOCAL_LLM_BASE_URL = None
+    LOCAL_LLM_API_KEY  = _ANTHROPIC_KEY
+    LOCAL_LLM_MODEL    = os.getenv('LOCAL_LLM_MODEL', ANTHROPIC_MODEL)
+elif USE_AZURE:
     # base_url/api_key are unused for Azure (the AzureOpenAI client takes
     # azure_endpoint + api_version instead) but we populate the shared names
     # so the rest of the pipeline keeps working unchanged.
@@ -82,14 +110,13 @@ if USE_AZURE:
     # The "model" here is the Azure deployment name. LOCAL_LLM_MODEL still
     # wins if explicitly set, so --model continues to work.
     LOCAL_LLM_MODEL    = os.getenv('LOCAL_LLM_MODEL', AZURE_OPENAI_DEPLOYMENT)
-elif _OPENAI_KEY:
+elif _BACKEND == 'openai' and _OPENAI_KEY:
     LOCAL_LLM_BASE_URL = None                                    # SDK default → api.openai.com
     LOCAL_LLM_API_KEY  = _OPENAI_KEY
-    # Default to a current OpenAI coding/reasoning model. Override with
-    # LOCAL_LLM_MODEL or --model. Pin a dated snapshot in production for
-    # reproducibility (model prompting behaviour can change between
+    # Override with OPENAI_MODEL, LOCAL_LLM_MODEL or --model. Pin a dated
+    # snapshot for reproducibility (prompting behaviour can change between
     # snapshots).
-    LOCAL_LLM_MODEL    = os.getenv('LOCAL_LLM_MODEL', 'gpt-5')
+    LOCAL_LLM_MODEL    = os.getenv('LOCAL_LLM_MODEL', OPENAI_MODEL)
 else:
     LOCAL_LLM_BASE_URL = os.getenv('LOCAL_LLM_BASE_URL', 'http://localhost:8000/v1')
     LOCAL_LLM_API_KEY  = os.getenv('LOCAL_LLM_API_KEY', 'not-needed')

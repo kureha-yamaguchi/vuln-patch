@@ -1,6 +1,9 @@
 """Call an LLM to produce a fuzzing harness from a chat-completion prompt.
 
-Supports four backends, selected automatically from the environment:
+Supports five backends, selected automatically from the environment:
+  - Anthropic (Claude) — set ANTHROPIC_API_KEY (repo-root .env). Uses the
+    official `anthropic` SDK's Messages API, streaming, with the request
+    `effort` taken from ANTHROPIC_EFFORT. Takes precedence over all others.
   - Azure OpenAI — set AZURE_OPENAI_API_KEY + AZURE_OPENAI_ENDPOINT +
     AZURE_OPENAI_DEPLOYMENT; uses the AzureOpenAI client with an api
     version. Takes precedence over the others.
@@ -25,11 +28,24 @@ that drop; by default we stream only for reasoning models.
 """
 from typing import List, Dict, Optional
 
+import anthropic
 import httpx
 import openai
 from openai import AzureOpenAI
 
 import config
+
+# Server-side refusal fallback for the Claude backend: on a safety-classifier
+# decline the API re-runs the request on a fallback model inside the same call
+# instead of returning an empty turn. Harness prompts are full of sanitizer
+# reports and exploit-adjacent vocabulary, so this matters here.
+_ANTHROPIC_BETAS = ['server-side-fallback-2026-07-01']
+
+
+class LLMRefusal(RuntimeError):
+    """The model (and the server-side fallback) declined the request on
+    safety grounds. Distinct from transport errors so a campaign can count
+    it, re-steer, and carry on instead of dying with the case."""
 
 
 # OpenAI reasoning models reject `temperature`/`top_p` (only the default
@@ -37,7 +53,7 @@ import config
 # name prefix so the same code path serves gpt-4o and gpt-5 alike. The
 # check is intentionally permissive — an unknown model is treated as a
 # standard sampling model, matching prior behaviour.
-_REASONING_PREFIXES = ('gpt-5', 'o1', 'o3', 'o4', 'gpt-oss')
+_REASONING_PREFIXES = ('gpt-5', 'gpt-6', 'o1', 'o3', 'o4', 'gpt-oss')
 
 
 def _is_reasoning_model(model: str) -> bool:
@@ -61,6 +77,20 @@ def _record_usage(model: str, usage) -> None:
         model or 'unknown',
         {'prompt_tokens': 0, 'cached_prompt_tokens': 0,
          'completion_tokens': 0, 'total_tokens': 0, 'calls': 0})
+    if hasattr(usage, 'input_tokens'):
+        # Anthropic Messages usage: input_tokens excludes cache reads and
+        # cache writes, which are reported separately. Fold them back in so
+        # prompt_tokens means the same thing on every backend.
+        cached = int(getattr(usage, 'cache_read_input_tokens', 0) or 0)
+        written = int(getattr(usage, 'cache_creation_input_tokens', 0) or 0)
+        prompt = int(getattr(usage, 'input_tokens', 0) or 0) + cached + written
+        completion = int(getattr(usage, 'output_tokens', 0) or 0)
+        slot['prompt_tokens'] += prompt
+        slot['cached_prompt_tokens'] += cached
+        slot['completion_tokens'] += completion
+        slot['total_tokens'] += prompt + completion
+        slot['calls'] += 1
+        return
     slot['prompt_tokens'] += int(getattr(usage, 'prompt_tokens', 0) or 0)
     # How much of that input the provider served from its prompt cache.
     # `prompt_tokens` counts cached tokens at full count, so without this the
@@ -161,12 +191,19 @@ class HarnessGenerator:
                  azure_api_version: str = config.AZURE_OPENAI_API_VERSION,
                  timeout: float = config.LLM_TIMEOUT_SECONDS,
                  max_retries: int = config.LLM_MAX_RETRIES,
-                 stream: str = config.LLM_STREAM):
+                 stream: str = config.LLM_STREAM,
+                 use_anthropic: bool = config.USE_ANTHROPIC,
+                 effort: str = config.ANTHROPIC_EFFORT):
         # Generous timeout + retries: reasoning models can be slow to
         # respond, and proxies may drop idle connections mid-call. Both
         # the OpenAI and AzureOpenAI clients accept these and the SDK
         # retries connection errors and 5xx/429 automatically.
-        if use_azure:
+        self.use_anthropic = use_anthropic
+        self.effort = effort
+        if use_anthropic:
+            self._client = anthropic.Anthropic(
+                api_key=api_key, timeout=timeout, max_retries=max_retries)
+        elif use_azure:
             # Azure OpenAI: the SDK needs azure_endpoint + api_version, and
             # the request's `model` field is the *deployment* name.
             self._client = AzureOpenAI(
@@ -212,6 +249,8 @@ class HarnessGenerator:
         """Send the chat-completion request and return the assistant's
         textual response. Streams the response when self._stream is set
         (see config.LLM_STREAM)."""
+        if self.use_anthropic:
+            return self._generate_anthropic(messages)
         params: dict = {
             'messages': messages,
             'model': self.model,
@@ -260,5 +299,44 @@ class HarnessGenerator:
             if close is not None:
                 close()
         out = ''.join(chunks)
+        _record_llm_call(self.model, messages, out)
+        return out
+
+    def _generate_anthropic(self, messages: List[Dict[str, str]]) -> str:
+        """Claude backend. The pipeline builds OpenAI-style chat messages
+        (role system/user/assistant); the Messages API takes the system
+        text as a top-level field and the rest as turns. Always streams:
+        a harness plus its thinking can run long, and streaming avoids
+        the request timeout. Thinking is on by default on current Claude
+        models and is steered with `effort` rather than a token budget."""
+        system_parts = [m['content'] for m in messages
+                        if m.get('role') == 'system' and m.get('content')]
+        turns = [{'role': m['role'], 'content': m['content']}
+                 for m in messages if m.get('role') in ('user', 'assistant')]
+        params: dict = {
+            'model': self.model,
+            'max_tokens': self.max_completion_tokens or 16384,
+            'messages': turns,
+            'betas': _ANTHROPIC_BETAS,
+            'fallbacks': 'default',
+        }
+        if system_parts:
+            params['system'] = '\n\n'.join(system_parts)
+        if self.effort:
+            params['output_config'] = {'effort': self.effort}
+        with self._client.beta.messages.stream(**params) as stream:
+            result = stream.get_final_message()
+        _record_usage(self.model, getattr(result, 'usage', None))
+        if result.stop_reason == 'refusal':
+            details = getattr(result, 'stop_details', None)
+            category = getattr(details, 'category', None)
+            raise LLMRefusal(
+                f'LLM refused the request (category={category!r}); '
+                'the server-side fallback also declined')
+        out = ''.join(block.text for block in result.content
+                      if getattr(block, 'type', None) == 'text')
+        if result.stop_reason == 'max_tokens':
+            print(f'  warning: LLM output hit max_tokens='
+                  f'{params["max_tokens"]}; harness may be truncated')
         _record_llm_call(self.model, messages, out)
         return out
