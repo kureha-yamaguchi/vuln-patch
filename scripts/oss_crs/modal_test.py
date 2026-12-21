@@ -36,7 +36,8 @@ APP_NAME = "vp-oss-crs-demo"
 # What the CRS image builds need from the repo (see the .dockerignore files).
 SHIP = ["src/config.py", "src/llm.py", "src/variant.py", "src/oss_fuzz",
         "oss-crs", "pyproject.toml"]
-SECRET_KEYS = ("ANTHROPIC_API_KEY", "LLM_BACKEND", "ANTHROPIC_MODEL", "ANTHROPIC_EFFORT")
+SECRET_KEYS = ("ANTHROPIC_API_KEY", "LLM_BACKEND", "ANTHROPIC_MODEL", "ANTHROPIC_EFFORT",
+               "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_REASONING_EFFORT")
 
 
 def dotenv(path: str) -> dict:
@@ -55,7 +56,7 @@ def dotenv(path: str) -> dict:
     return env
 
 
-def repo_tar() -> bytes:
+def repo_tar(repo: str = REPO) -> bytes:
     buf = io.BytesIO()
 
     def keep(ti: tarfile.TarInfo):
@@ -67,8 +68,10 @@ def repo_tar() -> bytes:
         return ti
 
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for rel in SHIP:
-            tar.add(os.path.join(REPO, rel), arcname=rel, filter=keep)
+        for rel in SHIP + ["registry"]:
+            if rel == "registry" and not os.path.isdir(os.path.join(repo, rel)):
+                continue  # only the standalone package carries registry/<name>.yaml
+            tar.add(os.path.join(repo, rel), arcname=rel, filter=keep)
     return buf.getvalue()
 
 
@@ -107,6 +110,14 @@ def main() -> int:
     ap.add_argument("--out-dir", default=os.path.join(HERE, "runs", time.strftime("%Y%m%d_%H%M%S")))
     ap.add_argument("--keep", action="store_true", help="do not terminate the sandbox at the end")
     ap.add_argument("--skip-reproduce", action="store_true")
+    ap.add_argument("--registry", action="store_true",
+                    help="drop `source` from the compose entry and add the package's "
+                         "registry/<name>.yaml to the oss-crs checkout, so oss-crs "
+                         "clones the CRS from GitHub at the pinned tag (needs --repo "
+                         "pointing at a pushed crs-vuln-patch-variant checkout)")
+    ap.add_argument("--repo", default=REPO,
+                    help="repository root to ship as the CRS source (default: this repo; "
+                         "pass the standalone crs-vuln-patch-variant checkout to test the package)")
     args = ap.parse_args()
 
     env = dotenv(os.path.join(REPO, ".env"))
@@ -120,6 +131,7 @@ def main() -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     log_path = os.path.join(args.out_dir, "sandbox.log")
     print(f"out dir: {args.out_dir}")
+    print(f"crs source: {os.path.abspath(args.repo)}  backend: {secret_env.get('LLM_BACKEND')}")
 
     app = modal.App.lookup(APP_NAME, create_if_missing=True)
     t0 = time.time()
@@ -141,13 +153,14 @@ def main() -> int:
     try:
         tar_local = os.path.join(args.out_dir, "vuln-patch.tar.gz")
         with open(tar_local, "wb") as fh:
-            fh.write(repo_tar())
+            fh.write(repo_tar(os.path.abspath(args.repo)))
         sb.filesystem.copy_from_local(tar_local, "/root/vuln-patch.tar.gz")
         sb.filesystem.copy_from_local(os.path.join(HERE, "sandbox_test.sh"), "/root/sandbox_test.sh")
         if args.pov:
             sb.filesystem.copy_from_local(args.pov, "/root/pov.bin")
 
         cmd = ([f"ARVO_CASE={args.arvo_case}"] if args.arvo_case else []) + \
+              (["REGISTRY_MODE=1"] if args.registry else []) + \
               ["bash", "/root/sandbox_test.sh", args.target, str(args.run_timeout),
                "/root/pov.bin" if args.pov else "-",
                "0" if args.skip_reproduce else "1"]

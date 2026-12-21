@@ -28,6 +28,13 @@ ls /root/vuln-patch /root/vuln-patch/oss-crs
 step "clone ossf/oss-crs and google/oss-fuzz (shallow)"
 git clone -q --depth 1 https://github.com/ossf/oss-crs.git
 (cd oss-crs && git log -1 --format='oss-crs %h %cd')
+if [ "${REGISTRY_MODE:-0}" = 1 ]; then
+    # Registry resolution: the compose entry carries no `source`, so oss-crs
+    # must look up registry/<name>.yaml (copied here as it would be after the
+    # upstream PR merges) and clone the GitHub repo at the pinned tag itself.
+    cp /root/vuln-patch/registry/crs-vuln-patch-variant.yaml oss-crs/registry/
+    log "registry entry:"; cat oss-crs/registry/crs-vuln-patch-variant.yaml
+fi
 git clone -q --depth=1 --filter=blob:none --no-checkout https://github.com/google/oss-fuzz.git
 (cd oss-fuzz && git sparse-checkout init --cone && git sparse-checkout set projects/muparser projects/libxml2 && git checkout && git log -1 --format='oss-fuzz %h %cd')
 
@@ -87,9 +94,21 @@ log "pov: $(stat -c %s "$POV") bytes, sha256 $(sha256sum "$POV" | cut -c1-16)"
 
 step "compose file"
 sed -e "s|/path/to/vuln-patch|/root/vuln-patch|" \
+    -e "s|/path/to/crs-vuln-patch-variant|/root/vuln-patch|" \
     -e "s|VP_RUN_TIMEOUT: \"3600\"|VP_RUN_TIMEOUT: \"$RUN_TIMEOUT\"|" \
     /root/vuln-patch/oss-crs/crs-compose.yaml > "$W/crs-compose.yaml"
-grep -v '^\s*#' "$W/crs-compose.yaml" | grep -v '^\s*$' | sed 's/sk-ant[^"]*/<redacted>/'
+if [ "${LLM_BACKEND:-anthropic}" = "openai" ]; then
+    # Drive the CRS through the OpenAI backend (the compose template defaults
+    # to Anthropic). ANTHROPIC_API_KEY stays set: crs.yaml lists it in
+    # required_envs and the key is only read when the backend is anthropic.
+    sed -i -e "s|LLM_BACKEND: anthropic|LLM_BACKEND: openai|" \
+        -e "s|^    # ANTHROPIC_MODEL: .*|    OPENAI_API_KEY: \"\${OPENAI_API_KEY}\"\n    OPENAI_MODEL: \"${OPENAI_MODEL:-gpt-5.5}\"\n    OPENAI_REASONING_EFFORT: \"${OPENAI_REASONING_EFFORT:-high}\"|" \
+        "$W/crs-compose.yaml"
+fi
+if [ "${REGISTRY_MODE:-0}" = 1 ]; then
+    sed -i -e '/^  source:$/d' -e '/^    local_path: /d' "$W/crs-compose.yaml"
+fi
+grep -v '^\s*#' "$W/crs-compose.yaml" | grep -v '^\s*$' | sed -e 's/sk-ant[^"]*/<redacted>/' -e 's/sk-[a-zA-Z0-9_-]*/<redacted>/'
 
 cd "$W/oss-crs"
 export OSS_CRS_NONINTERACTIVE=1
@@ -99,6 +118,14 @@ step "oss-crs prepare"
 TS=$(date +%s)
 uv run oss-crs prepare --compose-file "$W/crs-compose.yaml"; RC=$?
 log "prepare rc=$RC in $(( $(date +%s) - TS ))s"; [ $RC -ne 0 ] && exit 10
+if [ "${REGISTRY_MODE:-0}" = 1 ]; then
+    step "CRS source resolved from the registry"
+    for d in $(find / -maxdepth 8 -type d -path '*/crs_src/crs-vuln-patch-variant' 2>/dev/null); do
+        log "clone: $d"; git -C "$d" remote get-url origin; git -C "$d" log -1 --format='HEAD %H %cd %s'
+        git -C "$d" describe --tags --exact-match 2>/dev/null || git -C "$d" status -sb | head -1
+        ls "$d"
+    done
+fi
 
 step "oss-crs build-target"
 TS=$(date +%s)
