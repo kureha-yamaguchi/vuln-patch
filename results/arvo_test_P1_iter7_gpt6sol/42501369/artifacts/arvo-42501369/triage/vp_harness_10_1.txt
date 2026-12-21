@@ -1,0 +1,351 @@
+## Bug A
+
+Project: mruby  (original fuzz target mruby_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 mrb_vm_exec  /src/mruby/src/vm.c:1468
+  #1 mrb_vm_run  /src/mruby/src/vm.c:1040
+  #2 mrb_top_run /src/mruby/src/vm.c
+  #3 mrb_load_exec  /src/mruby/mrbgems/mruby-compiler/core/parse.y:6868
+  #4 mrb_load_nstring_cxt  /src/mruby/mrbgems/mruby-compiler/core/parse.y:6939
+  #5 mrb_load_string_cxt  /src/mruby/mrbgems/mruby-compiler/core/parse.y:6951
+  #6 mrb_load_string  /src/mruby/mrbgems/mruby-compiler/core/parse.y:6957
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x603000007118 at pc 0x0000005ec1ed bp 0x7f20b5727af0 sp 0x7f20b5727ae8
+READ of size 4 at 0x603000007118 thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x5ec1ec in mrb_vm_exec /src/mruby/src/vm.c:1468:11
+    #1 0x5cbaa1 in mrb_vm_run /src/mruby/src/vm.c:1040:12
+    #2 0x5c9a43 in mrb_top_run /src/mruby/src/vm.c
+    #3 0x584413 in mrb_load_exec /src/mruby/mrbgems/mruby-compiler/core/parse.y:6868:7
+    #4 0x584dad in mrb_load_nstring_cxt /src/mruby/mrbgems/mruby-compiler/core/parse.y:6939:10
+    #5 0x584e33 in mrb_load_string_cxt /src/mruby/mrbgems/mruby-compiler/core/parse.y:6951:10
+    #6 0x584e62 in mrb_load_string /src/mruby/mrbgems/mruby-compiler/core/parse.y:6957:10
+    #7 0x5572b1 in LLVMFuzzerTestOneInput /src/mruby/oss-fuzz/mruby_fuzzer.c:14:5
+    #8 0x4591f3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #9 0x444762 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #10 0x44a49e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #11 0x4740a2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7f104bf4283f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #13 0x41f778 in _start (/out/mruby_fuzzer+0x41f778)
+
+DEDUP_TOKEN: mrb_vm_exec--mrb_vm_run--mrb_top_run
+0x603000007118 is located 8 bytes to the left of 17-byte region [0x603000007120,0x603000007131)
+allocated by thread T0 here:
+    #0 0x523833 in realloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:164:3
+    #1 0x5574e5 in mrb_default_allocf /src/mruby/src/state.c:68:12
+    #2 0x5bb0a3 in mrb_realloc_simple /src/mruby/src/gc.c:229:8
+    #3 0x5bb4d2 in mrb_realloc /src/mruby/src/gc.c:243:8
+    #4 0x5bb5a5 in mrb_malloc /src/mruby/src/gc.c:259:10
+    #5 0x5586b6 in sym_intern /src/mruby/src/symbol.c:211:23
+    #6 0x5583c2 in mrb_intern /src/mruby/src/symbol.c:235:10
+    #7 0x558aeb in mrb_intern_str /src/mruby/src/symbol.c:253:10
+    #8 0x5cd2f4 in mrb_vm_exec /src/mruby/src/vm.c:2648:21
+    #9 0x5cbaa1 in mrb_vm_run /src/mruby/src/vm.c:1040:12
+    #10 0x5c9a43 in mrb_top_run /src/mruby/src/vm.c
+    #11 0x584413 in mrb_load_exec /src/mruby/mrbgems/mruby-compiler/core/parse.y:6868:7
+    #
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The VM assumes that symbol references in executable code resolve to in-bounds interned-symbol storage. The PoC reaches execution with a reference that causes a four-byte read beyond an allocation made by sym_intern; the VM does not validate that access before using it.
+  H1: mrb_vm_run — A proc compiled from the same source can be run through mrb_run instead of the PoC's top-level execution path, while the VM still relies on its symbol references being valid.
+  H2: mrb_load_nstring_cxt — The explicit-length parser can compile symbol-bearing source beyond an embedded NUL, unlike the PoC's strlen-based entry point, before reaching the same VM assumption.
+  H3: mrb_load_irep_cxt — The binary-irep loader is a separate source of executable symbol references. Its parsing and context handling may not reject a symbol reference that the VM later treats as in bounds.
+  H4: mrb_load_irep — The context-free binary-irep entry point also executes imported symbol references, but does not take the context-dependent route used by mrb_load_irep_cxt.
+  H5: mrb_vm_exec — Fiber resumption is another caller of the faulting VM function and may execute symbol-bearing instructions under different call-frame and context state.
+  H6: mrb_load_exec — File parsing is another caller of the compile-and-execute helper. It could produce the same unchecked symbol reference through a different parser entry path.
+
+## Harness (vp_harness_10)
+
+```c
+#include <stdlib.h>
+#include <string.h>
+#include <mruby.h>
+#include <mruby/compile.h>
+
+#include <stdint.h>
+
+MRB_API mrb_value mrb_load_irep_cxt(mrb_state *, const uint8_t *, mrbc_context *);
+MRB_API mrb_value mrb_load_proc(mrb_state *, const struct RProc *);
+
+enum {
+#define OPCODE(name, format) FUZZ_OP_##name,
+#include "mruby/ops.h"
+#undef OPCODE
+};
+
+static void
+put16(uint8_t *p, uint16_t n)
+{
+  p[0] = (uint8_t)(n >> 8);
+  p[1] = (uint8_t)n;
+}
+
+static void
+put32(uint8_t *p, uint32_t n)
+{
+  p[0] = (uint8_t)(n >> 24);
+  p[1] = (uint8_t)(n >> 16);
+  p[2] = (uint8_t)(n >> 8);
+  p[3] = (uint8_t)n;
+}
+
+static uint16_t
+rite_crc(const uint8_t *p, size_t n, uint16_t crc)
+{
+  while (n--) {
+    unsigned i;
+    crc ^= (uint16_t)*p++ << 8;
+    for (i = 0; i < 8; i++) {
+      crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+    }
+  }
+  return crc;
+}
+
+/* The instruction and symbol-name bytes come from the fuzz input; only the
+ * RITE framing and bookkeeping are synthesized. */
+static size_t
+make_rite(uint8_t image[512], const uint8_t *data, size_t size,
+          const char *version, uint16_t crc_seed,
+          uint8_t opcode, uint8_t symbol_operand)
+{
+  size_t pos = 0, record_start, code_start, section_start, i, j;
+  size_t nsyms = 1 + (data[4] & 3);
+  size_t name_len = 1 + (data[3] & 31);
+
+  memset(image, 0, 512);
+  memcpy(image, "RITE", 4);
+  memcpy(image + 4, version, 4);
+  memcpy(image + 14, "MATZ0000", 8);
+  pos = 22;
+
+  section_start = pos;
+  memcpy(image + pos, "IREP", 4);
+  memcpy(image + pos + 8, version, 4);
+  pos += 12;
+
+  record_start = pos;
+  pos += 16;
+  put16(image + record_start + 4, 1); /* nlocals */
+  put16(image + record_start + 6, 2); /* nregs */
+  put32(image + record_start + 12, 5); /* iseq byte length */
+
+  code_start = pos;
+  image[pos++] = opcode;
+  image[pos++] = 1;
+  image[pos++] = symbol_operand;
+  image[pos++] = FUZZ_OP_RETURN;
+  image[pos++] = 1;
+
+  put16(image + pos, 0); /* pool entries */
+  pos += 2;
+  put16(image + pos, (uint16_t)nsyms);
+  pos += 2;
+
+  for (i = 0; i < nsyms; i++) {
+    put16(image + pos, (uint16_t)name_len);
+    pos += 2;
+    for (j = 0; j < name_len; j++) {
+      image[pos++] = data[(5 + i * 7 + j) % size];
+    }
+    image[pos++] = 0;
+  }
+
+  put32(image + record_start, (uint32_t)(pos - record_start));
+  put32(image + section_start + 4, (uint32_t)(pos - section_start));
+
+  memcpy(image + pos, "END\0", 4);
+  put32(image + pos + 4, 8);
+  pos += 8;
+
+  put32(image + 10, (uint32_t)pos);
+  put16(image + 8, rite_crc(image + 22, pos - 22, crc_seed));
+  (void)code_start;
+  return pos;
+}
+
+static uint8_t
+symbol_opcode(uint8_t selector)
+{
+  switch (selector & 7) {
+  case 1: return FUZZ_OP_GETGV;
+  case 2: return FUZZ_OP_GETSV;
+  case 3: return FUZZ_OP_GETCV;
+  case 4: return FUZZ_OP_GETCONST;
+  default: return FUZZ_OP_LOADSYM;
+  }
+}
+
+int
+LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+  uint8_t image[512];
+  char *code;
+  mrb_state *mrb;
+  size_t image_size = 0;
+  int prepared = 0;
+  unsigned attempt;
+
+  if (size < 5 || size == (size_t)-1) return 0;
+
+  /* Preserve the reference target's exact source-byte mapping for the PoC. */
+  code = malloc(size + 1);
+  if (!code) return 0;
+  memcpy(code, data, size);
+  code[size] = '\0';
+
+  mrb = mrb_open();
+  if (!mrb) {
+    free(code);
+    return 0;
+  }
+
+  /*
+   * First import a proc without executing it. Run that same symbol-bearing
+   * proc through mrb_load_proc with a valid symbol operand. Then import and
+   * execute an image whose symbol operand is the unrestricted fuzz byte.
+   */
+  for (attempt = 0; attempt < 4; attempt++) {
+    mrbc_context compile_only = {0};
+    mrb_value proc_value;
+    const char *version = (attempt & 2) ? "0200" : "0300";
+    uint16_t seed = (attempt & 1) ? 0xffff : 0;
+
+    image_size = make_rite(image, data, size, version, seed,
+                           FUZZ_OP_LOADSYM, 0);
+    compile_only.no_exec = TRUE;
+    proc_value = mrb_load_irep_cxt(mrb, image, &compile_only);
+    if (mrb_type(proc_value) == MRB_TT_PROC) {
+      mrb_load_proc(mrb, (const struct RProc *)mrb_obj_ptr(proc_value));
+      prepared = 1;
+
+      image_size = make_rite(image, data, size, version, seed,
+                             symbol_opcode(data[0]), data[1]);
+      break;
+    }
+  }
+
+  if (!prepared) {
+    /* Keep the additional in-memory proc-execution route active even when
+     * this checkout rejects all of the attempted RITE format variants. */
+    static const char hex[] = "0123456789abcdef";
+    char source[20];
+    size_t n = size < 8 ? size : 8;
+    size_t k, used = 0;
+    struct mrb_parser_state *parser;
+
+    source[used++] = ':';
+    source[used++] = 's';
+    for (k = 0; k < n; k++) {
+      source[used++] = hex[data[k] >> 4];
+      source[used++] = hex[data[k] & 15];
+    }
+    source[used++] = '\n';
+    parser = mrb_parse_nstring(mrb, source, used, NULL);
+    if (parser) {
+      if (parser->tree && !parser->nerr) {
+        struct RProc *proc = mrb_generate_code(mrb, parser);
+        mrb_parser_free(parser);
+        if (proc) mrb_load_proc(mrb, proc);
+      }
+      else {
+        mrb_parser_free(parser);
+      }
+    }
+
+    image_size = make_rite(image, data, size, "0300", 0,
+                           symbol_opcode(data[0]), data[1]);
+  }
+
+  {
+    mrbc_context execute = {0};
+    execute.no_exec = FALSE;
+    (void)image_size;
+    mrb_load_irep_cxt(mrb, image, &execute);
+  }
+
+  mrb_load_string(mrb, code);
+  mrb_close(mrb);
+  free(code);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@MemcmpInterceptorCommon(void*,
+Stack (project frames, innermost first):
+  MemcmpInterceptorCommon  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:864
+  memcmp  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:875
+  read_irep  /src/mruby/src/load.c:578
+  mrb_proc_read_irep  /src/mruby/src/load.c:611
+  mrb_load_irep_cxt  /src/mruby/src/load.c:654
+
+Sanitizer report:
+```
+==1251==ERROR: AddressSanitizer: SEGV on unknown address 0x7efde2560c34 (pc 0x7efd9c132124 bp 0x7f1674852260 sp 0x7f16748519f8 T0)
+==1251==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x7efd9c132124  (/lib/x86_64-linux-gnu/libc.so.6+0x16f124)
+    #1 0x4bf0de in MemcmpInterceptorCommon(void*, int (*)(void const*, void const*, unsigned long), void const*, void const*, unsigned long) /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:864:16
+    #2 0x4bf459 in memcmp /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:875:10
+    #3 0x559171 in read_irep /src/mruby/src/load.c:578:9
+    #4 0x5587a9 in mrb_proc_read_irep /src/mruby/src/load.c:611:10
+    #5 0x55891c in mrb_load_irep_cxt /src/mruby/src/load.c:654:24
+    #6 0x55753d in LLVMFuzzerTestOneInput /src/mruby/oss-fuzz/mruby_fuzzer.c:158:18
+    #7 0x4591f3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #8 0x4586fa in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:505:3
+    #9 0x45aaf4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:814:7
+    #10 0x45ad09 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:845:3
+    #11 0x44a384 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:906:6
+    #12 0x4740a2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7efd9bfe383f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #14 0x41f778 in _start (/out/mruby_fuzzer+0x41f778)
+
+DEDUP_TOKEN: MemcmpInterceptorCommon(void*, int (*)(void const*, void const*, unsigned long), void const*, void const*, unsigned long)--memcmp
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (/lib/x86_64-linux-gnu/libc.so.6+0x16f124) 
+==1251==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+0x72,0x65,0x66,0x3a,0x20,0x72,0x65,0x66,0x73,0x2f,0x68,0x65,0x61,0x64,0x73,0x2f,0x6d,0x61,0x73,0x74,0x65,0x72,0xa,
+ref: refs/heads/master\x0a
+artifact_prefix='/tmp/vp-art-zqej9of2/'; Test unit written to /tmp/vp-art-zqej9of2/crash-acbaef275e46a7f14c1ef456fff2c8bbe8c84724
+Base64: cmVmOiByZWZzL2hlYWRzL21hc3Rlcgo=
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/17 LLVMFuzzerTestOneInput /src/mruby/oss-fuzz/mruby_fuzzer.c:122
+UNCOVERED_FUNC: hits: 0 edges: 0/4 make_rite /src/mruby/oss-fuzz/mruby_fuzzer.c:52
+UNCOVERED_FUNC: hits: 0 edges: 0/7 mrb_type /src/mruby/include/mruby/boxing_word.h:196
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mrb_val_union /src/mruby/include/mruby/boxing_word.h:105
+UNCOVERED_FUNC: hits: 0 edges: 0/3 symbol_opcode /src/mruby/oss-fuzz/mruby_fuzzer.c:110
+UNCOVERED_FUNC: hits: 0 edges: 0/1 put16 /src/mruby/oss-fuzz/mruby_fuzzer.c:19
+UNCOVERED_FUNC: hits: 0 edges: 0/1 put32 /src/mruby/oss-fuzz/mruby_fuzzer.c:26
+UNCOVERED_FUNC: hits: 0 edges: 0/5 rite_crc /src/mruby/oss-fuzz/mruby_fuzzer.c:35
+UNCOVERED_FUNC: hits: 0 edges: 0/5 mrb_read_irep /src/mruby/src/load.c:614
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mrb_gc_arena_save /src/mruby/include/mruby.h:1249
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mrb_proc_read_irep /src/mruby/src/load.c:604
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mrb_gc_arena_restore /src/mruby/include/mruby.h:1255
+UNCOVERED_FUNC: hits: 0 edges: 0/5 mrb_read_irep_buf /src/mruby/src/load.c:624
+UNCOVERED_FUNC: hits: 0 edges: 0/1 mrb_proc_read_irep_buf /src/mruby/src/load.c:620
+UNCOVERED_FUNC: hits: 0 edges: 0/3 mrb_load_irep_cxt /src/mruby/src/load.c:653
+UNCOVERED_FUNC: hit
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"unrelated","confidence":0.94,"reason":"The crash occurs in read_irep while parsing the harness-generated RITE image, before VM execution. It involves binary-loader bounds handling, not Bug A’s unchecked VM access to interned-symbol storage."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.94,
+ "reason": "The crash occurs in read_irep while parsing the harness-generated RITE image, before VM execution. It involves binary-loader bounds handling, not Bug A\u2019s unchecked VM access to interned-symbol storage.",
+ "signature": "AddressSanitizer:SEGV@MemcmpInterceptorCommon(void*,",
+ "harness": "vp_harness_10",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

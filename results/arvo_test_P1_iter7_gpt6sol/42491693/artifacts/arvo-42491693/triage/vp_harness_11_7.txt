@@ -1,0 +1,219 @@
+## Bug A
+
+Project: matio  (original fuzz target matio_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 Mat_H5ReadNextReferenceData  /src/matio/src/mat73.c:1125
+  #1 Mat_VarRead73  /src/matio/src/mat73.c:2577
+  #2 ReadData  /src/matio/src/mat.c:108
+  #3 Mat_VarReadDataAll  /src/matio/src/mat.c:2402
+  #4 MatioRead  /src/matio/ossfuzz/./matio_wrap.h:36
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: SEGV on unknown address (pc 0x000000566d45 bp 0x7f3b4933c510 sp 0x7f3b4933c460 T0)
+==11==The signal is caused by a READ memory access.
+==11==Hint: this fault was caused by a dereference of a high value address (see register values below).  Dissassemble the provided pc to learn which register was used.
+SCARINESS: 60 (wild-jump)
+    #0 0x566d45 in Mat_H5ReadNextReferenceData /src/matio/src/mat73.c:1125:42
+    #1 0x565b87 in Mat_VarRead73 /src/matio/src/mat73.c:2577:21
+    #2 0x562ea6 in ReadData /src/matio/src/mat.c:108:16
+    #3 0x562da1 in Mat_VarReadDataAll /src/matio/src/mat.c:2402:15
+    #4 0x55604a in MatioRead(char const*) /src/matio/ossfuzz/./matio_wrap.h:36:5
+    #5 0x5561b9 in LLVMFuzzerTestOneInput /src/matio/ossfuzz/./matio_fuzzer.cpp:28:10
+    #6 0x45ac21 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #7 0x4449b2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #8 0x44acf5 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #9 0x474ba2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f1920dd883f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #11 0x41f8c8 in _start (/out/matio_fuzzer+0x41f8c8)
+
+DEDUP_TOKEN: Mat_H5ReadNextReferenceData--Mat_VarRead73--ReadData
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/matio/src/mat73.c:1125:42 in Mat_H5ReadNextReferenceData
+==11==ABORTING
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The cell-reference branch assumes that every slot implied by the cell dimensions contains a non-NULL matvar_t with a valid internal object. A malformed MAT v7.3 reference array can leave a slot absent or incompletely initialized, but the loop dereferences it without checking.
+  H1: Mat_H5ReadNextReferenceData — Its H5I_GROUP branch checks whether a field pointer is NULL, but dereferences fields[i]->internal without checking that a non-NULL field has an internal object. This is a different branch from the fau
+  H2: Mat_VarRead — The named-variable entry point sends parsed metadata to ReadData without checking that all cell-reference children were constructed. It reaches the reference reader through a different public API than
+  H3: Mat_VarRead73 — The MAT_C_STRUCT branch checks multiplication of dimensions and field count, but the shown checks do not establish that the resulting number of field slots are all populated with usable child variable
+  H4: Mat_VarPrint — For a structure with a positive computed field count, the shown code indexes fields[i] without first verifying that matvar->data points to an array of that length. This is another consumer of potentia
+  H5: Mat_VarDelete — Deletion reads variables through Mat_VarReadNext before rewriting the file; that alternate public path can consume an incomplete reference-child array without validating it at the deletion entry point
+
+## Harness (vp_harness_11)
+
+```c
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include "fuzzer_temp_file.h"
+#include "matio_wrap.h"
+
+#include <cstring>
+#include <vector>
+
+static matvar_t* FindReferencedStruct(matvar_t* cell) {
+  if (cell == nullptr || cell->class_type != MAT_C_CELL ||
+      cell->data == nullptr || cell->nbytes < sizeof(matvar_t*)) {
+    return nullptr;
+  }
+
+  size_t slots = cell->nbytes / sizeof(matvar_t*);
+  if (slots > 32) slots = 32;
+
+  auto** children = static_cast<matvar_t**>(cell->data);
+  for (size_t i = 0; i < slots; ++i) {
+    matvar_t* child = children[i];
+    if (child != nullptr && child->class_type == MAT_C_STRUCT &&
+        child->data != nullptr && child->rank > 0 && child->dims != nullptr) {
+      return child;
+    }
+  }
+  return nullptr;
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  if (size < 128 || size > (1U << 20)) return 0;
+
+  // Preserve the reference harness's exact raw-bytes-to-file mapping.
+  FuzzerTemporaryFile raw_file(data, size);
+
+  // Keep the fuzzed HDF5 payload, including its references and field
+  // metadata, but give this second route a fixed MAT v7.3 file header.
+  // In particular, do not rewrite an HDF5 dataspace.
+  std::vector<uint8_t> variant(data, data + size);
+  constexpr char kHeader[] = "MATLAB 7.3 MAT-file";
+  std::memcpy(variant.data(), kHeader, sizeof(kHeader) - 1);
+  variant[124] = 0x00;
+  variant[125] = 0x02;
+  variant[126] = 'I';
+  variant[127] = 'M';
+  FuzzerTemporaryFile variant_file(variant.data(), variant.size());
+
+  size_t dimension = 0;
+  for (size_t i = 0; i < sizeof(dimension) && i < size; ++i) {
+    dimension |= static_cast<size_t>(data[i]) << (8 * i);
+  }
+
+  mat_t* mat = Mat_Open(variant_file.filename(), MAT_ACC_RDONLY);
+  if (mat != nullptr) {
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+      matvar_t* var = Mat_VarReadNextInfo(mat);
+      if (var == nullptr) break;
+
+      if (var->class_type == MAT_C_CELL) {
+        matvar_t* referenced_struct = FindReferencedStruct(var);
+        if (referenced_struct != nullptr) {
+          // Change only parsed, in-memory dimensions. The struct reader must
+          // cope with a slot count inconsistent with its parsed field array.
+          const size_t original = referenced_struct->dims[0];
+          referenced_struct->dims[0] = dimension;
+          Mat_VarReadDataAll(mat, referenced_struct);
+          referenced_struct->dims[0] = original;
+        } else {
+          // Exercise the direct public data-read route even when metadata
+          // left no usable structure child to select.
+          Mat_VarReadDataAll(mat, var);
+        }
+        Mat_VarFree(var);
+        break;
+      }
+
+      Mat_VarFree(var);
+    }
+    Mat_Close(mat);
+  }
+
+  // Retain the original PoC anchor, unchanged and after the distinct route.
+  return MatioRead(raw_file.filename());
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 4s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@strlen
+Stack (project frames, innermost first):
+  strlen  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:372
+  H5MM_xstrdup  /src/hdf5-1.12.0/src/H5MM.c:465
+  H5G__ent_to_link  /src/hdf5-1.12.0/src/H5Glink.c:244
+  H5G__node_iterate  /src/hdf5-1.12.0/src/H5Gnode.c:997
+  H5B__iterate_helper  /src/hdf5-1.12.0/src/H5B.c:1166
+  H5B_iterate  /src/hdf5-1.12.0/src/H5B.c:1211
+  H5G__stab_iterate  /src/hdf5-1.12.0/src/H5Gstab.c:556
+  H5G__obj_iterate  /src/hdf5-1.12.0/src/H5Gobj.c:696
+  H5G_iterate  /src/hdf5-1.12.0/src/H5Gint.c:821
+  H5L_iterate  /src/hdf5-1.12.0/src/H5L.c:3550
+  H5VL__native_link_specific  /src/hdf5-1.12.0/src/H5VLnative_link.c:364
+  H5VL__link_specific  /src/hdf5-1.12.0/src/H5VLcallback.c:5160
+
+Sanitizer report:
+```
+==14310==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x611000000270 at pc 0x0000004ba336 bp 0x7f17244abb80 sp 0x7f17244ab340
+READ of size 121 at 0x611000000270 thread T0
+SCARINESS: 26 (multi-byte-read-heap-buffer-overflow)
+    #0 0x4ba335 in strlen /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_common_interceptors.inc:372:5
+    #1 0x993dee in H5MM_xstrdup /src/hdf5-1.12.0/src/H5MM.c:465:53
+    #2 0x8abe43 in H5G__ent_to_link /src/hdf5-1.12.0/src/H5Glink.c:244:21
+    #3 0x8bec37 in H5G__node_iterate /src/hdf5-1.12.0/src/H5Gnode.c:997:16
+    #4 0xe75abf in H5B__iterate_helper /src/hdf5-1.12.0/src/H5B.c:1166:25
+    #5 0xe75523 in H5B_iterate /src/hdf5-1.12.0/src/H5B.c:1211:21
+    #6 0x8d1f04 in H5G__stab_iterate /src/hdf5-1.12.0/src/H5Gstab.c:556:25
+    #7 0x8c724a in H5G__obj_iterate /src/hdf5-1.12.0/src/H5Gobj.c:696:25
+    #8 0x8a7165 in H5G_iterate /src/hdf5-1.12.0/src/H5Gint.c:821:21
+    #9 0x971b0a in H5L_iterate /src/hdf5-1.12.0/src/H5L.c:3550:21
+    #10 0xdff3a8 in H5VL__native_link_specific /src/hdf5-1.12.0/src/H5VLnative_link.c:364:41
+    #11 0xdc2e36 in H5VL__link_specific /src/hdf5-1.12.0/src/H5VLcallback.c:5160:21
+    #12 0xdc288d in H5VL_link_specific /src/hdf5-1.12.0/src/H5VLcallback.c:5197:21
+    #13 0x965a77 in H5Literate2 /src/hdf5-1.12.0/src/H5L.c:1328:21
+    #14 0x56a86a in Mat_VarReadNextInfo73 /src/matio/src/mat73.c:2928:12
+    #15 0x55beaf in Mat_VarReadNextInfo /src/matio/src/mat.c:2487:22
+    #16 0x556062 in MatioRead(char const*) /src/matio/ossfuzz/./matio_wrap.h:35:20
+    #17 0x55656a in LLVMFuzzerTestOneInput /src/matio/ossfuzz/./matio_fuzzer.cpp:83:10
+    #18 0x45ac21 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #19 0x4449b2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #20 0x44acf5 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #21 0x474ba2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #22 0x7fae7dbbb83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #23 0x41f8c8 in _start (/out/matio_fuzzer+0x41f8c8)
+
+DEDUP_TOKEN: strlen--H5MM_xstrdup--H5G__ent_to_link
+0x611000000270 is located 0 bytes to the right of 240-byte region [0x611000000180,0x611000000270)
+allocated by thread T0 here:
+    #0 0x5232cd in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x9937fc in H5MM_malloc /src/hdf5-1.12.0/src/H5MM.c:292:45
+    #2 0x87a637 in H5FL_malloc /src/hdf5-1.12.0/src/H5FL.c:243:25
+    #3 0x87b031 in H5FL_blk_malloc /src/hdf5-1.12.0/src/H5FL.c:921:47
+    #4 0x946587 in H5HL__cache_datablock_deserialize /src/hdf5-1.12.0/src/H5HLcache.c:756:40
+    #5 0x72af8c in H5C_load_entry /src/hdf5-1.12.0/src/H5C.c:6702:25
+    #6 0x7276fe in H5C_protect /src/hdf5-1.12.0/src/H5C.c:2341:29
+    #7 0x6d0776 in H5AC_protect /src/hdf5-1.12.0/src/H5AC.c:1311:25
+    #8 0x940542 in H5HL_protect /src/hdf5-1.12.0/src/H5HL.c:363:47
+    #9 0x8d1b67 in H5G__stab_iterate /src/hdf5-1.12.0/src/H5Gstab.c:540:24
+    #10 0x8c724a in H5G__obj_iterate /src/hdf5-1.12.0/src/H5Gobj.c:696:25
+    #11 0x8a7165 in H5G_iterate /src/hdf5-1.12.0/src/H5Gint.c:821:21
+    #12 0x971b0a in H5L_iterate /src/hdf5-1.12.0/src/H5L.c:3550:21
+    #13 0xdff3a8 in H5VL__native_link_specific /src/hdf5-1.12.0/src/H5VLnative_link.c:364:41
+    #14 0xdc2e36 in H5VL__link_specific /src/hdf5-1.12.0/src/H5VLcallback.c:5160:21
+    #15 0xdc288d in H5VL_link_specific /src/hdf5-1.12.0/src/H5VLcallback.c:5197:21
+    #16 0x965a77 in H5Literate2 /src/hdf5-1.12.0/src/H5L.c:1328:21
+    #17 0x56a86a in Mat_VarReadNextInfo73 /src/matio/src/mat73.c:2928:12
+    #18 0x55beaf in Mat_VarReadNextInfo /src/matio/src/mat.c:2487:22
+    #19 0x5563c7 in LLVMFuzzerTestOneInput /src/matio/ossfuzz/./matio_fuzze
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"unrelated","confidence":0.98,"reason":"The overflow occurs while HDF5 iterates group links during Mat_VarReadNextInfo73, before matio reads cell-reference data. It does not involve A’s reference-child dereference path, and the stack shows no harness misuse."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.98,
+ "reason": "The overflow occurs while HDF5 iterates group links during Mat_VarReadNextInfo73, before matio reads cell-reference data. It does not involve A\u2019s reference-child dereference path, and the stack shows no harness misuse.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@strlen",
+ "harness": "vp_harness_11",
+ "how": "found by fuzzing, 4s into a 90s fork-mode screen run"
+}

@@ -1,0 +1,804 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-use-after-free
+  access     : READ of size 8 at 0x604000000170 thread T0
+  crash stack (innermost first):
+    #0 cil_reset_classpermission  [libsepol/src/../cil/src/cil_reset_ast.c:57]
+    #1 cil_reset_classperms_set  [libsepol/src/../cil/src/cil_reset_ast.c:62]
+    #2 cil_reset_classperms_list  [libsepol/src/../cil/src/cil_reset_ast.c:77]
+    #3 cil_reset_classmapping  [libsepol/src/../cil/src/cil_reset_ast.c:89]
+    #4 __cil_reset_node  [libsepol/src/../cil/src/cil_reset_ast.c:431]
+    #5 cil_tree_walk_core  [libsepol/src/../cil/src/cil_tree.c:272]
+    #6 cil_tree_walk  [libsepol/src/../cil/src/cil_tree.c:316]
+    #7 cil_tree_walk_core  [libsepol/src/../cil/src/cil_tree.c:284]
+    #8 cil_tree_walk  [libsepol/src/../cil/src/cil_tree.c:316]
+    #9 cil_tree_walk_core  [libsepol/src/../cil/src/cil_tree.c:284]
+    #10 cil_tree_walk  [libsepol/src/../cil/src/cil_tree.c:316]
+    #11 cil_reset_ast  [libsepol/src/../cil/src/cil_reset_ast.c:587]
+  the memory involved was allocated/freed at:
+    #0 cil_destroy_classpermission  [libsepol/src/../cil/src/cil_build_ast.c:836]
+    #1 cil_destroy_data  [libsepol/src/../cil/src/cil.c:678]
+    #2 cil_tree_node_destroy /src/selinux/libsepol/src/../cil/src/cil_tree.c
+    #3 cil_tree_children_destroy /src/selinux/libsepol/src/../cil/src/cil_tree.c
+    #4 cil_resolve_ast  [libsepol/src/../cil/src/cil_resolve_ast.c:4107]
+    #5 cil_compile  [libsepol/src/../cil/src/cil.c:550]
+  the recorded PoC is 123 bytes
+  its first bytes: 28 6f 70 74 69 6f 6e 61 6c 20 6f 31 28 6f 70 74 69 6f 6e 61 6c 20 6f 28 63 6c 61 73 73 70 65 72 6d 69 73 73 69 6f 6e 20 63 68 61 72 5f 77 29 28 63 6c 61 73 73 6d 61 70 20 66 69 6c 65 73 28 72  |(optional o1(optional o(classpermission char_w)(classmap files(r|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `cil_reset_classpermission` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : Reset assumes every resolved class-permissions-set pointer still refers to a live classpermission. Disabling an optional block can destroy that classpermission while a surviving classmapping retains a pointer to it; the subsequent resolution reset follows the stale pointer.
+  controlled by: Which optional block declares the classpermission and whether resolution disables that block; The names used by class-permissions-set references and their resolved targets; Whether a classmapping or other class-permissions list survives the disabled block; The nesting of optional blocks and the unresolved reference that causes disabling
+  sibling hypotheses (other sites that make the same assumption):
+    H1. cil_reset_classpermissionset [classpermissionset reset rather than the PoC's classmapping reset] — Its separate reset branch also traverses a class-permissions list without establishing that resolved set targets survived optional-block removal.
+    H2. cil_reset_perm [map-permission reset through the classmap, rather than reset through the classmapping node] — A map permission can retain class-permissions entries appended from a classmapping. Its reset branch may follow those entries after an optional block has destroyed their target.
+    H3. cil_reset_avrule [allow rule using a classpermission set] — The AV-rule reset branch traverses class-permissions lists too, and does not itself check the lifetime of resolved classpermission targets.
+    H4. cil_resolve_classmapping [surviving map-permission alias after optional pruning] — It appends class-permissions entry pointers to a map permission without taking ownership or invalidating the aliases when the source mapping or its target is removed.
+    H5. cil_resolve_classperms_set [direct set reference during re-resolution] — It uses the resolved datum and, for anonymous targets, its class-permissions list on the assumption that the lookup result remains live across resolution retries.
+    H6. cil_reset_constrain [constraint class-permissions list] — Constraint reset is another caller of the same class-permissions-list walker; a surviving constraint can therefore reach a resolved set target freed with an optional.
+    H7. cil_copy_classmapping [macro-expanded classmapping] — Copying a mapping also copies its class-permissions list, assuming entries in the source remain valid; macro expansion could propagate a borrowed reference into another AST node that survives pruning.
+    H8. __cil_verify_classpermission [post-resolution verification of a surviving classpermission] — Verification dereferences a surviving classpermission's class-permissions list without checking whether a resolved entry was invalidated by optional pruning.
+
+THIS HARNESS IS ASSIGNED H6: cil_reset_constrain.
+  route: Use cil_add_file on the original byte buffer and call cil_compile; make a constraint survive while its classpermission target is removed, then reach it through cil_reset_ast.
+  variant: constraint class-permissions list
+  scaffold: Valid CIL class declarations and a constraint expression containing a class-permissions reference, plus nested optionals. The fuzz bytes control the reference and which optional fails.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `cil_reset_classpermission` in libsepol/cil/src/cil_reset_ast.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void cil_reset_classpermission(struct cil_classpermission *cp)
+{
+	if (cp == NULL) {
+		return;
+	}
+
+	cil_reset_classperms_list(cp->classperms);
+}
+```
+
+Function `cil_reset_classperms_set` in libsepol/cil/src/cil_reset_ast.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void cil_reset_classperms_set(struct cil_classperms_set *cp_set)
+{
+	cil_reset_classpermission(cp_set->set);
+}
+```
+
+Function `cil_reset_classperms_list` in libsepol/cil/src/cil_reset_ast.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static inline void cil_reset_classperms_list(struct cil_list *cp_list)
+{
+	struct cil_list_item *curr;
+
+	if (cp_list == NULL) {
+		return;
+	}
+
+	cil_list_for_each(curr, cp_list) {
+		if (curr->flavor == CIL_CLASSPERMS) { /* KERNEL or MAP */
+			cil_reset_classperms(curr->data);
+		} else if (curr->flavor == CIL_CLASSPERMS_SET) { /* SET */
+			cil_reset_classperms_set(curr->data);
+		}
+	}
+}
+```
+
+Function `cil_reset_classmapping` in libsepol/cil/src/cil_reset_ast.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void cil_reset_classmapping(struct cil_classmapping *cm)
+{
+	cil_reset_classperms_list(cm->classperms);
+}
+```
+
+Function `__cil_reset_node` in libsepol/cil/src/cil_reset_ast.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int __cil_reset_node(struct cil_tree_node *node,  __attribute__((unused)) uint32_t *finished, __attribute__((unused)) void *extra_args)
+{
+	switch (node->flavor) {
+	case CIL_CLASS:
+		cil_reset_class(node->data);
+		break;
+	case CIL_PERM:
+	case CIL_MAP_PERM:
+		cil_reset_perm(node->data);
+		break;
+	case CIL_CLASSPERMISSION:
+		cil_reset_classpermission(node->data);
+		break;
+	case CIL_CLASSPERMISSIONSET:
+		cil_reset_classpermissionset(node->data);
+		break;
+	case CIL_CLASSMAPPING:
+		cil_reset_classmapping(node->data);
+		break;
+	case CIL_TYPEALIAS:
+	case CIL_SENSALIAS:
+	case CIL_CATALIAS:
+		cil_reset_alias(node->data);
+		break;
+	case CIL_USERRANGE:
+		cil_reset_userrange(node->data);
+		break;
+	case CIL_USERLEVEL:
+		cil_reset_userlevel(node->data);
+		break;
+	case CIL_USER:
+		cil_reset_user(node->data);
+		break;
+	case CIL_USERATTRIBUTE:
+		cil_reset_userattr(node->data);
+		break;
+	case CIL_USERATTRIBUTESET:
+		cil_reset_userattributeset(node->data);
+		break;
+	case CIL_SELINUXUSERDEFAULT:
+	case CIL_SELINUXUSER:
+		cil_reset_selinuxuser(node->data);
+		break;
+	case CIL_ROLE:
+		cil_reset_role(node->data);
+		break;
+	case CIL_ROLEATTRIBUTE:
+		cil_reset_roleattr(node->data);
+		break;
+	case CIL_ROLEATTRIBUTESET:
+		cil_reset_roleattributeset(node->data);
+		break;
+	case CIL_TYPE:
+		cil_reset_type(node->data);
+		break;
+	case CIL_TYPEATTRIBUTE:
+		cil_reset_typeattr(node->data);
+		break;
+	case CIL_TYPEATTRIBUTESET:
+		cil_reset_typeattributeset(node->data);
+		break;
+	case CIL_RANGETRANSITION:
+		cil_reset_rangetransition(node->data);
+		break;
+	case CIL_AVRULE:
+		cil_reset_avrule(node->data);
+		break;
+	case CIL_SENS:
+		cil_reset_sens(node->data);
+		break;
+	case CIL_CAT:
+		cil_reset_cat(node->data);
+		break;
+	case CIL_SENSCAT:
+		cil_reset_senscat(node->data);
+		break;
+	case CIL_CATSET:
+		cil_reset_catset(node->data);
+		break;
+	case CIL_LEVEL:
+		cil_reset_level(node->data);
+		break;
+	case CIL_LEVELRANGE:
+		cil_reset_levelrange(node->data);
+		break;
+	case CIL_CONTEXT:
+		cil_reset_context(node->data);
+		break;
+	case CIL_SIDCONTEXT:
+		cil_reset_sidcontext(node->data);
+		break;
+	case CIL_FILECON:
+		cil_reset_filecon(node->data);
+		break;
+	case CIL_IBPKEYCON:
+		cil_reset_ibpkeycon(node->data);
+		break;
+	case CIL_IBENDPORTCON:
+		cil_reset_ibendportcon(node->data);
+		break;
+	case CIL_PORTCON:
+		cil_reset_portcon(node->data);
+		break;
+	case CIL_NODECON:
+		cil_reset_nodecon(node->data);
+		break;
+	case CIL_GENFSCON:
+		cil_reset_genfscon(node->data);
+		break;
+	case CIL_NETIFCON:
+		cil_reset_netifcon(node->data);
+		break;
+	case CIL_PIRQCON:
+		cil_reset_pirqcon(node->data);
+		break;
+	case CIL_IOMEMCON:
+		cil_reset_iomemcon(node->data);
+		break;
+	case CIL_IOPORTCON:
+		cil_reset_ioportcon(node->data);
+		break;
+	case CIL_PCIDEVICECON:
+		cil_reset_pcidevicecon(node->data);
+		break;
+	case CIL_DEVICETREECON:
+		cil_reset_devicetreecon(node->data);
+		break;
+	case CIL_FSUSE:
+		cil_reset_fsuse(node->data);
+		break;
+	case CIL_SID:
+		cil_reset_sid(node->data);
+		break;
+	case CIL_CONSTRAIN:
+	case CIL_MLSCONSTRAIN:
+		cil_reset_constrain(node->data);
+		break;
+	case CIL_VALIDATETRANS:
+	case CIL_MLSVALIDATETRANS:
+		cil_reset_validatetrans(node->data);
+		break;
+	case CIL_DEFAULTUSER:
+	case CIL_DEFAULTROLE:
+	case CIL_DEFAULTTYPE:
+		cil_reset_default(node->data);
+		break;
+	case CIL_DEFAULTRANGE:
+		cil_reset_defaultrange(node->data);
+		break;
+	case CIL_BOOLEANIF:
+		cil_reset_booleanif(node->data);
+		break;
+	case CIL_TUNABLEIF:
+	case CIL_CALL:
+		break; /* Not effected by optional block disabling */
+	case CIL_MACRO:
+	case CIL_SIDORDER:
+	case CIL_CLASSORDER:
+	case CIL_CATORDER:
+	case CIL_SENSITIVITYORDER:
+	case CIL_EXPANDTYPEATTRIBUTE:
+		break; /* Nothing to reset */
+	default:
+		break;
+	}
+
+	return SEPOL_OK;
+}
+```
+
+Function `cil_tree_walk_core` in libsepol/cil/src/cil_tree.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int cil_tree_walk_core(struct cil_tree_node *node,
+					   int (*process_node)(struct cil_tree_node *node, uint32_t *finished, void *extra_args),
+					   int (*first_child)(struct cil_tree_node *node, void *extra_args), 
+					   int (*last_child)(struct cil_tree_node *node, void *extra_args), 
+					   void *extra_args)
+{
+	int rc = SEPOL_ERR;
+
+	while (node) {
+		uint32_t finished = CIL_TREE_SKIP_NOTHING;
+
+		if (process_node != NULL) {
+			rc = (*process_node)(node, &finished, extra_args);
+			if (rc != SEPOL_OK) {
+				cil_tree_log(node, CIL_INFO, "Problem");
+				return rc;
+			}
+		}
+
+		if (finished & CIL_TREE_SKIP_NEXT) {
+			return SEPOL_OK;
+		}
+
+		if (node->cl_head != NULL && !(finished & CIL_TREE_SKIP_HEAD)) {
+			rc = cil_tree_walk(node, process_node, first_child, last_child, extra_args);
+			if (rc != SEPOL_OK) {
+				return rc;
+			}
+		}
+
+		node = node->next;
+	}
+
+	return SEPOL_OK;
+}
+```
+
+Function `cil_tree_walk` in libsepol/cil/src/cil_tree.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int cil_tree_walk(struct cil_tree_node *node, 
+				  int (*process_node)(struct cil_tree_node *node, uint32_t *finished, void *extra_args), 
+				  int (*first_child)(struct cil_tree_node *node, void *extra_args), 
+				  int (*last_child)(struct cil_tree_node *node, void *extra_args), 
+				  void *extra_args)
+{
+	int rc = SEPOL_ERR;
+
+	if (!node || !node->cl_head) {
+		return SEPOL_OK;
+	}
+
+	if (first_child != NULL) {
+		rc = (*first_child)(node->cl_head, extra_args);
+		if (rc != SEPOL_OK) {
+			cil_tree_log(node, CIL_INFO, "Problem");
+			return rc;
+		}
+	}
+
+	rc = cil_tree_walk_core(node->cl_head, process_node, first_child, last_child, extra_args);
+	if (rc != SEPOL_OK) {
+		return rc;
+	}
+
+	if (last_child != NULL) {
+		rc = (*last_child)(node->cl_tail, extra_args);
+		if (rc != SEPOL_OK) {
+			cil_tree_log(node, CIL_INFO, "Problem");
+			return rc;
+		}
+	}
+
+	return SEPOL_OK;
+}
+```
+
+Function `cil_reset_ast` in libsepol/cil/src/cil_reset_ast.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int cil_reset_ast(struct cil_tree_node *current)
+{
+	int rc = SEPOL_ERR;
+
+	rc = cil_tree_walk(current, __cil_reset_node, NULL, NULL, NULL);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_ERR, "Failed to reset AST\n");
+		return SEPOL_ERR;
+	}
+
+	return SEPOL_OK;
+}
+```
+
+Function `cil_resolve_ast` in libsepol/cil/src/cil_resolve_ast.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int cil_resolve_ast(struct cil_db *db, struct cil_tree_node *current)
+{
+	int rc = SEPOL_ERR;
+	struct cil_args_resolve extra_args;
+	enum cil_pass pass = CIL_PASS_TIF;
+	uint32_t changed = 0;
+
+	if (db == NULL || current == NULL) {
+		return rc;
+	}
+
+	extra_args.db = db;
+	extra_args.pass = pass;
+	extra_args.changed = &changed;
+	extra_args.optstack = NULL;
+	extra_args.boolif= NULL;
+	extra_args.macro = NULL;
+	extra_args.sidorder_lists = NULL;
+	extra_args.classorder_lists = NULL;
+	extra_args.unordered_classorder_lists = NULL;
+	extra_args.catorder_lists = NULL;
+	extra_args.sensitivityorder_lists = NULL;
+	extra_args.in_list = NULL;
+	extra_args.blockstack = NULL;
+
+	cil_list_init(&extra_args.disabled_optionals, CIL_NODE);
+	cil_list_init(&extra_args.sidorder_lists, CIL_LIST_ITEM);
+	cil_list_init(&extra_args.classorder_lists, CIL_LIST_ITEM);
+	cil_list_init(&extra_args.unordered_classorder_lists, CIL_LIST_ITEM);
+	cil_list_init(&extra_args.catorder_lists, CIL_LIST_ITEM);
+	cil_list_init(&extra_args.sensitivityorder_lists, CIL_LIST_ITEM);
+	cil_list_init(&extra_args.in_list, CIL_IN);
+	for (pass = CIL_PASS_TIF; pass < CIL_PASS_NUM; pass++) {
+		extra_args.pass = pass;
+		rc = cil_tree_walk(current, __cil_resolve_ast_node_helper, __cil_resolve_ast_first_child_helper, __cil_resolve_ast_last_child_helper, &extra_args);
+		if (rc != SEPOL_OK) {
+			cil_log(CIL_INFO, "Pass %i of resolution failed\n", pass);
+			goto exit;
+		}
+
+		if (pass == CIL_PASS_IN) {
+			rc = cil_resolve_in_list(&extra_args);
+			if (rc != SEPOL_OK) {
+				goto exit;
+			}
+			cil_list_destroy(&extra_args.in_list, CIL_FALSE);
+		}
+
+		if (pass == CIL_PASS_MISC1) {
+			db->sidorder = __cil_ordered_lists_merge_all(&extra_args.sidorder_lists, NULL);
+			if (db->sidorder == NULL) {
+				rc = SEPOL_ERR;
+				goto exit;
+			}
+			db->classorder = __cil_ordered_lists_merge_all(&extra_args.classorder_lists, &extra_args.unordered_classorder_lists);
+			if (db->classorder == NULL) {
+				rc = SEPOL_ERR;
+				goto exit;
+			}
+			db->catorder = __cil_ordered_lists_merge_all(&extra_args.catorder_lists, NULL);
+			if (db->catorder == NULL) {
+				rc = SEPOL_ERR;
+				goto exit;
+			}
+			cil_set_cat_values(db->catorder, db);
+			db->sensitivityorder = __cil_ordered_lists_merge_all(&extra_args.sensitivityorder_lists, NULL);
+			if (db->sensitivityorder == NULL) {
+				rc = SEPOL_ERR;
+				goto exit;
+			}
+
+			rc = __cil_verify_ordered(current, CIL_SID);
+			if (rc != SEPOL_OK) {
+				goto exit;
+			}
+
+			rc = __cil_verify_ordered(current, CIL_CLASS);
+			if (rc != SEPOL_OK) {
+				goto exit;
+			}
+
+			rc = __cil_verify_ordered(current, CIL_CAT);
+			if (rc != SEPOL_OK) {
+				goto exit;
+			}
+
+			rc = __cil_verify_ordered(current, CIL_SENS);
+			if (rc != SEPOL_OK) {
+				goto exit;
+			}
+		}
+
+		if (changed && (pass > CIL_PASS_CALL1)) {
+			struct cil_list_item *item;
+			/* Need to re-resolve because an optional was disabled that contained
+			 * one or more declarations. We only need to reset to the call1 pass 
+			 * because things done in the preceding passes aren't allowed in 
+			 * optionals, and thus can't be disabled.
+			 * Note: set pass to CIL_PASS_CALL1 because the pass++ will increment 
+			 * it to CIL_PASS_CALL2
+			 */
+			cil_log(CIL_INFO, "Resetting declarations\n");
+
+			if (pass >= CIL_PASS_MISC1) {
+				__cil_ordered_lists_reset(&extra_args.sidorder_lists);
+				__cil_ordered_lists_reset(&extra_args.classorder_lists);
+				__cil_ordered_lists_reset(&extra_args.unordered_classorder_lists);
+				__cil_ordered_lists_reset(&extra_args.catorder_lists);
+				__cil_ordered_lists_reset(&extra_args.sensitivityorder_lists);
+				cil_list_destroy(&db->sidorder, CIL_FALSE);
+				cil_list_destroy(&db->classorder, CIL_FALSE);
+				cil_list_destroy(&db->catorder, CIL_FALSE);
+				cil_list_destroy(&db->sensitivityorder, CIL_FALSE);
+			}
+
+			pass = CIL_PASS_CALL1;
+
+			rc = cil_reset_ast(current);
+			if (rc != SEPOL_OK) {
+				cil_log(CIL_ERR, "Failed to reset declarations\n");
+				goto exit;
+			}
+			cil_list_for_each(item, extra_args.disabled_optionals)
+/*...*/
+```
+
+Function `cil_compile` in libsepol/cil/src/cil.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int cil_compile(struct cil_db *db)
+{
+	int rc = SEPOL_ERR;
+
+	if (db == NULL) {
+		goto exit;
+	}
+
+	cil_log(CIL_INFO, "Building AST from Parse Tree\n");
+	rc = cil_build_ast(db, db->parse->root, db->ast->root);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_INFO, "Failed to build ast\n");
+		goto exit;
+	}
+
+	cil_log(CIL_INFO, "Destroying Parse Tree\n");
+	cil_tree_destroy(&db->parse);
+
+	cil_log(CIL_INFO, "Resolving AST\n");
+	rc = cil_resolve_ast(db, db->ast->root);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_INFO, "Failed to resolve ast\n");
+		goto exit;
+	}
+
+	cil_log(CIL_INFO, "Qualifying Names\n");
+	rc = cil_fqn_qualify(db->ast->root);
+	if (rc != SEPOL_OK) {
+		cil_log(CIL_INFO, "Failed to qualify names\n");
+		goto exit;
+	}
+
+	cil_log(CIL_INFO, "Compile post process\n");
+	rc = cil_post_process(db);
+	if (rc != SEPOL_OK ) {
+		cil_log(CIL_INFO, "Post process failed\n");
+		goto exit;
+	}
+
+exit:
+
+	return rc;
+}
+```
+
+The include block of secilc-fuzzer.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <getopt.h>
+#include <sys/stat.h>
+#include <sepol/cil/cil.h>
+#include <sepol/policydb.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (secilc-fuzzer.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+/*
+# Copyright 2020 Google Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+################################################################################
+*/
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <getopt.h>
+#include <sys/stat.h>
+
+#include <sepol/cil/cil.h>
+#include <sepol/policydb.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+	enum cil_log_level log_level = CIL_ERR;
+	struct sepol_policy_file *pf = NULL;
+	FILE *dev_null = NULL;
+	int target = SEPOL_TARGET_SELINUX;
+	int disable_dontaudit = 0;
+	int multiple_decls = 0;
+	int disable_neverallow = 0;
+	int preserve_tunables = 0;
+	int policyvers = POLICYDB_VERSION_MAX;
+	int mls = -1;
+	int attrs_expand_generated = 0;
+	struct cil_db *db = NULL;
+	sepol_policydb_t *pdb = NULL;
+
+	cil_set_log_level(log_level);
+
+	cil_db_init(&db);
+	cil_set_disable_dontaudit(db, disable_dontaudit);
+	cil_set_multiple_decls(db, multiple_decls);
+	cil_set_disable_neverallow(db, disable_neverallow);
+	cil_set_preserve_tunables(db, preserve_tunables);
+	cil_set_mls(db, mls);
+	cil_set_target_platform(db, target);
+	cil_set_policy_version(db, policyvers);
+	cil_set_attrs_expand_generated(db, attrs_expand_generated);
+
+	if (cil_add_file(db, "fuzz", data, size) != SEPOL_OK)
+		goto exit;
+
+	if (cil_compile(db) != SEPOL_OK)
+		goto exit;
+
+	if (cil_build_policydb(db, &pdb) != SEPOL_OK)
+		goto exit;
+
+	if (sepol_policydb_optimize(pdb) != SEPOL_OK)
+		goto exit;
+
+	dev_null = fopen("/dev/null", "w");
+	if (dev_null == NULL)
+		goto exit;
+
+	if (sepol_policy_file_create(&pf) != 0)
+		goto exit;
+
+	sepol_policy_file_set_fp(pf, dev_null);
+
+	if (sepol_policydb_write(pdb, pf) != 0)
+		goto exit;
+exit:
+	if (dev_null != NULL)
+		fclose(dev_null);
+
+	cil_db_destroy(&db);
+	sepol_policydb_free(pdb);
+	sepol_policy_file_free(pf);
+	return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- int __cil_reset_node(struct cil_tree_node *node, __attribute__((unused)) uint32_t *finished, __attribute__((unused)) void *extra_args)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:414, no existing target reaches it]
+- int cil_tree_walk_core(struct cil_tree_node *node, int (*process_node)(struct cil_tree_node *node, uint32_t *finished, void *extra_args), int (*first_child)(struct cil_tree_node *node, void *extra_args), int (*last_child)(struct cil_tree_node *node, void *extra_args), void *extra_args)  [crash-frame, libsepol/cil/src/cil_tree.c:260, no existing target reaches it]
+- int cil_tree_walk(struct cil_tree_node *node, int (*process_node)(struct cil_tree_node *node, uint32_t *finished, void *extra_args), int (*first_child)(struct cil_tree_node *node, void *extra_args), int (*last_child)(struct cil_tree_node *node, void *extra_args), void *extra_args)  [crash-frame, libsepol/cil/src/cil_tree.c:296, no existing target reaches it]
+- int cil_reset_ast(struct cil_tree_node *current)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:583, no existing target reaches it]
+- int cil_resolve_ast(struct cil_db *db, struct cil_tree_node *current)  [crash-frame, libsepol/cil/src/cil_resolve_ast.c:3984, no existing target reaches it]
+- int cil_compile(struct cil_db *db)  [crash-frame, libsepol/cil/src/cil.c:531, no existing target reaches it]
+- static void cil_reset_classpermission(struct cil_classpermission *cp)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:51, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_classperms_set(struct cil_classperms_set *cp_set)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:60, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline void cil_reset_classperms_list(struct cil_list *cp_list)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:65, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_classmapping(struct cil_classmapping *cm)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:87, internal linkage — reach it, do not call it, no existing target reaches it]
+- int cil_booleanif_to_policydb(policydb_t *pdb, const struct cil_db *db, struct cil_tree_node *node)  [route-in, libsepol/cil/src/cil_binary.c:2224, no existing target reaches it]
+- int cil_binary_create_allocated_pdb(const struct cil_db *db, sepol_policydb_t *policydb)  [route-in, libsepol/cil/src/cil_binary.c:4881, no existing target reaches it]
+- int cil_build_ast(struct cil_db *db, struct cil_tree_node *parse_tree, struct cil_tree_node *ast)  [route-in, libsepol/cil/src/cil_build_ast.c:6552, no existing target reaches it]
+- int cil_copy_ast(struct cil_db *db, struct cil_tree_node *orig, struct cil_tree_node *dest)  [route-in, libsepol/cil/src/cil_copy_ast.c:2152, no existing target reaches it]
+- int cil_find_matching_avrule_in_ast(struct cil_tree_node *current, enum cil_flavor flavor, void *target, struct cil_list *matching, int match_self)  [route-in, libsepol/cil/src/cil_find.c:375, no existing target reaches it]
+- static void cil_reset_constrain(struct cil_constrain *con)  [route-in, libsepol/cil/src/cil_reset_ast.c:388, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_classpermissionset(struct cil_classpermissionset *cps)  [route-in, libsepol/cil/src/cil_reset_ast.c:82, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_perm(struct cil_perm *perm)  [route-in, libsepol/cil/src/cil_reset_ast.c:37, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_avrule(struct cil_avrule *rule)  [route-in, libsepol/cil/src/cil_reset_ast.c:199, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_block_te_rules_to_policy(FILE *out, struct cil_tree_node *start, int mls)  [route-in, libsepol/cil/src/cil_policy.c:1368, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int semanage_direct_commit(semanage_handle_t * sh)  [route-in, libsemanage/src/direct_api.c:1200, internal linkage — reach it, do not call it, no existing target reaches it]
+- __attribute__((format (printf, 3, 4))) void cil_tree_log(struct cil_tree_node *node, enum cil_log_level lvl, const char* msg, ...)  [depth 1, libsepol/cil/src/cil_tree.c:116, no existing target reaches it]
+- __attribute__ ((format (printf, 2, 3))) void cil_log(enum cil_log_level lvl, const char *msg, ...)  [depth 1, libsepol/cil/src/cil_log.c:61, no existing target reaches it]
+- void cil_list_init(struct cil_list **list, enum cil_flavor flavor)  [depth 1, libsepol/cil/src/cil_list.c:47, no existing target reaches it]
+- int cil_resolve_in_list(void *extra_args)  [depth 1, libsepol/cil/src/cil_resolve_ast.c:2515, no existing target reaches it]
+- void cil_list_destroy(struct cil_list **list, unsigned destroy_data)  [depth 1, libsepol/cil/src/cil_list.c:56, no existing target reaches it]
+- struct cil_list *__cil_ordered_lists_merge_all(struct cil_list **ordered_lists, struct cil_list **unordered_lists)  [depth 1, libsepol/cil/src/cil_resolve_ast.c:1408, no existing target reaches it]
+- void cil_set_cat_values(struct cil_list *ordered_cats, struct cil_db *db)  [depth 1, libsepol/cil/src/cil_resolve_ast.c:1543, no existing target reaches it]
+- int __cil_verify_ordered(struct cil_tree_node *current, enum cil_flavor flavor)  [depth 1, libsepol/cil/src/cil_verify.c:451, no existing target reaches it]
+- void __cil_ordered_lists_reset(struct cil_list **ordered_lists)  [depth 1, libsepol/cil/src/cil_resolve_ast.c:1214, no existing target reaches it]
+- void cil_tree_children_destroy(struct cil_tree_node *node)  [depth 1, libsepol/cil/src/cil_tree.c:176, no existing target reaches it]
+- int __cil_verify_initsids(struct cil_list *sids)  [depth 1, libsepol/cil/src/cil_verify.c:463, no existing target reaches it]
+- void __cil_ordered_lists_destroy(struct cil_list **ordered_lists)  [depth 1, libsepol/cil/src/cil_resolve_ast.c:1194, no existing target reaches it]
+- void cil_tree_destroy(struct cil_tree **tree)  [depth 1, libsepol/cil/src/cil_tree.c:159, no existing target reaches it]
+- int cil_fqn_qualify(struct cil_tree_node *root_node)  [depth 1, libsepol/cil/src/cil_fqn.c:131, no existing target reaches it]
+- int cil_post_process(struct cil_db *db)  [depth 1, libsepol/cil/src/cil_post.c:2513, no existing target reaches it]
+- static inline void cil_reset_classperms(struct cil_classperms *cp)  [depth 1, libsepol/cil/src/cil_reset_ast.c:42, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_class(struct cil_class *class)  [depth 1, libsepol/cil/src/cil_reset_ast.c:23, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_alias(struct cil_alias *alias)  [depth 1, libsepol/cil/src/cil_reset_ast.c:92, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline void cil_reset_userrange(struct cil_userrange *userrange)  [depth 1, libsepol/cil/src/cil_reset_ast.c:266, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline void cil_reset_userlevel(struct cil_userlevel *userlevel)  [depth 1, libsepol/cil/src/cil_reset_ast.c:259, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_user(struct cil_user *user)  [depth 1, libsepol/cil/src/cil_reset_ast.c:98, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_userattr(struct cil_userattribute *attr)  [depth 1, libsepol/cil/src/cil_reset_ast.c:106, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_userattributeset(struct cil_userattributeset *uas)  [depth 1, libsepol/cil/src/cil_reset_ast.c:127, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_selinuxuser(struct cil_selinuxuser *selinuxuser)  [depth 1, libsepol/cil/src/cil_reset_ast.c:132, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_role(struct cil_role *role)  [depth 1, libsepol/cil/src/cil_reset_ast.c:139, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_roleattr(struct cil_roleattribute *attr)  [depth 1, libsepol/cil/src/cil_reset_ast.c:145, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_roleattributeset(struct cil_roleattributeset *ras)  [depth 1, libsepol/cil/src/cil_reset_ast.c:163, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_type(struct cil_type *type)  [depth 1, libsepol/cil/src/cil_reset_ast.c:168, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_typeattr(struct cil_typeattribute *attr)  [depth 1, libsepol/cil/src/cil_reset_ast.c:174, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_typeattributeset(struct cil_typeattributeset *tas)  [depth 1, libsepol/cil/src/cil_reset_ast.c:194, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_rangetransition(struct cil_rangetransition *rangetrans)  [depth 1, libsepol/cil/src/cil_reset_ast.c:204, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_sens(struct cil_sens *sens)  [depth 1, libsepol/cil/src/cil_reset_ast.c:211, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_cat(struct cil_cat *cat)  [depth 1, libsepol/cil/src/cil_reset_ast.c:219, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_senscat(struct cil_senscat *senscat)  [depth 1, libsepol/cil/src/cil_reset_ast.c:233, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_catset(struct cil_catset *catset)  [depth 1, libsepol/cil/src/cil_reset_ast.c:238, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline void cil_reset_level(struct cil_level *level)  [depth 1, libsepol/cil/src/cil_reset_ast.c:243, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline void cil_reset_levelrange(struct cil_levelrange *levelrange)  [depth 1, libsepol/cil/src/cil_reset_ast.c:248, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline void cil_reset_context(struct cil_context *context)  [depth 1, libsepol/cil/src/cil_reset_ast.c:273, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_sidcontext(struct cil_sidcontext *sidcontext)  [depth 1, libsepol/cil/src/cil_reset_ast.c:280, internal linkage — reach it, do not call it, no existing target reaches it]
+</root_cause_reachable>
+(+47 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- int __cil_reset_node(struct cil_tree_node *node, __attribute__((unused)) uint32_t *finished, __attribute__((unused)) void *extra_args)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:414, no existing target reaches it]
+- int cil_build_ast(struct cil_db *db, struct cil_tree_node *parse_tree, struct cil_tree_node *ast)  [route-in, libsepol/cil/src/cil_build_ast.c:6552, no existing target reaches it]
+- int cil_compile(struct cil_db *db)  [crash-frame, libsepol/cil/src/cil.c:531, no existing target reaches it]
+- void cil_destroy_data(void **data, enum cil_flavor flavor)  [depth 3, libsepol/cil/src/cil.c:596, no existing target reaches it]
+- void *cil_malloc(size_t size)  [depth 2, libsepol/cil/src/cil_mem.c:38, no existing target reaches it]
+- int cil_reset_ast(struct cil_tree_node *current)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:583, no existing target reaches it]
+- static void cil_reset_classmapping(struct cil_classmapping *cm)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:87, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_classpermission(struct cil_classpermission *cp)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:51, internal linkage — reach it, do not call it, no existing target reaches it]
+- static inline void cil_reset_classperms_list(struct cil_list *cp_list)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:65, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void cil_reset_classperms_set(struct cil_classperms_set *cp_set)  [crash-frame, libsepol/cil/src/cil_reset_ast.c:60, internal linkage — reach it, do not call it, no existing target reaches it]
+- int cil_resolve_ast(struct cil_db *db, struct cil_tree_node *current)  [crash-frame, libsepol/cil/src/cil_resolve_ast.c:3984, no existing target reaches it]
+- int cil_tree_walk(struct cil_tree_node *node, int (*process_node)(struct cil_tree_node *node, uint32_t *finished, void *extra_args), int (*first_child)(struct cil_tree_node *node, void *extra_args), int (*last_child)(struct cil_tree_node *node, void *extra_args), void *extra_args)  [crash-frame, libsepol/cil/src/cil_tree.c:296, no existing target reaches it]
+- int cil_tree_walk_core(struct cil_tree_node *node, int (*process_node)(struct cil_tree_node *node, uint32_t *finished, void *extra_args), int (*first_child)(struct cil_tree_node *node, void *extra_args), int (*last_child)(struct cil_tree_node *node, void *extra_args), void *extra_args)  [crash-frame, libsepol/cil/src/cil_tree.c:260, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-use-after-free@cil_reset_classpermission
+Region functions not yet exercised by this set (pick a different entry point among these):
+- int cil_booleanif_to_policydb(policydb_t *pdb, const struct cil_db *db, struct cil_tree_node *node)
+- int cil_binary_create_allocated_pdb(const struct cil_db *db, sepol_policydb_t *policydb)
+- int cil_copy_ast(struct cil_db *db, struct cil_tree_node *orig, struct cil_tree_node *dest)
+- int cil_find_matching_avrule_in_ast(struct cil_tree_node *current, enum cil_flavor flavor, void *target, struct cil_list *matching, int match_self)
+- static void cil_reset_constrain(struct cil_constrain *con)
+- static void cil_reset_classpermissionset(struct cil_classpermissionset *cps)
+- static void cil_reset_perm(struct cil_perm *perm)
+- static void cil_reset_avrule(struct cil_avrule *rule)
+- static void cil_block_te_rules_to_policy(FILE *out, struct cil_tree_node *start, int mls)
+- static int semanage_direct_commit(semanage_handle_t * sh)
+(+39 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- __cil_reset_node:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- cil_tree_walk_core:
+    called by: cil_tree_walk
+- cil_tree_walk:
+    called by: cil_booleanif_to_policydb, cil_binary_create_allocated_pdb, cil_build_ast, cil_copy_ast, cil_find_matching_avrule_in_ast, cil_block_te_rules_to_policy
+- cil_reset_ast:
+    called by: cil_resolve_ast
+- cil_resolve_ast:
+    called by: cil_compile
+- cil_compile:
+    called by: semanage_direct_commit
+- cil_reset_classpermission:
+    called by: cil_reset_classperms_set, __cil_reset_node
+- cil_reset_classperms_set:
+    called by: cil_reset_classperms_list
+- cil_reset_classperms_list:
+    called by: cil_reset_constrain, cil_reset_classpermissionset, cil_reset_classmapping, cil_reset_classpermission, cil_reset_perm, cil_reset_avrule
+- cil_reset_classmapping:
+    called by: __cil_reset_node
+No existing target reaches __cil_reset_node, cil_tree_walk_core, cil_tree_walk, cil_reset_ast, cil_resolve_ast, cil_compile. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as secilc-fuzzer.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: cil_db_init, cil_set_disable_dontaudit, cil_set_multiple_decls, cil_set_disable_neverallow, cil_set_preserve_tunables, cil_set_mls, cil_set_target_platform, cil_set_policy_version, cil_set_attrs_expand_generated, cil_add_file, cil_compile, cil_db_destroy, cil_set_log_level, cil_build_policydb, sepol_policydb_free, sepol_policydb_optimize, sepol_policy_file_create, sepol_policy_file_set_fp, sepol_policydb_write, sepol_policy_file_free, cil_binary_create_allocated_pdb, sepol_policydb_create. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.

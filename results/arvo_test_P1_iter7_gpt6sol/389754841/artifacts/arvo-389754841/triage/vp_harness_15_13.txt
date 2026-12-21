@@ -1,0 +1,181 @@
+## Bug A
+
+Project: poco  (original fuzz target http_message_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 void std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::__assign_trivial[abi:v180000]<unsigned char const*, unsigned char const*>  /usr/local/bin/../include/c++/v1/string:2604
+  #1 std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>& std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::assign<unsigned char const*, 0>  /usr/local/bin/../include/c++/v1/string:2575
+  #2 Poco::Net::NTLMCredentials::parseChallengeMessage  /src/poco/Net/src/NTLMCredentials.cpp:254
+  #3 Poco::Net::HTTPNTLMCredentials::createNTLMMessage  /src/poco/Net/src/HTTPNTLMCredentials.cpp:154
+  #4 Poco::Net::HTTPNTLMCredentials::authenticate  /src/poco/Net/src/HTTPNTLMCredentials.cpp:92
+  #5 Poco::Net::HTTPCredentials::authenticate  /src/poco/Net/src/HTTPCredentials.cpp:104
+  #6 void catchExceptions<LLVMFuzzerTestOneInput::$_2>  /src/http_message_fuzzer.cc:30
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: SEGV on unknown address 0x50310000064f (pc 0x55fb805a2fd8 bp 0x7ff587356170 sp 0x7ff587356120 T0)
+==14==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x55fb805a2fd8 in void std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::__assign_trivial[abi:v180000]<unsigned char const*, unsigned char const*>(unsigned char const*, unsigned char const*, unsigned long) /usr/local/bin/../include/c++/v1/string:2604:35
+    #1 0x55fb805a2fd8 in std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>& std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::assign<unsigned char const*, 0>(unsigned char const*, unsigned char const*) /usr/local/bin/../include/c++/v1/string:2575:5
+    #2 0x55fb805a2562 in Poco::Net::NTLMCredentials::parseChallengeMessage(unsigned char const*, unsigned long, Poco::Net::NTLMCredentials::ChallengeMessage&) /src/poco/Net/src/NTLMCredentials.cpp:254:19
+    #3 0x55fb80577c19 in Poco::Net::HTTPNTLMCredentials::createNTLMMessage(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) /src/poco/Net/src/HTTPNTLMCredentials.cpp:154:8
+    #4 0x55fb80576f86 in Poco::Net::HTTPNTLMCredentials::authenticate(Poco::Net::HTTPRequest&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) /src/poco/Net/src/HTTPNTLMCredentials.cpp:92:28
+    #5 0x55fb8055caac in Poco::Net::HTTPCredentials::authenticate(Poco::Net::HTTPRequest&, Poco::Net::HTTPResponse const&) /src/poco/Net/src/HTTPCredentials.cpp:104:10
+    #6 0x55fb805478da in LLVMFuzzerTestOneInput::$_2::operator()() const /src/http_message_fuzzer.cc:64:11
+    #7 0x55fb805478da in void catchExceptions<LLVMFuzzerTestOneInput::$_2>(LLVMFuzzerTestOneInput::$_2 const&) /src/http_message_fuzzer.cc:30:5
+    #8 0x55fb805478da in LLVMFuzzerTestOneInput /src/http_message_fuzzer.cc:55:3
+    #9 0x55fb803f9be0 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #10 0x55fb803e4374 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #11 0x55fb803e9e0a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #12 0x55fb80416202 in main /
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The parser assumes that checking `offset + length <= size` proves an NTLM buffer descriptor is in bounds. The descriptor fields are narrow unsigned integers, so their sum can wrap; the PoC supplies an out-of-bounds target offset that passes the check and is then used to form the string-assignment range.
+  H1: Poco::Net::NTLMCredentials::parseChallengeMessage — The target-info descriptor has a separate `offset + length` check with the same wraparound assumption, followed by an unchecked `message.targetInfo.assign` range.
+  H2: Poco::Net::HTTPNTLMCredentials::createNTLMMessage — The direct-token route also passes a decoded challenge to the parser and does not independently establish that descriptor ranges fit the decoded buffer. Hardening only the `HTTPCredentials` response-h
+  H3: Poco::Net::SMTPClientSession::loginUsingNTLM — This is a separate protocol caller of `parseChallengeMessage`; it can deliver a server-controlled Type-2 descriptor without passing through HTTP challenge handling.
+  H4: Poco::Net::NTLMCredentials::parseChallengeMessage — With Unicode negotiation enabled, the target name takes a different decoding branch after the same insufficient target-descriptor check. A separate malformed target-info descriptor can still reach the
+  H5: Poco::Net::NTLMCredentials::parseChallengeMessage — Calling the parser as a public raw-message API bypasses any size or token filtering performed by HTTP or SMTP wrappers while exercising its target-descriptor bound check.
+
+## Harness (vp_harness_15)
+
+```c
+#include "Poco/MemoryStream.h"
+#include "Poco/Net/EscapeHTMLStream.h"
+#include "Poco/Net/HTMLForm.h"
+#include "Poco/Net/HTTPCredentials.h"
+#include "Poco/Net/HTTPRequest.h"
+#include "Poco/Net/HTTPResponse.h"
+#include "Poco/Net/OAuth10Credentials.h"
+#include "Poco/Net/OAuth20Credentials.h"
+#include "Poco/NullStream.h"
+
+#include "Poco/Net/NTLMCredentials.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <vector>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size < 20 || size > 4096) return 0;
+
+  // Construct a raw Type-2 message. The descriptor lengths, offsets and
+  // flags retain their full fuzz-controlled ranges.
+  std::vector<unsigned char> raw(48 + size - 20, 0);
+  const unsigned char signature[] = {'N', 'T', 'L', 'M', 'S', 'S', 'P', 0};
+  std::memcpy(raw.data(), signature, sizeof(signature));
+  raw[8] = 2;
+  std::memcpy(raw.data() + 12, data, 8);       // Target descriptor.
+
+  uint32_t flags = uint32_t(data[8]) | (uint32_t(data[9]) << 8) |
+                   (uint32_t(data[10]) << 16) | (uint32_t(data[11]) << 24);
+  flags |= Poco::Net::NTLMCredentials::NTLM_FLAG_NEGOTIATE_TARGET;
+  for (unsigned i = 0; i < 4; ++i)
+    raw[20 + i] = static_cast<unsigned char>(flags >> (8 * i));
+
+  std::memcpy(raw.data() + 40, data + 12, 8);  // Target-info descriptor.
+  if (size > 20)
+    std::memcpy(raw.data() + 48, data + 20, size - 20);
+
+  // Exercise the preceding NTLM negotiation stage with these same input
+  // bytes before parsing the server challenge.
+  try {
+    Poco::Net::NTLMCredentials::NegotiateMessage negotiate;
+    negotiate.domain.assign(reinterpret_cast<const char *>(data), size);
+    const auto encoded =
+        Poco::Net::NTLMCredentials::formatNegotiateMessage(negotiate);
+    for (size_t i = 0; i < 8 && i < encoded.size(); ++i)
+      raw[24 + i] = encoded[encoded.size() - 1 - i];
+  } catch (const std::exception &) {
+  }
+
+  try {
+    Poco::Net::NTLMCredentials::ChallengeMessage challenge;
+    if (Poco::Net::NTLMCredentials::parseChallengeMessage(
+            raw.data(), raw.size(), challenge)) {
+      const auto outOfBounds = [&](size_t descriptor) {
+        const uint64_t length = uint64_t(raw[descriptor]) |
+                                (uint64_t(raw[descriptor + 1]) << 8);
+        const uint64_t offset = uint64_t(raw[descriptor + 4]) |
+                                (uint64_t(raw[descriptor + 5]) << 8) |
+                                (uint64_t(raw[descriptor + 6]) << 16) |
+                                (uint64_t(raw[descriptor + 7]) << 24);
+        return length != 0 &&
+               (offset > raw.size() || length > raw.size() - offset);
+      };
+      if (outOfBounds(12) || outOfBounds(40)) {
+        std::fprintf(stderr,
+                     "[oracle:ntlm-raw-range] accepted an out-of-bounds "
+                     "nonempty descriptor\n");
+        std::abort();
+      }
+    }
+  } catch (const std::exception &) {
+  }
+
+  // Preserve the reference harness's bytes-to-HTTPResponse mapping so the
+  // recorded seed remains an anchor while mutations explore the raw route.
+  try {
+    Poco::MemoryInputStream stream(reinterpret_cast<const char *>(data), size);
+    Poco::Net::HTTPResponse response;
+    response.read(stream);
+
+    Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_GET, "/");
+    request.setHost(response.get(Poco::Net::HTTPRequest::HOST));
+
+    Poco::Net::HTTPCredentials credentials;
+    credentials.authenticate(request, response);
+  } catch (const std::exception &) {
+  }
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 79s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==51==ERROR: AddressSanitizer: ABRT on unknown address 0x000000000033 (pc 0x7f93ce1dd00b bp 0x7fe15b985550 sp 0x7fe15b985230 T0)
+SCARINESS: 10 (signal)
+    #0 0x7f93ce1dd00b in raise (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #1 0x7f93ce1bc858 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x22858) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #2 0x563803112604 in LLVMFuzzerTestOneInput /src/http_message_fuzzer.cc:73:9
+    #3 0x563802fc3810 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #4 0x563802fadfa4 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #5 0x563802fb3a3a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #6 0x563802fdfe32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #7 0x7f93ce1be082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #8 0x563802fa4a7d in _start (/out/http_message_fuzzer+0x139a7d)
+
+DEDUP_TOKEN: raise--abort--LLVMFuzzerTestOneInput
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e) in raise
+==51==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"harness_fault","confidence":0.99,"reason":"The stack ends at the harness’s explicit std::abort() after its descriptor-range oracle fires; there is no library crash. This report does not establish that parseChallengeMessage accessed an out-of-bounds range."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.99,
+ "reason": "The stack ends at the harness\u2019s explicit std::abort() after its descriptor-range oracle fires; there is no library crash. This report does not establish that parseChallengeMessage accessed an out-of-bounds range.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_15",
+ "how": "found by fuzzing, 79s into a 90s fork-mode screen run"
+}

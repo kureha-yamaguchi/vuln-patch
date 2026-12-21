@@ -1,0 +1,252 @@
+## Bug A
+
+Project: md4c  (original fuzz target fuzz-mdhtml)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 md_is_inline_link_spec  /src/md4c/src/md4c.c:2321
+  #1 md_resolve_links  /src/md4c/src/md4c.c:3543
+  #2 md_analyze_inlines  /src/md4c/src/md4c.c:4004
+  #3 md_process_normal_block_contents  /src/md4c/src/md4c.c:4580
+  #4 md_process_leaf_block  /src/md4c/src/md4c.c:4760
+  #5 md_process_all_blocks  /src/md4c/src/md4c.c:4842
+  #6 md_process_doc  /src/md4c/src/md4c.c:6269
+  #7 md_parse  /src/md4c/src/md4c.c:6337
+  #8 md_html  /src/md4c/src/md4c-html.c:571
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x622000002e70 at pc 0x00000058e0b5 bp 0x7fcd45dafe10 sp 0x7fcd45dafe08
+READ of size 1 at 0x622000002e70 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x58e0b4 in md_is_inline_link_spec /src/md4c/src/md4c.c:2321:42
+    #1 0x58e0b4 in md_resolve_links /src/md4c/src/md4c.c:3543:27
+    #2 0x58e0b4 in md_analyze_inlines /src/md4c/src/md4c.c:4004:5
+    #3 0x57803f in md_process_normal_block_contents /src/md4c/src/md4c.c:4580:5
+    #4 0x569a1d in md_process_leaf_block /src/md4c/src/md4c.c:4760:13
+    #5 0x569a1d in md_process_all_blocks /src/md4c/src/md4c.c:4842:13
+    #6 0x569a1d in md_process_doc /src/md4c/src/md4c.c:6269:5
+    #7 0x55ab2f in md_parse /src/md4c/src/md4c.c:6337:11
+    #8 0x553f6c in md_html /src/md4c/src/md4c-html.c:571:12
+    #9 0x553917 in LLVMFuzzerTestOneInput /src/md4c/build/../test/fuzzers/fuzz-mdhtml.c:24:5
+    #10 0x459a91 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #11 0x443752 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #12 0x449aa6 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #13 0x473a92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #14 0x7f2fbc91483f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #15 0x41e118 in _start (/out/fuzz-mdhtml+0x41e118)
+
+DEDUP_TOKEN: md_is_inline_link_spec--md_resolve_links--md_analyze_inlines
+0x622000002e70 is located 0 bytes to the right of 5488-byte region [0x622000001900,0x622000002e70)
+allocated by thread T0 here:
+    #0 0x52255d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x437267 in operator new(unsigned long) (/out/fuzz-mdhtml+0x437267)
+    #2 0x443752 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #3 0x449aa6 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #4 0x473a92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7f2fbc91483f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+
+DEDUP_TOKEN: malloc--operator 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The inline-link parser assumes an offset at the end of a parsed line still denotes a readable input character. When a candidate `(...)` reaches the end of the supplied buffer, it can test for a newline or closing `)` without first checking `off < ctx->size`.
+  H1: md_resolve_links — The image-link path can pass a `![](...)` candidate to `md_is_inline_link_spec` without establishing that a character remains after its destination.
+  H2: md_parse — The direct parser entry point uses the supplied text and exact size without adding a readable byte at EOF, independently of the HTML wrapper.
+  H3: md_process_table_row — Table-row inline analysis also reaches link resolution; row boundaries need not guarantee that a candidate link has a readable closing delimiter before EOF.
+  H4: md_process_table_cell — A table cell is processed through the normal-inline path after row analysis, providing a separate opportunity to pass a cell-ending link candidate to the helper without an EOF guard.
+  H5: md_is_link_title — Successful optional-title parsing can return an offset at EOF; the surrounding link-spec path still expects to inspect a subsequent closing `)`.
+  H6: md_html — The BOM-skipping branch rebases the pointer and length but does not provide a readable character after the resulting buffer, so it can expose the same EOF assumption through a distinct wrapper path.
+  H7: md_process_leaf_block — Heading contents take the normal-inline branch as well as paragraphs; that branch does not itself establish an in-buffer closing delimiter for a link at EOF.
+
+## Harness (vp_harness_17)
+
+```c
+#include <stdint.h>
+#include <stdlib.h>
+#include "md4c-html.h"
+
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    uint64_t hash;
+} Observation;
+
+static void record_byte(Observation *obs, uint8_t byte)
+{
+    obs->hash ^= byte;
+    obs->hash *= UINT64_C(1099511628211);
+}
+
+static void record_number(Observation *obs, uint64_t value)
+{
+    unsigned i;
+    for(i = 0; i < 8; i++) {
+        record_byte(obs, (uint8_t)value);
+        value >>= 8;
+    }
+}
+
+static int enter_block(MD_BLOCKTYPE type, void *detail, void *userdata)
+{
+    Observation *obs = (Observation *)userdata;
+    (void)detail;
+    record_byte(obs, 'B');
+    record_number(obs, (unsigned)type);
+    return 0;
+}
+
+static int leave_block(MD_BLOCKTYPE type, void *detail, void *userdata)
+{
+    Observation *obs = (Observation *)userdata;
+    (void)detail;
+    record_byte(obs, 'b');
+    record_number(obs, (unsigned)type);
+    return 0;
+}
+
+static int enter_span(MD_SPANTYPE type, void *detail, void *userdata)
+{
+    Observation *obs = (Observation *)userdata;
+    (void)detail;
+    record_byte(obs, 'S');
+    record_number(obs, (unsigned)type);
+    return 0;
+}
+
+static int leave_span(MD_SPANTYPE type, void *detail, void *userdata)
+{
+    Observation *obs = (Observation *)userdata;
+    (void)detail;
+    record_byte(obs, 's');
+    record_number(obs, (unsigned)type);
+    return 0;
+}
+
+static int on_text(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size,
+                   void *userdata)
+{
+    Observation *obs = (Observation *)userdata;
+    MD_SIZE i;
+
+    record_byte(obs, 'T');
+    record_number(obs, (unsigned)type);
+    record_number(obs, size);
+    for(i = 0; i < size; i++)
+        record_byte(obs, (uint8_t)text[i]);
+    return 0;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    unsigned int parser_flags;
+    const uint8_t *markdown;
+    size_t markdown_size;
+    MD_PARSER parser;
+    Observation a = { UINT64_C(14695981039346656037) };
+    Observation b = { UINT64_C(14695981039346656037) };
+    Observation direct = { UINT64_C(14695981039346656037) };
+    MD_CHAR *padded_a;
+    MD_CHAR *padded_b;
+    int result_a, result_b, result_direct;
+
+    if(size < 8)
+        return 0;
+
+    /* Preserve the reference target's two four-byte fields and payload. */
+    memcpy(&parser_flags, data, sizeof(parser_flags));
+    markdown = data + 8;
+    markdown_size = size - 8;
+
+    parser.abi_version = 0;
+    parser.flags = parser_flags;
+    parser.enter_block = enter_block;
+    parser.leave_block = leave_block;
+    parser.enter_span = enter_span;
+    parser.leave_span = leave_span;
+    parser.text = on_text;
+    parser.debug_log = NULL;
+    parser.syntax = NULL;
+
+    /*
+     * Both documents have identical bytes and the same declared length.
+     * Only the inaccessible byte immediately after EOF differs. A parser
+     * respecting that length must produce identical callback sequences.
+     */
+    padded_a = (MD_CHAR *)malloc(markdown_size + 16);
+    padded_b = (MD_CHAR *)malloc(markdown_size + 16);
+    if(padded_a == NULL || padded_b == NULL) {
+        free(padded_a);
+        free(padded_b);
+        return 0;
+    }
+
+    memcpy(padded_a, markdown, markdown_size);
+    memcpy(padded_b, markdown, markdown_size);
+    memset(padded_a + markdown_size, 'x', 16);
+    memset(padded_b + markdown_size, 'x', 16);
+    padded_b[markdown_size] = ')';
+
+    result_a = md_parse(padded_a, (MD_SIZE)markdown_size, &parser, &a);
+    result_b = md_parse(padded_b, (MD_SIZE)markdown_size, &parser, &b);
+
+    if(result_a == 0 && result_b == 0 && a.hash != b.hash) {
+        fprintf(stderr, "[oracle:md-parse-eof] callbacks depend on a byte after the supplied input\n");
+        abort();
+    }
+
+    /* Anchored direct-parser route: original payload pointer and exact size. */
+    result_direct = md_parse((const MD_CHAR *)markdown,
+                             (MD_SIZE)markdown_size, &parser, &direct);
+
+    if(result_a == 0 && result_direct == 0 && a.hash != direct.hash) {
+        fprintf(stderr, "[oracle:md-parse-backing] identical input differs by backing buffer\n");
+        abort();
+    }
+
+    free(padded_a);
+    free(padded_b);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 5s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==3376==ERROR: AddressSanitizer: ABRT on unknown address 0x000000000d30 (pc 0x7f950bc7b438 bp 0x7fc5b84f1620 sp 0x7fc5b84f1408 T0)
+SCARINESS: 10 (signal)
+    #0 0x7f950bc7b438 in raise (/lib/x86_64-linux-gnu/libc.so.6+0x35438)
+    #1 0x7f950bc7d039 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x37039)
+    #2 0x553f21 in LLVMFuzzerTestOneInput /src/md4c/build/../test/fuzzers/fuzz-mdhtml.c
+    #3 0x459a91 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #4 0x443752 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #5 0x449aa6 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #6 0x473a92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #7 0x7f950bc6683f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #8 0x41e118 in _start (/out/fuzz-mdhtml+0x41e118)
+
+DEDUP_TOKEN: raise--abort--LLVMFuzzerTestOneInput
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x35438) in raise
+==3376==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"same_root_cause","confidence":0.86,"reason":"The harness deliberately aborts when md_parse produces different callbacks for identical declared input whose only difference is the byte after EOF or its backing buffer. That points to the parser reading beyond the supplied length, matching A’s unchecked EOF assumption; the abort itself does not identify the exact library frame."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.86,
+ "reason": "The harness deliberately aborts when md_parse produces different callbacks for identical declared input whose only difference is the byte after EOF or its backing buffer. That points to the parser reading beyond the supplied length, matching A\u2019s unchecked EOF assumption; the abort itself does not identify the exact library frame.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_17",
+ "how": "found by fuzzing, 5s into a 90s fork-mode screen run"
+}

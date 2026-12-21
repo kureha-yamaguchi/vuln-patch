@@ -1,0 +1,136 @@
+{
+  "root_cause": "During picture-queue shrinkage, DecreasePicBuff assumes every non-NULL per-picture pRefPic entry still points to a live picture when it reads that picture's timestamp. The PoC violates that ownership assumption: an earlier queue replacement freed a picture while a reference to it remained reachable from a surviving picture.",
+  "controlled_by": [
+    "SPS picture dimensions and max_num_ref_frames, which affect queue replacement and its target capacity",
+    "SPS/PPS changes and access-unit ordering that trigger successive reallocations",
+    "Slice reference choices and decoder history that populate per-picture pRefPic entries",
+    "pPreviousDecodedPictureInDpb, which affects which pictures a shrink retains"
+  ],
+  "sibling_hypotheses": [
+    {
+      "site": "WelsDec::WelsRequestMem",
+      "why": "Its resolution-change branch destroys the old queue and resets pPreviousDecodedPictureInDpb, but does not visibly invalidate every per-picture reference to freed pictures. A later same-resolution shrink can expose such a reference in DecreasePicBuff.",
+      "route": "Create and initialize a decoder; pass the fuzz input unchanged to DecodeFrameNoDelay(data, size, ...). Continue with Annex-B access units that change resolution, then change the reference count at the new resolution to force a shrink.",
+      "variant": "resolution change followed by same-resolution queue shrink",
+      "scaffold": "Annex-B start codes, valid SPS/PPS NALs, an IDR and subsequent slices; provide SPSs for two dimensions and a later SPS with the second dimension but fewer references. Fuzz bytes control the SPS fields, identifiers, slices and ordering."
+    },
+    {
+      "site": "WelsDec::ConstructAccessUnit",
+      "why": "On a new sequence it resets the decoder reference list before requesting memory, but the shown path does not establish that references stored inside retained pictures are live. Completing a delayed access unit is a separate route into that transition.",
+      "route": "Initialize through WelsCreateDecoder; submit the unchanged (data, size) buffer with DecodeFrame2, then use DecodeFrame2(NULL, 0, ...) to complete a pending access unit. Exercise repeated SPS changes across submissions.",
+      "variant": "delayed decode and explicit drain rather than DecodeFrameNoDelay",
+      "scaffold": "Keep the input as raw Annex-B bytes for the anchor call. For additional calls, emit SPS, PPS and slice NALs with start codes; leave reference counts, SPS IDs and picture contents under fuzz control."
+    },
+    {
+      "site": "WelsDec::WelsRequestMem",
+      "why": "Its same-resolution decrease path relies on DecreasePicBuff to preserve a live previous picture and live references in the copied pictures. A previous picture in the discarded tail selects a different copying branch from an ordinary shrink, without a separate reference-liveness check.",
+      "route": "Call DecodeFrameNoDelay(data, size, ...) unchanged on an initialized decoder, then decode enough pictures to move the previous decoded picture into a high queue slot before an equal-dimension SPS requests fewer references.",
+      "variant": "same-resolution shrink with previous picture in the discarded tail",
+      "scaffold": "Valid Annex-B SPS/PPS and multiple IDR/P-picture access units at one dimension; a later SPS retains that dimension but lowers max_num_ref_frames. Fuzz the reference count, frame sequence and reference choices."
+    },
+    {
+      "site": "WelsDec::CWelsDecoder::DecodeFrame2",
+      "why": "This public entry point reaches WelsDecodeBs without DecodeFrameNoDelay's immediate second, zero-length call. Its distinct buffering and completion timing may leave stale picture references in place when a subsequent access unit shrinks the queue.",
+      "route": "After WelsCreateDecoder and Initialize, call DecodeFrame2(data, size, ...) with the original buffer and length; submit further raw Annex-B chunks and finally drain with DecodeFrame2(NULL, 0, ...).",
+      "variant": "chunked DecodeFrame2 submissions",
+      "scaffold": "Unmodified Annex-B input for the anchor submission; subsequent chunks have start-code-delimited SPS, PPS and slices. Fuzz chunk boundaries and sequence changes without re-encoding the anchor."
+    },
+    {
+      "site": "WelsActualDecodeMbCavlcPSlice",
+      "why": "Its inter-MB path fills a reference cache and parses reference choices, with no picture-generation or ownership check visible before those references are used. Test whether references surviving a queue change can reach this separate CAVLC path.",
+      "route": "Initialize a decoder, submit (data, size) unchanged, then decode a constructed CAVLC IDR/P-picture sequence containing a reference-count change; follow it with an inter-coded P slice.",
+      "variant": "AVC CAVLC inter-coded P slice",
+      "scaffold": "Annex-B SPS, PPS with entropy_coding_mode_flag=0, IDR and non-IDR P slices. Keep the NAL structure valid while fuzzing SPS reference counts, frame numbers and inter-MB reference indices."
+    },
+    {
+      "site": "WelsDecodeMbCabacPSliceBaseMode0",
+      "why": "The CABAC P-slice inter path fills and consumes cached motion/reference information without a visible check that referenced pictures still belong to a live queue.",
+      "route": "Submit the unchanged anchor through DecodeFrameNoDelay, then feed a valid CABAC P-slice sequence with an SPS-driven queue shrink through the same public decoder API.",
+      "variant": "main/high-profile CABAC P slice",
+      "scaffold": "Annex-B SPS for a CABAC-capable profile, PPS with entropy_coding_mode_flag=1, an IDR and CABAC-coded P slices. Fuzz the SPS reference count, slice references and transition timing."
+    },
+    {
+      "site": "WelsActualDecodeMbCavlcBSlice",
+      "why": "Its inter-B path obtains reference information through the CAVLC cache and ParseInterBInfo, but the excerpt shows no independent lifetime check after a queue replacement.",
+      "route": "Initialize the public decoder, pass (data, size) unchanged, then submit a main/high-profile sequence with IDR, reference pictures and an inter-coded B slice across a reference-count transition.",
+      "variant": "main/high-profile CAVLC B slice",
+      "scaffold": "Annex-B SPS with B-picture-compatible ordering, PPS with entropy_coding_mode_flag=0, and valid IDR/P/B slice NALs. Fuzz reference counts, picture order counts and B-slice reference indices."
+    },
+    {
+      "site": "WelsDecodeMbCabacBSliceBaseMode0",
+      "why": "Its B-slice inter path additionally fills a direct-reference cache, a distinct consumer of picture references whose visible code does not check whether cached pictures survived DPB reallocation.",
+      "route": "Pass the original (data, size) through DecodeFrameNoDelay on an initialized decoder, then decode constructed CABAC IDR/P/B access units spanning an SPS reference-count change.",
+      "variant": "main/high-profile CABAC B slice with direct or inter prediction",
+      "scaffold": "Annex-B SPS, PPS with entropy_coding_mode_flag=1, and correctly ordered IDR/P/B slices. Fuzz SPS reference counts, picture order counts and B-macroblock prediction choices."
+    }
+  ]
+}
+
+---- parsed ----
+{
+ "root_cause": "During picture-queue shrinkage, DecreasePicBuff assumes every non-NULL per-picture pRefPic entry still points to a live picture when it reads that picture's timestamp. The PoC violates that ownership assumption: an earlier queue replacement freed a picture while a reference to it remained reachable from a surviving picture.",
+ "controlled_by": [
+  "SPS picture dimensions and max_num_ref_frames, which affect queue replacement and its target capacity",
+  "SPS/PPS changes and access-unit ordering that trigger successive reallocations",
+  "Slice reference choices and decoder history that populate per-picture pRefPic entries",
+  "pPreviousDecodedPictureInDpb, which affects which pictures a shrink retains"
+ ],
+ "sibling_hypotheses": [
+  {
+   "site": "WelsDec::WelsRequestMem",
+   "why": "Its resolution-change branch destroys the old queue and resets pPreviousDecodedPictureInDpb, but does not visibly invalidate every per-picture reference to freed pictures. A later same-resolution shrink can expose such a reference in DecreasePicBuff.",
+   "route": "Create and initialize a decoder; pass the fuzz input unchanged to DecodeFrameNoDelay(data, size, ...). Continue with Annex-B access units that change resolution, then change the reference count at the new resolution to force a shrink.",
+   "variant": "resolution change followed by same-resolution queue shrink",
+   "scaffold": "Annex-B start codes, valid SPS/PPS NALs, an IDR and subsequent slices; provide SPSs for two dimensions and a later SPS with the second dimension but fewer references. Fuzz bytes control the SPS fields, identifiers, slices and ordering."
+  },
+  {
+   "site": "WelsDec::ConstructAccessUnit",
+   "why": "On a new sequence it resets the decoder reference list before requesting memory, but the shown path does not establish that references stored inside retained pictures are live. Completing a delayed access unit is a separate route into that transition.",
+   "route": "Initialize through WelsCreateDecoder; submit the unchanged (data, size) buffer with DecodeFrame2, then use DecodeFrame2(NULL, 0, ...) to complete a pending access unit. Exercise repeated SPS changes across submissions.",
+   "variant": "delayed decode and explicit drain rather than DecodeFrameNoDelay",
+   "scaffold": "Keep the input as raw Annex-B bytes for the anchor call. For additional calls, emit SPS, PPS and slice NALs with start codes; leave reference counts, SPS IDs and picture contents under fuzz control."
+  },
+  {
+   "site": "WelsDec::WelsRequestMem",
+   "why": "Its same-resolution decrease path relies on DecreasePicBuff to preserve a live previous picture and live references in the copied pictures. A previous picture in the discarded tail selects a different copying branch from an ordinary shrink, without a separate reference-liveness check.",
+   "route": "Call DecodeFrameNoDelay(data, size, ...) unchanged on an initialized decoder, then decode enough pictures to move the previous decoded picture into a high queue slot before an equal-dimension SPS requests fewer references.",
+   "variant": "same-resolution shrink with previous picture in the discarded tail",
+   "scaffold": "Valid Annex-B SPS/PPS and multiple IDR/P-picture access units at one dimension; a later SPS retains that dimension but lowers max_num_ref_frames. Fuzz the reference count, frame sequence and reference choices."
+  },
+  {
+   "site": "WelsDec::CWelsDecoder::DecodeFrame2",
+   "why": "This public entry point reaches WelsDecodeBs without DecodeFrameNoDelay's immediate second, zero-length call. Its distinct buffering and completion timing may leave stale picture references in place when a subsequent access unit shrinks the queue.",
+   "route": "After WelsCreateDecoder and Initialize, call DecodeFrame2(data, size, ...) with the original buffer and length; submit further raw Annex-B chunks and finally drain with DecodeFrame2(NULL, 0, ...).",
+   "variant": "chunked DecodeFrame2 submissions",
+   "scaffold": "Unmodified Annex-B input for the anchor submission; subsequent chunks have start-code-delimited SPS, PPS and slices. Fuzz chunk boundaries and sequence changes without re-encoding the anchor."
+  },
+  {
+   "site": "WelsActualDecodeMbCavlcPSlice",
+   "why": "Its inter-MB path fills a reference cache and parses reference choices, with no picture-generation or ownership check visible before those references are used. Test whether references surviving a queue change can reach this separate CAVLC path.",
+   "route": "Initialize a decoder, submit (data, size) unchanged, then decode a constructed CAVLC IDR/P-picture sequence containing a reference-count change; follow it with an inter-coded P slice.",
+   "variant": "AVC CAVLC inter-coded P slice",
+   "scaffold": "Annex-B SPS, PPS with entropy_coding_mode_flag=0, IDR and non-IDR P slices. Keep the NAL structure valid while fuzzing SPS reference counts, frame numbers and inter-MB reference indices."
+  },
+  {
+   "site": "WelsDecodeMbCabacPSliceBaseMode0",
+   "why": "The CABAC P-slice inter path fills and consumes cached motion/reference information without a visible check that referenced pictures still belong to a live queue.",
+   "route": "Submit the unchanged anchor through DecodeFrameNoDelay, then feed a valid CABAC P-slice sequence with an SPS-driven queue shrink through the same public decoder API.",
+   "variant": "main/high-profile CABAC P slice",
+   "scaffold": "Annex-B SPS for a CABAC-capable profile, PPS with entropy_coding_mode_flag=1, an IDR and CABAC-coded P slices. Fuzz the SPS reference count, slice references and transition timing."
+  },
+  {
+   "site": "WelsActualDecodeMbCavlcBSlice",
+   "why": "Its inter-B path obtains reference information through the CAVLC cache and ParseInterBInfo, but the excerpt shows no independent lifetime check after a queue replacement.",
+   "route": "Initialize the public decoder, pass (data, size) unchanged, then submit a main/high-profile sequence with IDR, reference pictures and an inter-coded B slice across a reference-count transition.",
+   "variant": "main/high-profile CAVLC B slice",
+   "scaffold": "Annex-B SPS with B-picture-compatible ordering, PPS with entropy_coding_mode_flag=0, and valid IDR/P/B slice NALs. Fuzz reference counts, picture order counts and B-slice reference indices."
+  },
+  {
+   "site": "WelsDecodeMbCabacBSliceBaseMode0",
+   "why": "Its B-slice inter path additionally fills a direct-reference cache, a distinct consumer of picture references whose visible code does not check whether cached pictures survived DPB reallocation.",
+   "route": "Pass the original (data, size) through DecodeFrameNoDelay on an initialized decoder, then decode constructed CABAC IDR/P/B access units spanning an SPS reference-count change.",
+   "variant": "main/high-profile CABAC B slice with direct or inter prediction",
+   "scaffold": "Annex-B SPS, PPS with entropy_coding_mode_flag=1, and correctly ordered IDR/P/B slices. Fuzz SPS reference counts, picture order counts and B-macroblock prediction choices."
+  }
+ ]
+}

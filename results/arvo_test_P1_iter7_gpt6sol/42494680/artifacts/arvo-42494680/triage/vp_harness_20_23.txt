@@ -1,0 +1,202 @@
+## Bug A
+
+Project: pcl  (original fuzz target ply_reader_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 pcl::PLYReader::read  /src/pcl/io/include/pcl/io/ply_io.h:188
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6110000007b6 at pc 0x000000523967 bp 0x7f00866cb410 sp 0x7f00866cabd8
+READ of size 10 at 0x6110000007b6 thread T0
+SCARINESS: 36 (multi-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x523966 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x56caef in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int) /src/pcl/io/src/ply_io.cpp:626:9
+    #2 0x558c23 in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int) /src/pcl/io/include/pcl/io/ply_io.h:188:16
+    #3 0x558c23 in LLVMFuzzerTestOneInput /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:20:12
+    #4 0x45aff3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #5 0x444eb2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #6 0x44acad in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #7 0x476452 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f97440da83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #9 0x41fb78 in _start (/out/ply_reader_fuzzer+0x41fb78)
+
+DEDUP_TOKEN: __asan_memcpy--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int)--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int)
+0x6110000007b6 is located 1670 bytes to the right of 240-byte region [0x611000000040,0x611000000130)
+allocated by thread T0 here:
+    #0 0x55567d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:99:3
+    #1 0x5a5efa in void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:235:10
+    #2 0x5a5efa in std::__1::__libcpp_allocate(unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:261:10
+   
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The PLY reader assumes that a range-grid vertex reference identifies a complete point record in the allocated vertex-data buffer. The input can supply a reference outside the declared or decoded vertices, so copying a point_step-sized record reads beyond that buffer.
+  H1: pcl::PLYReader::read — The ASCII range-grid path may decode vertex indices without checking each one against the available complete point records before remapping them.
+  H2: pcl::PLYReader::read — The little-endian binary decoder supplies range-grid references to the point-remapping code; its decoded indices need an independent bound against the decoded vertex buffer.
+  H3: pcl::PLYReader::read — The big-endian binary path decodes the same index-bearing lists through a different format branch and may pass an out-of-range vertex reference to the record copy.
+  H4: pcl::PCDReader::readBodyBinaryCompressed — This parallel reader reconstructs point records from field-major decompressed data. Inconsistent declared point counts, field widths, and decompressed length could likewise make a computed source reco
+  H5: pcl::PCDReader::readBodyBinary — The uncompressed binary reader also derives point-record offsets from header metadata; a short body or inconsistent dimensions may violate its assumption that every declared record is present.
+
+## Harness (vp_harness_20)
+
+```c
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+
+#include <pcl/io/pcd_io.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include <unistd.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 12 || size > 65536)
+        return 0;
+
+    // Encode the fuzz-controlled body as LZF literal runs so that ordinary
+    // inputs can reach PCD's binary-compressed record reconstruction.
+    std::vector<uint8_t> compressed;
+    compressed.reserve(size + size / 32 + 1);
+    for (size_t pos = 12; pos < size;) {
+        const size_t run = (size - pos < 32) ? size - pos : 32;
+        compressed.push_back(static_cast<uint8_t>(run - 1));
+        compressed.insert(compressed.end(), data + pos, data + pos + run);
+        pos += run;
+    }
+
+    const unsigned width = data[0];
+    // Usually provide a consistent header so the compressed-body reader runs;
+    // also allow mutations to supply an independent, inconsistent POINTS value.
+    const unsigned points = (data[6] & 1) ? width : data[1];
+    const unsigned field_sizes[] = {1, 2, 4, 8};
+    const unsigned field_size = field_sizes[data[5] & 3];
+    const char field_type = field_size >= 4 ? 'F' : 'U';
+    const unsigned field_count = data[4];
+
+    const unsigned raw_compressed_length =
+        static_cast<unsigned>(data[8]) |
+        (static_cast<unsigned>(data[9]) << 8);
+    const unsigned raw_uncompressed_length =
+        static_cast<unsigned>(data[10]) |
+        (static_cast<unsigned>(data[11]) << 8);
+    const uint32_t compressed_length = (data[2] & 1)
+        ? static_cast<uint32_t>(compressed.size())
+        : raw_compressed_length;
+    const uint32_t uncompressed_length = (data[3] & 1)
+        ? raw_uncompressed_length
+        : static_cast<uint32_t>(size - 12);
+
+    char pcd_filename[256];
+    std::snprintf(pcd_filename, sizeof(pcd_filename),
+                  "/tmp/libfuzzer.%d.pcd", static_cast<int>(getpid()));
+
+    FILE *fp = std::fopen(pcd_filename, "wb");
+    if (!fp)
+        return 0;
+
+    std::fprintf(fp,
+                 "# .PCD v0.7 - Point Cloud Data file format\n"
+                 "VERSION .7\n"
+                 "FIELDS x intensity\n"
+                 "SIZE 4 %u\n"
+                 "TYPE F %c\n"
+                 "COUNT 1 %u\n"
+                 "WIDTH %u\n"
+                 "HEIGHT 1\n"
+                 "POINTS %u\n"
+                 "DATA binary_compressed\n",
+                 field_size, field_type, field_count, width, points);
+
+    const uint8_t lengths[8] = {
+        static_cast<uint8_t>(compressed_length),
+        static_cast<uint8_t>(compressed_length >> 8),
+        static_cast<uint8_t>(compressed_length >> 16),
+        static_cast<uint8_t>(compressed_length >> 24),
+        static_cast<uint8_t>(uncompressed_length),
+        static_cast<uint8_t>(uncompressed_length >> 8),
+        static_cast<uint8_t>(uncompressed_length >> 16),
+        static_cast<uint8_t>(uncompressed_length >> 24)
+    };
+    std::fwrite(lengths, sizeof(lengths), 1, fp);
+    if (!compressed.empty())
+        std::fwrite(compressed.data(), compressed.size(), 1, fp);
+    std::fclose(fp);
+
+    pcl::PCLPointCloud2 compressed_cloud;
+    pcl::PCDReader pcd_reader;
+    pcd_reader.read(pcd_filename, compressed_cloud);
+    unlink(pcd_filename);
+
+    // Preserve the reference harness's exact bytes-to-file mapping for the
+    // recorded PLY input, after exercising the sibling PCD entry point.
+    char filename[256];
+    std::snprintf(filename, sizeof(filename),
+                  "/tmp/libfuzzer.%d", static_cast<int>(getpid()));
+    fp = std::fopen(filename, "wb");
+    if (!fp)
+        return 0;
+    std::fwrite(data, size, 1, fp);
+    std::fclose(fp);
+
+    pcl::PCLPointCloud2 cloud_blob;
+    pcl::PLYReader ply_reader;
+    ply_reader.read(filename, cloud_blob);
+    unlink(filename);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 4s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:container-overflow@void
+Stack (project frames, innermost first):
+  void pcl::PLYReader::vertexListPropertyContentCallback<int>  /src/pcl/io/src/ply_io.cpp:303
+  std::__1::tuple<std::__1::function<void  /src/pcl/io/src/ply_io.cpp:344
+  decltype  /usr/local/bin/../include/c++/v1/type_traits:3679
+  void std::__1::__invoke_void_return_wrapper<void>::__call<std::__1::tuple<std::__1::function<void  /usr/local/bin/../include/c++/v1/__functional_base:348
+  std::__1::__function::__alloc_func<std::__1::tuple<std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:1558
+  std::__1::__function::__func<std::__1::tuple<std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:1732
+  std::__1::__function::__value_func<void  /usr/local/bin/../include/c++/v1/functional:1885
+  std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:2560
+  bool pcl::io::ply::ply_parser::parse_list_property<unsigned char, int>  /src/pcl/io/include/pcl/io/ply/ply_parser.h:688
+  pcl::io::ply::ply_parser::parse  /src/pcl/io/src/ply/ply_parser.cpp:513
+  pcl::PLYReader::parse  /src/pcl/io/src/ply_io.cpp:557
+  pcl::PLYReader::readHeader  /src/pcl/io/src/ply_io.cpp:572
+
+Sanitizer report:
+```
+==15407==ERROR: AddressSanitizer: container-overflow on address 0x613000000320 at pc 0x0000005c4a0b bp 0x7f319347ba80 sp 0x7f319347ba78
+WRITE of size 4 at 0x613000000320 thread T0
+SCARINESS: 36 (4-byte-write-container-overflow)
+    #0 0x5c4a0a in void pcl::PLYReader::vertexListPropertyContentCallback<int>(int) /src/pcl/io/src/ply_io.cpp:303:5
+    #1 0x5c4a0a in std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12::operator()(int) const /src/pcl/io/src/ply_io.cpp:344:46
+    #2 0x5c4a0a in decltype(std::__1::forward<unsigned char>(fp)(std::__1::forward<int>(fp0)...)) std::__1::__invoke<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12&, int>(unsigned char&&, int&&...) /usr/local/bin/../include/c++/v1/type_traits:3679:1
+    #3 0x5c4a0a in void std::__1::__invoke_void_return_wrapper<void>::__call<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12&, int>(unsigned char&&...) /usr/local/bin/../include/c++/v1/__functional_base:348:9
+    #4 0x5c4a0a in std::__1::__function::__alloc_func<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12, std::__1::allocator<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12>, void (int)>::operator()(int&&) /usr/local/bin/../include/c++/v1/functional:1558:16
+    #5 0x5c4a0a in std::__1::__function::__func<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12, std::__1::allocator<std::__1::tuple<std::__1::function<void (unsigned char)>, std::__1::function<void (int)>, std::__1::function<void ()> > pcl::PLYReader::listPropertyDefinitionCallback<unsigned char, int>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_12>, void (int)>::operator()(int&&) /usr/local/bin/../include/c++/v1/functional:1732:12
+    #6 0x684fc9 in std::__1::__function::__value_func<void (int)>::operator()(int&&) const /usr/local/bin/../include/c++/v1/functional:1885:16
+    #7 0x684fc9 in std::__1::function<void (int)>::operator()(int) const /usr/local/bin/../
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"sibling_in_region","confidence":0.84,"reason":"The crash is a library write past a PLY vertex-list container during parsing, whereas A is an out-of-bounds read when copying a point record referenced by the range grid. It is a distinct bounds failure in the same PLY reader path, not a harness misuse or a PCD crash."}
+
+---- parsed ----
+{
+ "relation": "sibling_in_region",
+ "confidence": 0.84,
+ "reason": "The crash is a library write past a PLY vertex-list container during parsing, whereas A is an out-of-bounds read when copying a point record referenced by the range grid. It is a distinct bounds failure in the same PLY reader path, not a harness misuse or a PCD crash.",
+ "signature": "AddressSanitizer:container-overflow@void",
+ "harness": "vp_harness_20",
+ "how": "found by fuzzing, 4s into a 90s fork-mode screen run"
+}

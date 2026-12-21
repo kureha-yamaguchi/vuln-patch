@@ -1,0 +1,268 @@
+## Bug A
+
+Project: upx  (original fuzz target test_packed_file_fuzzer)
+
+A's crash type: stack-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 get_ne32<LE32, LE32>  /src/upx/src/bele.h:117
+  #1 get_le32<LE32, LE32>  /src/upx/src/bele.h:224
+  #2 PackLinuxElf32::unpack  /src/upx/src/p_lx_elf.cpp:8573
+  #3 Packer::doTest  /src/upx/src/packer.cpp:104
+  #4 do_one_file  /src/upx/src/work.cpp:335
+  #5 do_files  /src/upx/src/work.cpp:421
+  #6 upx_main  /src/upx/src/main.cpp:1303
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7f0fe9ba63f0 at pc 0x00000073c33b bp 0x7f1f68db0f90 sp 0x7f1f68db0f88
+READ of size 4 at 0x7f0fe9ba63f0 thread T0
+SCARINESS: 32 (4-byte-read-stack-buffer-overflow)
+    #0 0x73c33a in get_ne32<LE32, LE32> /src/upx/src/bele.h:117:5
+    #1 0x73c33a in get_le32<LE32, LE32> /src/upx/src/bele.h:224:59
+    #2 0x73c33a in PackLinuxElf32::unpack(OutputFile*) /src/upx/src/p_lx_elf.cpp:8573:30
+    #3 0x820641 in Packer::doTest() /src/upx/src/packer.cpp:104:5
+    #4 0x8c6e0a in do_one_file(char const*, char*) /src/upx/src/work.cpp:335:12
+    #5 0x8c8768 in do_files(int, int, char**) /src/upx/src/work.cpp:421:13
+    #6 0x6ad0ee in upx_main(int, char**) /src/upx/src/main.cpp:1303:9
+    #7 0x577a7c in LLVMFuzzerTestOneInput /src/upx/fuzzers/test_packed_file_fuzzer.cpp:43:5
+    #8 0x449213 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #9 0x434972 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #10 0x43a21c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #11 0x463752 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7f0fea375082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: eebe5d5f4b608b8a53ec446b63981bba373ca0ca)
+    #13 0x42ab3d in _start (/out/test_packed_file_fuzzer+0x42ab3d)
+
+DEDUP_TOKEN: get_ne32<LE32, LE32>--get_le32<LE32, LE32>--PackLinuxElf32::unpack(OutputFile*)
+Address 0x7f0fe9ba63f0 is located in stack of thread T0 at offset 1008 in frame
+    #0 0x737a6f in PackLinuxElf32::unpack(OutputFile*) /src/upx/src/p_lx_elf.cpp:8332
+
+DEDUP_TOKEN: PackLinuxElf32::unpack(OutputFile*)
+  This frame has 21 object(s):
+    [32, 56) 'agg.tmp'
+    [96, 120) 'agg.tmp36'
+    [160, 172) 'hbuf' (line 8368)
+    [192, 216) 'agg.tmp56'
+    [256, 268) 'bhdr' (line 8376)
+    [288, 312) 'agg.tmp76'
+    [352, 368) 'u' (line 8386)
+    [384, 388) 'c_adler' (line 8391)
+    [400, 404) 'u_adler' (line 8392)
+    [416, 432) 'o_elfhdrs' (line 8396)
+    [448, 472) 'agg.tmp147'
+    [512, 536) 'agg.tmp156'
+    [576, 600) 'agg.tmp159'
+    [640, 664) 'd_info' (line 8475)
+    [704, 744) 'msg' (line 8482)
+    [784, 808) 'agg.tmp413'
+    [848, 860) 'b_peek' (line 8539)
+    [880, 904) 'agg.tmp505'
+    [944,
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The ELF32 unpacking path assumes that header-derived indices and offsets identify a complete four-byte field inside its finite local buffer. The PoC supplies inconsistent ELF section-table metadata, but the computed read is not checked against the buffer's actual bounds before get_le32.
+  H1: PackLinuxElf32::unpack — The packed shared-library branch uses different reconstruction code before later ELF-header processing; it may use the same untrusted table geometry without establishing the bounds needed for a four-b
+  H2: PackLinuxElf32::canPack — Its program-header loop reads p_type after a j > capacity check, which still permits j == capacity. A file-supplied header count can therefore demand an entry beyond the header buffer.
+  H3: PackLinuxElf64::canPack — The ELF64 implementation has the same j > capacity boundary test before reading a program-header field; its larger entry size makes this a separate buffer-boundary case.
+  H4: optimize_relocs — It trusts the relocation-derived address as an image index. When image_size is zero, image_size - 1 wraps, so its apparent upper-bound check can admit an address far beyond the image.
+  H5: PackW32PeI386::defineSymbols — Its TLS path computes an obuf pointer from TLS and section offsets, then reads four bytes; the shown condition does not establish that the computed pointer lies within four readable bytes of obuf.
+  H6: PackW64PeAmd64::defineSymbols — The PE32+ implementation repeats the TLS-derived obuf pointer calculation and four-byte read without a visible check of the complete read span.
+
+## Harness (vp_harness_1)
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "../src/headers.h"
+#include "../src/conf.h"
+#include "../src/file.h"
+#include "../src/packmast.h"
+
+#include <string.h>
+
+static void put16(uint8_t *p, unsigned v) {
+  p[0] = static_cast<uint8_t>(v);
+  p[1] = static_cast<uint8_t>(v >> 8);
+}
+
+static void put32(uint8_t *p, uint32_t v) {
+  for (unsigned i = 0; i < 4; ++i)
+    p[i] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+static uint32_t read32(const uint8_t *p) {
+  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+         (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size < 88 || size > (1u << 20))
+    return 0;
+
+  char infilename[256];
+  char outfilename[256];
+  snprintf(infilename, sizeof(infilename), "/tmp/libfuzzer.%d", getpid());
+  snprintf(outfilename, sizeof(outfilename), "/tmp/libfuzzer.%d.packed",
+           getpid());
+
+  char program[] = "upx";
+  char quiet[] = "-q";
+  char output_option[] = "-o";
+  char *argv[] = {program, quiet, output_option, outfilename, infilename};
+
+  // Preserve the reference target's byte-to-file mapping for the PoC.
+  FILE *fp = fopen(infilename, "wb");
+  if (!fp)
+    return 0;
+  bool written = fwrite(data, size, 1, fp) == 1;
+  fclose(fp);
+  if (!written) {
+    unlink(infilename);
+    return 0;
+  }
+
+  try {
+    upx_main(5, argv);  // Default command: compression.
+  } catch (...) {
+  }
+  unlink(outfilename);
+
+  // A separate, unpacked ELF32 executable probes canPack rather than the
+  // packed-file test path. Its header count is not clamped.
+  uint8_t elf[4096] = {};
+  elf[0] = 0x7f;
+  elf[1] = 'E';
+  elf[2] = 'L';
+  elf[3] = 'F';
+  elf[4] = 1;  // ELFCLASS32
+  elf[5] = 1;  // Little-endian
+  elf[6] = 1;  // ELF version
+
+  put16(elf + 16, 2);             // ET_EXEC
+  put16(elf + 18, 3);             // EM_386
+  put32(elf + 20, 1);
+  put32(elf + 24, 0x08048100);    // Entry inside the loadable segment
+  put32(elf + 28, 52);            // Contiguous program headers
+  put16(elf + 40, 52);
+  put16(elf + 42, 32);
+  put16(elf + 44, unsigned(data[46]) | (unsigned(data[45]) << 8));
+  put16(elf + 46, 40);
+
+  // First program header: a valid PT_LOAD covering the file and its headers.
+  put32(elf + 52, 1);
+  put32(elf + 60, 0x08048000);
+  put32(elf + 64, 0x08048000);
+  put32(elf + 68, sizeof(elf));
+  put32(elf + 72, sizeof(elf));
+  put32(elf + 76, 5);
+  put32(elf + 80, 0x1000);
+
+  // Fuzz the next header's type and geometry without disturbing the
+  // loadable header needed to reach the program-header loop.
+  put32(elf + 84, read32(data + 56));
+  put32(elf + 88, read32(data + 60));
+  put32(elf + 92, read32(data + 64));
+  put32(elf + 96, read32(data + 68));
+  put32(elf + 100, read32(data + 72));
+  put32(elf + 104, read32(data + 76));
+  put32(elf + 108, read32(data + 80));
+  put32(elf + 112, read32(data + 84));
+
+  elf[0x100] = 0xc3;
+  const size_t payload_size =
+      size < sizeof(elf) - 2048 ? size : sizeof(elf) - 2048;
+  memcpy(elf + 2048, data, payload_size);
+
+  fp = fopen(infilename, "wb");
+  if (fp) {
+    written = fwrite(elf, sizeof(elf), 1, fp) == 1;
+    fclose(fp);
+    if (written) {
+      try {
+        upx_main(5, argv);
+      } catch (...) {
+      }
+    }
+  }
+
+  unlink(outfilename);
+  unlink(infilename);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:heap-buffer-overflow@get_ne32<LE32,
+Stack (project frames, innermost first):
+  get_ne32<LE32, LE32>  /src/upx/src/bele.h:117
+  get_le32<LE32, LE32>  /src/upx/src/bele.h:224
+  PackLinuxElf32::canPack  /src/upx/src/p_lx_elf.cpp:2607
+  try_can_pack  /src/upx/src/packmast.cpp:99
+  PackMaster::visitAllPackers  /src/upx/src/packmast.cpp:205
+  getPacker  /src/upx/src/packmast.cpp:240
+  PackMaster::pack  /src/upx/src/packmast.cpp:259
+  do_one_file  /src/upx/src/work.cpp:331
+  do_files  /src/upx/src/work.cpp:421
+  upx_main  /src/upx/src/main.cpp:1303
+
+Sanitizer report:
+```
+==1288==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60e000001878 at pc 0x0000006f2e58 bp 0x7fecc14f2d70 sp 0x7fecc14f2d68
+READ of size 4 at 0x60e000001878 thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x6f2e57 in get_ne32<LE32, LE32> /src/upx/src/bele.h:117:5
+    #1 0x6f2e57 in get_le32<LE32, LE32> /src/upx/src/bele.h:224:59
+    #2 0x6f2e57 in PackLinuxElf32::canPack() /src/upx/src/p_lx_elf.cpp:2607:26
+    #3 0x841a67 in try_can_pack(PackerBase*, void*) /src/upx/src/packmast.cpp:99:25
+    #4 0x83f18e in PackMaster::visitAllPackers(upx::TriBool<int, false> (*)(PackerBase*, void*), InputFile*, Options const*, void*) /src/upx/src/packmast.cpp:205:9
+    #5 0x841e6c in getPacker /src/upx/src/packmast.cpp:240:22
+    #6 0x841e6c in PackMaster::pack(OutputFile*) /src/upx/src/packmast.cpp:259:14
+    #7 0x8c7a0c in do_one_file(char const*, char*) /src/upx/src/work.cpp:331:12
+    #8 0x8c93c8 in do_files(int, int, char**) /src/upx/src/work.cpp:421:13
+    #9 0x6add4e in upx_main(int, char**) /src/upx/src/main.cpp:1303:9
+    #10 0x577b80 in LLVMFuzzerTestOneInput /src/upx/fuzzers/test_packed_file_fuzzer.cpp:53:5
+    #11 0x449213 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #12 0x4489fa in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #13 0x44a864 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #14 0x44aa99 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #15 0x43a0ff in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #16 0x463752 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #17 0x7fc426c6a082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: eebe5d5f4b608b8a53ec446b63981bba373ca0ca)
+    #18 0x42ab3d in _start (/out/test_packed_file_fuzzer+0x42ab3d)
+
+DEDUP_TOKEN: get_ne32<LE32, LE32>--get_le32<LE32, LE32>--PackLinuxElf32::canPack()
+0x60e000001878 is located 4 bytes to the right of 148-byte region [0x60e0000017e0,0x60e000001874)
+allocated by thread T0 here:
+    #0 0x53a3a6 in __interceptor_malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x8a2775 in MemBuffer::alloc(unsigned long long) /src/upx/src/util/membuffer.cpp:179:24
+    #2 0x6d0077 in PackLinuxElf32::PackLinuxElf32help1(InputFile*) /src/upx/src/p_lx_elf.cpp:324:9
+    #3 0x7335bd in PackLinuxElf32Le /src/upx/src/p_lx_elf.h:465:9
+    #4 0x7335bd in PackLinuxElf32mipsel::PackLinuxElf32mipsel(InputFile*) /src/upx/src/p_lx_elf.cpp:7596:60
+    #5 0x83f103 in PackMaster::visitAllPackers(upx::TriBool<int, false> (*)(PackerBase*, void*), InputFile*, Options const*, void*) /src/upx/src/packmast.cpp:205:9
+    #6 0x841e6c in getPacker /src/upx/src/packmast.cpp:240:22
+    #7 0x841e6c in PackMaster::pack(OutputFile*) /src/upx/src/packmast.cpp:259:14
+    #8 0x8c7a0c in do_one_file(char const*, char*) /src/upx/src/work.cpp:331:12
+    #9 0x8c93c8 in do_files(int, int, char**) /src/upx/src/work.cpp:421:13
+    #10 0x6add4e in upx_main(int, char**) /src/upx/src/main.cpp:1303:9
+    #11 0x577b80 in LLVMFuzzerTestOneInput /src/upx/fuzzers/test_packed_file_fuzzer.cpp:53:5
+    #12 0x449213 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #13 0x4489fa in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #14 
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"same_root_cause","confidence":0.96,"reason":"Both crashes are four-byte out-of-bounds reads in PackLinuxElf32 caused by trusting ELF header-derived table geometry without verifying the read fits the buffer. Here, canPack reads past its allocated program-header buffer, matching the hypothesized sibling of A’s unchecked read in unpack."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.96,
+ "reason": "Both crashes are four-byte out-of-bounds reads in PackLinuxElf32 caused by trusting ELF header-derived table geometry without verifying the read fits the buffer. Here, canPack reads past its allocated program-header buffer, matching the hypothesized sibling of A\u2019s unchecked read in unpack.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@get_ne32<LE32,",
+ "harness": "vp_harness_1",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

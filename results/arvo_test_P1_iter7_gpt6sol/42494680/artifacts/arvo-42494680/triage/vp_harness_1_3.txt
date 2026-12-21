@@ -1,0 +1,221 @@
+## Bug A
+
+Project: pcl  (original fuzz target ply_reader_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 pcl::PLYReader::read  /src/pcl/io/include/pcl/io/ply_io.h:188
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6110000007b6 at pc 0x000000523967 bp 0x7f00866cb410 sp 0x7f00866cabd8
+READ of size 10 at 0x6110000007b6 thread T0
+SCARINESS: 36 (multi-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x523966 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x56caef in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int) /src/pcl/io/src/ply_io.cpp:626:9
+    #2 0x558c23 in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int) /src/pcl/io/include/pcl/io/ply_io.h:188:16
+    #3 0x558c23 in LLVMFuzzerTestOneInput /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:20:12
+    #4 0x45aff3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #5 0x444eb2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #6 0x44acad in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #7 0x476452 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f97440da83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #9 0x41fb78 in _start (/out/ply_reader_fuzzer+0x41fb78)
+
+DEDUP_TOKEN: __asan_memcpy--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int)--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int)
+0x6110000007b6 is located 1670 bytes to the right of 240-byte region [0x611000000040,0x611000000130)
+allocated by thread T0 here:
+    #0 0x55567d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:99:3
+    #1 0x5a5efa in void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:235:10
+    #2 0x5a5efa in std::__1::__libcpp_allocate(unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:261:10
+   
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The PLY reader assumes that a range-grid vertex reference identifies a complete point record in the allocated vertex-data buffer. The input can supply a reference outside the declared or decoded vertices, so copying a point_step-sized record reads beyond that buffer.
+  H1: pcl::PLYReader::read — The ASCII range-grid path may decode vertex indices without checking each one against the available complete point records before remapping them.
+  H2: pcl::PLYReader::read — The little-endian binary decoder supplies range-grid references to the point-remapping code; its decoded indices need an independent bound against the decoded vertex buffer.
+  H3: pcl::PLYReader::read — The big-endian binary path decodes the same index-bearing lists through a different format branch and may pass an out-of-range vertex reference to the record copy.
+  H4: pcl::PCDReader::readBodyBinaryCompressed — This parallel reader reconstructs point records from field-major decompressed data. Inconsistent declared point counts, field widths, and decompressed length could likewise make a computed source reco
+  H5: pcl::PCDReader::readBodyBinary — The uncompressed binary reader also derives point-record offsets from header metadata; a short body or inconsistent dimensions may violate its assumption that every declared record is present.
+
+## Harness (vp_harness_1)
+
+```c
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <unistd.h>
+
+static void writeLittleEndian32(FILE* fp, std::uint32_t value) {
+    const unsigned char bytes[4] = {
+        static_cast<unsigned char>(value),
+        static_cast<unsigned char>(value >> 8),
+        static_cast<unsigned char>(value >> 16),
+        static_cast<unsigned char>(value >> 24)
+    };
+    fwrite(bytes, sizeof(bytes), 1, fp);
+}
+
+static std::uint32_t inputWord(const uint8_t* data, size_t size,
+                               size_t offset) {
+    std::uint32_t value = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        value |= std::uint32_t(data[(offset + i) % size]) << (8 * i);
+    return value;
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    if (size < 16)
+        return 0;
+
+    char filename[256];
+    snprintf(filename, sizeof(filename), "/tmp/libfuzzer.%d", getpid());
+
+    // Construct a complete little-endian PLY so mutations reach the
+    // range-grid remapping path without having to preserve a PLY header.
+    const unsigned vertexCount = 1 + (data[4] & 7);
+    const unsigned columns = 1 + (data[5] & 3);
+    const unsigned rows = 1 + (data[6] & 3);
+    const unsigned gridCount = columns * rows;
+    const bool intensity = (data[7] & 1) != 0;
+    const bool scalar = (data[7] & 2) != 0;
+    const size_t recordSize = 12 + (intensity ? 1 : 0) +
+                              (scalar ? 8 : 0);
+
+    FILE* fp = fopen(filename, "wb");
+    if (!fp)
+        return 0;
+
+    fprintf(fp,
+            "ply\n"
+            "format binary_little_endian 1.0\n"
+            "obj_info num_cols %u\n"
+            "obj_info num_rows %u\n"
+            "element vertex %u\n"
+            "property float x\n"
+            "property float y\n"
+            "property float z\n",
+            columns, rows, vertexCount);
+    if (intensity)
+        fputs("property uchar intensity\n", fp);
+    if (scalar)
+        fputs("property double scalar\n", fp);
+    fprintf(fp,
+            "element range_grid %u\n"
+            "property list uchar int vertex_indices\n"
+            "end_header\n",
+            gridCount);
+
+    for (unsigned vertex = 0; vertex < vertexCount; ++vertex) {
+        unsigned char record[21];
+        for (size_t byte = 0; byte < recordSize; ++byte)
+            record[byte] = data[(16 + vertex * recordSize + byte) % size];
+        fwrite(record, recordSize, 1, fp);
+    }
+
+    for (unsigned cell = 0; cell < gridCount; ++cell) {
+        const unsigned char listCount =
+            static_cast<unsigned char>(1 + (data[(8 + cell) % size] & 1));
+        fwrite(&listCount, 1, 1, fp);
+
+        for (unsigned entry = 0; entry < listCount; ++entry) {
+            // The first reference crosses the declared vertex boundary.
+            // Other references retain the full, unmasked 32-bit input range.
+            const std::uint32_t index =
+                (cell == 0 && entry == 0)
+                    ? std::uint32_t(vertexCount + (data[0] & 7))
+                    : inputWord(data, size, 4 * (cell + entry));
+            writeLittleEndian32(fp, index);
+        }
+    }
+    fclose(fp);
+
+    try {
+        pcl::PLYReader reader;
+        pcl::PCLPointCloud2 cloud;
+        reader.read(filename, cloud);
+    } catch (...) {
+        // Malformed mutations may be rejected by the reader.
+    }
+
+    // Preserve the reference target's verbatim bytes-to-file mapping for
+    // the recorded PoC and mutations of it.
+    fp = fopen(filename, "wb");
+    if (fp) {
+        fwrite(data, size, 1, fp);
+        fclose(fp);
+        try {
+            pcl::PLYReader reader;
+            pcl::PCLPointCloud2 cloud;
+            reader.read(filename, cloud);
+        } catch (...) {
+        }
+    }
+
+    unlink(filename);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 60s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:memcpy-param-overlap@__asan_memcpy
+Stack (project frames, innermost first):
+  pcl::PLYReader::read  /src/pcl/io/src/ply_io.cpp:626
+  pcl::PLYReader::read  /src/pcl/io/include/pcl/io/ply_io.h:188
+
+Sanitizer report:
+```
+==1235==ERROR: AddressSanitizer: memcpy-param-overlap: memory ranges [0x604000000250,0x60400000025c) and [0x60400000024c, 0x604000000258) overlap
+SCARINESS: 10 (memcpy-param-overlap)
+    #0 0x523864 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x56ecef in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int) /src/pcl/io/src/ply_io.cpp:626:9
+    #2 0x559772 in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int) /src/pcl/io/include/pcl/io/ply_io.h:188:16
+    #3 0x559772 in LLVMFuzzerTestOneInput /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:100:16
+    #4 0x45aff3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #5 0x444eb2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #6 0x44acad in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #7 0x476452 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f335f56683f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #9 0x41fb78 in _start (/out/ply_reader_fuzzer+0x41fb78)
+
+DEDUP_TOKEN: __asan_memcpy--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int)--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int)
+0x604000000250 is located 0 bytes inside of 48-byte region [0x604000000250,0x604000000280)
+allocated by thread T0 here:
+    #0 0x55567d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:99:3
+    #1 0x56ff62 in void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:235:10
+    #2 0x56ff62 in std::__1::__libcpp_allocate(unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:261:10
+    #3 0x56ff62 in std::__1::allocator<unsigned char>::allocate(unsigned long) /usr/local/bin/../include/c++/v1/memory:840:38
+    #4 0x56ff62 in std::__1::allocator_traits<std::__1::allocator<unsigned char> >::allocate(std::__1::allocator<unsigned char>&, unsigned long) /usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:260:20
+    #5 0x56ff62 in std::__1::vector<unsigned char, std::__1::allocator<unsigned char> >::__vallocate(unsigned long) /usr/local/bin/../include/c++/v1/vector:993:37
+    #6 0x56ff62 in std::__1::vector<unsigned char, std::__1::allocator<unsigned char> >::vector(unsigned long) /usr/local/bin/../include/c++/v1/vector:1126:9
+    #7 0x56eb97 in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int) /src/pcl/io/src/ply_io.cpp:607:31
+    #8 0x559772 in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int) /src/pcl/io/include/pcl/io/ply_io.h:188:16
+    #9 0x559772 in LLVMFuzzerTestOneInput /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:100:16
+    #10 0x45aff3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #11 0x444eb2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #12 0x44acad in fuzzer::FuzzerDriver(int*, char***
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"same_root_cause","confidence":0.99,"reason":"The crash occurs at the same PLYReader::read record-copy operation as A. An unchecked range-grid reference makes the copy’s source overlap its destination, so ASan reports memcpy-param-overlap rather than the earlier out-of-bounds read."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.99,
+ "reason": "The crash occurs at the same PLYReader::read record-copy operation as A. An unchecked range-grid reference makes the copy\u2019s source overlap its destination, so ASan reports memcpy-param-overlap rather than the earlier out-of-bounds read.",
+ "signature": "AddressSanitizer:memcpy-param-overlap@__asan_memcpy",
+ "harness": "vp_harness_1",
+ "how": "found by fuzzing, 60s into a 90s fork-mode screen run"
+}

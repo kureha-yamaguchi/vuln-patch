@@ -1,0 +1,1511 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-use-after-free
+  access     : READ of size 16 at 0x7fa38b7bc638 thread T0
+  crash stack (innermost first):
+    #0 ih264_inter_pred_luma_vert_ssse3  [common/x86/ih264_inter_pred_filters_ssse3.c:650]
+    #1 ih264d_motion_compensate_mp  [decoder/ih264d_inter_pred.c:1125]
+    #2 isvcd_decode_recon_tfr_nmb_non_base_lyr  [decoder/svc/isvcd_process_epslice.c:1215]
+    #3 isvcd_parse_inter_slice_data_cabac_enh_lyr  [decoder/svc/isvcd_parse_epslice.c:1527]
+    #4 isvcd_parse_epslice  [decoder/svc/isvcd_parse_epslice.c:475]
+    #5 isvcd_parse_decode_slice_ext_nal  [decoder/svc/isvcd_parse_slice.c:1496]
+    #6 isvcd_parse_nal_unit  [decoder/svc/isvcd_parse_headers.c:1063]
+    #7 isvcd_video_decode  [decoder/svc/isvcd_api.c:5290]
+    #8 isvcd_api_function  [decoder/svc/isvcd_api.c:7265]
+    #9 Codec::decodeFrame(unsigned char const*, unsigned long, unsigned long*)  [fuzzer/svc_dec_fuzzer.cpp:375]
+  the memory involved was allocated/freed at:
+    #0 iv_aligned_free(void*, void*)  [fuzzer/svc_dec_fuzzer.cpp:95]
+    #1 ih264d_free_dynamic_bufs  [decoder/ih264d_utils.c:2337]
+    #2 isvcd_free_dynamic_bufs  [decoder/svc/isvcd_utils.c:87]
+    #3 isvcd_init_decoder  [decoder/svc/isvcd_api.c:1080]
+    #4 isvcd_reset  [decoder/svc/isvcd_api.c:6424]
+    #5 isvcd_ctl  [decoder/svc/isvcd_api.c:6486]
+  the recorded PoC is 18797 bytes
+  its first bytes: 06 01 00 00 2a 95 07 01 00 01 00 00 00 01 25 f9 f9 f9 10 00 9b 00 01 00 01 00 00 00 00 00 00 97 f9 d9 00 af 00 00 00 00 de 01 01 31 38 34 34 36 37 34 34 30 37 33 37 30 39 35 35 30 36 38 39 2e  |....*.........%............................18446744073709550689.|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `ih264_inter_pred_luma_vert_ssse3` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : Motion compensation assumes that a reference-picture pointer remains valid across decoder reset and reinitialization. The observed reset freed dynamic picture buffers, but a subsequent SVC enhancement-layer decode reached the SSSE3 luma filter with a pointer into freed storage.
+  controlled by: IVD_CMD_VIDEO_CTL reset and subsequent IVD_CMD_VIDEO_DECODE calls on the decoder handle; SPS/PPS and SVC layer state that determines picture-buffer allocation and reinitialization; slice reference selection, macroblock partitions, and motion vectors that select the luma source and filter width
+  sibling hypotheses (other sites that make the same assumption):
+    H1. isvcd_decode_recon_tfr_nmb_non_base_lyr [SVC enhancement-layer CAVLC, P 16x16 prediction] — The CAVLC enhancement-slice caller reaches this reconstruction routine separately from the observed CABAC caller. Its target-layer motion-compensation path likewise assumes selected reference pictures survived reset.
+    H2. ih264d_motion_compensate_mp [SVC enhancement-layer CABAC B slice, bidirectional 8x8 or smaller partitions] — Its bidirectional loop selects a second reference and destination independently of the forward-prediction path. That second selected reference can also be stale after reinitialization; a vertically fractional partition can pass it to the same SSSE3 filter.
+    H3. isvcd_parse_inter_slice_data_cabac_enh_lyr [SVC enhancement-layer CABAC B-slice parsing] — Its B-slice setup and macroblock parsing are distinct from its P-slice setup, but both can send target-layer references to reconstruction without establishing that their backing buffers remain live.
+    H4. isvcd_parse_nal_unit [Ordinary AVC base-layer NALs in the SVC decoder] — Its ordinary SLICE_NAL/IDR_SLICE_NAL branch is separate from the observed CODED_SLICE_EXTENSION_NAL branch. Base-layer inter prediction could retain a freed reference through the same reset sequence.
+    H5. ih264d_video_decode [Standalone AVC decoder, frame-coded P slices] — The standalone AVC decoder has a separate decode and reset lifecycle from SVC. It may make the same unchecked assumption that a reference selected after reset still owns live picture storage.
+    H6. ih264d_parse_nal_unit [Standalone AVC MBAFF inter slices] — The standalone AVC NAL parser also accepts picture structures excluded by the shown SVC slice checks. A field or MBAFF slice can form references through different parsing and prediction paths while relying on the same post-reset lifetime assumption.
+    H7. isvcd_parse_sps [SVC parameter-set or resolution transition] — An SPS update can change the picture-buffer requirements that lead to reinitialization. Test whether changing parameter sets leaves an older layer's references reachable after their storage is freed.
+
+THIS HARNESS IS ASSIGNED H3: isvcd_parse_inter_slice_data_cabac_enh_lyr.
+  route: Use isvcd_api_function for reset followed by IVD_CMD_VIDEO_DECODE of a CABAC enhancement-layer B slice; retain the original direct decodeFrame call as the harness's first input path.
+  variant: SVC enhancement-layer CABAC B-slice parsing
+  scaffold: Provide Annex-B subset SPS, CABAC PPS, base picture, and an SVC extension NAL whose slice_type is B. Fuzz the CABAC macroblocks and reference/motion syntax.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `ih264_inter_pred_luma_vert_ssse3` in common/x86/ih264_inter_pred_filters_ssse3.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void ih264_inter_pred_luma_vert_ssse3(UWORD8 *pu1_src,
+                                      UWORD8 *pu1_dst,
+                                      WORD32 src_strd,
+                                      WORD32 dst_strd,
+                                      WORD32 ht,
+                                      WORD32 wd,
+                                      UWORD8* pu1_tmp,
+                                      WORD32 dydx)
+{
+    __m128i src_r0_16x8b, src_r1_16x8b, src_r2_16x8b, src_r3_16x8b, src_r4_16x8b;
+    __m128i src_r5_16x8b, src_r6_16x8b;
+    __m128i src_r0r1_16x8b, src_r2r3_16x8b, src_r4r5_16x8b;
+
+    __m128i res_16x8b, res_t1_8x16b, res_t2_8x16b, res_t3_8x16b;
+
+    __m128i coeff0_1_16x8b, coeff2_3_16x8b, coeff4_5_16x8b;
+    __m128i const_val16_8x16b;
+
+    UNUSED(pu1_tmp);
+    UNUSED(dydx);
+
+    coeff0_1_16x8b = _mm_set1_epi32(0xFB01FB01); //c0 c1 c0 c1 c0 c1 c0 c1 c0 c1 c0 c1 c0 c1 c0 c1
+    coeff2_3_16x8b = _mm_set1_epi32(0x14141414); //c2 c3 c2 c3 c2 c3 c2 c3 c2 c3 c2 c3 c2 c3 c2 c3
+    coeff4_5_16x8b = _mm_set1_epi32(0x01FB01FB); //c4 c5 c4 c5 c4 c5 c4 c5 c4 c5 c4 c5 c4 c5 c4 c5
+                                                 //c0 = c5 = 1, c1 = c4 = -5, c2 = c3 = 20
+    const_val16_8x16b = _mm_set1_epi16(16);
+
+    pu1_src -= src_strd << 1; // the filter input starts from x[-2] (till x[3])
+
+    if(wd == 4)
+    {
+        //Epilogue: Load all the pred rows except sixth and seventh row
+        //          for the first and second row processing.
+        src_r0_16x8b = _mm_loadl_epi64((__m128i *)pu1_src);
+        pu1_src += src_strd;
+        src_r1_16x8b = _mm_loadl_epi64((__m128i *)pu1_src);
+        pu1_src += src_strd;
+        src_r2_16x8b = _mm_loadl_epi64((__m128i *)pu1_src);
+        pu1_src += src_strd;
+        src_r3_16x8b = _mm_loadl_epi64((__m128i *)pu1_src);
+        pu1_src += src_strd;
+        src_r4_16x8b = _mm_loadl_epi64((__m128i *)pu1_src);
+        pu1_src += src_strd;
+
+        src_r0_16x8b = _mm_unpacklo_epi32(src_r0_16x8b, src_r1_16x8b);
+        src_r1_16x8b = _mm_unpacklo_epi32(src_r1_16x8b, src_r2_16x8b);
+        src_r2_16x8b = _mm_unpacklo_epi32(src_r2_16x8b, src_r3_16x8b);
+        src_r3_16x8b = _mm_unpacklo_epi32(src_r3_16x8b, src_r4_16x8b);
+
+        do
+        {
+            src_r5_16x8b = _mm_loadl_epi64((__m128i *)pu1_src);
+            src_r6_16x8b = _mm_loadl_epi64((__m128i *)(pu1_src + src_strd));
+
+            src_r4_16x8b = _mm_unpacklo_epi32(src_r4_16x8b, src_r5_16x8b);
+            src_r5_16x8b = _mm_unpacklo_epi32(src_r5_16x8b, src_r6_16x8b);
+
+            src_r0r1_16x8b = _mm_unpacklo_epi8(src_r0_16x8b, src_r1_16x8b);
+            src_r2r3_16x8b = _mm_unpacklo_epi8(src_r2_16x8b, src_r3_16x8b);
+            src_r4r5_16x8b = _mm_unpacklo_epi8(src_r4_16x8b, src_r5_16x8b);
+
+            res_t1_8x16b = _mm_maddubs_epi16(src_r0r1_16x8b, coeff0_1_16x8b);
+            res_t2_8x16b = _mm_maddubs_epi16(src_r2r3_16x8b, coeff2_3_16x8b);
+            res_t3_8x16b = _mm_maddubs_epi16(src_r4r5_16x8b, coeff4_5_16x8b);
+
+            res_t1_8x16b = _mm_add_epi16(res_t1_8x16b, res_t2_8x16b);
+            res_t3_8x16b = _mm_add_epi16(res_t3_8x16b, const_val16_8x16b);
+            res_t1_8x16b = _mm_add_epi16(res_t1_8x16b, res_t3_8x16b);
+
+            res_t1_8x16b = _mm_srai_epi16(res_t1_8x16b, 5); //shifting right by 5 bits.
+            res_16x8b = _mm_packus_epi16(res_t1_8x16b, res_t1_8x16b);
+
+            *((WORD32 *)(pu1_dst)) = _mm_cvtsi128_si32(res_16x8b);
+            res_16x8b = _mm_srli_si128(res_16x8b, 4);
+            *((WORD32 *)(pu1_dst + dst_strd)) = _mm_cvtsi128_si32(res_16x8b);
+
+            src_r0_16x8b = src_r2_16x8b;
+            src_r1_16x8b = src_r3_16x8b;
+            src_r2_16x8b = src_r4_16x8b;
+            src_r3_16x8b = src_r5_16x8b;
+            src_r4_16x8b = src_r6_16x8b;
+
+            ht -= 2;
+            pu1_src += src_strd << 1;
+            pu1_dst += dst_strd << 1;
+        }
+        while(ht > 0);
+    }
+
+    else if(wd == 8)
+    {
+        //Epilogue: Load all the pred rows except sixth and seventh ro
+/*...*/
+```
+
+Function `ih264d_motion_compensate_mp` in decoder/ih264d_inter_pred.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void ih264d_motion_compensate_mp(dec_struct_t * ps_dec, dec_mb_info_t *ps_cur_mb_info)
+{
+    pred_info_t *ps_pred ;
+    pred_info_t *ps_pred_y_forw, *ps_pred_y_back, *ps_pred_cr_forw;
+    UWORD8 *puc_ref, *pu1_dest_y, *puc_pred0, *puc_pred1;
+    UWORD8 *pu1_dest_u, *pu1_dest_v;
+    WORD16 *pi16_intm;
+    UWORD32 u2_num_pels, u2_ref_wd_y, u2_ref_wd_uv, u2_dst_wd;
+    UWORD32 u2_dest_wd_y, u2_dest_wd_uv;
+    UWORD32 u2_row_buf_wd_y = 0;
+    UWORD32 u2_row_buf_wd_uv = 0;
+    UWORD32 u2_log2Y_crwd;
+    UWORD32 u4_wd_y, u4_ht_y, u1_dir, u4_wd_uv;
+    UWORD32 u4_ht_uv;
+    UWORD8 *pu1_temp_mc_buffer = ps_dec->pu1_temp_mc_buffer;
+    WORD32 i2_pod_ht;
+    UWORD32 u2_pic_ht, u2_frm_wd, u2_rec_wd;
+    UWORD32 u1_pod_bot, u1_pod_top;
+    UWORD8 *pu1_pred, *pu1_dma_dst;
+    UWORD32 u1_dma_wd, u1_dma_ht;
+
+    dec_slice_params_t * const ps_cur_slice = ps_dec->ps_cur_slice;
+
+    /* set default value to flags specifying field nature of picture & mb */
+    UWORD32 u1_mb_fld = 0, u1_mb_or_pic_fld;
+    UWORD32 u1_mb_or_pic_bot;
+    /* calculate flags specifying field nature of picture & mb */
+    const UWORD8 u1_pic_fld = ps_cur_slice->u1_field_pic_flag;
+
+    PROFILE_DISABLE_INTER_PRED()
+    ps_pred = ps_dec->ps_pred ;
+    /* Initialize both ps_pred_y_forw, ps_pred_cr_forw and ps_pred_y_back
+     * to avoid static analysis warnings */
+    ps_pred_y_forw = ps_pred;
+    ps_pred_y_back = ps_pred;
+    ps_pred_cr_forw = ps_pred;
+
+    u2_log2Y_crwd = ps_dec->ps_decode_cur_slice->u2_log2Y_crwd;
+
+    if(!u1_pic_fld)
+    {
+        u1_mb_fld = ps_cur_mb_info->u1_mb_field_decodingflag;
+    }
+
+    u1_mb_or_pic_fld = u1_mb_fld | u1_pic_fld;
+
+    pi16_intm = ps_dec->pi2_pred1;
+    puc_pred0 = (UWORD8 *)pi16_intm;
+    puc_pred1 = puc_pred0 + PRED_BUFFER_WIDTH * PRED_BUFFER_HEIGHT * sizeof(WORD16);
+
+    for(u2_num_pels = 0; u2_num_pels < 256;)
+    {
+        UWORD8 uc_dx, uc_dy;
+        const UWORD8 u1_is_bi_direct = ps_pred->u1_is_bi_direct;
+        for(u1_dir = 0; u1_dir <= u1_is_bi_direct; u1_dir++)
+        {
+            /* Pointer to the destination buffer. If the CBPs of all 8x8 blocks in
+             the MB partition are zero then it would be better to copy the
+             predictor valus directly to the current frame buffer */
+            /*
+             * ps_pred->i1_pod_ht is non zero when MBAFF is present. In case of MBAFF the reference data
+             * is copied in the Scrath buffer so that the padding_on_demand doesnot corrupt the frame data
+             */
+
+            if(ps_pred->i1_pod_ht)
+            {
+                u2_ref_wd_y = ps_pred->u2_u1_ref_buf_wd;
+                puc_ref = ps_pred->pu1_dma_dest_addr;
+            }
+            else
+            {
+                u2_ref_wd_y = ps_pred->u2_frm_wd;
+                puc_ref = ps_pred->pu1_y_ref;
+
+            }
+
+            if(ps_pred->u1_dydx & 0x3)
+                puc_ref += 2;
+            if(ps_pred->u1_dydx >> 2)
+                puc_ref += 2 * u2_ref_wd_y;
+            u4_wd_y = ps_pred->i1_mb_partwidth;
+            u4_ht_y = ps_pred->i1_mb_partheight;
+
+            uc_dx = ps_pred->u1_dydx;
+            uc_dy = uc_dx >> 2;
+            uc_dx &= 0x3;
+            if(u1_dir == 0)
+            {
+                pu1_dest_y = ps_pred->pu1_rec_y_u;
+                u2_row_buf_wd_y = ps_pred->u2_dst_stride;
+                u2_dst_wd = ps_pred->u2_dst_stride;
+                u2_dest_wd_y = u2_dst_wd;
+                ps_pred_y_forw = ps_pred;
+            }
+            else
+            {
+                pu1_dest_y = pu1_temp_mc_buffer;
+                u2_dst_wd = MB_SIZE;
+                u2_dest_wd_y = u2_dst_wd;
+                ps_pred_y_back = ps_pred;
+                ps_pred_y_back->pu1_rec_y_u = pu1_dest_y;
+            }
+
+            /* padding on demand (POD) for y done here */
+
+            if(ps_pred->i1_pod_ht)
+            {
+                pu1_pred = ps_pred->pu1_pred;
+                pu1_dma_dst = ps_pred->pu1_dma_dest_addr;
+                u1_dma_wd = ps_pred->u1_dma_wd_y;
+                u
+/*...*/
+```
+
+Function `isvcd_decode_recon_tfr_nmb_non_base_lyr` in decoder/svc/isvcd_process_epslice.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+WORD32 isvcd_decode_recon_tfr_nmb_non_base_lyr(svc_dec_lyr_struct_t *ps_svc_lyr_dec,
+                                               UWORD8 u1_mb_idx, UWORD8 u1_num_mbs,
+                                               UWORD8 u1_num_mbs_next, UWORD8 u1_tfr_n_mb,
+                                               UWORD8 u1_end_of_row)
+{
+    WORD32 i, j;
+    dec_struct_t *ps_dec = &ps_svc_lyr_dec->s_dec;
+    UWORD32 u1_end_of_row_next;
+    dec_mb_info_t *ps_cur_mb_info;
+    dec_svc_mb_info_t *ps_svc_cur_mb_info;
+    UWORD16 *pu2_res_luma_csbp;
+    const UWORD32 u1_mbaff = ps_dec->ps_cur_slice->u1_mbaff_frame_flag;
+    const UWORD32 u1_slice_type = ps_dec->ps_cur_slice->u1_slice_type;
+    const WORD32 u1_skip_th =
+        ((u1_slice_type != I_SLICE) ? (ps_dec->u1_B ? B_8x8 : PRED_8x8R0) : -1);
+    const UWORD32 u1_ipcm_th = ((u1_slice_type != I_SLICE) ? (ps_dec->u1_B ? 23 : 5) : 0);
+    WORD32 ret = OK;
+
+    if(!((0 == ps_svc_lyr_dec->u1_base_res_flag) ||
+         ((1 == ps_svc_lyr_dec->u1_base_res_flag) &&
+          (1 == ps_svc_lyr_dec->ps_nal_svc_ext->u1_no_inter_layer_pred_flag))))
+    {
+        return NOT_OK;
+    }
+    /* N Mb MC Loop */
+    for(i = u1_mb_idx; i < u1_num_mbs; i++)
+    {
+        ps_cur_mb_info = ps_dec->ps_nmb_info + i;
+        ps_dec->u4_dma_buf_idx = 0;
+        ps_dec->u4_pred_info_idx = 0;
+
+        /*Pointer assignment for Residual NNZ */
+        pu2_res_luma_csbp = ps_svc_lyr_dec->pu2_frm_res_luma_csbp + ps_cur_mb_info->u2_mbx;
+        pu2_res_luma_csbp += ps_cur_mb_info->u2_mby * ps_svc_lyr_dec->i4_frm_res_luma_csbp_stride;
+
+        if(ps_cur_mb_info->u1_mb_type <= u1_skip_th)
+        {
+            {
+                WORD32 pred_cnt = 0;
+                pred_info_pkd_t *ps_pred_pkd;
+                UWORD32 u4_pred_info_pkd_idx;
+
+                u4_pred_info_pkd_idx = ps_cur_mb_info->u4_pred_info_pkd_idx;
+
+                while(pred_cnt < ps_cur_mb_info->u1_num_pred_parts)
+                {
+                    ps_pred_pkd = ps_dec->ps_pred_pkd + u4_pred_info_pkd_idx;
+
+                    ps_dec->p_form_mb_part_info(ps_pred_pkd, ps_dec, ps_cur_mb_info->u2_mbx,
+                                                ps_cur_mb_info->u2_mby, (i >> u1_mbaff),
+                                                ps_cur_mb_info);
+                    u4_pred_info_pkd_idx++;
+                    pred_cnt++;
+                }
+            }
+            if(ps_svc_lyr_dec->u1_layer_identifier == TARGET_LAYER)
+            {
+                ps_dec->p_motion_compensate(ps_dec, ps_cur_mb_info);
+            }
+        }
+        else if(ps_cur_mb_info->u1_mb_type == MB_SKIP)
+        {
+            {
+                WORD32 pred_cnt = 0;
+                pred_info_pkd_t *ps_pred_pkd;
+                UWORD32 u4_pred_info_pkd_idx;
+
+                u4_pred_info_pkd_idx = ps_cur_mb_info->u4_pred_info_pkd_idx;
+
+                while(pred_cnt < ps_cur_mb_info->u1_num_pred_parts)
+                {
+                    ps_pred_pkd = ps_dec->ps_pred_pkd + u4_pred_info_pkd_idx;
+
+                    ps_dec->p_form_mb_part_info(ps_pred_pkd, ps_dec, ps_cur_mb_info->u2_mbx,
+                                                ps_cur_mb_info->u2_mby, (i >> u1_mbaff),
+                                                ps_cur_mb_info);
+
+                    u4_pred_info_pkd_idx++;
+                    pred_cnt++;
+                }
+            }
+            if(ps_svc_lyr_dec->u1_layer_identifier == TARGET_LAYER)
+            {
+                /* Decode MB skip */
+                ps_dec->p_motion_compensate(ps_dec, ps_cur_mb_info);
+            }
+
+            *pu2_res_luma_csbp = 0;
+            ps_svc_lyr_dec->ps_inter_lyr_mb_prms_cur_mb =
+                ps_svc_lyr_dec->ps_inter_lyr_mb_prms_frm_start + ps_cur_mb_info->u2_mbx +
+                (ps_svc_lyr_dec->u2_inter_lyr_mb_prms_stride * (ps_cur_mb_info->u2_mby));
+            ps_svc_lyr_dec->ps_inter_lyr_mb_prms_cur_mb->i1_mb_mode = SVC_INTER_MB;
+            ps_svc_lyr_dec->ps_inter_lyr_mb_prms_cur_mb->i1_tx_size =
+              
+/*...*/
+```
+
+Function `isvcd_parse_inter_slice_data_cabac_enh_lyr` in decoder/svc/isvcd_parse_epslice.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+WORD32
+isvcd_parse_inter_slice_data_cabac_enh_lyr(svc_dec_lyr_struct_t *ps_svc_lyr_dec,
+                                           dec_slice_params_t *ps_slice,
+                                           UWORD16 u2_first_mb_in_slice)
+{
+    dec_struct_t *ps_dec = &ps_svc_lyr_dec->s_dec;
+    UWORD32 uc_more_data_flag;
+    WORD32 i2_cur_mb_addr;
+    UWORD32 u1_num_mbs, u1_num_mbsNby2, u1_mb_idx;
+    UWORD32 u1_mbaff;
+    UWORD32 u1_num_mbs_next, u1_end_of_row;
+    const UWORD16 i2_pic_wdin_mbs = ps_dec->u2_frm_wd_in_mbs;
+    UWORD32 u1_slice_end = 0;
+    UWORD32 u1_tfr_n_mb = 0;
+    UWORD32 u1_decode_nmb = 0;
+
+    dec_slice_svc_ext_params_t *ps_svc_slice_params = NULL;
+    deblk_mb_t *ps_cur_deblk_mb;
+    dec_mb_info_t *ps_cur_mb_info;
+    dec_svc_mb_info_t *ps_svc_cur_mb_info;
+
+    parse_pmbarams_t *ps_parse_mb_data = ps_dec->ps_parse_mb_data;
+    UWORD32 u1_inter_mb_skip_type;
+    UWORD32 u1_inter_mb_type;
+    UWORD32 u1_deblk_mb_type;
+    UWORD32 u1_mb_threshold;
+    dec_bit_stream_t *const ps_bitstrm = ps_dec->ps_bitstrm;
+    decoding_envirnoment_t *ps_cab_env = NULL;
+    WORD32 ret = OK;
+
+    ps_svc_slice_params = &ps_svc_lyr_dec->s_svc_slice_params;
+
+    /******************************************************/
+    /* Initialisations specific to B or P slice           */
+    /******************************************************/
+    if(ps_slice->u1_slice_type == P_SLICE)
+    {
+        u1_inter_mb_skip_type = CAB_P_SKIP;
+        u1_inter_mb_type = P_MB;
+        u1_deblk_mb_type = D_INTER_MB;
+        u1_mb_threshold = 5;
+    }
+    else  // EB_SLICE
+    {
+        u1_inter_mb_skip_type = CAB_B_SKIP;
+        u1_inter_mb_type = B_MB;
+        u1_deblk_mb_type = D_B_SLICE;
+        u1_mb_threshold = 23;
+    }
+
+    /******************************************************/
+    /* Slice Level Initialisations                        */
+    /******************************************************/
+    i2_cur_mb_addr = u2_first_mb_in_slice;
+    ps_dec->u1_qp = ps_slice->u1_slice_qp;
+    ih264d_update_qp(ps_dec, 0);
+    u1_mb_idx = ps_dec->u1_mb_idx;
+    u1_num_mbs = u1_mb_idx;
+    u1_num_mbsNby2 = 0;
+    u1_mbaff = ps_slice->u1_mbaff_frame_flag;
+    i2_cur_mb_addr = u2_first_mb_in_slice << u1_mbaff;
+    uc_more_data_flag = 1;
+
+    /* Initialisations specific to cabac */
+    if(ps_bitstrm->u4_ofst & 0x07)
+    {
+        ps_bitstrm->u4_ofst += 8;
+        ps_bitstrm->u4_ofst &= 0xFFFFFFF8;
+    }
+
+    ret = ih264d_init_cabac_dec_envirnoment(&(ps_dec->s_cab_dec_env), ps_bitstrm);
+    if(ret != OK) return ret;
+
+    ps_cab_env = &ps_dec->s_cab_dec_env;
+    ps_dec->i1_prev_mb_qp_delta = 0;
+
+    while(!u1_slice_end)
+    {
+        UWORD8 u1_mb_type;
+        UWORD32 u4_mb_skip;
+        ps_dec->pv_prev_mb_parse_tu_coeff_data = ps_dec->pv_parse_tu_coeff_data;
+        if(i2_cur_mb_addr > ps_dec->ps_cur_sps->u2_max_mb_addr)
+        {
+            break;
+        }
+
+        ps_cur_mb_info = ps_dec->ps_nmb_info + u1_num_mbs;
+        ps_svc_cur_mb_info = ps_svc_lyr_dec->ps_svc_nmb_info + u1_num_mbs;
+        ps_dec->u4_num_mbs_cur_nmb = u1_num_mbs;
+        ps_cur_mb_info->u1_Mux = 0;
+        ps_dec->u4_num_pmbair = (u1_num_mbs >> u1_mbaff);
+        ps_cur_deblk_mb = ps_dec->ps_deblk_mbn + u1_num_mbs;
+        ps_cur_mb_info->u1_end_of_slice = 0;
+
+        /* Storing Default partition info */
+        ps_parse_mb_data->u1_num_part = 1;
+        ps_parse_mb_data->u1_isI_mb = 0;
+
+        /***************************************************************/
+        /* Get the required information for decoding of MB             */
+        /* mb_x, mb_y , neighbour availablity,                         */
+        /***************************************************************/
+        u4_mb_skip = ps_dec->pf_get_mb_info(ps_dec, i2_cur_mb_addr, ps_cur_mb_info, 1);
+        ps_svc_cur_mb_info->u1_crop_window_flag =
+            *(ps_svc_lyr_dec->pu1_crop_wnd_flag + ps_cur_mb_info->u2_mbx +
+              (ps_cur_mb_info->u2_mby * ps_dec->u2_frm_wd_in_mbs));
+        /**************
+/*...*/
+```
+
+Function `isvcd_parse_epslice` in decoder/svc/isvcd_parse_epslice.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+WORD32 isvcd_parse_epslice(svc_dec_lyr_struct_t *ps_svc_lyr_dec, UWORD16 u2_first_mb_in_slice)
+{
+    dec_struct_t *ps_dec = &ps_svc_lyr_dec->s_dec;
+    WORD32 i_status = OK;
+    dec_pic_params_t *ps_pps = ps_dec->ps_cur_pps;
+    dec_slice_params_t *ps_cur_slice = ps_dec->ps_cur_slice;
+    dec_bit_stream_t *ps_bitstrm = ps_dec->ps_bitstrm;
+    dec_seq_params_t *ps_seq;
+    dec_svc_seq_params_t *ps_subset_seq;
+    dec_slice_svc_ext_params_t *ps_svc_slice_params = NULL;
+    dec_subset_seq_params_t *ps_sps_svc_ext = NULL;
+    dec_nal_unit_svc_ext_params_t *ps_nal_svc_ext = NULL;
+
+    UWORD32 *pu4_bitstrm_buf = ps_bitstrm->pu4_buffer;
+    UWORD32 *pu4_bitstrm_ofst = &ps_bitstrm->u4_ofst;
+    UWORD8 u1_mbaff = ps_dec->ps_cur_slice->u1_mbaff_frame_flag;
+    UWORD8 u1_field_pic_flag = ps_cur_slice->u1_field_pic_flag;
+
+    UWORD64 u8_ref_idx_l0;
+    UWORD32 u4_temp;
+    WORD32 i_temp;
+    WORD32 ret;
+    WORD64 i8_temp;
+
+    ps_nal_svc_ext = ps_svc_lyr_dec->ps_nal_svc_ext;
+    ps_seq = ps_pps->ps_sps;
+    ps_seq += MAX_NUM_SEQ_PARAMS;
+    ps_subset_seq =
+        &ps_svc_lyr_dec->ps_subset_sps[MAX_NUM_SEQ_PARAMS + ps_seq->u1_seq_parameter_set_id];
+    ps_sps_svc_ext = &ps_subset_seq->s_sps_svc_ext;
+    ps_svc_slice_params = &ps_svc_lyr_dec->s_svc_slice_params;
+
+    /*--------------------------------------------------------------------*/
+    /* Read remaining contents of the slice header                        */
+    /*--------------------------------------------------------------------*/
+    {
+        WORD8 *pi1_buf;
+        WORD16 *pi2_mv = ps_dec->s_default_mv_pred.i2_mv;
+        WORD32 *pi4_mv = (WORD32 *) pi2_mv;
+        WORD16 *pi16_refFrame;
+
+        pi1_buf = ps_dec->s_default_mv_pred.i1_ref_frame;
+        pi16_refFrame = (WORD16 *) pi1_buf;
+        *pi4_mv = 0;
+        *(pi4_mv + 1) = 0;
+        *pi16_refFrame = OUT_OF_RANGE_REF;
+        ps_dec->s_default_mv_pred.u1_col_ref_pic_idx = (UWORD8) -1;
+        ps_dec->s_default_mv_pred.u1_pic_type = (UWORD8) -1;
+    }
+
+    if(0 == ps_svc_lyr_dec->ps_nal_svc_ext->u1_quality_id)
+    {
+        ps_cur_slice->u1_num_ref_idx_active_override_flag = ih264d_get_bit_h264(ps_bitstrm);
+
+        COPYTHECONTEXT("Slice Header SVC ext: num_ref_idx_override_flag",
+                       ps_cur_slice->u1_num_ref_idx_active_override_flag);
+
+        u8_ref_idx_l0 = ps_dec->ps_cur_pps->u1_num_ref_idx_lx_active[0];
+        if(ps_cur_slice->u1_num_ref_idx_active_override_flag)
+        {
+            u8_ref_idx_l0 = ih264d_uev(pu4_bitstrm_ofst, pu4_bitstrm_buf) + (UWORD64) 1;
+        }
+
+        {
+            UWORD8 u1_max_ref_idx = H264_MAX_REF_PICS << u1_field_pic_flag;
+            if(u8_ref_idx_l0 > u1_max_ref_idx)
+            {
+                return ERROR_NUM_REF;
+            }
+            ps_cur_slice->u1_num_ref_idx_lx_active[0] = (UWORD8) u8_ref_idx_l0;
+            COPYTHECONTEXT("Slice Header SVC ext: num_ref_idx_l0_active_minus1",
+                           ps_cur_slice->u1_num_ref_idx_lx_active[0] - 1);
+        }
+
+        {
+            UWORD8 uc_refIdxReFlagL0 = ih264d_get_bit_h264(ps_bitstrm);
+            COPYTHECONTEXT("Slice Header SVC ext: ref_pic_list_reordering_flag_l0",
+                           uc_refIdxReFlagL0);
+
+            ih264d_init_ref_idx_lx_p(ps_dec);
+            /* Store the value for future slices in the same picture */
+            ps_dec->u1_num_ref_idx_lx_active_prev = ps_cur_slice->u1_num_ref_idx_lx_active[0];
+
+            /* Modified temporarily */
+            if(uc_refIdxReFlagL0)
+            {
+                WORD8 ret;
+                ps_dec->ps_ref_pic_buf_lx[0] = ps_dec->ps_dpb_mgr->ps_mod_dpb[0];
+                ret = ih264d_ref_idx_reordering(ps_dec, 0);
+                if(ret == -1) return ERROR_REFIDX_ORDER_T;
+                ps_dec->ps_ref_pic_buf_lx[0] = ps_dec->ps_dpb_mgr->ps_mod_dpb[0];
+            }
+            else
+                ps_dec->ps_ref_pic_buf_lx[0] = ps_dec->ps_dpb_mgr->ps_init_dpb[0];
+        }
+        /* Create refIdx to POC mapping */
+        {
+  
+/*...*/
+```
+
+Function `isvcd_parse_decode_slice_ext_nal` in decoder/svc/isvcd_parse_slice.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+WORD32 isvcd_parse_decode_slice_ext_nal(UWORD8 u1_is_idr_slice, UWORD8 u1_nal_ref_idc,
+                                        svc_dec_lyr_struct_t *ps_svc_lyr_dec)
+{
+    dec_struct_t *ps_dec = &ps_svc_lyr_dec->s_dec;
+    dec_bit_stream_t *ps_bitstrm = ps_dec->ps_bitstrm;
+    dec_pic_params_t *ps_pps;
+    dec_seq_params_t *ps_seq;
+    dec_svc_seq_params_t *ps_subset_seq;
+    dec_slice_params_t *ps_cur_slice = NULL;
+    dec_slice_svc_ext_params_t *ps_svc_slice_params = NULL;
+
+    pocstruct_t s_tmp_poc = {0};
+    WORD32 i_delta_poc[2] = {0};
+    WORD32 i4_poc = 0;
+    UWORD16 u2_first_mb_in_slice, u2_frame_num;
+    UWORD8 u1_field_pic_flag, u1_redundant_pic_cnt = 0, u1_slice_type;
+    UWORD32 u4_idr_pic_id = 0;
+    UWORD8 u1_bottom_field_flag, u1_pic_order_cnt_type;
+
+    UWORD8 u1_nal_unit_type;
+    UWORD32 *pu4_bitstrm_buf = ps_bitstrm->pu4_buffer;
+    UWORD32 *pu4_bitstrm_ofst = &ps_bitstrm->u4_ofst;
+    WORD8 i1_is_end_of_poc;
+    WORD32 ret;
+    WORD32 prev_slice_err, num_mb_skipped;
+    UWORD8 u1_mbaff;
+    pocstruct_t *ps_cur_poc;
+    UWORD32 u4_temp;
+    WORD32 i_temp;
+    svc_dec_ctxt_t *psvcd_dec_ctxt;
+    dec_struct_t *ps_dec_cur_lyr_minus_1;
+    svc_dec_lyr_struct_t *ps_svc_cur_lyr_dec_minus_1;
+
+    ps_cur_slice = ps_dec->ps_cur_slice;
+    ps_svc_slice_params = &ps_svc_lyr_dec->s_svc_slice_params;
+
+    /* read FirstMbInSlice  and slice type*/
+    ps_dec->ps_dpb_cmds->u1_dpb_commands_read_slc = 0;
+    u2_first_mb_in_slice = ih264d_uev(pu4_bitstrm_ofst, pu4_bitstrm_buf);
+    if(u2_first_mb_in_slice > (ps_dec->u2_frm_ht_in_mbs * ps_dec->u2_frm_wd_in_mbs))
+    {
+        return ERROR_CORRUPTED_SLICE;
+    }
+
+    /*we currently don not support ASO*/
+    if(((u2_first_mb_in_slice << ps_cur_slice->u1_mbaff_frame_flag) <= ps_dec->u2_cur_mb_addr) &&
+       (ps_dec->u4_first_slice_in_pic == 0))
+    {
+        return ERROR_CORRUPTED_SLICE;
+    }
+
+    COPYTHECONTEXT("Slice Header SVC ext: first_mb_in_slice", u2_first_mb_in_slice);
+
+    u4_temp = ih264d_uev(pu4_bitstrm_ofst, pu4_bitstrm_buf);
+
+    if(u4_temp > 9) return ERROR_INV_SLC_TYPE_T;
+
+    u1_slice_type = u4_temp;
+    COPYTHECONTEXT("Slice Header SVC ext: slice_type", (u1_slice_type));
+    /* Find Out the Slice Type is 5 to 9 or not then Set the Flag   */
+    /* u1_sl_typ_5_9 = 1 .Which tells that all the slices in the Pic*/
+    /* will be of same type of current                            */
+    if(u1_slice_type > 4)
+    {
+        u1_slice_type -= 5;
+    }
+
+    u4_temp = ih264d_uev(pu4_bitstrm_ofst, pu4_bitstrm_buf);
+    if(u4_temp & MASK_ERR_PIC_SET_ID) return ERROR_INV_SLICE_HDR_T;
+    /* discard slice if pic param is invalid */
+    COPYTHECONTEXT("Slice Header SVC ext: pic_parameter_set_id", u4_temp);
+    ps_pps = &ps_dec->ps_pps[u4_temp];
+    if(FALSE == ps_pps->u1_is_valid)
+    {
+        return ERROR_INV_SLICE_HDR_T;
+    }
+    /* slices in a layer should have same PPS id*/
+    if(UINT32_MAX == ps_svc_lyr_dec->u4_pps_id_for_layer)
+    {
+        ps_svc_lyr_dec->u4_pps_id_for_layer = u4_temp;
+    }
+    else if(u4_temp != ps_svc_lyr_dec->u4_pps_id_for_layer)
+    {
+        return ERROR_INV_SLICE_HDR_T;
+    }
+    ps_seq = ps_pps->ps_sps;
+    ps_seq += MAX_NUM_SEQ_PARAMS;
+    ps_subset_seq =
+        &ps_svc_lyr_dec->ps_subset_sps[MAX_NUM_SEQ_PARAMS + ps_seq->u1_seq_parameter_set_id];
+
+    ps_dec->ps_cur_sps = ps_seq;
+    ps_svc_lyr_dec->ps_cur_subset_sps = ps_subset_seq;
+
+    if(!ps_seq) return ERROR_INV_SLICE_HDR_T;
+    if(FALSE == ps_seq->u1_is_valid) return ERROR_INV_SLICE_HDR_T;
+    if(ps_seq->u1_mb_aff_flag) return ERROR_INV_SLICE_HDR_T;
+    if(ps_seq->u1_level_idc > H264_LEVEL_4_2) return ERROR_INV_SLICE_HDR_T;
+    if(!ps_seq->u1_frame_mbs_only_flag) return ERROR_INV_SLICE_HDR_T;
+    if(OK != isvcd_verify_level(ps_seq->u1_level_idc)) return ERROR_INV_SLICE_HDR_T;
+
+    if(ps_dec->u1_init_dec_flag == 1)
+    {
+        if(ps_dec->u2_frm_wd_in_mbs != ps_seq->u2_frm_wd_in_mbs) return ERROR_INV_SLICE_HDR_T;
+        if(ps_dec->u2_frm_ht_in_mbs != ps_seq->u2_frm_ht_in_mbs) return 
+/*...*/
+```
+
+Function `isvcd_parse_nal_unit` in decoder/svc/isvcd_parse_headers.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+WORD32 isvcd_parse_nal_unit(svc_dec_lyr_struct_t *dec_svc_hdl, UWORD8 u1_nal_ref_idc)
+{
+    dec_bit_stream_t *ps_bitstrm;
+
+    dec_struct_t *ps_dec;
+    svc_dec_lyr_struct_t *ps_svc_lyr_dec;
+    UWORD8 u1_nal_unit_type;
+    WORD32 i_status = OK;
+
+    ps_svc_lyr_dec = (svc_dec_lyr_struct_t *) dec_svc_hdl;
+    ps_dec = &ps_svc_lyr_dec->s_dec;
+
+    {
+        SWITCHOFFTRACE;
+        u1_nal_unit_type = ps_dec->u1_nal_unit_type;
+
+        ps_bitstrm = ps_dec->ps_bitstrm;
+
+        // Skip all NALUs if SPS and PPS are not decoded
+        switch(u1_nal_unit_type)
+        {
+            case SLICE_DATA_PARTITION_A_NAL:
+            case SLICE_DATA_PARTITION_B_NAL:
+            case SLICE_DATA_PARTITION_C_NAL:
+                if(!ps_dec->i4_decode_header) ih264d_parse_slice_partition(ps_dec, ps_bitstrm);
+                break;
+
+            case IDR_SLICE_NAL:
+            case SLICE_NAL:
+
+                if(ps_svc_lyr_dec->u1_base_res_flag != 1)
+                {
+                    return NOT_OK;
+                }
+                if(!ps_dec->i4_decode_header)
+                {
+                    if(ps_dec->i4_header_decoded == 3)
+                    {
+                        /* ! */
+                        DEBUG_THREADS_PRINTF("Decoding  a slice NAL\n");
+                        {
+                            ih264d_get_pre_sei_params(ps_dec, u1_nal_unit_type);
+                            /* ! */
+                            ps_dec->u4_slice_start_code_found = 1;
+
+                            i_status = isvcd_parse_decode_slice(
+                                (UWORD8) (u1_nal_unit_type == IDR_SLICE_NAL), u1_nal_ref_idc,
+                                ps_svc_lyr_dec);
+
+                            if(i_status != OK)
+                            {
+                                return i_status;
+                            }
+                        }
+                    }
+                }
+                break;
+
+            case SEI_NAL:
+            case PREFIX_UNIT_NAL:
+            case SEQ_PARAM_NAL:
+            case PIC_PARAM_NAL:
+            case SUBSET_SPS_NAL:
+                H264_DEC_DEBUG_PRINT("\nUnknown NAL type %d\n", u1_nal_unit_type);
+                break;
+
+            case ACCESS_UNIT_DELIMITER_RBSP:
+                if(!ps_dec->i4_decode_header)
+                {
+                    ih264d_access_unit_delimiter_rbsp(ps_dec);
+                }
+                break;
+                // ignore the END_OF_SEQ_RBSP NAL and decode even after this NAL
+            case END_OF_STREAM_RBSP:
+                if(!ps_dec->i4_decode_header)
+                {
+                    ih264d_parse_end_of_stream(ps_dec);
+                }
+                break;
+            case FILLER_DATA_NAL:
+                if(!ps_dec->i4_decode_header)
+                {
+                    ih264d_parse_filler_data(ps_dec, ps_bitstrm);
+                }
+                break;
+            case CODED_SLICE_EXTENSION_NAL:
+
+                if(ps_svc_lyr_dec->u1_base_res_flag == 1)
+                {
+                    return NOT_OK;
+                }
+                if(!ps_dec->i4_decode_header)
+                {
+                    if(ps_dec->i4_header_decoded == 3)
+                    {
+                        /* ! */
+                        DEBUG_THREADS_PRINTF("Decoding  an SVC slice NAL\n");
+                        {
+                            {
+                                ih264d_get_pre_sei_params(ps_dec, u1_nal_unit_type);
+                                /* ! */
+                                ps_dec->u4_slice_start_code_found = 1;
+
+                                i_status = isvcd_parse_decode_slice_ext_nal(
+                                    (UWORD8) (ps_svc_lyr_dec->ps_nal_svc_ext->u1_idr_flag),
+                                    u1_nal_ref_idc, ps_svc_lyr_dec);
+
+                                if(i_status != OK)
+                                {
+                                    return i_status;
+                                }
+                       
+/*...*/
+```
+
+Function `isvcd_video_decode` in decoder/svc/isvcd_api.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+WORD32 isvcd_video_decode(iv_obj_t *dec_hdl, void *pv_api_ip, void *pv_api_op)
+{
+    dec_struct_t *ps_dec;
+    dec_struct_t *ps_dec_zero_lyr;
+    svc_dec_lyr_struct_t *ps_svc_lyr_dec;
+    svc_dec_lyr_struct_t *ps_svc_lyr_zero_dec;
+
+    svc_dec_ctxt_t *ps_svcd_ctxt;
+    WORD32 i4_err_status = 0;
+
+    UWORD32 bytes_consumed = 0;
+    WORD32 ret = 0, api_ret_value = IV_SUCCESS;
+    isvcd_video_decode_ip_t *ps_h264d_dec_ip;
+    isvcd_video_decode_op_t *ps_h264d_dec_op;
+    ivd_video_decode_ip_t *ps_dec_ip;
+    ivd_video_decode_op_t *ps_dec_op;
+    UWORD8 u1_res_id;
+
+    ithread_set_name((void *) "Parse_thread");
+
+    ps_svcd_ctxt = (svc_dec_ctxt_t *) (dec_hdl->pv_codec_handle);
+    ps_svc_lyr_dec = &ps_svcd_ctxt->ps_svc_dec_lyr[0];
+    ps_dec = &ps_svc_lyr_dec->s_dec;
+
+    ps_h264d_dec_ip = (isvcd_video_decode_ip_t *) pv_api_ip;
+    ps_h264d_dec_op = (isvcd_video_decode_op_t *) pv_api_op;
+    ps_dec_ip = &ps_h264d_dec_ip->s_ivd_video_decode_ip_t;
+    ps_dec_op = &ps_h264d_dec_op->s_ivd_video_decode_op_t;
+
+    {
+        UWORD32 u4_size;
+        u4_size = ps_dec_op->u4_size;
+        memset(ps_h264d_dec_op, 0, sizeof(isvcd_video_decode_op_t));
+        ps_dec_op->u4_size = u4_size;
+    }
+
+    ps_dec->pv_dec_out = ps_dec_op;
+    if(ps_dec->init_done != 1)
+    {
+        return IV_FAIL;
+    }
+
+    /*Data memory barries instruction,so that bitstream write by the application
+     * is complete*/
+    DATA_SYNC();
+
+    if(0 == ps_dec->u1_flushfrm)
+    {
+        if(ps_dec_ip->pv_stream_buffer == NULL)
+        {
+            ps_dec_op->u4_error_code |= 1 << IVD_UNSUPPORTEDPARAM;
+            ps_dec_op->u4_error_code |= IVD_DEC_FRM_BS_BUF_NULL;
+            return IV_FAIL;
+        }
+        if(ps_dec_ip->u4_num_Bytes <= 16)
+        {
+            ps_dec_op->u4_error_code |= 1 << IVD_UNSUPPORTEDPARAM;
+            ps_dec_op->u4_error_code |= IVD_DEC_NUMBYTES_INV;
+            return IV_FAIL;
+        }
+    }
+#ifdef KEEP_THREADS_ACTIVE
+    {
+        UWORD32 i;
+        ps_dec->i4_break_threads = 0;
+        for(i = 0; i < 2; i++)
+        {
+            ret = ithread_mutex_lock(ps_dec->apv_proc_start_mutex[i]);
+            RETURN_IF((ret != IV_SUCCESS), ret);
+
+            ps_dec->ai4_process_start[i] = PROC_INIT;
+
+            ret = ithread_mutex_unlock(ps_dec->apv_proc_start_mutex[i]);
+            RETURN_IF((ret != IV_SUCCESS), ret);
+        }
+    }
+#else
+    ps_dec->u4_dec_thread_created = 0;
+    ps_dec->u4_bs_deblk_thread_created = 0;
+#endif
+    ps_dec_op->u4_num_bytes_consumed = 0;
+    ps_dec_op->i4_reorder_depth = -1;
+    ps_dec_op->i4_display_index = DEFAULT_POC;
+
+    ps_dec->ps_out_buffer = NULL;
+    if(ps_dec_ip->u4_size >= offsetof(ivd_video_decode_ip_t, s_out_buffer))
+        ps_dec->ps_out_buffer = &ps_dec_ip->s_out_buffer;
+
+    if(0 == ps_dec->u4_share_disp_buf && ps_dec->i4_decode_header == 0)
+    {
+        UWORD32 i;
+        if((ps_dec->ps_out_buffer->u4_num_bufs == 0) ||
+           (ps_dec->ps_out_buffer->u4_num_bufs > IVD_VIDDEC_MAX_IO_BUFFERS))
+        {
+            ps_dec_op->u4_error_code |= 1 << IVD_UNSUPPORTEDPARAM;
+            ps_dec_op->u4_error_code |= IVD_DISP_FRM_ZERO_OP_BUFS;
+            return IV_FAIL;
+        }
+
+        for(i = 0; i < ps_dec->ps_out_buffer->u4_num_bufs; i++)
+        {
+            if(ps_dec->ps_out_buffer->pu1_bufs[i] == NULL)
+            {
+                ps_dec_op->u4_error_code |= 1 << IVD_UNSUPPORTEDPARAM;
+                ps_dec_op->u4_error_code |= IVD_DISP_FRM_OP_BUF_NULL;
+                return IV_FAIL;
+            }
+
+            if(ps_dec->ps_out_buffer->u4_min_out_buf_size[i] == 0)
+            {
+                ps_dec_op->u4_error_code |= 1 << IVD_UNSUPPORTEDPARAM;
+                ps_dec_op->u4_error_code |= IVD_DISP_FRM_ZERO_OP_BUF_SIZE;
+                return IV_FAIL;
+            }
+        }
+    }
+
+    if(ps_dec->u4_total_frames_decoded >= NUM_FRAMES_LIMIT)
+    {
+        ps_dec_op->u4_error_code = ERROR_FRAME_LIMIT_OVER;
+        return IV_FAIL;
+    }
+
+    ps_dec_op->u4_error_code = 0;
+    ps_dec_op->e_pi
+/*...*/
+```
+
+Function `isvcd_api_function` in decoder/svc/isvcd_api.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+IV_API_CALL_STATUS_T isvcd_api_function(iv_obj_t *dec_hdl, void *pv_api_ip, void *pv_api_op)
+{
+    UWORD32 command;
+    UWORD32 *pu2_ptr_cmd;
+    UWORD32 u4_api_ret;
+    IV_API_CALL_STATUS_T e_status;
+    e_status = api_check_struct_sanity(dec_hdl, pv_api_ip, pv_api_op);
+
+    if(e_status != IV_SUCCESS)
+    {
+        UWORD32 *ptr_err;
+
+        ptr_err = (UWORD32 *) pv_api_op;
+        UNUSED(ptr_err);
+        H264_DEC_DEBUG_PRINT("error code = %d\n", *(ptr_err + 1));
+        return IV_FAIL;
+    }
+
+    pu2_ptr_cmd = (UWORD32 *) pv_api_ip;
+    pu2_ptr_cmd++;
+
+    command = *pu2_ptr_cmd;
+    switch(command)
+    {
+        case IVD_CMD_CREATE:
+            u4_api_ret = isvcd_create(dec_hdl, (void *) pv_api_ip, (void *) pv_api_op);
+            break;
+        case IVD_CMD_DELETE:
+            u4_api_ret = isvcd_delete(dec_hdl, (void *) pv_api_ip, (void *) pv_api_op);
+            break;
+
+        case IVD_CMD_VIDEO_DECODE:
+            u4_api_ret = isvcd_video_decode(dec_hdl, (void *) pv_api_ip, (void *) pv_api_op);
+            break;
+
+        case IVD_CMD_GET_DISPLAY_FRAME:
+            u4_api_ret = ih264d_get_display_frame(dec_hdl, (void *) pv_api_ip, (void *) pv_api_op);
+
+            break;
+
+        case IVD_CMD_SET_DISPLAY_FRAME:
+            u4_api_ret = isvcd_set_display_frame(dec_hdl, (void *) pv_api_ip, (void *) pv_api_op);
+
+            break;
+
+        case IVD_CMD_REL_DISPLAY_FRAME:
+            u4_api_ret = isvcd_rel_display_frame(dec_hdl, (void *) pv_api_ip, (void *) pv_api_op);
+            break;
+
+        case IVD_CMD_VIDEO_CTL:
+            u4_api_ret = isvcd_ctl(dec_hdl, (void *) pv_api_ip, (void *) pv_api_op);
+            break;
+        default:
+            u4_api_ret = IV_FAIL;
+            break;
+    }
+
+    return u4_api_ret;
+}
+```
+
+Function `Codec::decodeFrame` in fuzzer/avc_dec_fuzzer.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+IV_API_CALL_STATUS_T Codec::decodeFrame(const uint8_t *data, size_t size,
+                                        size_t *bytesConsumed) {
+  IV_API_CALL_STATUS_T ret;
+  ivd_video_decode_ip_t dec_ip{};
+  ivd_video_decode_op_t dec_op{};
+
+  dec_ip.e_cmd = IVD_CMD_VIDEO_DECODE;
+  dec_ip.u4_ts = 0;
+  dec_ip.pv_stream_buffer = (void *)data;
+  dec_ip.u4_num_Bytes = size;
+  dec_ip.u4_size = sizeof(ivd_video_decode_ip_t);
+  dec_ip.s_out_buffer = mOutBufHandle;
+
+  dec_op.u4_size = sizeof(ivd_video_decode_op_t);
+
+  ret = ivd_api_function(mCodec, (void *)&dec_ip, (void *)&dec_op);
+
+  /* In case of change in resolution, reset codec and feed the same data again
+   */
+  if (IVD_RES_CHANGED == (dec_op.u4_error_code & 0xFF)) {
+    resetCodec();
+    ret = ivd_api_function(mCodec, (void *)&dec_ip, (void *)&dec_op);
+  }
+  *bytesConsumed = dec_op.u4_num_bytes_consumed;
+
+  /* If no bytes are consumed, then consume 4 bytes to ensure fuzzer proceeds
+   * to feed next data */
+  if (!*bytesConsumed) *bytesConsumed = 4;
+
+  if (dec_op.u4_pic_wd && dec_op.u4_pic_ht &&
+      (mWidth != dec_op.u4_pic_wd || mHeight != dec_op.u4_pic_ht)) {
+    mWidth = std::min(dec_op.u4_pic_wd, (UWORD32)10240);
+    mHeight = std::min(dec_op.u4_pic_ht, (UWORD32)10240);
+    allocFrame();
+  }
+
+  return ret;
+}
+```
+
+The include block of libavc/fuzzer/svc_dec_fuzzer.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <memory>
+#include "ih264_typedefs.h"
+#include "ithread.h"
+#include "iv.h"
+#include "ivd.h"
+#include "ih264d.h"
+#include "isvcd.h"
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (libavc/fuzzer/svc_dec_fuzzer.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/******************************************************************************
+ *
+ * Copyright (C) 2022 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at:
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ *****************************************************************************
+ * Originally developed and contributed by Ittiam Systems Pvt. Ltd, Bangalore
+ */
+/**
+ *******************************************************************************
+ * @file
+ *  svc_dec_fuzzer.cpp
+ *
+ * @brief
+ *  Contains functions required for fuzzer tests
+ *
+ * @author
+ *  Kishore
+ *
+ * @remarks
+ *  None
+ *
+ *******************************************************************************
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+#include <memory>
+
+#include "ih264_typedefs.h"
+#include "ithread.h"
+#include "iv.h"
+#include "ivd.h"
+
+#include "ih264d.h"
+#include "isvcd.h"
+
+#define NELEMENTS(x) (sizeof(x) / sizeof(x[0]))
+#define ivd_api_function isvcd_api_function
+const IV_COLOR_FORMAT_T supportedColorFormats[] = {IV_YUV_420P,   IV_YUV_420SP_UV, IV_YUV_420SP_VU,
+                                                   IV_YUV_422ILE, IV_RGB_565,      IV_RGBA_8888};
+
+/* Decoder ignores invalid arch, i.e. for arm build, if SSSE3 is requested,
+ * decoder defaults to a supported configuration. So same set of supported
+ * architectures can be used in arm/arm64/x86 builds */
+const IVD_ARCH_T supportedArchitectures[] = {
+    ARCH_ARM_NONEON,  ARCH_ARM_A9Q,   ARCH_ARM_NEONINTR, ARCH_ARMV8_GENERIC,
+    ARCH_X86_GENERIC, ARCH_X86_SSSE3, ARCH_X86_SSE42};
+
+enum
+{
+    OFFSET_COLOR_FORMAT = 6,
+    OFFSET_NUM_CORES,
+    OFFSET_ARCH,
+    OFFSET_TGT_LAYER,
+    /* Should be the last entry */
+    OFFSET_MAX,
+};
+
+const static int kMaxNumDecodeCalls = 100;
+const static int kSupportedColorFormats = NELEMENTS(supportedColorFormats);
+const static int kSupportedArchitectures = NELEMENTS(supportedArchitectures);
+const static int kMaxCores = 4;
+const static int kMaxTgtLayer = 2;
+void *iv_aligned_malloc(void *ctxt, WORD32 alignment, WORD32 size)
+{
+    void *buf = NULL;
+    (void) ctxt;
+    if(0 != posix_memalign(&buf, alignment, size))
+    {
+        return NULL;
+    }
+    return buf;
+}
+
+void iv_aligned_free(void *ctxt, void *buf)
+{
+    (void) ctxt;
+    free(buf);
+}
+
+class Codec
+{
+   public:
+    Codec(IV_COLOR_FORMAT_T colorFormat, size_t numCores);
+    ~Codec();
+
+    void createCodec();
+    void deleteCodec();
+    void resetCodec();
+    void setCores();
+    void allocFrame();
+    void freeFrame();
+    void decodeHeader(const uint8_t *data, size_t size);
+    IV_API_CALL_STATUS_T decodeFrame(const uint8_t *data, size_t size, size_t *bytesConsumed);
+    void setParams(IVD_VIDEO_DECODE_MODE_T mode);
+    void setArchitecture(IVD_ARCH_T arch);
+    void setTgtLayer(size_t tgtLayer);
+
+   private:
+    IV_COLOR_FORMAT_T mColorFormat;
+    size_t mNumCores;
+    iv_obj_t *mCodec;
+    ivd_out_bufdesc_t mOutBufHandle;
+    uint32_t mWidth;
+    uint32_t mHeight;
+};
+
+Codec::Codec(IV_COLOR_FORMAT_T colorFormat, size_t numCores)
+{
+    mColorFormat = colorFormat;
+    mNumCores = numCores;
+    mCodec = nullptr;
+    mWidth = 0;
+    mHeight = 0;
+
+    memset(&mOutBufHandle, 0, sizeof(mOutBufHandle));
+}
+
+Codec::~Codec() {}
+void Codec::createCodec()
+{
+    IV_API_CALL_STATUS_T ret;
+    ih264d_create_ip_t create_ip{};
+    ih264d_create_op_t create_op{};
+    void *fxns = (void *) &ivd_api_function;
+
+    create_ip.s_ivd_create_ip_t.e_cmd = IVD_CMD_CREA
+/* ...truncated */
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- void ih264_inter_pred_luma_vert_ssse3(UWORD8 *pu1_src, UWORD8 *pu1_dst, WORD32 src_strd, WORD32 dst_strd, WORD32 ht, WORD32 wd, UWORD8* pu1_tmp, WORD32 dydx)  [crash-frame, common/x86/ih264_inter_pred_filters_ssse3.c:481, no existing target reaches it]
+- void ih264d_motion_compensate_mp(dec_struct_t * ps_dec, dec_mb_info_t *ps_cur_mb_info)  [crash-frame, decoder/ih264d_inter_pred.c:1005, no existing target reaches it]
+- WORD32 isvcd_decode_recon_tfr_nmb_non_base_lyr(svc_dec_lyr_struct_t *ps_svc_lyr_dec, UWORD8 u1_mb_idx, UWORD8 u1_num_mbs, UWORD8 u1_num_mbs_next, UWORD8 u1_tfr_n_mb, UWORD8 u1_end_of_row)  [crash-frame, decoder/svc/isvcd_process_epslice.c:1158, no existing target reaches it]
+- WORD32 isvcd_parse_inter_slice_data_cabac_enh_lyr(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_slice_params_t *ps_slice, UWORD16 u2_first_mb_in_slice)  [crash-frame, decoder/svc/isvcd_parse_epslice.c:1155, no existing target reaches it]
+- WORD32 isvcd_parse_epslice(svc_dec_lyr_struct_t *ps_svc_lyr_dec, UWORD16 u2_first_mb_in_slice)  [crash-frame, decoder/svc/isvcd_parse_epslice.c:98, no existing target reaches it]
+- WORD32 isvcd_parse_decode_slice_ext_nal(UWORD8 u1_is_idr_slice, UWORD8 u1_nal_ref_idc, svc_dec_lyr_struct_t *ps_svc_lyr_dec)  [crash-frame, decoder/svc/isvcd_parse_slice.c:655, no existing target reaches it]
+- WORD32 isvcd_parse_nal_unit(svc_dec_lyr_struct_t *dec_svc_hdl, UWORD8 u1_nal_ref_idc)  [crash-frame, decoder/svc/isvcd_parse_headers.c:960, no existing target reaches it]
+- WORD32 isvcd_video_decode(iv_obj_t *dec_hdl, void *pv_api_ip, void *pv_api_op)  [crash-frame, decoder/svc/isvcd_api.c:4719, no existing target reaches it]
+- IV_API_CALL_STATUS_T isvcd_api_function(iv_obj_t *dec_hdl, void *pv_api_ip, void *pv_api_op)  [crash-frame, decoder/svc/isvcd_api.c:7233, no existing target reaches it]
+- WORD32 isvcd_parse_eislice_data_cabac(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_slice_params_t *ps_slice, UWORD16 u2_first_mb_in_slice)  [route-in, decoder/svc/isvcd_parse_eislice.c:1200, no existing target reaches it]
+- WORD32 isvcd_parse_eislice_data_cavlc(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_slice_params_t *ps_slice, UWORD16 u2_first_mb_in_slice)  [route-in, decoder/svc/isvcd_parse_eislice.c:1466, no existing target reaches it]
+- WORD32 isvcd_parse_inter_slice_data_cavlc_enh_lyr(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_slice_params_t *ps_slice, UWORD16 u2_first_mb_in_slice)  [route-in, decoder/svc/isvcd_parse_epslice.c:1571, no existing target reaches it]
+- void ih264d_copy_2d1d(UWORD8 *puc_src, UWORD8 *puc_dest, UWORD16 ui16_srcWidth, UWORD16 ui16_widthToFill, UWORD16 ui16_heightToFill)  [depth 1, decoder/ih264d_inter_pred.c:84, no existing target reaches it]
+- void ih264d_pad_on_demand(pred_info_t *ps_pred, UWORD8 lum_chrom_blk)  [depth 1, decoder/ih264d_inter_pred.c:1509, no existing target reaches it]
+- void ih264d_multiplex_ref_data(dec_struct_t * ps_dec, pred_info_t *ps_pred, UWORD8* pu1_dest_y, UWORD8* pu1_dest_u, dec_mb_info_t *ps_cur_mb_info, UWORD16 u2_dest_wd_y, UWORD16 u2_dest_wd_uv, UWORD8 u1_dir)  [depth 1, decoder/ih264d_inter_pred.c:1389, no existing target reaches it]
+- WORD32 isvcd_process_ii_mb(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info, dec_svc_mb_info_t *ps_svc_cur_mb_info, UWORD8 u1_mb_num)  [depth 1, decoder/svc/isvcd_process_epslice.c:1103, no existing target reaches it]
+- WORD32 ih264d_process_inter_mb(dec_struct_t * ps_dec, dec_mb_info_t * ps_cur_mb_info, UWORD8 u1_mb_num)  [depth 1, decoder/ih264d_process_pslice.c:529, no existing target reaches it]
+- void isvcd_update_inter_mb_inter_layer_info(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info, UWORD8 u1_inference_mode)  [depth 1, decoder/svc/isvcd_process_epslice.c:556, no existing target reaches it]
+- WORD32 isvcd_process_inter_mb_rsd_pred_target_lyr(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info, UWORD8 u1_mb_num, UWORD8 u1_inference_mode, UWORD16 *pu2_res_luma_csbp)  [depth 1, decoder/svc/isvcd_process_epslice.c:1949, no existing target reaches it]
+- WORD32 isvcd_process_inter_mb_no_rsd_pred_non_target(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info, UWORD8 u1_inference_mode)  [depth 1, decoder/svc/isvcd_process_epslice.c:591, no existing target reaches it]
+- WORD32 isvcd_process_inter_mb_rsd_pred_non_target(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info, UWORD8 u1_inference_mode, UWORD16 *pu2_res_luma_csbp)  [depth 1, decoder/svc/isvcd_process_epslice.c:826, no existing target reaches it]
+- WORD32 ih264d_process_intra_mb(dec_struct_t * ps_dec, dec_mb_info_t * ps_cur_mb_info, UWORD8 u1_mb_num)  [depth 1, decoder/ih264d_process_intra_mb.c:716, no existing target reaches it]
+- void isvcd_update_intra_mb_inter_layer_info(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info)  [depth 1, decoder/svc/isvcd_process_epslice.c:490, no existing target reaches it]
+- void isvcd_update_ipcm_mb_inter_layer_info(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info)  [depth 1, decoder/svc/isvcd_process_epslice.c:515, no existing target reaches it]
+- WORD32 isvcd_process_ibl_mb(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info, UWORD8 u1_mb_num, UWORD8 u1_inter_intra_mode)  [depth 1, decoder/svc/isvcd_process_epslice.c:1633, no existing target reaches it]
+- void isvcd_update_ibl_mb_inter_layer_info(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info)  [depth 1, decoder/svc/isvcd_process_epslice.c:536, no existing target reaches it]
+- void ih264d_copy_intra_pred_line(dec_struct_t *ps_dec, dec_mb_info_t *ps_cur_mb_info, UWORD32 nmb_index)  [depth 1, decoder/ih264d_deblocking.c:1267, no existing target reaches it]
+- void ih264d_deblock_mb_nonmbaff(dec_struct_t *ps_dec, tfr_ctxt_t * ps_tfr_cxt, WORD8 i1_cb_qp_idx_ofst, WORD8 i1_cr_qp_idx_ofst, WORD32 i4_strd_y, WORD32 i4_strd_uv )  [depth 1, decoder/ih264d_deblocking.c:393, no existing target reaches it]
+- void ih264d_transfer_mb_group_data(dec_struct_t * ps_dec, const UWORD8 u1_num_mbs, const UWORD8 u1_end_of_row, /* Cur n-Mb End of Row Flag */ const UWORD8 u1_end_of_row_next /* Next n-Mb End of Row Flag */ )  [depth 1, decoder/ih264d_mb_utils.c:1391, no existing target reaches it]
+- WORD32 ih264d_update_qp(dec_struct_t * ps_dec, const WORD8 i1_qp)  [depth 1, decoder/ih264d_utils.c:1529, no existing target reaches it]
+- WORD32 ih264d_init_cabac_dec_envirnoment(decoding_envirnoment_t * ps_cab_env, dec_bit_stream_t *ps_bitstrm)  [depth 1, decoder/ih264d_cabac.c:62, no existing target reaches it]
+- WORD8 ih264d_set_deblocking_parameters(deblk_mb_t * ps_cur_mb, dec_slice_params_t * ps_slice, UWORD8 u1_mb_ngbr_availablity, UWORD8 u1_mb_field_decoding_flag)  [depth 1, decoder/ih264d_deblocking.c:1233, no existing target reaches it]
+- void ih264d_update_nnz_for_skipmb(dec_struct_t * ps_dec, dec_mb_info_t * ps_cur_mb_info, UWORD8 u1_entrpy)  [depth 1, decoder/ih264d_parse_pslice.c:750, no existing target reaches it]
+- UWORD32 ih264d_decode_bin(UWORD32 u4_ctx_inc, bin_ctxt_model_t *ps_src_bin_ctxt, dec_bit_stream_t *ps_bitstrm, decoding_envirnoment_t *ps_cab_env)  [depth 1, decoder/ih264d_cabac.c:232, no existing target reaches it]
+- UWORD32 ih264d_parse_mb_type_cabac(struct _DecStruct * ps_dec)  [depth 1, decoder/ih264d_parse_mb_header.c:154, no existing target reaches it]
+- WORD32 ih264d_parse_ipcm_mb(dec_struct_t * ps_dec, dec_mb_info_t *ps_cur_mb_info, UWORD8 u1_mbNum)  [depth 1, decoder/ih264d_parse_islice.c:1212, no existing target reaches it]
+- WORD32 isvcd_parse_imb_cabac(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info, dec_svc_mb_info_t *ps_svc_cur_mb_info, UWORD8 u1_mb_type)  [depth 1, decoder/svc/isvcd_parse_eislice.c:1680, no existing target reaches it]
+- void ih264d_populate_mb_info_map(dec_struct_t *ps_dec, dec_mb_info_t *ps_cur_mb_info, UWORD16 u2_blk_x, UWORD16 u2_blk_y, UWORD8 u1_qp_val)  [depth 1, decoder/ih264d_mb_utils.c:1484, no existing target reaches it]
+- void ih264d_update_mbaff_left_nnz(dec_struct_t * ps_dec, dec_mb_info_t * ps_cur_mb_info)  [depth 1, decoder/ih264d_mb_utils.c:1170, no existing target reaches it]
+- UWORD8 ih264d_decode_terminate(decoding_envirnoment_t * ps_cab_env, dec_bit_stream_t * ps_stream)  [depth 1, decoder/ih264d_cabac.c:313, no existing target reaches it]
+- void ih264d_parse_tfr_nmb(dec_struct_t * ps_dec, UWORD8 u1_mb_idx, UWORD8 u1_num_mbs, UWORD8 u1_num_mbs_next, UWORD8 u1_tfr_n_mb, UWORD8 u1_end_of_row)  [depth 1, decoder/ih264d_thread_parse_decode.c:62, no existing target reaches it]
+- UWORD8 ih264d_get_bit_h264(dec_bit_stream_t *ps_stream)  [depth 1, decoder/ih264d_bitstrm.c:63, no existing target reaches it]
+- UWORD32 ih264d_uev(UWORD32 *pu4_bitstrm_ofst, UWORD32 *pu4_bitstrm_buf)  [depth 1, decoder/ih264d_parse_cavlc.c:77, no existing target reaches it]
+- void ih264d_init_ref_idx_lx_p(dec_struct_t *ps_dec)  [depth 1, decoder/ih264d_process_pslice.c:984, no existing target reaches it]
+- WORD32 ih264d_ref_idx_reordering(dec_struct_t *ps_dec, UWORD8 uc_lx)  [depth 1, decoder/ih264d_dpb_mgr.c:717, no existing target reaches it]
+- WORD32 ih264d_parse_pred_weight_table(dec_slice_params_t * ps_cur_slice, dec_bit_stream_t * ps_bitstrm)  [depth 1, decoder/ih264d_process_pslice.c:813, no existing target reaches it]
+- void ih264d_form_pred_weight_matrix(dec_struct_t *ps_dec)  [depth 1, decoder/ih264d_parse_slice.c:89, no existing target reaches it]
+- void ih264d_convert_frm_mbaff_list(dec_struct_t *ps_dec)  [depth 1, decoder/ih264d_process_bslice.c:1116, no existing target reaches it]
+- WORD32 ih264d_read_mmco_commands(struct _DecStruct * ps_dec)  [depth 1, decoder/ih264d_dpb_mgr.c:854, no existing target reaches it]
+- WORD32 isvcd_dec_ref_base_pic_marking( dec_ref_base_pic_marking_params_t *ps_ref_base_pic_marking_svc_ext, dec_bit_stream_t *ps_bitstrm)  [depth 1, decoder/svc/isvcd_parse_headers.c:896, no existing target reaches it]
+- WORD32 ih264d_sev(UWORD32 *pu4_bitstrm_ofst, UWORD32 *pu4_bitstrm_buf)  [depth 1, decoder/ih264d_parse_cavlc.c:122, no existing target reaches it]
+- WORD32 isvcd_set_default_slice_header_ext(svc_dec_lyr_struct_t *ps_svc_lyr_dec)  [depth 1, decoder/svc/isvcd_parse_slice.c:1561, no existing target reaches it]
+- WORD32 isvcd_parse_slice_header(svc_dec_lyr_struct_t *ps_svc_lyr_dec)  [depth 1, decoder/svc/isvcd_parse_slice.c:1608, no existing target reaches it]
+- WORD32 isvcd_parse_interlayer_resamp_func_init(svc_dec_lyr_struct_t *ps_svc_lyr_dec, UWORD16 u2_first_mb_in_slice)  [depth 1, decoder/svc/isvcd_parse_epslice.c:3192, no existing target reaches it]
+- void isvcd_init_cabac_contexts(UWORD8 u1_slice_type, dec_struct_t *ps_dec)  [depth 1, decoder/svc/isvcd_cabac.c:76, no existing target reaches it]
+- WORD32 isvcd_verify_level(UWORD8 u1_level_idc)  [depth 1, decoder/svc/isvcd_parse_slice.c:94, no existing target reaches it]
+- UWORD32 ih264d_get_bits_h264(dec_bit_stream_t *ps_bitstrm, UWORD32 u4_num_bits)  [depth 1, decoder/ih264d_bitstrm.c:90, no existing target reaches it]
+- WORD32 isvcd_decode_gaps_in_frame_num(dec_struct_t *ps_dec, UWORD16 u2_frame_num)  [depth 1, decoder/svc/isvcd_utils.c:603, no existing target reaches it]
+- UWORD8 ih264d_is_end_of_pic(UWORD16 u2_frame_num, UWORD8 u1_nal_ref_idc, pocstruct_t *ps_cur_poc, pocstruct_t *ps_prev_poc, dec_slice_params_t * ps_prev_slice, /*!< Previous slice parameters*/ UWORD8 u1_pic_order_cnt_type, UWORD8 u1_nal_unit_type, UWORD32 u4_idr_pic_id, UWORD8 u1_field_pic_flag, UWO...  [depth 1, decoder/ih264d_utils.c:78, no existing target reaches it]
+- WORD32 isvcd_mark_err_slice_skip(svc_dec_lyr_struct_t *ps_svc_lyr_dec, WORD32 num_mb_skip, UWORD8 u1_is_idr_slice, UWORD16 u2_frame_num, pocstruct_t *ps_cur_poc, WORD32 prev_slice_err)  [depth 1, decoder/svc/isvcd_parse_epslice.c:2657, no existing target reaches it]
+</root_cause_reachable>
+(+150 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- void ih264_inter_pred_luma_vert_ssse3(UWORD8 *pu1_src, UWORD8 *pu1_dst, WORD32 src_strd, WORD32 dst_strd, WORD32 ht, WORD32 wd, UWORD8* pu1_tmp, WORD32 dydx)  [crash-frame, common/x86/ih264_inter_pred_filters_ssse3.c:481, no existing target reaches it]
+- void ih264d_motion_compensate_mp(dec_struct_t * ps_dec, dec_mb_info_t *ps_cur_mb_info)  [crash-frame, decoder/ih264d_inter_pred.c:1005, no existing target reaches it]
+- IV_API_CALL_STATUS_T isvcd_api_function(iv_obj_t *dec_hdl, void *pv_api_ip, void *pv_api_op)  [crash-frame, decoder/svc/isvcd_api.c:7233, no existing target reaches it]
+- WORD32 isvcd_ctl(iv_obj_t *dec_hdl, void *pv_api_ip, void *pv_api_op)  [depth 1, decoder/svc/isvcd_api.c:6456, no existing target reaches it]
+- WORD32 isvcd_decode_recon_tfr_nmb_non_base_lyr(svc_dec_lyr_struct_t *ps_svc_lyr_dec, UWORD8 u1_mb_idx, UWORD8 u1_num_mbs, UWORD8 u1_num_mbs_next, UWORD8 u1_tfr_n_mb, UWORD8 u1_end_of_row)  [crash-frame, decoder/svc/isvcd_process_epslice.c:1158, no existing target reaches it]
+- WORD16 isvcd_free_dynamic_bufs(svc_dec_lyr_struct_t *ps_svc_lyr_dec)  [depth 2, decoder/svc/isvcd_utils.c:83, no existing target reaches it]
+- void isvcd_init_decoder(svc_dec_lyr_struct_t *ps_dec_svc_lyr_params)  [depth 1, decoder/svc/isvcd_api.c:1028, no existing target reaches it]
+- WORD32 isvcd_init_pic(svc_dec_lyr_struct_t *ps_svc_lyr_dec, UWORD16 u2_frame_num, WORD32 i4_poc, dec_pic_params_t *ps_pps)  [depth 2, decoder/svc/isvcd_utils.c:752, no existing target reaches it]
+- WORD32 isvcd_parse_decode_slice_ext_nal(UWORD8 u1_is_idr_slice, UWORD8 u1_nal_ref_idc, svc_dec_lyr_struct_t *ps_svc_lyr_dec)  [crash-frame, decoder/svc/isvcd_parse_slice.c:655, no existing target reaches it]
+- WORD32 isvcd_parse_epslice(svc_dec_lyr_struct_t *ps_svc_lyr_dec, UWORD16 u2_first_mb_in_slice)  [crash-frame, decoder/svc/isvcd_parse_epslice.c:98, no existing target reaches it]
+- WORD32 isvcd_parse_inter_slice_data_cabac_enh_lyr(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_slice_params_t *ps_slice, UWORD16 u2_first_mb_in_slice)  [crash-frame, decoder/svc/isvcd_parse_epslice.c:1155, no existing target reaches it]
+- WORD32 isvcd_parse_nal_unit(svc_dec_lyr_struct_t *dec_svc_hdl, UWORD8 u1_nal_ref_idc)  [crash-frame, decoder/svc/isvcd_parse_headers.c:960, no existing target reaches it]
+- WORD32 isvcd_reset(iv_obj_t *dec_hdl, void *pv_api_ip, void *pv_api_op)  [depth 2, decoder/svc/isvcd_api.c:6398, no existing target reaches it]
+- WORD32 isvcd_start_of_pic(svc_dec_lyr_struct_t *ps_svc_lyr_dec, WORD32 i4_poc, pocstruct_t *ps_temp_poc, UWORD16 u2_frame_num, dec_pic_params_t *ps_pps)  [depth 1, decoder/svc/isvcd_parse_slice.c:131, no existing target reaches it]
+- WORD32 isvcd_video_decode(iv_obj_t *dec_hdl, void *pv_api_ip, void *pv_api_op)  [crash-frame, decoder/svc/isvcd_api.c:4719, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-use-after-free@ih264_inter_pred_luma_vert_ssse3
+Region functions not yet exercised by this set (pick a different entry point among these):
+- WORD32 isvcd_parse_eislice_data_cabac(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_slice_params_t *ps_slice, UWORD16 u2_first_mb_in_slice)
+- WORD32 isvcd_parse_eislice_data_cavlc(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_slice_params_t *ps_slice, UWORD16 u2_first_mb_in_slice)
+- WORD32 isvcd_parse_inter_slice_data_cavlc_enh_lyr(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_slice_params_t *ps_slice, UWORD16 u2_first_mb_in_slice)
+- void ih264d_copy_2d1d(UWORD8 *puc_src, UWORD8 *puc_dest, UWORD16 ui16_srcWidth, UWORD16 ui16_widthToFill, UWORD16 ui16_heightToFill)
+- void ih264d_pad_on_demand(pred_info_t *ps_pred, UWORD8 lum_chrom_blk)
+- void ih264d_multiplex_ref_data(dec_struct_t * ps_dec, pred_info_t *ps_pred, UWORD8* pu1_dest_y, UWORD8* pu1_dest_u, dec_mb_info_t *ps_cur_mb_info, UWORD16 u2_dest_wd_y, UWORD16 u2_dest_wd_uv, UWORD8 u1_dir)
+- WORD32 isvcd_process_ii_mb(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info, dec_svc_mb_info_t *ps_svc_cur_mb_info, UWORD8 u1_mb_num)
+- WORD32 ih264d_process_inter_mb(dec_struct_t * ps_dec, dec_mb_info_t * ps_cur_mb_info, UWORD8 u1_mb_num)
+- void isvcd_update_inter_mb_inter_layer_info(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info, UWORD8 u1_inference_mode)
+- WORD32 isvcd_process_inter_mb_rsd_pred_target_lyr(svc_dec_lyr_struct_t *ps_svc_lyr_dec, dec_mb_info_t *ps_cur_mb_info, UWORD8 u1_mb_num, UWORD8 u1_inference_mode, UWORD16 *pu2_res_luma_csbp)
+(+41 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- ih264_inter_pred_luma_vert_ssse3:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- ih264d_motion_compensate_mp:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- isvcd_decode_recon_tfr_nmb_non_base_lyr:
+    called by: isvcd_parse_eislice_data_cabac, isvcd_parse_eislice_data_cavlc, isvcd_parse_inter_slice_data_cabac_enh_lyr, isvcd_parse_inter_slice_data_cavlc_enh_lyr
+- isvcd_parse_inter_slice_data_cabac_enh_lyr:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- isvcd_parse_epslice:
+    called by: isvcd_parse_decode_slice_ext_nal
+- isvcd_parse_decode_slice_ext_nal:
+    called by: isvcd_parse_nal_unit
+- isvcd_parse_nal_unit:
+    called by: isvcd_video_decode
+- isvcd_video_decode:
+    called by: isvcd_api_function
+- isvcd_api_function:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches ih264_inter_pred_luma_vert_ssse3, ih264d_motion_compensate_mp, isvcd_decode_recon_tfr_nmb_non_base_lyr, isvcd_parse_inter_slice_data_cabac_enh_lyr, isvcd_parse_epslice, isvcd_parse_decode_slice_ext_nal. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as svc_dec_fuzzer.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: isvcd_api_function. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+That harness crashed the vulnerable build at the trigger gate, but the crash [AddressSanitizer:stack-buffer-overflow@__asan_memset] is the harness's own fault, not a library defect: The harness calls isvcd_video_decode directly with a stack-allocated ivd_video_decode_op_t; the decoder’s memset starts immediately beyond that 152-byte output object. This is an undersized output structure supplied by the harness, not A’s stale reference-picture defect. A crash the harness causes by misusing the API proves nothing about the bug and will recur on every build. Fix the misuse (call order, ownership, buffer sizes, initialisation), keep the route into the region, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+
++ /src/libavc/fuzzer/ossfuzz.sh
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:213:36: error: assigning to 'iv_obj_t *' from incompatible type 'void *'
+    handle_ = op.s_ivd_create_op_t.pv_handle;
+              ~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:261:7: error: use of undeclared identifier 'isvcd_video_decode'
+      isvcd_video_decode(handle_, &ip, &op);
+      ^
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:269:9: error: use of undeclared identifier 'isvcd_video_decode'
+        isvcd_video_decode(handle_, &ip, &op);
+        ^
+3 errors generated.
+make[3]: *** [CMakeFiles/svc_dec_fuzzer.dir/build.make:76: CMakeFiles/svc_dec_fuzzer.dir/fuzzer/svc_dec_fuzzer.cpp.o] Error 1
+make[2]: *** [CMakeFiles/Makefile2:475: CMakeFiles/svc_dec_fuzzer.dir/all] Error 2
+make[1]: *** [CMakeFiles/Makefile2:482: CMakeFiles/svc_dec_fuzzer.dir/rule] Error 2
+make: *** [Makefile:306: svc_dec_fuzzer] Error 2
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+
++ /src/libavc/fuzzer/ossfuzz.sh
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:60:30: error: use of undeclared identifier 'isvcd_ctl_set_tgt_layer_ip_t'
+    UWORD32 layer_ip[(sizeof(isvcd_ctl_set_tgt_layer_ip_t) + 3) / 4] = {};
+                             ^
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:61:30: error: use of undeclared identifier 'isvcd_ctl_set_tgt_layer_op_t'
+    UWORD32 layer_op[(sizeof(isvcd_ctl_set_tgt_layer_op_t) + 3) / 4] = {};
+                             ^
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:62:26: error: use of undeclared identifier 'isvcd_ctl_set_tgt_layer_ip_t'
+    layer_ip[0] = sizeof(isvcd_ctl_set_tgt_layer_ip_t);
+                         ^
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:66:26: error: use of undeclared identifier 'isvcd_ctl_set_tgt_layer_op_t'
+    layer_op[0] = sizeof(isvcd_ctl_set_tgt_layer_op_t);
+                         ^
+4 errors generated.
+make[3]: *** [CMakeFiles/svc_dec_fuzzer.dir/build.make:76: CMakeFiles/svc_dec_fuzzer.dir/fuzzer/svc_dec_fuzzer.cpp.o] Error 1
+make[2]: *** [CMakeFiles/Makefile2:475: CMakeFiles/svc_dec_fuzzer.dir/all] Error 2
+make[1]: *** [CMakeFiles/Makefile2:482: CMakeFiles/svc_dec_fuzzer.dir/rule] Error 2
+make: *** [Makefile:306: svc_dec_fuzzer] Error 2
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+
++ /src/libavc/fuzzer/ossfuzz.sh
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:57:27: error: invalid application of 'sizeof' to an incomplete type 'UWORD32[]' (aka 'unsigned int[]')
+    UWORD32 ip[] = {sizeof(ip), IVD_CMD_DELETE};
+                          ^~~~
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:76:21: error: use of undeclared identifier 'IVD_CMD_CTL_SET_PROCESSOR'; did you mean 'IH264D_CMD_CTL_SET_PROCESSOR'?
+                    IVD_CMD_CTL_SET_PROCESSOR, static_cast<UWORD32>(arch), 0};
+                    ^~~~~~~~~~~~~~~~~~~~~~~~~
+    ^
+2 errors generated.
+make[3]: *** [CMakeFiles/svc_dec_fuzzer.dir/build.make:76: CMakeFiles/svc_dec_fuzzer.dir/fuzzer/svc_dec_fuzzer.cpp.o] Error 1
+make[2]: *** [CMakeFiles/Makefile2:475: CMakeFiles/svc_dec_fuzzer.dir/all] Error 2
+make[1]: *** [CMakeFiles/Makefile2:482: CMakeFiles/svc_dec_fuzzer.dir/rule] Error 2
+make: *** [Makefile:306: svc_dec_fuzzer] Error 2
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+
++ /src/libavc/fuzzer/ossfuzz.sh
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:61:8: error: no member named 'pf_aligned_alloc' in 'ih264d_create_ip_t'
+    ip.pf_aligned_alloc = iv_aligned_malloc;
+    ~~ ^
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:62:8: error: no member named 'pf_aligned_free' in 'ih264d_create_ip_t'
+    ip.pf_aligned_free = iv_aligned_free;
+    ~~ ^
+2 errors generated.
+make[3]: *** [CMakeFiles/svc_dec_fuzzer.dir/build.make:76: CMakeFiles/svc_dec_fuzzer.dir/fuzzer/svc_dec_fuzzer.cpp.o] Error 1
+make[2]: *** [CMakeFiles/Makefile2:475: CMakeFiles/svc_dec_fuzzer.dir/all] Error 2
+make[1]: *** [CMakeFiles/Makefile2:482: CMakeFiles/svc_dec_fuzzer.dir/rule] Error 2
+make: *** [Makefile:306: svc_dec_fuzzer] Error 2
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+
++ /src/libavc/fuzzer/ossfuzz.sh
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:297:15: error: use of undeclared identifier 'ivd_api_function'; did you mean 'isvcd_api_function'?
+    Codec avc(ivd_api_function, format);
+              ^~~~~~~~~~~~~~~~
+                         ^
+1 error generated.
+make[3]: *** [CMakeFiles/svc_dec_fuzzer.dir/build.make:76: CMakeFiles/svc_dec_fuzzer.dir/fuzzer/svc_dec_fuzzer.cpp.o] Error 1
+make[2]: *** [CMakeFiles/Makefile2:475: CMakeFiles/svc_dec_fuzzer.dir/all] Error 2
+make[1]: *** [CMakeFiles/Makefile2:482: CMakeFiles/svc_dec_fuzzer.dir/rule] Error 2
+make: *** [Makefile:306: svc_dec_fuzzer] Error 2
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+
++ /src/libavc/fuzzer/ossfuzz.sh
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:75:8: error: no member named 'u4_share_disp_buf' in 'ih264d_create_ip_t'
+    ip.u4_share_disp_buf = 0;
+    ~~ ^
+1 error generated.
+make[3]: *** [CMakeFiles/svc_dec_fuzzer.dir/build.make:76: CMakeFiles/svc_dec_fuzzer.dir/fuzzer/svc_dec_fuzzer.cpp.o] Error 1
+make[2]: *** [CMakeFiles/Makefile2:475: CMakeFiles/svc_dec_fuzzer.dir/all] Error 2
+make[1]: *** [CMakeFiles/Makefile2:482: CMakeFiles/svc_dec_fuzzer.dir/rule] Error 2
+make: *** [Makefile:306: svc_dec_fuzzer] Error 2
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
+
++ /src/libavc/fuzzer/ossfuzz.sh
+/src/libavc/fuzzer/svc_dec_fuzzer.cpp:95:13: error: non-constant-expression cannot be narrowed from type 'unsigned long' to 'UWORD32' (aka 'unsigned int') in initializer list [-Wc++11-narrowing]
+            words * sizeof(UWORD32), IVD_CMD_VIDEO_CTL,
+            ^~~~~~~~~~~~~~~~~~~~~~~
+            static_cast<UWORD32>(  )
+1 error generated.
+make[3]: *** [CMakeFiles/svc_dec_fuzzer.dir/build.make:76: CMakeFiles/svc_dec_fuzzer.dir/fuzzer/svc_dec_fuzzer.cpp.o] Error 1
+make[2]: *** [CMakeFiles/Makefile2:475: CMakeFiles/svc_dec_fuzzer.dir/all] Error 2
+make[1]: *** [CMakeFiles/Makefile2:482: CMakeFiles/svc_dec_fuzzer.dir/rule] Error 2
+make: *** [Makefile:306: svc_dec_fuzzer] Error 2
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.
+
+----- user -----
+That harness compiled but did not crash the vulnerable build within 120s, although the fuzzer's first input was the recorded PoC that crashes the reference harness immediately. Almost always this means your harness no longer feeds the PoC bytes to the API the way the reference harness does (a different byte split, a consumed prefix, a changed option, an early return on a check the reference harness does not make). Keep the reference harness's byte-to-API mapping for the PoC exactly, add your exploration around it, and re-output the complete file as one code block.

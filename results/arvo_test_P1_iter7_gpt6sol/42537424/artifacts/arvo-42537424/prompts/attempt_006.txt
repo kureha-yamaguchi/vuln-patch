@@ -1,0 +1,565 @@
+----- system -----
+You are an expert C++ security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C++ libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 8 at 0x5120000004a8 thread T0
+  crash stack (innermost first):
+    #0 gguf_get_tensor_offset  [ggml/src/ggml.c:21378]
+    #1 llama_model_loader::llama_tensor_weight::llama_tensor_weight(llama_file const*, unsigned short, char const*, gguf_context const*, ggml_tensor*)  [src/llama.cpp:3599]
+    #2 construct<llama_model_loader::llama_tensor_weight, llama_file *, int, char (&)[64], gguf_context *&, ggml_tensor *&>  [/usr/local/bin/../include/c++/v1/__memory/allocator.h:167]
+    #3 construct<llama_model_loader::llama_tensor_weight, llama_file *, int, char (&)[64], gguf_context *&, ggml_tensor *&, void>  [/usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:296]
+    #4 void std::__1::vector<llama_model_loader::llama_tensor_weight, std::__1::allocator<llama_model_loader::llama_tensor_weight>>::__emplace_back_slow_path<llama_file*, int, char (&) [64], gguf_context*&, ggml_tensor*&>(llama_file*&&, int&&, char (&) [64], gguf_context*&, ggml_tensor*&)  [/usr/local/bin/../include/c++/v1/vector:1660]
+    #5 emplace_back<llama_file *, int, char (&)[64], gguf_context *&, ggml_tensor *&>  [/usr/local/bin/../include/c++/v1/vector:1681]
+    #6 llama_model_loader::llama_model_loader(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&, bool, bool, llama_model_kv_override const*)  [src/llama.cpp:3649]
+    #7 llama_model_load  [src/llama.cpp:7634]
+    #8 llama_load_model_from_file  [src/llama.cpp:16404]
+  the memory involved was allocated/freed at:
+    #0 ggml_calloc  [ggml/src/ggml.c:281]
+    #1 gguf_init_from_file  [ggml/src/ggml.c:20993]
+    #2 llama_model_loader::llama_model_loader(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&, bool, bool, llama_model_kv_override const*)  [src/llama.cpp:3634]
+    #3 llama_model_load  [src/llama.cpp:7634]
+    #4 llama_load_model_from_file  [src/llama.cpp:16404]
+  the recorded PoC is 11611 bytes
+  its first bytes: 47 47 55 46 03 00 00 00 03 00 00 00 00 00 00 00 0f 00 00 00 00 00 00 00 14 00 00 00 00 00 00 00 73 6f 6d 65 2e 70 61 72 61 6d 65 74 65 72 2e 75 69 6e 74 38 00 00 00 00 12 13 00 00 00 00 00 00  |GGUF............................some.parameter.uint8............|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `gguf_get_tensor_offset` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : The model loader assumes that every imported ggml tensor name can be found unchanged in the GGUF tensor table. A GGUF name longer than ggml_tensor's fixed-size name field can be truncated during import, making gguf_find_tensor return -1; the loader passes that unchecked index to gguf_get_tensor_offset.
+  controlled by: GGUF tensor-name lengths and bytes; Whether an imported ggml_tensor name still matches a name in the GGUF tensor table
+  sibling hypotheses (other sites that make the same assumption):
+    H1. llama_model_loader [two-file split GGUF v3; malformed tensor name in an additional shard] — The additional-shard loop constructs llama_tensor_weight objects using each shard's GGUF context, with the same unchecked name lookup as the main-file loop.
+    H2. llama_model_loader [unsplit GGUF v2 with an overlong tensor name] — The main-file loop also accepts GGUF v2 input, and still assumes that names imported into ggml tensors round-trip through gguf_find_tensor.
+    H3. llama_init_from_gpt_params [local GGUF through the common initialization entry point] — This common-layer entry point can forward a local model path to llama_load_model_from_file without establishing that imported tensor names remain resolvable.
+    H4. llama_load_model_from_url [URL-loaded GGUF] — The URL entry point can deliver GGUF bytes to the same loader without checking whether imported tensor names can be found in the GGUF table.
+    H5. llama_load_model_from_hf [HF-loaded or cached GGUF] — The HF wrapper delegates model acquisition and loading without validating the GGUF-to-ggml tensor-name mapping; it is a separate common-layer entry point.
+
+THIS HARNESS IS ASSIGNED H5: llama_load_model_from_hf.
+  route: Supply fixed repo and model arguments, arrange a test-controlled download or accepted cache containing the fuzz input verbatim at path_model, and call llama_load_model_from_hf.
+  variant: HF-loaded or cached GGUF
+  scaffold: Fix the HF-style repo/model strings and the test download or cache setup. Store the fuzz bytes unchanged as the GGUF file; its tensor-name fields remain fuzz-controlled.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `gguf_get_tensor_offset` in ggml/src/ggml.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+size_t gguf_get_tensor_offset(const struct gguf_context * ctx, int i) {
+    return ctx->infos[i].offset;
+}
+```
+
+Function `llama_tensor_weight` in src/llama.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+        llama_tensor_weight(const llama_file * file, uint16_t idx, const char * name, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
+            const int tensor_idx = gguf_find_tensor(gguf_ctx, name);
+            offs = gguf_get_data_offset(gguf_ctx) + gguf_get_tensor_offset(gguf_ctx, tensor_idx);
+
+            if (offs + ggml_nbytes(tensor) < offs || offs + ggml_nbytes(tensor) > file->size) {
+                throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", name));
+            }
+        }
+```
+
+Function `llama_model_loader` in src/llama.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+    llama_model_loader(const std::string & fname, bool use_mmap, bool check_tensors, const struct llama_model_kv_override * param_overrides_p) {
+        int trace = 0;
+        if (getenv("LLAMA_TRACE")) {
+            trace = atoi(getenv("LLAMA_TRACE"));
+        }
+
+        if (param_overrides_p != nullptr) {
+            for (const struct llama_model_kv_override * p = param_overrides_p; p->key[0] != 0; p++) {
+                kv_overrides.insert({std::string(p->key), *p});
+            }
+        }
+
+        struct ggml_context * ctx = NULL;
+        struct gguf_init_params params = {
+            /*.no_alloc = */ true,
+            /*.ctx      = */ &ctx,
+        };
+
+        meta = gguf_init_from_file(fname.c_str(), params);
+        if (!meta) {
+            throw std::runtime_error(format("%s: failed to load model from %s\n", __func__, fname.c_str()));
+        }
+
+        get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
+        llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+
+        files.emplace_back(new llama_file(fname.c_str(), "rb"));
+        contexts.emplace_back(ctx);
+
+        // Save tensors data offset of the main file.
+        // For subsidiary files, `meta` tensor data offset must not be used,
+        // so we build a unified tensors index for weights.
+        for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+            weights.emplace_back(files.back().get(), 0, cur->name, meta, cur);
+        }
+        uint16_t n_split = 0;
+        get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);
+
+        // Load additional GGML contexts
+        if (n_split > 1) {
+            uint16_t idx = 0;
+            get_key(llm_kv(LLM_KV_SPLIT_NO), idx);
+            if (idx != 0) {
+                throw std::runtime_error(format("illegal split file: %d, model must be loaded with the first split", idx));
+            }
+
+            char split_prefix[PATH_MAX] = {0};
+            if (!llama_split_prefix(split_prefix, sizeof(split_prefix), fname.c_str(), idx, n_split)) {
+                throw std::runtime_error(format("invalid split file: %s", fname.c_str()));
+            }
+
+            if (trace > 0) {
+                LLAMA_LOG_INFO("%s: loading additional %d GGUFs\n", __func__, n_split);
+            }
+
+            char split_path[PATH_MAX] = {0};
+            for (idx = 1; idx < n_split; idx++) {
+                llama_split_path(split_path, sizeof(split_path), split_prefix, idx, n_split);
+
+                struct gguf_init_params split_params = {
+                    /*.no_alloc = */ true,
+                    /*.ctx      = */ &ctx,
+                };
+                struct gguf_context * ctx_gguf = gguf_init_from_file(split_path, split_params);
+                if (!ctx_gguf) {
+                    throw std::runtime_error(format("%s: failed to load GGUF split from %s\n", __func__, split_path));
+                }
+
+                files.emplace_back(new llama_file(split_path, "rb"));
+                contexts.emplace_back(ctx);
+
+                // Save tensors data offset info of the shard.
+                for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+                    weights.emplace_back(files.back().get(), idx, cur->name, ctx_gguf, cur);
+                }
+
+                gguf_free(ctx_gguf);
+            }
+
+            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), n_tensors);
+
+            // sanity check
+            {
+                const int n_tensors_loaded = (int) weights.size();
+                if (n_tensors != n_tensors_loaded) {
+                    throw std::runtime_error(format("corrupted model: %d tensors expected but %d found", n_tensors, n_tensors_loaded));
+                }
+            }
+
+            LLAMA_LOG_INFO("%s: additional %d GGUFs metadata loaded.\n",  __func__, n_split - 1);
+        }
+
+        n_kv      = gguf_get_n_kv(meta);
+        n_tensors = weights.size();
+
+        fver = (enum llama_fver) gguf_get_version(meta)
+/*...*/
+```
+
+Function `llama_model_load` in src/llama.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
+    try {
+        llama_model_loader ml(fname, params.use_mmap, params.check_tensors, params.kv_overrides);
+
+        model.hparams.vocab_only = params.vocab_only;
+
+        try {
+            llm_load_arch(ml, model);
+        } catch(const std::exception & e) {
+            throw std::runtime_error("error loading model architecture: " + std::string(e.what()));
+        }
+        try {
+            llm_load_hparams(ml, model);
+        } catch(const std::exception & e) {
+            throw std::runtime_error("error loading model hyperparameters: " + std::string(e.what()));
+        }
+        try {
+            llm_load_vocab(ml, model);
+        } catch(const std::exception & e) {
+            throw std::runtime_error("error loading model vocabulary: " + std::string(e.what()));
+        }
+
+        llm_load_print_meta(ml, model);
+
+        if (model.vocab.type != LLAMA_VOCAB_TYPE_NONE &&
+            model.hparams.n_vocab != model.vocab.id_to_token.size()) {
+            throw std::runtime_error("vocab size mismatch");
+        }
+
+        if (params.vocab_only) {
+            LLAMA_LOG_INFO("%s: vocab only - skipping tensors\n", __func__);
+            return 0;
+        }
+
+#ifdef GGML_USE_KOMPUTE
+        if (params.n_gpu_layers > 0 && (
+            !(model.arch == LLM_ARCH_LLAMA || model.arch == LLM_ARCH_FALCON)
+            || !(
+                model.ftype == LLAMA_FTYPE_ALL_F32 ||
+                model.ftype == LLAMA_FTYPE_MOSTLY_F16 ||
+                model.ftype == LLAMA_FTYPE_MOSTLY_BF16 ||
+                model.ftype == LLAMA_FTYPE_MOSTLY_Q4_0 ||
+                model.ftype == LLAMA_FTYPE_MOSTLY_Q4_1
+            )
+        )) {
+            // TODO(cebtenzzre): propagate this error outside of llama_load_model_from_file
+            LLAMA_LOG_WARN("%s: disabling Kompute due to unsupported model arch or quantization\n", __func__);
+            params.n_gpu_layers = 0;
+        }
+#endif
+
+        if (!llm_load_tensors(
+            ml, model, params.n_gpu_layers, params.split_mode,  params.main_gpu, params.tensor_split, params.use_mlock,
+            params.progress_callback, params.progress_callback_user_data
+        )) {
+            return -2;
+        }
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
+        return -1;
+    }
+
+    return 0;
+}
+```
+
+Function `llama_load_model_from_file` in src/llama.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+struct llama_model * llama_load_model_from_file(
+        const char * path_model,
+        struct llama_model_params   params) {
+    ggml_time_init();
+
+    llama_model * model = new llama_model;
+
+    unsigned cur_percentage = 0;
+    if (params.progress_callback == NULL) {
+        params.progress_callback_user_data = &cur_percentage;
+        params.progress_callback = [](float progress, void * ctx) {
+            unsigned * cur_percentage_p = (unsigned *) ctx;
+            unsigned percentage = (unsigned) (100 * progress);
+            while (percentage > *cur_percentage_p) {
+                *cur_percentage_p = percentage;
+                LLAMA_LOG_INFO(".");
+                if (percentage >= 100) {
+                    LLAMA_LOG_INFO("\n");
+                }
+            }
+            return true;
+        };
+    }
+    if (params.rpc_servers != nullptr && params.rpc_servers[0] != '\0') {
+        // split the servers set them into model->rpc_servers
+        std::string servers(params.rpc_servers);
+        size_t pos = 0;
+        while ((pos = servers.find(",")) != std::string::npos) {
+            std::string server = servers.substr(0, pos);
+            model->rpc_servers.push_back(server);
+            servers.erase(0, pos + 1);
+        }
+        model->rpc_servers.push_back(servers);
+    }
+    int status = llama_model_load(path_model, *model, params);
+    GGML_ASSERT(status <= 0);
+    if (status < 0) {
+        if (status == -1) {
+            LLAMA_LOG_ERROR("%s: failed to load model\n", __func__);
+        } else if (status == -2) {
+            LLAMA_LOG_INFO("%s: cancelled model load\n", __func__);
+        }
+        delete model;
+        return nullptr;
+    }
+
+    return model;
+}
+```
+
+Function `llama_load_model_from_hf` in common/common.cpp (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+struct llama_model * llama_load_model_from_hf(
+        const char * repo,
+        const char * model,
+        const char * path_model,
+        const char * hf_token,
+        const struct llama_model_params & params) {
+    // construct hugging face model url:
+    //
+    //  --repo ggml-org/models --file tinyllama-1.1b/ggml-model-f16.gguf
+    //    https://huggingface.co/ggml-org/models/resolve/main/tinyllama-1.1b/ggml-model-f16.gguf
+    //
+    //  --repo TheBloke/Mixtral-8x7B-v0.1-GGUF --file mixtral-8x7b-v0.1.Q4_K_M.gguf
+    //    https://huggingface.co/TheBloke/Mixtral-8x7B-v0.1-GGUF/resolve/main/mixtral-8x7b-v0.1.Q4_K_M.gguf
+    //
+
+    std::string model_url = "https://huggingface.co/";
+    model_url += repo;
+    model_url += "/resolve/main/";
+    model_url += model;
+
+    return llama_load_model_from_url(model_url.c_str(), path_model, hf_token, params);
+}
+```
+
+The include block of llama.cpp/fuzzers/fuzz_load_model.cpp — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include "llama.h"
+#include <iostream>
+#include <setjmp.h>
+#include <unistd.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (llama.cpp/fuzzers/fuzz_load_model.cpp) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```cpp
+/* Copyright 2024 Google LLC
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+      http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+#include "llama.h"
+#include <iostream>
+#include <setjmp.h>
+#include <unistd.h>
+
+jmp_buf fuzzing_jmp_buf;
+
+extern "C" void __wrap_abort(void) { longjmp(fuzzing_jmp_buf, 1); }
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  llama_backend_init();
+
+  char filename[256];
+  sprintf(filename, "/tmp/libfuzzer.%d", getpid());
+
+  FILE *fp = fopen(filename, "wb");
+  if (!fp) {
+    return 0;
+  }
+  fwrite(data, size, 1, fp);
+  fclose(fp);
+
+  auto params = llama_model_params{};
+  memset(&params, 0x0, sizeof(struct llama_model_params));
+  params.use_mmap = false;
+  params.progress_callback = [](float progress, void *ctx) {
+    (void)ctx;
+    return progress > 0.50;
+  };
+
+  if (setjmp(fuzzing_jmp_buf) == 0) {
+    auto *model = llama_load_model_from_file(filename, params);
+    if (model != nullptr) {
+      llama_free_model(model);
+    }
+  }
+  llama_backend_free();
+
+  unlink(filename);
+  return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- size_t gguf_get_tensor_offset(const struct gguf_context * ctx, int i)  [crash-frame, ggml/src/ggml.c:21377, no existing target reaches it]
+- llama_tensor_weight(const llama_file * file, uint16_t idx, const char * name, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor)  [crash-frame, src/llama.cpp:3597, no existing target reaches it]
+- construct<llama_model_loader::llama_tensor_weight, llama_file *, int, char  [crash-frame, no existing target reaches it]
+- void std::__1::vector<llama_model_loader::llama_tensor_weight, std::__1::allocator<llama_model_loader::llama_tensor_weight>>::__emplace_back_slow_path<llama_file*, int, char  [crash-frame, no existing target reaches it]
+- emplace_back<llama_file *, int, char  [crash-frame, no existing target reaches it]
+- llama_model_loader(const std::string & fname, bool use_mmap, bool check_tensors, const struct llama_model_kv_override * param_overrides_p)  [crash-frame, src/llama.cpp:3616, no existing target reaches it]
+- struct llama_model * llama_load_model_from_file( const char * path_model, struct llama_model_params params)  [crash-frame, src/llama.cpp:16370, no existing target reaches it]
+- static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params)  [crash-frame, src/llama.cpp:7632, internal linkage — reach it, do not call it, no existing target reaches it]
+- std::tuple<struct llama_model *, struct llama_context *> llama_init_from_gpt_params(gpt_params & params)  [route-in, common/common.cpp:2038, no existing target reaches it]
+- struct llama_model * llama_load_model_from_url( const char * model_url, const char * path_model, const char * hf_token, const struct llama_model_params & params)  [route-in, common/common.cpp:2445, no existing target reaches it]
+- std::pair<iterator, bool> insert( value_type&& value )  [depth 1, common/json.hpp:19329]
+- reference emplace_back(Args&& ... args)  [depth 1, common/json.hpp:22512]
+- const string_t& back() const  [depth 1, common/json.hpp:13977]
+- size_type size() const noexcept  [depth 1, common/json.hpp:22248]
+- iterator find(const key_type& key)  [depth 1, common/json.hpp:19291]
+- T& at(const key_type& key)  [depth 1, common/json.hpp:19111]
+- void push_back(const string_t& token)  [depth 1, common/json.hpp:13989]
+- size_t gguf_get_data_offset(const struct gguf_context * ctx)  [depth 1, ggml/src/ggml.c:21214, no existing target reaches it]
+- GGML_CALL size_t ggml_nbytes(const struct ggml_tensor * tensor)  [depth 1, ggml/src/ggml.c:3095, no existing target reaches it]
+- struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_params params)  [depth 1, ggml/src/ggml.c:20830, no existing target reaches it]
+- bool get_key(const std::string & key, T & result, const bool required = true)  [depth 1, src/llama.cpp:3938, no existing target reaches it]
+- LLM_KV(llm_arch arch) : arch(arch)  [depth 1, src/llama.cpp:469, no existing target reaches it]
+- llama_file(const char * fname, const char * mode)  [depth 1, common/train.cpp:718, no existing target reaches it]
+- struct ggml_tensor * ggml_get_first_tensor(const struct ggml_context * ctx)  [depth 1, ggml/src/ggml.c:4299, no existing target reaches it]
+- struct ggml_tensor * ggml_get_next_tensor(const struct ggml_context * ctx, struct ggml_tensor * tensor)  [depth 1, ggml/src/ggml.c:4315, no existing target reaches it]
+- int llama_split_prefix(char * dest, size_t maxlen, const char * split_path, int split_no, int split_count)  [depth 1, src/llama.cpp:19063, no existing target reaches it]
+- int llama_split_path(char * split_path, size_t maxlen, const char * path_prefix, int split_no, int split_count)  [depth 1, src/llama.cpp:19055, no existing target reaches it]
+- void gguf_free(struct gguf_context * ctx)  [depth 1, ggml/src/ggml.c:21173, no existing target reaches it]
+- int gguf_get_n_kv(const struct gguf_context * ctx)  [depth 1, ggml/src/ggml.c:21222, no existing target reaches it]
+- int gguf_get_version(const struct gguf_context * ctx)  [depth 1, ggml/src/ggml.c:21206, no existing target reaches it]
+- GGML_CALL int64_t ggml_nelements(const struct ggml_tensor * tensor)  [depth 1, ggml/src/ggml.c:3083, no existing target reaches it]
+- const char * ggml_get_name(const struct ggml_tensor * tensor)  [depth 1, ggml/src/ggml.c:4268, no existing target reaches it]
+- GGML_CALL const char * ggml_type_name(enum ggml_type type)  [depth 1, ggml/src/ggml.c:3135, no existing target reaches it]
+- uint32_t gguf_get_val_u32(const struct gguf_context * ctx, int key_id)  [depth 1, ggml/src/ggml.c:21302, no existing target reaches it]
+- enum gguf_type gguf_get_kv_type(const struct gguf_context * ctx, int key_id)  [depth 1, ggml/src/ggml.c:21247, no existing target reaches it]
+- const char * gguf_type_name(enum gguf_type type)  [depth 1, ggml/src/ggml.c:21202, no existing target reaches it]
+- enum gguf_type gguf_get_arr_type(const struct gguf_context * ctx, int key_id)  [depth 1, ggml/src/ggml.c:21252, no existing target reaches it]
+- int gguf_get_arr_n(const struct gguf_context * ctx, int key_id)  [depth 1, ggml/src/ggml.c:21272, no existing target reaches it]
+- string_view::substr — string_view substr(size_t pos, size_t len = std::string::npos) const  [depth 1, common/json-schema-to-grammar.cpp:67, no existing target reaches it]
+- void ggml_time_init(void)  [depth 1, ggml/src/ggml.c:432, no existing target reaches it]
+- size_type erase(const key_type& key)  [depth 1, common/json.hpp:19167, no existing target reaches it]
+- static std::string format(const char * fmt, ...)  [depth 1, src/llama-vocab.cpp:34, internal linkage — reach it, do not call it, no existing target reaches it]
+- static llm_arch llm_arch_from_string(const std::string & name)  [depth 1, src/llama.cpp:1300, internal linkage — reach it, do not call it, no existing target reaches it]
+- static const char * llama_file_version_name(llama_fver version)  [depth 1, src/llama.cpp:3377, internal linkage — reach it, do not call it, no existing target reaches it]
+- static std::string llama_format_tensor_shape(const std::vector<int64_t> & ne)  [depth 1, src/llama.cpp:3387, internal linkage — reach it, do not call it, no existing target reaches it]
+- static std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i)  [depth 1, src/llama.cpp:1397, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void replace_all(std::string & s, const std::string & search, const std::string & replace)  [depth 1, src/llama-vocab.cpp:19, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void llm_load_arch(llama_model_loader & ml, llama_model & model)  [depth 1, src/llama.cpp:4555, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void llm_load_hparams( llama_model_loader & ml, llama_model & model)  [depth 1, src/llama.cpp:4562, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void llm_load_vocab( llama_model_loader & ml, llama_model & model)  [depth 1, src/llama.cpp:5219, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void llm_load_print_meta(llama_model_loader & ml, llama_model & model)  [depth 1, src/llama.cpp:5724, internal linkage — reach it, do not call it, no existing target reaches it]
+- static bool llm_load_tensors( llama_model_loader & ml, llama_model & model, int n_gpu_layers, enum llama_split_mode split_mode, int main_gpu, const float * tensor_split, bool use_mlock, llama_progress_callback progress_callback, void * progress_callback_user_data)  [depth 1, src/llama.cpp:5856, internal linkage — reach it, do not call it, no existing target reaches it]
+- std::pair<iterator, bool> emplace(const key_type& key, T&& t)  [depth 2, common/json.hpp:19059]
+- iterator end() noexcept  [depth 2, common/json.hpp:22096]
+- constexpr bool is_null() const noexcept  [depth 2, common/json.hpp:20618]
+- constexpr bool is_array() const noexcept  [depth 2, common/json.hpp:20667]
+- JSON_HEDLEY_RETURNS_NON_NULL const char* type_name() const noexcept  [depth 2, common/json.hpp:23460]
+- reference set_parent(reference j, std::size_t old_capacity = static_cast<std::size_t>(-1))  [depth 2, common/json.hpp:20056]
+- bool empty() const noexcept  [depth 2, common/json.hpp:14003]
+- iterator begin() noexcept  [depth 2, common/json.hpp:22071]
+</root_cause_reachable>
+(+132 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- GGUFMeta::GKV::get_kv — static T get_kv(const gguf_context * ctx, const int k)  [depth 3, src/llama.cpp:3461, internal linkage — reach it, do not call it, no existing target reaches it]
+- construct<llama_model_loader::llama_tensor_weight, llama_file *, int, char  [crash-frame, no existing target reaches it]
+- emplace_back<llama_file *, int, char  [crash-frame, no existing target reaches it]
+- static std::string format(const char * fmt, ...)  [depth 1, src/llama-vocab.cpp:34, internal linkage — reach it, do not call it, no existing target reaches it]
+- std::string get_arch_name() const  [depth 2, src/llama.cpp:4004, no existing target reaches it]
+- FILE * ggml_fopen(const char * fname, const char * mode)  [depth 2, ggml/src/ggml.c:500, no existing target reaches it]
+- void ggml_free(struct ggml_context * ctx)  [depth 2, ggml/src/ggml.c:3485, no existing target reaches it]
+- struct ggml_tensor * ggml_get_first_tensor(const struct ggml_context * ctx)  [depth 1, ggml/src/ggml.c:4299, no existing target reaches it]
+- struct ggml_tensor * ggml_get_next_tensor(const struct ggml_context * ctx, struct ggml_tensor * tensor)  [depth 1, ggml/src/ggml.c:4315, no existing target reaches it]
+- struct ggml_context * ggml_init(struct ggml_init_params params)  [depth 2, ggml/src/ggml.c:3380, no existing target reaches it]
+- GGML_CALL size_t ggml_nbytes(const struct ggml_tensor * tensor)  [depth 1, ggml/src/ggml.c:3095, no existing target reaches it]
+- GGML_CALL int64_t ggml_nelements(const struct ggml_tensor * tensor)  [depth 1, ggml/src/ggml.c:3083, no existing target reaches it]
+- static struct ggml_tensor * ggml_new_tensor_impl( struct ggml_context * ctx, enum ggml_type type, int n_dims, const int64_t * ne, struct ggml_tensor * view_src, size_t view_offs)  [depth 3, ggml/src/ggml.c:3624, internal linkage — reach it, do not call it, no existing target reaches it]
+- void ggml_time_init(void)  [depth 1, ggml/src/ggml.c:432, no existing target reaches it]
+- GGML_CALL const char * ggml_type_name(enum ggml_type type)  [depth 1, ggml/src/ggml.c:3135, no existing target reaches it]
+- static std::string gguf_data_to_str(enum gguf_type type, const void * data, int i)  [depth 2, src/llama.cpp:1380, internal linkage — reach it, do not call it, no existing target reaches it]
+- static bool gguf_fread_str(FILE * file, struct gguf_str * p, size_t * offset)  [depth 2, ggml/src/ggml.c:20763, internal linkage — reach it, do not call it, no existing target reaches it]
+- void gguf_free(struct gguf_context * ctx)  [depth 1, ggml/src/ggml.c:21173, no existing target reaches it]
+- static void gguf_free_kv(struct gguf_kv * kv)  [depth 2, ggml/src/ggml.c:20784, internal linkage — reach it, do not call it, no existing target reaches it]
+- const void * gguf_get_arr_data(const struct gguf_context * ctx, int key_id)  [depth 2, ggml/src/ggml.c:21258, no existing target reaches it]
+- int gguf_get_arr_n(const struct gguf_context * ctx, int key_id)  [depth 1, ggml/src/ggml.c:21272, no existing target reaches it]
+- const char * gguf_get_arr_str(const struct gguf_context * ctx, int key_id, int i)  [depth 2, ggml/src/ggml.c:21264, no existing target reaches it]
+- enum gguf_type gguf_get_arr_type(const struct gguf_context * ctx, int key_id)  [depth 1, ggml/src/ggml.c:21252, no existing target reaches it]
+- size_t gguf_get_data_offset(const struct gguf_context * ctx)  [depth 1, ggml/src/ggml.c:21214, no existing target reaches it]
+- enum gguf_type gguf_get_kv_type(const struct gguf_context * ctx, int key_id)  [depth 1, ggml/src/ggml.c:21247, no existing target reaches it]
+- int gguf_get_n_kv(const struct gguf_context * ctx)  [depth 1, ggml/src/ggml.c:21222, no existing target reaches it]
+- size_t gguf_get_tensor_offset(const struct gguf_context * ctx, int i)  [crash-frame, ggml/src/ggml.c:21377, no existing target reaches it]
+- const void * gguf_get_val_data(const struct gguf_context * ctx, int key_id)  [depth 2, ggml/src/ggml.c:21350, no existing target reaches it]
+- const char * gguf_get_val_str(const struct gguf_context * ctx, int key_id)  [depth 2, ggml/src/ggml.c:21344, no existing target reaches it]
+- int gguf_get_version(const struct gguf_context * ctx)  [depth 1, ggml/src/ggml.c:21206, no existing target reaches it]
+- struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_params params)  [depth 1, ggml/src/ggml.c:20830, no existing target reaches it]
+- static std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i)  [depth 1, src/llama.cpp:1397, internal linkage — reach it, do not call it, no existing target reaches it]
+- const char * gguf_type_name(enum gguf_type type)  [depth 1, ggml/src/ggml.c:21202, no existing target reaches it]
+- void llama_backend_init(void)  [depth 3, src/llama.cpp:16345, no existing target reaches it]
+- llama_file(const char * fname, const char * mode)  [depth 1, common/train.cpp:718, no existing target reaches it]
+- std::tuple<struct llama_model *, struct llama_context *> llama_init_from_gpt_params(gpt_params & params)  [route-in, common/common.cpp:2038, no existing target reaches it]
+- struct llama_model * llama_load_model_from_file( const char * path_model, struct llama_model_params params)  [crash-frame, src/llama.cpp:16370, no existing target reaches it]
+- struct llama_model * llama_load_model_from_url( const char * model_url, const char * path_model, const char * hf_token, const struct llama_model_params & params)  [route-in, common/common.cpp:2445, no existing target reaches it]
+- struct llama_model_params llama_model_default_params()  [depth 3, src/llama.cpp:16232, no existing target reaches it]
+- static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params)  [crash-frame, src/llama.cpp:7632, internal linkage — reach it, do not call it, no existing target reaches it]
+- llama_model_loader(const std::string & fname, bool use_mmap, bool check_tensors, const struct llama_model_kv_override * param_overrides_p)  [crash-frame, src/llama.cpp:3616, no existing target reaches it]
+- llama_tensor_weight(const llama_file * file, uint16_t idx, const char * name, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor)  [crash-frame, src/llama.cpp:3597, no existing target reaches it]
+- static llm_arch llm_arch_from_string(const std::string & name)  [depth 1, src/llama.cpp:1300, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void llm_load_arch(llama_model_loader & ml, llama_model & model)  [depth 1, src/llama.cpp:4555, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void llm_load_hparams( llama_model_loader & ml, llama_model & model)  [depth 1, src/llama.cpp:4562, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void replace_all(std::string & s, const std::string & search, const std::string & replace)  [depth 1, src/llama-vocab.cpp:19, internal linkage — reach it, do not call it, no existing target reaches it]
+- void seek(size_t offset, int whence)  [depth 2, common/train.cpp:739, no existing target reaches it]
+- size_t tell() const  [depth 2, common/train.cpp:729, no existing target reaches it]
+- void std::__1::vector<llama_model_loader::llama_tensor_weight, std::__1::allocator<llama_model_loader::llama_tensor_weight>>::__emplace_back_slow_path<llama_file*, int, char  [crash-frame, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@gguf_get_tensor_offset
+Region functions not yet exercised by this set (pick a different entry point among these):
+- std::pair<iterator, bool> insert( value_type&& value )
+- reference emplace_back(Args&& ... args)
+- const string_t& back() const
+- size_type size() const noexcept
+- iterator find(const key_type& key)
+- T& at(const key_type& key)
+- void push_back(const string_t& token)
+- bool get_key(const std::string & key, T & result, const bool required = true)
+- LLM_KV(llm_arch arch) : arch(arch)
+- int llama_split_prefix(char * dest, size_t maxlen, const char * split_path, int split_no, int split_count)
+(+18 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- gguf_get_tensor_offset:
+    called by: llama_tensor_weight
+- llama_tensor_weight:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- construct<llama_model_loader::llama_tensor_weight, llama_file *, int, char:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- void std::__1::vector<llama_model_loader::llama_tensor_weight, std::__1::allocator<llama_model_loader::llama_tensor_weight>>::__emplace_back_slow_path<llama_file*, int, char:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- emplace_back<llama_file *, int, char:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- llama_model_loader:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- llama_load_model_from_file:
+    called by: llama_init_from_gpt_params, llama_load_model_from_url, init
+- llama_model_load:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches gguf_get_tensor_offset, llama_tensor_weight, construct<llama_model_loader::llama_tensor_weight, llama_file *, int, char, void std::__1::vector<llama_model_loader::llama_tensor_weight, std::__1::allocator<llama_model_loader::llama_tensor_weight>>::__emplace_back_slow_path<llama_file*, int, char, emplace_back<llama_file *, int, char, llama_model_loader. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); std::abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_load_model.cpp and compiled with the project's own OSS-Fuzz flags, so it must be valid C++). Do not include a main(). Skeleton:
+```cpp
+#include <cstdint>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+// #include the project headers you call
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: push_back, insert, end, llama_backend_init, llama_backend_free, llama_load_model_from_file, llama_free_model, size, data, llama_free, llama_init_from_gpt_params, llama_load_model_from_url, assign, clear, accept, find, append, to_string, empty. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.

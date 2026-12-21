@@ -1,0 +1,1700 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : WRITE of size 1 at 0x6140000019fa thread T0
+  crash stack (innermost first):
+    #0 Elf32_r_bin_elf_compiler  [libr/../libr/bin/p/../format/elf/elf.c:3889]
+    #1 info  [libr/../libr/bin/p/bin_elf.inc:1075]
+    #2 r_bin_object_set_items  [libr/bin/obj.c:365]
+    #3 r_bin_object_new  [libr/bin/obj.c:239]
+    #4 r_bin_file_new_from_bytes  [libr/bin/bfile.c:467]
+    #5 r_bin_open_io  [libr/bin/bin.c:417]
+    #6 cmd_open_bin  [libr/core/./cmd_open.c:302]
+    #7 cmd_open  [libr/core/./cmd_open.c:1358]
+    #8 r_cmd_call  [libr/core/cmd_api.c:235]
+    #9 r_core_cmd_subst_i  [libr/core/cmd.c:2995]
+    #10 r_core_cmd_subst  [libr/core/cmd.c:2004]
+    #11 r_core_cmd  [libr/core/cmd.c:3729]
+  the memory involved was allocated/freed at:
+    #0 Elf32_r_bin_elf_compiler  [libr/../libr/bin/p/../format/elf/elf.c:3871]
+    #1 info  [libr/../libr/bin/p/bin_elf.inc:1075]
+    #2 r_bin_object_set_items  [libr/bin/obj.c:365]
+    #3 r_bin_object_new  [libr/bin/obj.c:239]
+    #4 r_bin_file_new_from_bytes  [libr/bin/bfile.c:467]
+    #5 r_bin_open_io  [libr/bin/bin.c:417]
+  the recorded PoC is 5965 bytes
+  its first bytes: 7f 43 47 43 00 00 00 00 00 00 00 00 00 00 00 00 02 00 03 00 01 00 00 00 d0 83 04 08 34 00 00 00 b8 12 00 00 00 00 00 00 34 00 20 00 09 00 28 00 1d 00 1a 00 06 00 00 00 34 00 00 00 34 80 04 08  |.CGC........................4...........4. ...(.........4...4...|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `Elf32_r_bin_elf_compiler` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `info` in libr/bin/p/bin_any.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static RBinInfo *info(RBinFile *bf) {
+	RBuffer *any_obj = bf->o->bin_obj;
+	RBinInfo *ret = R_NEW0 (RBinInfo);
+	if (!ret) {
+		return NULL;
+	}
+	ret->lang = "";
+	ret->file = bf->file? strdup (bf->file): NULL;
+	ret->type = get_filetype (any_obj);
+	ret->has_pi = 0;
+	ret->has_canary = 0;
+	ret->has_retguard = -1;
+	if (R_SYS_BITS & R_SYS_BITS_64) {
+		ret->bits = 64;
+	} else {
+		ret->bits = 32;
+	}
+	ret->big_endian = 0;
+	ret->has_va = 0;
+	ret->has_nx = 0;
+	ret->dbg_info = 0;
+	ret->dbg_info = 0;
+	ret->dbg_info = 0;
+	return ret;
+}
+```
+
+Function `r_bin_object_set_items` in libr/bin/obj.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_API int r_bin_object_set_items(RBinFile *binfile, RBinObject *o) {
+	RBinObject *old_o;
+	RBinPlugin *cp;
+	int i, minlen;
+	bool isSwift = false;
+
+	r_return_val_if_fail (binfile && o && o->plugin, false);
+
+	RBin *bin = binfile->rbin;
+	old_o = binfile->o;
+	cp = o->plugin;
+	minlen = (binfile->rbin->minstrlen > 0) ? binfile->rbin->minstrlen : cp->minstrlen;
+	binfile->o = o;
+
+	if (cp->file_type) {
+		int type = cp->file_type (binfile);
+		if (type == R_BIN_TYPE_CORE) {
+			if (cp->regstate) {
+				o->regstate = cp->regstate (binfile);
+			}
+			if (cp->maps) {
+				o->maps = cp->maps (binfile);
+			}
+		}
+	}
+
+	if (cp->baddr) {
+		ut64 old_baddr = o->baddr;
+		o->baddr = cp->baddr (binfile);
+		r_bin_object_set_baddr (o, old_baddr);
+	}
+	if (cp->boffset) {
+		o->boffset = cp->boffset (binfile);
+	}
+	// XXX: no way to get info from xtr pluginz?
+	// Note, object size can not be set from here due to potential
+	// inconsistencies
+	if (cp->size) {
+		o->size = cp->size (binfile);
+	}
+	// XXX this is expensive because is O(n^n)
+	if (cp->binsym) {
+		for (i = 0; i < R_BIN_SYM_LAST; i++) {
+			o->binsym[i] = cp->binsym (binfile, i);
+			if (o->binsym[i]) {
+				o->binsym[i]->paddr += o->loadaddr;
+			}
+		}
+	}
+	if (cp->entries) {
+		o->entries = cp->entries (binfile);
+		REBASE_PADDR (o, o->entries, RBinAddr);
+	}
+	if (cp->fields) {
+		o->fields = cp->fields (binfile);
+		if (o->fields) {
+			o->fields->free = r_bin_field_free;
+			REBASE_PADDR (o, o->fields, RBinField);
+		}
+	}
+	if (cp->imports) {
+		r_list_free (o->imports);
+		o->imports = cp->imports (binfile);
+		if (o->imports) {
+			o->imports->free = r_bin_import_free;
+		}
+	}
+	if (cp->symbols) {
+		o->symbols = cp->symbols (binfile); // 5s
+		if (o->symbols) {
+			o->symbols->free = r_bin_symbol_free;
+			REBASE_PADDR (o, o->symbols, RBinSymbol);
+			if (bin->filter) {
+				r_bin_filter_symbols (binfile, o->symbols); // 5s
+			}
+		}
+	}
+	o->info = cp->info? cp->info (binfile): NULL;
+	if (cp->libs) {
+		o->libs = cp->libs (binfile);
+	}
+	if (cp->sections) {
+		// XXX sections are populated by call to size
+		if (!o->sections) {
+			o->sections = cp->sections (binfile);
+		}
+		REBASE_PADDR (o, o->sections, RBinSection);
+		if (bin->filter) {
+			r_bin_filter_sections (binfile, o->sections);
+		}
+	}
+	if (bin->filter_rules & (R_BIN_REQ_RELOCS | R_BIN_REQ_IMPORTS)) {
+		if (cp->relocs) {
+			RList *l = cp->relocs (binfile);
+			if (l) {
+				REBASE_PADDR (o, l, RBinReloc);
+				o->relocs = list2rbtree (l);
+				l->free = NULL;
+				r_list_free (l);
+			}
+		}
+	}
+	if (bin->filter_rules & R_BIN_REQ_STRINGS) {
+		if (cp->strings) {
+			o->strings = cp->strings (binfile);
+		} else {
+			o->strings = r_bin_file_get_strings (binfile, minlen, 0, binfile->rawstr);
+		}
+		if (bin->debase64) {
+			r_bin_object_filter_strings (o);
+		}
+		REBASE_PADDR (o, o->strings, RBinString);
+	}
+	if (bin->filter_rules & R_BIN_REQ_CLASSES) {
+		if (cp->classes) {
+			o->classes = cp->classes (binfile);
+			isSwift = r_bin_lang_swift (binfile);
+			if (isSwift) {
+				o->classes = classes_from_symbols (binfile);
+			}
+		} else {
+			o->classes = classes_from_symbols (binfile);
+		}
+		if (bin->filter) {
+			filter_classes (binfile, o->classes);
+		}
+		// cache addr=class+method
+		if (o->classes) {
+			RList *klasses = o->classes;
+			RListIter *iter, *iter2;
+			RBinClass *klass;
+			RBinSymbol *method;
+			if (!o->addr2klassmethod) {
+				// this is slow. must be optimized, but at least its cached
+				o->addr2klassmethod = sdb_new0 ();
+				r_list_foreach (klasses, iter, klass) {
+					r_list_foreach (klass->methods, iter2, method) {
+						char *km = sdb_fmt ("method.%s.%s", klass->name, method->name);
+						char *at = sdb_fmt ("0x%08"PFMT64x, method->vaddr);
+						sdb_set (o->addr2klassmethod, at, km, 0);
+					}
+				}
+			}
+		}
+	}
+	if (cp->lines) {
+		o->lines = cp->lines (binfile);
+	}
+	if (cp->get_sdb) {
+		Sdb* new_kv = cp->get_sdb (binfile);
+		if (new_kv != o->kv) {
+			sdb_free (o->kv);
+		}
+		o->kv = new_kv;
+	}
+	if (cp->mem)  {
+		o->mem = cp->mem (binfile);
+	}
+	if (bin->filter_rules & (R_BIN_REQ_
+/*...*/
+```
+
+Function `r_bin_object_new` in libr/bin/obj.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_IPI RBinObject *r_bin_object_new(RBinFile *binfile, RBinPlugin *plugin, ut64 baseaddr, ut64 loadaddr, ut64 offset, ut64 sz) {
+	r_return_val_if_fail (binfile && plugin, NULL);
+
+	ut64 bytes_sz = r_buf_size (binfile->buf);
+	Sdb *sdb = binfile->sdb;
+	RBinObject *o = R_NEW0 (RBinObject);
+	if (!o) {
+		return NULL;
+	}
+	o->obj_size = (bytes_sz >= sz + offset)? sz: 0;
+	o->boffset = offset;
+	o->strings_db = ht_up_new0 ();
+	o->regstate = NULL;
+	if (!r_id_pool_grab_id (binfile->rbin->ids->pool, &o->id)) {
+		free (o);
+		eprintf ("Cannot grab an id\n");
+		return NULL;
+	}
+	o->kv = sdb_new0 ();
+	o->baddr = baseaddr;
+	o->baddr_shift = 0;
+	o->plugin = plugin;
+	o->loadaddr = loadaddr != UT64_MAX ? loadaddr : 0;
+
+	if (plugin && plugin->load_buffer) {
+		o->bin_obj = plugin->load_buffer (binfile, binfile->buf, loadaddr, sdb); // bytes + offset, sz, loadaddr, sdb);
+		if (!o->bin_obj) {
+			bprintf ("Error in r_bin_object_new: load_bytes failed for %s plugin\n", plugin->name);
+			sdb_free (o->kv);
+			free (o);
+			return NULL;
+		}
+	} else if (plugin && plugin->load_bytes && (bytes_sz >= sz + offset)) {
+		R_LOG_WARN ("Plugin %s should implement load_buffer method instead of load_bytes.\n", plugin->name);
+		// XXX more checking will be needed here
+		// only use LoadBytes if buffer offset != 0
+		// if (offset != 0 && bytes && plugin && plugin->load_bytes && (bytes_sz
+		// >= sz + offset) ) {
+		ut64 bsz = bytes_sz - offset;
+		if (sz < bsz) {
+			bsz = sz;
+		}
+		ut8 *bytes = malloc (sz);
+		if (!bytes) {
+			eprintf ("Cannot allocate %" PFMT64u " bytes\n", sz);
+			free (o);
+			return NULL;
+		}
+		r_buf_read_at (binfile->buf, offset, bytes, sz);
+		if (!plugin->load_bytes (binfile, &o->bin_obj, bytes, sz,
+					 loadaddr, sdb)) {
+			bprintf ("Error in r_bin_object_new: load_bytes failed for %s plugin\n", plugin->name);
+			sdb_free (o->kv);
+			free (bytes);
+			free (o);
+			return NULL;
+		}
+		free (bytes);
+	} else if (plugin->load) {
+		R_LOG_WARN ("Plugin %s should implement load_buffer method instead of load.\n", plugin->name);
+		// XXX - haha, this is a hack.
+		// switching out the current object for the new
+		// one to be processed
+		RBinObject *old_o = binfile->o;
+		binfile->o = o;
+		if (plugin->load (binfile)) {
+			binfile->sdb_info = o->kv;
+			// mark as do not walk
+			sdb_ns_set (binfile->sdb, "info", o->kv);
+		} else {
+			binfile->o = old_o;
+		}
+		o->obj_size = sz;
+	} else {
+		R_LOG_WARN ("Plugin %s should implement load_buffer method.\n", plugin->name);
+		sdb_free (o->kv);
+		free (o);
+		return NULL;
+	}
+
+	// XXX - object size cant be set here and needs to be set where where
+	// the object is created from. The reason for this is to prevent
+	// mis-reporting when the file is loaded from impartial bytes or is
+	// extracted from a set of bytes in the file
+	r_bin_object_set_items (binfile, o);
+	file_object_add (binfile, o);
+
+	return o;
+}
+```
+
+Function `r_bin_file_new_from_bytes` in libr/bin/bfile.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_IPI RBinFile *r_bin_file_new_from_bytes(RBin *bin, const char *file, const ut8 *bytes, ut64 sz, ut64 file_sz, int rawstr, ut64 baseaddr, ut64 loadaddr, int fd, const char *pluginname, ut64 offset) {
+	r_return_val_if_fail (sz != UT64_MAX, NULL);
+
+	RBinPlugin *plugin = get_plugin (bin, pluginname, bytes, sz);
+	RBinFile *bf = file_create_append (bin, file, bytes, sz, file_sz, rawstr, fd, NULL, true);
+	if (!bf) {
+		return NULL;
+	}
+
+	RBinObject *o = r_bin_object_new (bf, plugin, baseaddr, loadaddr, 0, r_buf_size (bf->buf));
+	if (!o) {
+		r_list_delete_data (bin->binfiles, bf);
+		return NULL;
+	}
+	// size is set here because the reported size of the object depends on
+	// if loaded from xtr plugin or partially read
+	if (!o->size) {
+		o->size = file_sz;
+	}
+	return bf;
+}
+```
+
+Function `r_bin_open_io` in libr/bin/bin.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_API bool r_bin_open_io(RBin *bin, RBinOptions *opt) {
+	r_return_val_if_fail (bin && opt && bin->iob.io, false);
+	r_return_val_if_fail (opt->fd >= 0 && (st64)opt->sz >= 0, false);
+
+	RIOBind *iob = &(bin->iob);
+	RIO *io = iob? iob->io: NULL;
+	RListIter *it;
+	ut8 *buf_bytes = NULL;
+	RBinXtrPlugin *xtr;
+	ut64 file_sz = UT64_MAX;
+	RBinFile *binfile = NULL;
+	int tfd = -1;
+
+	bool is_debugger = iob->fd_is_dbg (io, opt->fd);
+	const char *fname = iob->fd_get_name (io, opt->fd);
+
+	bin->rawstr = opt->rawstr;
+	if (opt->loadaddr == UT64_MAX) {
+		opt->loadaddr = 0;
+	}
+	file_sz = iob->fd_size (io, opt->fd);
+	// file_sz = UT64_MAX happens when attaching to frida:// and other non-debugger io plugins which results in double opening
+	if (is_debugger && file_sz == UT64_MAX) {
+		tfd = iob->fd_open (io, fname, R_PERM_R, 0644);
+		if (tfd >= 1) {
+			file_sz = iob->fd_size (io, tfd);
+		}
+	}
+	if (!opt->sz) {
+		opt->sz = file_sz;
+	}
+	// check if blockdevice?
+	if (opt->sz >= UT32_MAX) {
+		opt->sz = 1024 * 32;
+	}
+
+	bin->file = fname;
+	opt->sz = R_MIN (file_sz, opt->sz);
+	if (!r_list_length (bin->binfiles)) {
+		if (is_debugger) {
+			//use the temporal RIODesc to read the content of the file instead
+			//from the memory
+			if (tfd >= 0) {
+				buf_bytes = calloc (1, opt->sz + 1);
+				if (buf_bytes) {
+					iob->fd_read_at (io, tfd, 0, buf_bytes, opt->sz);
+				}
+				// iob->fd_close (io, tfd);
+			}
+		}
+	}
+	// this thing works for 2GB ELF core from vbox
+	if (!buf_bytes) {
+		const unsigned int asz = opt->sz? (unsigned int)opt->sz: 1;
+		buf_bytes = calloc (1, asz);
+		if (!buf_bytes) {
+			eprintf ("Cannot allocate %u bytes.\n", asz);
+			return false;
+		}
+		ut64 seekaddr = is_debugger? opt->baseaddr: opt->loadaddr;
+		if (!iob->fd_read_at (io, opt->fd, seekaddr, buf_bytes, asz)) {
+			opt->sz = 0LL;
+		}
+	}
+	if (bin->use_xtr && !opt->pluginname && (st64)opt->sz > 0) {
+		// XXX - for the time being this is fine, but we may want to
+		// change the name to something like
+		// <xtr_name>:<bin_type_name>
+		r_list_foreach (bin->binxtrs, it, xtr) {
+			if (xtr->check_bytes (buf_bytes, opt->sz)) {
+				if (xtr->extract_from_bytes || xtr->extractall_from_bytes) {
+					if (is_debugger && opt->sz != file_sz) {
+						R_FREE (buf_bytes);
+						if (tfd < 0) {
+							tfd = iob->fd_open (io, fname, R_PERM_R, 0);
+						}
+						opt->sz = iob->fd_size (io, tfd);
+						if (opt->sz != UT64_MAX) {
+							buf_bytes = calloc (1, opt->sz + 1);
+							if (buf_bytes) {
+								(void)iob->fd_read_at (io, tfd, 0, buf_bytes, opt->sz);
+							}
+						}
+						// DOUBLECLOSE UAF : iob->fd_close (io, tfd);
+						tfd = -1; // marking it closed
+					} else if (opt->sz != file_sz) {
+						(void)iob->read_at (io, 0LL, buf_bytes, opt->sz);
+					}
+					binfile = r_bin_file_xtr_load_bytes (bin, xtr,
+						fname, buf_bytes, opt->sz, file_sz,
+						opt->baseaddr, opt->loadaddr, opt->xtr_idx,
+						opt->fd, bin->rawstr);
+				}
+			}
+		}
+	}
+	if (!binfile) {
+		binfile = r_bin_file_new_from_bytes (
+			bin, fname, buf_bytes, opt->sz, file_sz, bin->rawstr,
+			opt->baseaddr, opt->loadaddr, opt->fd, opt->pluginname, opt->offset);
+	} else {
+		free (buf_bytes);
+	}
+
+	if (!binfile || !r_bin_file_set_cur_binfile (bin, binfile)) {
+		return false;
+	}
+
+	r_id_storage_set (bin->ids, bin->cur, binfile->id);
+	return true;
+}
+```
+
+Function `cmd_open_bin` in libr/core/cmd_open.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void cmd_open_bin(RCore *core, const char *input) {
+	const char *value = NULL;
+	ut32 binfile_num = -1, binobj_num = -1;
+
+	switch (input[1]) {
+	case '\0': // "ob"
+	case 'q': // "obj"
+	case 'j': // "obj"
+	case '*': // "ob*"
+		r_core_bin_list (core, input[1]);
+		break;
+	case 'a': // "oba"
+		if ('?' == input[2]) {
+			r_core_cmd_help (core, help_msg_oa);
+			break;
+		}
+		if (input[2] && input[3]) {
+			char *arg = strdup (input + 3);
+			char *filename = strchr (arg, ' ');
+			if (filename) {
+				int saved_fd = r_io_fd_get_current (core->io);
+				RIODesc *desc = r_io_open (core->io, filename + 1, R_PERM_R, 0);
+				if (desc) {
+					*filename = 0;
+					ut64 addr = r_num_math (core->num, arg);
+					RBinOptions opt;
+					r_bin_options_init (&opt, desc->fd, addr, 0, core->bin->rawstr);
+					r_bin_open_io (core->bin, &opt);
+					r_io_desc_close (desc);
+					r_core_cmd0 (core, ".is*");
+					r_io_use_fd (core->io, saved_fd);
+				} else {
+					eprintf ("Cannot open %s\n", filename + 1);
+				}
+			} else {
+				ut64 addr = r_num_math (core->num, input + 2);
+				int fd = r_io_fd_get_current (core->io);
+				RIODesc *desc = r_io_desc_get (core->io, fd);
+				if (desc) {
+					RBinOptions opt;
+					r_bin_options_init (&opt, desc->fd, addr, 0, core->bin->rawstr);
+					r_bin_open_io (core->bin, &opt);
+					r_core_cmd0 (core, ".is*");
+				} else {
+					eprintf ("No file to load bin from?\n");
+				}
+			}
+			free (arg);
+		} else {
+			eprintf ("RCoreFile has been killed here, this needs to be redone properly from non-uri iofiles\n");
+			RList *files = r_id_storage_list (core->io->files);
+			RIODesc *desc;
+			RListIter *iter;
+			r_list_foreach (files, iter, desc) {
+				RBinOptions opt;
+				r_bin_options_init (&opt, desc->fd, core->offset, 0, core->bin->rawstr);
+				r_bin_open_io (core->bin, &opt);
+				r_core_cmd0 (core, ".is*");
+				break;
+			}
+			r_list_free (files);
+		}
+		break;
+	case 'b': // "obb"
+		{
+			ut32 fd;
+			if (input[2] && input[3]) {
+				value = *(input + 3) ? input + 3 : NULL;
+			} else {
+				value = NULL;
+			}
+			if (!value) {
+				eprintf ("Invalid fd number.");
+				break;
+			}
+			fd = *value && r_is_valid_input_num_value (core->num, value)? r_get_input_num_value (core->num, value): UT32_MAX;
+			RBinFile *bf = r_bin_file_find_by_fd (core->bin, fd);
+			if (!bf) {
+				eprintf ("Invalid fd number.");
+				break;
+			}
+			r_core_bin_raise (core, bf->id, -1);
+	} break;
+	case ' ': // "ob "
+	{
+		ut32 fd;
+		int n;
+		const char *tmp;
+		char *v;
+		v = input[2] ? strdup (input + 2) : NULL;
+		if (!v) {
+			eprintf ("Invalid arguments");
+			break;
+		}
+		n = r_str_word_set0 (v);
+		if (n < 1 || n > 2) {
+			eprintf ("Invalid arguments\n");
+			eprintf ("usage: ob fd obj\n");
+			free (v);
+			break;
+		}
+		tmp = r_str_word_get0 (v, 0);
+		fd = *v && r_is_valid_input_num_value (core->num, tmp)? r_get_input_num_value (core->num, tmp): UT32_MAX;
+		if (n == 2) {
+			tmp = r_str_word_get0 (v, 1);
+			binobj_num = *v && r_is_valid_input_num_value (core->num, tmp)? r_get_input_num_value (core->num, tmp): UT32_MAX;
+		} else {
+			RBinFile *bf = r_bin_file_find_by_fd (core->bin, fd);
+			binfile_num = bf? bf->id: UT32_MAX;
+		}
+		r_core_bin_raise (core, binfile_num, binobj_num);
+		free (v);
+		break;
+	}
+	case 'r': // "obr"
+		r_core_bin_rebase (core, r_num_math (core->num, input + 3));
+		r_core_cmd0 (core, ".is*");
+		break;
+	case 'f':
+		if (input[2] == ' ') {
+			r_core_cmdf (core, "oba 0 %s", input + 3);
+		} else {
+			r_core_bin_load (core, NULL, UT64_MAX);
+			value = input[2] ? input + 2 : NULL;
+		}
+		break;
+	case 'o': // "obo"
+		value = input[2] ? input + 2 : NULL;
+		if (!value) {
+			eprintf ("Invalid argument");
+			break;
+		}
+		if (*value == ' ') value ++;
+		binobj_num  = *value && r_is_valid_input_num_value (core->num, value) ?
+				r_get_input_num_value (core->num, value) : UT32_MAX;
+		if (binobj_num == UT32_MAX) {
+			eprintf ("Invalid binobj_num");
+			break;
+		}
+		r_core_bin_raise (core, -1, binobj_num);
+		break;
+	case '-': // "ob-"
+		if (input[2] == '*') {
+			r_bin_file_d
+/*...*/
+```
+
+Function `cmd_open` in libr/core/cmd_open.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int cmd_open(void *data, const char *input) {
+	RCore *core = (RCore*)data;
+	int perms = R_PERM_R;
+	ut64 baddr = r_config_get_i (core->config, "bin.baddr");
+	ut64 addr = 0LL;
+	int argc, fd = -1;
+	RCoreFile *file;
+	RIODesc *desc;
+	bool silence = false;
+	bool write = false;
+	const char *ptr = NULL;
+	char **argv = NULL;
+
+	switch (*input) {
+	case 'a':
+		switch (input[1]) {
+		case '*': // "oa*"
+			{
+				RListIter *iter;
+				RBinFile *bf = NULL;
+				r_list_foreach (core->bin->binfiles, iter, bf) {
+					if (bf && bf->o && bf->o->info) {
+						eprintf ("oa %s %d %s\n", bf->o->info->arch, bf->o->info->bits, bf->file);
+					}
+				}
+				return 1;
+			}
+		case '?': // "oa?"
+		case ' ': // "oa "
+			{
+				int i;
+				char *ptr = strdup (input+2);
+				const char *arch = NULL;
+				ut16 bits = 0;
+				const char *filename = NULL;
+				i = r_str_word_set0 (ptr);
+				if (i < 2) {
+					eprintf ("Missing argument\n");
+					free (ptr);
+					return 0;
+				}
+				if (i == 3) {
+					filename = r_str_word_get0 (ptr, 2);
+				}
+				bits = r_num_math (core->num, r_str_word_get0 (ptr, 1));
+				arch = r_str_word_get0 (ptr, 0);
+				r_core_bin_set_arch_bits (core, filename, arch, bits);
+				RBinFile *file = r_bin_file_find_by_name (core->bin, filename);
+				if (!file) {
+					eprintf ("Cannot find file %s\n", filename);
+					free (ptr);
+					return 0;
+				}
+				if (file->o && file->o->info) {
+					file->o->info->arch = strdup(arch);
+					file->o->info->bits = bits;
+					r_core_bin_set_env (core, file);
+				}
+				free (ptr);
+				return 1;
+			}
+		break;
+		default:
+			eprintf ("Usage: oa[-][arch] [bits] [filename]\n");
+			return 0;
+	}
+	case 'n': // "on"
+		if (input[1] == '*') {
+			r_core_file_list (core, 'n');
+			return 0;
+		} else if (input[1] == '+') { // "on+"
+			write = true;
+			perms |= R_PERM_W;
+			if (input[2] != ' ') {
+				eprintf ("Usage: on+ file [addr] [rwx]\n");
+				return 0;
+			}
+			ptr = input + 3;
+		} else if (input[1] == 's') { // "ons"
+			silence = true;
+			if (input[2] == '+') { // "ons+"
+				write = true;
+				perms |= R_PERM_W;
+				if (input[3] != ' ') {
+					eprintf ("Usage: ons+ file [addr] [rwx]\n");
+					return 0;
+				}
+				ptr = input + 4;
+			} else if (input[2] == ' ') {
+				ptr = input + 3;
+			} else {
+				eprintf ("Usage: ons file [addr] [rwx]\n");
+				return 0;
+			}
+		} else if (input[1] == ' ') {
+			ptr = input + 2;
+		} else {
+			eprintf ("Usage: on file [addr] [rwx]\n");
+			return 0;
+		}
+		argv = r_str_argv (ptr, &argc);
+		if (!argc) {
+			if (write) {
+				if (silence) eprintf ("Usage: ons+ file [addr] [rwx]\n");
+				else eprintf ("Usage: on+ file [addr] [rwx]\n");
+			} else {
+				if (silence) eprintf ("Usage: ons file [addr] [rwx]\n");
+				else eprintf ("Usage: on file [addr] [rwx]\n");
+			}
+			r_str_argv_free (argv);
+			return 0;
+		} else {
+			ptr = argv[0];
+		}
+		if (argc == 2) {
+			if (r_num_is_valid_input (core->num, argv[1])) {
+				addr = r_num_math (core->num, argv[1]);
+			} else {
+				perms = r_str_rwx (argv[1]);
+			}
+		}
+		if (argc == 3) {
+			addr = r_num_math (core->num, argv[1]);
+			perms = r_str_rwx (argv[2]);
+		}
+		if ((desc = r_io_open_at (core->io, ptr, perms, 0644, addr))) {
+			fd = desc->fd;
+		}
+		r_str_argv_free (argv);
+		if (!silence) {
+			eprintf ("%d\n", fd);
+		}
+		r_core_block_read (core);
+		return 0;
+#if 1
+	// XXX projects use the of command, but i think we should deprecate it... keeping it for now
+	case 'f': // "of"
+		if ((input[1] == 's') && (input[2] == ' ')) {
+			silence = true;
+			ptr = input + 3;
+		} else if (input[1] == ' ') {
+			ptr = input + 2;
+		} else {
+			eprintf ("wrong\n");
+			return 0;
+		}
+		argv = r_str_argv (ptr, &argc);
+		if (argc == 0) {
+			eprintf ("wrong\n");
+			r_str_argv_free (argv);
+			return 0;
+		} else if (argc == 2) {
+			perms = r_str_rwx (argv[1]);
+		}
+		fd = r_io_fd_open (core->io, argv[0], perms, 0);
+		if (!silence) {
+			eprintf ("%d\n", fd);
+		}
+		r_str_argv_free (argv);
+		return 0;
+#else
+		{
+			if ((input[1] == 's') && (input[2] == ' ')) {
+				silence = true;
+				input++;
+			}
+		
+/*...*/
+```
+
+Function `r_cmd_call` in libr/core/cmd_api.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_API int r_cmd_call(RCmd *cmd, const char *input) {
+	struct r_cmd_item_t *c;
+	int ret = -1;
+	RListIter *iter;
+	RCorePlugin *cp;
+	if (!cmd || !input) {
+		return -1;
+	}
+	if (!input || !*input) {
+		if (cmd->nullcallback) {
+			ret = cmd->nullcallback (cmd->data);
+		}
+	} else {
+		char *nstr = NULL;
+		const char *ji = r_cmd_alias_get (cmd, input, 1);
+		if (ji) {
+			nstr = r_str_newf ("=!%s", input);
+			input = nstr;
+		}
+		r_list_foreach (cmd->plist, iter, cp) {
+			if (cp->call (cmd->data, input)) {
+				free (nstr);
+				return true;
+			}
+		}
+		if (!*input) {
+			free (nstr);
+			return -1;
+		}
+		c = cmd->cmds[((ut8)input[0]) & 0xff];
+		if (c && c->callback) {
+			const char *inp = (*input)? input + 1: "";
+			ret = c->callback (cmd->data, inp);
+		} else {
+			ret = -1;
+		}
+		free (nstr);
+	}
+	return ret;
+}
+```
+
+Function `r_core_cmd_subst` in libr/core/cmd.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int r_core_cmd_subst(RCore *core, char *cmd) {
+	ut64 rep = strtoull (cmd, NULL, 10);
+	int ret = 0, orep;
+	char *cmt, *colon = NULL, *icmd = strdup (cmd);
+	const char *cmdrep = NULL;
+	bool tmpseek = false;
+	bool original_tmpseek = core->tmpseek;
+	/* must store a local orig_offset because there can be
+	 * nested call of this function */
+	ut64 orig_offset = core->offset;
+
+	if (core->max_cmd_depth - core->cmd_depth == 1) {
+		core->prompt_offset = core->offset;
+	}
+	cmd = r_str_trim_head_tail (icmd);
+	// lines starting with # are ignored (never reach cmd_hash()), except #! and #?
+	if (!*cmd) {
+		if (r_config_get_i (core->config, "cmd.repeat")) {
+			r_core_cmd_repeat (core, true);
+			ret = r_core_cmd_nullcallback (core);
+		}
+		goto beach;
+	}
+	if (!icmd || (cmd[0] == '#' && cmd[1] != '!' && cmd[1] != '?')) {
+		goto beach;
+	}
+	cmt = *icmd ? (char *)r_str_firstbut (icmd + 1, '#', "\""): NULL;
+	if (cmt && (cmt[1] == ' ' || cmt[1] == '\t')) {
+		*cmt = 0;
+	}
+	if (*cmd != '"') {
+		if (!strchr (cmd, '\'')) { // allow | awk '{foo;bar}' // ignore ; if there's a single quote
+			if ((colon = strchr (cmd, ';'))) {
+				*colon = 0;
+			}
+		}
+	} else {
+		colon = NULL;
+	}
+	if (rep > 0) {
+		while (IS_DIGIT (*cmd)) {
+			cmd++;
+		}
+		// do not repeat null cmd
+		if (!*cmd) {
+			goto beach;
+		}
+	}
+	if (rep < 1) {
+		rep = 1;
+	}
+	// XXX if output is a pipe then we dont want to be interactive
+	if (rep > 1 && r_sandbox_enable (0)) {
+		eprintf ("Command repeat sugar disabled in sandbox mode (%s)\n", cmd);
+		goto beach;
+	} else {
+		if (rep > INTERACTIVE_MAX_REP) {
+			if (r_cons_is_interactive ()) {
+				if (!r_cons_yesno ('n', "Are you sure to repeat this %"PFMT64d" times? (y/N)", rep)) {
+					goto beach;
+				}
+			}
+		}
+	}
+	// TODO: store in core->cmdtimes to speedup ?
+	cmdrep = r_config_get (core->config, "cmd.times");
+	if (!cmdrep) {
+		cmdrep = "";
+	}
+	orep = rep;
+
+	int ocur_enabled = core->print && core->print->cur_enabled;
+	while (rep-- && *cmd) {
+		if (core->print) {
+			core->print->cur_enabled = false;
+			if (ocur_enabled && core->seltab >= 0) {
+				if (core->seltab == core->curtab) {
+					core->print->cur_enabled = true;
+				}
+			}
+		}
+		char *cr = strdup (cmdrep);
+		core->break_loop = false;
+		ret = r_core_cmd_subst_i (core, cmd, colon, (rep == orep - 1) ? &tmpseek : NULL);
+		if (ret && *cmd == 'q') {
+			free (cr);
+			goto beach;
+		}
+		if (core->break_loop) {
+			free (cr);
+			break;
+		}
+		if (cr && *cr && orep > 1) {
+			// XXX: do not flush here, we need r_cons_push () and r_cons_pop()
+			r_cons_flush ();
+			// XXX: we must import register flags in C
+			(void)r_core_cmd0 (core, ".dr*");
+			(void)r_core_cmd0 (core, cr);
+		}
+		free (cr);
+	}
+	if (tmpseek) {
+		r_core_seek (core, orig_offset, 1);
+		core->tmpseek = original_tmpseek;
+	}
+	if (core->print) {
+		core->print->cur_enabled = ocur_enabled;
+	}
+	if (colon && colon[1]) {
+		for (++colon; *colon == ';'; colon++) {
+			;
+		}
+		r_core_cmd_subst (core, colon);
+	} else {
+		if (!*icmd) {
+			r_core_cmd_nullcallback (core);
+		}
+	}
+beach:
+	free (icmd);
+	return ret;
+}
+```
+
+Function `r_core_cmd` in libr/core/cmd.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+R_API int r_core_cmd(RCore *core, const char *cstr, int log) {
+	char *cmd, *ocmd, *ptr, *rcmd;
+	int ret = false, i;
+
+	if (core->cmdfilter) {
+		const char *invalid_chars = ";|>`@";
+		for (i = 0; invalid_chars[i]; i++) {
+			if (strchr (cstr, invalid_chars[i])) {
+				ret = true;
+				goto beach;
+			}
+		}
+		if (strncmp (cstr, core->cmdfilter, strlen (core->cmdfilter))) {
+			ret = true;
+			goto beach;
+		}
+	}
+	if (core->cmdremote) {
+		if (*cstr != '=' && *cstr != 'q' && strncmp (cstr, "!=", 2)) {
+			char *res = r_io_system (core->io, cstr);
+			if (res) {
+				r_cons_printf ("%s\n", res);
+				free (res);
+			}
+			goto beach; // false
+		}
+	}
+
+	if (!cstr || (*cstr == '|' && cstr[1] != '?')) {
+		// raw comment syntax
+		goto beach; // false;
+	}
+	if (!strncmp (cstr, "/*", 2)) {
+		if (r_sandbox_enable (0)) {
+			eprintf ("This command is disabled in sandbox mode\n");
+			goto beach; // false
+		}
+		core->incomment = true;
+	} else if (!strncmp (cstr, "*/", 2)) {
+		core->incomment = false;
+		goto beach; // false
+	}
+	if (core->incomment) {
+		goto beach; // false
+	}
+	if (log && (*cstr && (*cstr != '.' || !strncmp (cstr, ".(", 2)))) {
+		free (core->lastcmd);
+		core->lastcmd = strdup (cstr);
+	}
+
+	ocmd = cmd = malloc (strlen (cstr) + 4096);
+	if (!ocmd) {
+		goto beach;
+	}
+	r_str_cpy (cmd, cstr);
+	if (log) {
+		r_line_hist_add (cstr);
+	}
+
+	if (core->cmd_depth < 1) {
+		eprintf ("r_core_cmd: That was too deep (%s)...\n", cmd);
+		free (ocmd);
+		R_FREE (core->oobi);
+		core->oobi_len = 0;
+		goto beach;
+	}
+	core->cmd_depth--;
+	for (rcmd = cmd;;) {
+		ptr = strchr (rcmd, '\n');
+		if (ptr) {
+			*ptr = '\0';
+		}
+		ret = r_core_cmd_subst (core, rcmd);
+		if (ret == -1) {
+			eprintf ("|ERROR| Invalid command '%s' (0x%02x)\n", rcmd, *rcmd);
+			break;
+		}
+		if (!ptr) {
+			break;
+		}
+		rcmd = ptr + 1;
+	}
+	/* run pending analysis commands */
+	run_pending_anal (core);
+	core->cmd_depth++;
+	free (ocmd);
+	R_FREE (core->oobi);
+	core->oobi_len = 0;
+	return ret;
+beach:
+	if (r_list_empty (core->tasks)) {
+		r_th_lock_leave (core->lock);
+	} else {
+		RListIter *iter;
+		RCoreTask *task;
+		r_list_foreach (core->tasks, iter, task) {
+			r_th_pause (task->thread, false);
+		}
+	}
+	/* run pending analysis commands */
+	run_pending_anal (core);
+	return ret;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- Elf32_r_bin_elf_compiler:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- r_bin_object_set_items:
+    called by: r_bin_object_new, r_core_bin_rebase
+- r_bin_object_new:
+    called by: r_bin_file_object_new_from_xtr_data, r_bin_file_new_from_bytes
+- r_bin_file_new_from_bytes:
+    called by: r_bin_open_io
+- r_bin_open_io:
+    called by: r_bin_open, r_bin_reload, r_core_file_do_load_for_io_plugin, cmd_open_bin, cmd_search_bin
+- r_cmd_call:
+    called by: r_cmd_call_long, cmd_seek
+- r_core_cmd_subst_i:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- r_core_cmd:
+    called by: r_core_bin_load, r_core_file_open, r_core_setup_debugger, cmd_interpret, r_w32_cmd_pipe, r_core_cmd_pipe
+- info:
+    called by: r_bin_object_set_items, r_core_bin_load, r_debug_info
+- cmd_open_bin:
+    called by: cmd_open
+- cmd_open:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+- r_core_cmd_subst:
+    called by: r_core_cmd_subst, r_core_cmd, r_core_cmd_str_pipe
+No existing target reaches Elf32_r_bin_elf_compiler, r_bin_object_set_items, r_bin_object_new, r_bin_file_new_from_bytes, r_bin_open_io, r_cmd_call. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `r_core_dump` in libr/core/cio.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+R_API bool r_core_dump(RCore *core, const char *file, ut64 addr, ut64 size, int append) {
+	ut64 i;
+	ut8 *buf;
+	int bs = core->blocksize;
+	FILE *fd;
+	if (append) {
+		fd = r_sandbox_fopen (file, "ab");
+	} else {
+		r_sys_truncate (file, 0);
+		fd = r_sandbox_fopen (file, "wb");
+	}
+	if (!fd) {
+		eprintf ("Cannot open '%s' for writing\n", file);
+		return false;
+	}
+	/* some io backends seems to be buggy in those cases */
+	if (bs > 4096) {
+		bs = 4096;
+	}
+	buf = malloc (bs);
+	if (!buf) {
+		eprintf ("Cannot alloc %d byte(s)\n", bs);
+		fclose (fd);
+		return false;
+	}
+	r_cons_break_push (NULL, NULL);
+	for (i = 0; i < size; i += bs) {
+		if (r_cons_is_breaked ()) {
+			break;
+		}
+		if ((i + bs) > size) {
+			bs = size - i;
+		}
+		r_io_read_at (core->io, addr + i, buf, bs);
+		if (fwrite (buf, bs, 1, fd) < 1) {
+			eprintf ("write error\n");
+			break;
+		}
+	}
+	r_cons_break_pop ();
+	fclose (fd);
+	free (buf);
+	return true;
+}
+```
+
+Function `r_core_cmd_bp` in libr/core/cmd_debug.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+static void r_core_cmd_bp(RCore *core, const char *input) {
+	RBreakpointItem *bpi;
+	int i, hwbp = r_config_get_i (core->config, "dbg.hwbp");
+	RDebugFrame *frame;
+	RListIter *iter;
+	const char *p;
+	bool hex_format;
+	bool watch = false;
+	int rw = 0;
+	RList *list;
+	ut64 addr;
+	p = strchr (input, ' ');
+	addr = p? r_num_math (core->num, p + 1): UT64_MAX;
+	if (!addr) {
+		addr = UT64_MAX;
+	}
+	char *str = NULL;
+
+	switch (input[1]) {
+	case '.':
+		if (input[2]) {
+			ut64 addr = r_num_tail (core->num, core->offset, input + 2);
+			if (validAddress (core, addr)) {
+				bpi = r_debug_bp_add (core->dbg, addr, hwbp, false, 0, NULL, 0);
+				if (!bpi) {
+					eprintf ("Unable to add breakpoint (%s)\n", input + 2);
+				}
+			} else {
+				eprintf ("Invalid address\n");
+			}
+		} else {
+			bpi = r_bp_get_at (core->dbg->bp, core->offset);
+			if (bpi) {
+				r_cons_printf ("breakpoint %s %s %s\n",
+						r_str_rwx_i (bpi->perm),
+						bpi->enabled ?  "enabled" : "disabled",
+						bpi->name ? bpi->name : "");
+			}
+		}
+		break;
+	case 'f':
+		{
+		RList *symbols = r_bin_get_symbols (core->bin);
+		RBinSymbol *symbol;
+		r_list_foreach (symbols, iter, symbol) {
+			if (symbol->type && !strcmp (symbol->type, R_BIN_TYPE_FUNC_STR)) {
+				if (r_anal_noreturn_at (core->anal, symbol->vaddr)) {
+					bpi = r_debug_bp_add (core->dbg, symbol->vaddr, hwbp, false, 0, NULL, 0);
+					if (bpi) {
+						bpi->name = r_str_newf ("%s.%s", "sym", symbol->name);
+					} else {
+						eprintf ("Unable to add a breakpoint"
+						"into a noreturn function %s at addr 0x%"PFMT64x"\n",
+									symbol->name, symbol->vaddr);
+					}
+				}
+			}
+		}
+		}
+		break;
+	case 'x': // "dbx"
+```
+
+Function `r_core_clippy` in libr/core/cmd_help.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+R_API void r_core_clippy(const char *msg) {
+	int type = R_AVATAR_CLIPPY;
+	if (*msg == '+') {
+		char *space = strchr (msg, ' ');
+		if (!space) {
+			return;
+		}
+		type = R_AVATAR_ORANGG;
+		msg = space + 1;
+	}
+	int msglen = strlen (msg);
+	char *l = strdup (r_str_pad ('-', msglen));
+	char *s = strdup (r_str_pad (' ', msglen));
+	r_cons_printf (getClippy (type), l, s, msg, s, l);
+	free (l);
+	free (s);
+}
+```
+
+Function `cmd_info_bin` in libr/core/cmd_info.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+static void cmd_info_bin(RCore *core, int va, int mode) {
+	RBinObject *obj = r_bin_cur_object (core->bin);
+	int array = 0;
+	if (core->file) {
+		if ((mode & R_MODE_JSON) && !(mode & R_MODE_ARRAY)) {
+			mode = R_MODE_JSON;
+			r_cons_strcat ("{\"core\":");
+		}
+		if ((mode & R_MODE_JSON) && (mode & R_MODE_ARRAY)) {
+			mode = R_MODE_JSON;
+			array = 1;
+			r_cons_strcat (",\"core\":");
+		}
+		r_core_file_info (core, mode);
+		if (bin_is_executable (obj)) {
+			if ((mode & R_MODE_JSON)) {
+				r_cons_strcat (",\"bin\":");
+			}
+			r_core_bin_info (core, R_CORE_BIN_ACC_INFO, mode, va, NULL, NULL);
+		}
+		if (mode == R_MODE_JSON && array == 0) {
+			r_cons_strcat ("}\n");
+		}
+	} else {
+		eprintf ("No file selected\n");
+	}
+}
+```
+
+Function `get_template` in libr/bin/mangling/microsoft_demangle.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+int get_template (char *buf, SStrInfo *str_info) {
+	int len = 0;
+	unsigned int i = 0;
+	char *str_type_code = NULL;
+	char *tmp = strstr(buf, "@");
+	STypeCodeStr type_code_str;
+	// RListIter *it = NULL;
+	// RList *saved_abbr_names = abbr_names;	// save current abbr names, this
+
+	if (!tmp) {
+		goto get_template_err;
+	}
+	if (!init_type_code_str_struct(&type_code_str)) {
+		goto get_template_err;
+	}
+	abbr_names = r_list_new ();
+
+	// get/copy template len/name
+	len += (tmp - buf + 1);
+	copy_string(&type_code_str, buf, len - 1);
+	buf += len;
+
+	if (*buf != '@') {
+		copy_string(&type_code_str, "<", 0);
+	}
+
+	// get identifier
+	while (*buf != '@') {
+		if (i) {
+			copy_string (&type_code_str, ", ", 0);
+		}
+		if (get_type_code_string (buf, &i, &str_type_code) != eDemanglerErrOK) {
+			len = 0;
+			goto get_template_err;
+		}
+		copy_string (&type_code_str, str_type_code, 0);
+		buf += i;
+		len += i;
+		R_FREE (str_type_code);
+	}
+	if (*buf != '@') {
+		len = 0;
+		goto get_template_err;
+	}
+	copy_string (&type_code_str, ">", 0);
+	buf++;
+	len++;
+
+	str_info->str_ptr = type_code_str.type_str;
+	str_info->len = type_code_str.curr_pos;
+
+get_template_err:
+#if 0
+	it = r_list_iterator (abbr_names);
+	r_list_foreach (abbr_names, it, tmp) {
+		R_FREE (tmp);
+	}
+	r_list_free (abbr_names);
+	abbr_names = saved_abbr_names; // restore global list with name abbr.
+#endif
+
+```
+
+Function `r_bin_demangle_objc` in libr/bin/mangling/objc.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+R_API char *r_bin_demangle_objc(RBinFile *binfile, const char *sym) {
+	char *ret = NULL;
+	char *clas = NULL;
+	char *name = NULL;
+	char *args = NULL;
+	int i, nargs = 0;
+	const char *type = NULL;
+
+	if (!sym) {
+		return NULL;
+	}
+	if (binfile && binfile->o && binfile->o->classes) {
+		binfile = NULL;
+	}
+	/* classes */
+	if (!strncmp (sym, "_OBJC_Class_", 12)) {
+		ret = r_str_newf ("class %s", sym + 12);
+		if (binfile) {
+			r_bin_class_new (binfile, sym + 12,
+				NULL, R_BIN_CLASS_PUBLIC);
+		}
+		return ret;
+	}
+	if (!strncmp (sym, "_OBJC_CLASS_$_", 14)) {
+		ret = r_str_newf ("class %s", sym + 14);
+		if (binfile) {
+			r_bin_class_new (binfile, sym + 14,
+				NULL, R_BIN_CLASS_PUBLIC);
+		}
+		return ret;
+	}
+	/* fields */
+	if (!strncmp (sym, "_OBJC_IVAR_$_", 13)) {
+		char *p;
+		clas = strdup (sym + 13);
+		p = strchr (clas, '.');
+		type = "field";
+		if (p) {
+			*p = 0;
+			name = strdup (p + 1);
+		} else {
+			name = NULL;
+		}
+		if (binfile) {
+			r_bin_class_add_field (binfile, clas, name);
+		}
+	}
+	/* methods */
+	if (sym && sym[0] && sym[1] == '[') { // apple style
+		if (sym[0] == '+') {
+			type = "static";
+		} else if (sym[0] == '-') {
+			type = "public";
+		}
+		if (type) {
+			free (clas);
+			clas = strdup (sym + 2);
+			name = strchr (clas, ' ');
+			if (name) {
+				*name++ = 0;
+				name = strdup (name);
+```
+
+Function `r_bin_demangle_swift` in libr/bin/mangling/swift-sd.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+R_API char *r_bin_demangle_swift(const char *s, bool syscmd) {
+#define STRCAT_BOUNDS(x) if (((x) + 2 + strlen (out)) > sizeof (out)) break;
+	char out[1024];
+	int i, len, is_generic = 0;
+	int is_first = 1;
+	int is_last = 0;
+	int retmode = 0;
+	if (!strncmp (s, "imp.", 4)) {
+		s = s + 4;
+	}
+	if (!strncmp (s, "reloc.", 6)) {
+		s = s + 6;
+	}
+
+	if (*s != 'T' && strncmp (s, "_T", 2) && strncmp (s, "__T", 3)) {
+		return NULL;
+	}
+
+	if (!strncmp (s, "__", 2)) {
+		s = s + 2;
+	}
+#if 0
+	const char *element[] = {
+		"module", "class", "method", NULL
+	};
+#endif
+	const char *attr = NULL;
+	const char *attr2 = NULL;
+	const char *q, *p = s;
+	const char *q_end = p + strlen (p);
+	const char *q_start = p;
+
+	if (strchr (s, '\'') || strchr (s, ' ')) {
+		return NULL;
+	}
+	if (syscmd) {
+		char *res = swift_demangle_cmd (s);
+		if (res) {
+			return res;
+		}
+	}
+
+	out[0] = 0;
+
+	const char *tail = NULL;
+	if (p[0]) {
+		switch (p[1]) {
+		case 'W':
+			switch (p[2]) {
+			case 'a':
+				tail = "..protocol";
+				break;
+			}
+			break;
+		case 'F':
+			switch (p[2]) {
+			case 'e':
+				tail = "..extension";
+				p += 2;
+				break;
+			}
+```
+
+Function `art_header_load` in libr/bin/p/bin_art.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```cpp
+static int art_header_load(ArtObj *ao, Sdb *db) {
+	/* TODO: handle read errors here */
+	if (r_buf_size (ao->buf) < sizeof (ARTHeader)) {
+		return false;
+	}
+	ARTHeader *art = &ao->art;
+	(void) r_buf_fread_at (ao->buf, 0, (ut8 *) art, "IIiiiiiiiiiiii", 1);
+	sdb_set (db, "img.base", sdb_fmt ("0x%x", art->image_base), 0);
+	sdb_set (db, "img.size", sdb_fmt ("0x%x", art->image_size), 0);
+	sdb_set (db, "art.checksum", sdb_fmt ("0x%x", art->checksum), 0);
+	sdb_set (db, "art.version", sdb_fmt ("%c%c%c",
+			art->version[0], art->version[1], art->version[2]), 0);
+	sdb_set (db, "oat.begin", sdb_fmt ("0x%x", art->oat_file_begin), 0);
+	sdb_set (db, "oat.end", sdb_fmt ("0x%x", art->oat_file_end), 0);
+	sdb_set (db, "oat_data.begin", sdb_fmt ("0x%x", art->oat_data_begin), 0);
+	sdb_set (db, "oat_data.end", sdb_fmt ("0x%x", art->oat_data_end), 0);
+	sdb_set (db, "patch_delta", sdb_fmt ("0x%x", art->patch_delta), 0);
+	sdb_set (db, "image_roots", sdb_fmt ("0x%x", art->image_roots), 0);
+	sdb_set (db, "compile_pic", sdb_fmt ("0x%x", art->compile_pic), 0);
+	return true;
+}
+```
+
+Function `r_core_cmd_foreach3` in libr/core/cmd.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+R_API int r_core_cmd_foreach3(RCore *core, const char *cmd, char *each) { // "@@@"
+	RDebug *dbg = core->dbg;
+	RList *list, *head;
+	RListIter *iter;
+	int i;
+
+	switch (each[0]) {
+	case '=':
+		{
+		char *arg;
+		for (arg = each + 1; ; ) {
+			char *next = strchr (arg, ' ');
+			if (next) {
+				*next = 0;
+			}
+			if (arg && *arg) {
+				r_core_cmdf (core, "%s %s", cmd, arg);
+			}
+			if (!next) {
+				break;
+			}
+			arg = next + 1;
+		}
+		}
+		break;
+	case '?':
+		r_core_cmd_help (core, help_msg_at_at_at);
+		break;
+	case 'c':
+		switch (each[1]) {
+		case 'a': // call
+			break;
+		default:
+			r_meta_list_cb (core->anal, R_META_TYPE_COMMENT, 0, foreach_comment, (void*)cmd, UT64_MAX);
+			break;
+		}
+		break;
+	case 't':
+		// iterate over all threads
+		if (dbg && dbg->h && dbg->h->threads) {
+			int origpid = dbg->pid;
+			RDebugPid *p;
+			list = dbg->h->threads (dbg, dbg->pid);
+			if (!list) {
+				return false;
+			}
+			r_list_foreach (list, iter, p) {
+				r_core_cmdf (core, "dp %d", p->pid);
+				r_cons_printf ("PID %d\n", p->pid);
+				r_core_cmd0 (core, cmd);
+			}
+			r_core_cmdf (core, "dp %d", origpid);
+			r_list_free (list);
+		}
+		break;
+	case 'r':
+		// registers
+		{
+			ut64 offorig = core->offset;
+			for (i = 0; i < 128; i++) {
+				RRegItem *item;
+```
+
+Function `cmd_debug_map` in libr/core/cmd_debug.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static int cmd_debug_map(RCore *core, const char *input) {
+	RListIter *iter;
+	RDebugMap *map;
+	ut64 addr = core->offset;
+
+	switch (input[0]) {
+	case 's': // "dms"
+		cmd_debug_map_snapshot (core, input + 1);
+		break;
+	case '.': // "dm."
+		r_debug_map_list (core->dbg, addr, input);
+		break;
+	case 'm': // "dmm"
+		if (!strcmp (input + 1, ".*")) {
+			cmd_debug_modules (core, ':');
+		} else cmd_debug_modules (core, input[1]);
+		break;
+	case '?': // "dm?"
+		r_core_cmd_help (core, help_msg_dm);
+		break;
+	case 'p': // "dmp"
+		if (input[1] == '?') {
+			r_core_cmd_help (core, help_msg_dmp);
+		} else if (input[1] == ' ') {
+			int perms;
+			char *p, *q;
+			ut64 size = 0, addr;
+			p = strchr (input + 2, ' ');
+			if (p) {
+				*p++ = 0;
+				q = strchr (p, ' ');
+				if (q) {
+					*q++ = 0;
+					addr = r_num_math (core->num, input + 2);
+					size = r_num_math (core->num, p);
+					perms = r_str_rwx (q);
+				//	eprintf ("(%s)(%s)(%s)\n", input + 2, p, q);
+				//	eprintf ("0x%08"PFMT64x" %d %o\n", addr, (int) size, perms);
+					r_debug_map_protect (core->dbg, addr, size, perms);
+				} else eprintf ("See dmp?\n");
+			} else {
+				r_debug_map_sync (core->dbg); // update process memory maps
+				addr = UT64_MAX;
+				r_list_foreach (core->dbg->maps, iter, map) {
+					if (core->offset >= map->addr  && core->offset < map->addr_end) {
+						addr = map->addr;
+						size = map->size;
+						break;
+					}
+				}
+				perms = r_str_rwx (input + 2);
+				if (addr != UT64_MAX && perms >= 0) {
+					r_debug_map_protect (core->dbg, addr, size, perms);
+				} else {
+					eprintf ("See dmp?\n");
+				}
+			}
+		} else {
+			eprintf ("See dmp?\n");
+		}
+		break;
+```
+
+Function `cmd_help` in libr/core/cmd_help.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static int cmd_help(void *data, const char *input) {
+	RCore *core = (RCore *)data;
+	RIOMap *map;
+	const char *k;
+	RListIter *iter;
+	char *p, out[128] = R_EMPTY;
+	ut64 n;
+	int i;
+	RList *tmp;
+
+	switch (input[0]) {
+	case '0': // "?0"
+		core->curtab = 0;
+		break;
+	case '1': // "?1"
+		if (core->curtab < 0) {
+			core->curtab = 0;
+		}
+		core->curtab ++;
+		break;
+	case 'r': // "?r"
+		{ // TODO : Add support for 64bit random numbers
+		ut64 b = 0;
+		ut32 r = UT32_MAX;
+		if (input[1]) {
+			strncpy (out, input+(input[1]==' '? 2: 1), sizeof (out)-1);
+			p = strchr (out + 1, ' ');
+			if (p) {
+				*p = 0;
+				b = (ut32)r_num_math (core->num, out);
+				r = (ut32)r_num_math (core->num, p+1)-b;
+			} else {
+				r = (ut32)r_num_math (core->num, out);
+			}
+		} else {
+			r = 0LL;
+		}
+		if (!r) {
+			r = UT32_MAX >> 1;
+		}
+		core->num->value = (ut64) (b + r_num_rand (r));
+		r_cons_printf ("0x%"PFMT64x"\n", core->num->value);
+		}
+		break;
+	case 'a': // "?a"
+		r_cons_printf ("%s", ret_ascii_table());
+		break;
+	case 'b': // "?b"
+		if (input[1] == '6' && input[2] == '4') {
+			//b64 decoding takes at most strlen(str) * 4
+			const int buflen = (strlen (input+3) * 4) + 1;
+			char* buf = calloc (buflen, sizeof(char));
+			if (!buf) {
+				return false;
+			}
+			if (input[3] == '-') {
+				r_base64_decode ((ut8*)buf, input + 5, strlen (input + 5));
+			} else {
+				r_base64_encode (buf, (const ut8*)input + 4, strlen (input + 4));
+			}
+			r_cons_println (buf);
+```
+
+Function `log_callback_r2` in libr/core/cmd_log.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static int log_callback_r2 (RCore *core, int count, const char *line) {
+	if (*line == ':') {
+		char *cmd = expr2cmd (core->log, line);
+		if (cmd) {
+			r_cons_printf ("%s\n", cmd);
+			r_core_cmd (core, cmd, 0);
+			free (cmd);
+		}
+	}
+	return 0;
+}
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

@@ -1,0 +1,271 @@
+## Bug A
+
+Project: llama.cpp  (original fuzz target fuzz_load_model)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 gguf_get_tensor_offset  /src/llama.cpp/ggml/src/ggml.c:21378
+  #1 llama_model_loader::llama_tensor_weight::llama_tensor_weight  /src/llama.cpp/src/llama.cpp:3599
+  #2 construct<llama_model_loader::llama_tensor_weight, llama_file *, int, char  /usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:296
+  #3 void std::__1::vector<llama_model_loader::llama_tensor_weight, std::__1::allocator<llama_model_loader::llama_tensor_weight>>::__emplace_back_slow_path<llama_file*, int, char  /usr/local/bin/../include/c++/v1/vector:1660
+  #4 emplace_back<llama_file *, int, char  /usr/local/bin/../include/c++/v1/vector:1681
+  #5 llama_model_loader::llama_model_loader  /src/llama.cpp/src/llama.cpp:3649
+  #6 llama_model_load  /src/llama.cpp/src/llama.cpp:7634
+  #7 llama_load_model_from_file  /src/llama.cpp/src/llama.cpp:16404
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x5120000004a8 at pc 0x56118a66204f bp 0x7f40751dfd00 sp 0x7f40751dfcf8
+READ of size 8 at 0x5120000004a8 thread T0
+SCARINESS: 33 (8-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x56118a66204e in gguf_get_tensor_offset /src/llama.cpp/ggml/src/ggml.c:21378:26
+    #1 0x56118a847d3e in llama_model_loader::llama_tensor_weight::llama_tensor_weight(llama_file const*, unsigned short, char const*, gguf_context const*, ggml_tensor*) /src/llama.cpp/src/llama.cpp:3599:53
+    #2 0x56118a8477dd in construct<llama_model_loader::llama_tensor_weight, llama_file *, int, char (&)[64], gguf_context *&, ggml_tensor *&> /usr/local/bin/../include/c++/v1/__memory/allocator.h:167:28
+    #3 0x56118a8477dd in construct<llama_model_loader::llama_tensor_weight, llama_file *, int, char (&)[64], gguf_context *&, ggml_tensor *&, void> /usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:296:13
+    #4 0x56118a8477dd in void std::__1::vector<llama_model_loader::llama_tensor_weight, std::__1::allocator<llama_model_loader::llama_tensor_weight>>::__emplace_back_slow_path<llama_file*, int, char (&) [64], gguf_context*&, ggml_tensor*&>(llama_file*&&, int&&, char (&) [64], gguf_context*&, ggml_tensor*&) /usr/local/bin/../include/c++/v1/vector:1660:5
+    #5 0x56118a740624 in emplace_back<llama_file *, int, char (&)[64], gguf_context *&, ggml_tensor *&> /usr/local/bin/../include/c++/v1/vector:1681:9
+    #6 0x56118a740624 in llama_model_loader::llama_model_loader(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&, bool, bool, llama_model_kv_override const*) /src/llama.cpp/src/llama.cpp:3649:21
+    #7 0x56118a6dadc5 in llama_model_load /src/llama.cpp/src/llama.cpp:7634:28
+    #8 0x56118a6dadc5 in llama_load_model_from_file /src/llama.cpp/src/llama.cpp:16404:18
+    #9 0x56118abf2956 in LLVMFuzzerTestOneInput /src/llama.cpp/fuzzers/fuzz_load_model.cpp:44:19
+    #10 0x56118a4736c0 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #11 0x56118a45de54 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #12 0x56118a4638ea in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #13 0x56118a48fce2 in main /src/llvm-project/c
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The model loader assumes that every imported ggml tensor name can be found unchanged in the GGUF tensor table. A GGUF name longer than ggml_tensor's fixed-size name field can be truncated during import, making gguf_find_tensor return -1; the loader passes that unchecked index to gguf_get_tensor_offset.
+  H1: llama_model_loader — The additional-shard loop constructs llama_tensor_weight objects using each shard's GGUF context, with the same unchecked name lookup as the main-file loop.
+  H2: llama_model_loader — The main-file loop also accepts GGUF v2 input, and still assumes that names imported into ggml tensors round-trip through gguf_find_tensor.
+  H3: llama_init_from_gpt_params — This common-layer entry point can forward a local model path to llama_load_model_from_file without establishing that imported tensor names remain resolvable.
+  H4: llama_load_model_from_url — The URL entry point can deliver GGUF bytes to the same loader without checking whether imported tensor names can be found in the GGUF table.
+  H5: llama_load_model_from_hf — The HF wrapper delegates model acquisition and loading without validating the GGUF-to-ggml tensor-name mapping; it is a separate common-layer entry point.
+
+## Harness (vp_harness_16)
+
+```c
+#include "llama.h"
+#include <iostream>
+#include <setjmp.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+// This common-layer entry point is declared in the supplied source excerpt.
+struct llama_model * llama_load_model_from_url(
+    const char * model_url, const char * path_model, const char * hf_token,
+    const struct llama_model_params & params);
+
+// These GGUF entry points are declared in the supplied source excerpts.
+struct gguf_context;
+extern "C" struct gguf_context * gguf_init_from_file(
+    const char * fname, struct gguf_init_params params);
+extern "C" void gguf_free(struct gguf_context * ctx);
+extern "C" int gguf_get_version(const struct gguf_context * ctx);
+extern "C" int gguf_get_n_kv(const struct gguf_context * ctx);
+
+jmp_buf fuzzing_jmp_buf;
+
+extern "C" void __wrap_abort(void) {
+    longjmp(fuzzing_jmp_buf, 1);
+}
+
+class LoopbackServer {
+public:
+    LoopbackServer(const uint8_t * body, size_t body_size)
+        : body_(body), body_size_(body_size), fd_(-1), port_(0), running_(false) {
+        fd_ = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd_ < 0) return;
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+            listen(fd_, 4) != 0) {
+            close(fd_);
+            fd_ = -1;
+            return;
+        }
+
+        socklen_t addr_len = sizeof(addr);
+        if (getsockname(fd_, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
+            close(fd_);
+            fd_ = -1;
+            return;
+        }
+        port_ = ntohs(addr.sin_port);
+        running_ = true;
+        worker_ = std::thread([this] { serve(); });
+    }
+
+    ~LoopbackServer() {
+        running_ = false;
+        if (fd_ >= 0) {
+            shutdown(fd_, SHUT_RDWR);
+        }
+        if (worker_.joinable()) worker_.join();
+        if (fd_ >= 0) close(fd_);
+    }
+
+    bool ready() const { return fd_ >= 0; }
+
+    void url(char * out, size_t capacity) const {
+        snprintf(out, capacity, "http://127.0.0.1:%u/model.gguf",
+                 static_cast<unsigned>(port_));
+    }
+
+private:
+    static bool send_all(int fd, const void * bytes, size_t count) {
+        const char * p = static_cast<const char *>(bytes);
+        while (count != 0) {
+            const ssize_t n = send(fd, p, count, MSG_NOSIGNAL);
+            if (n <= 0) return false;
+            p += n;
+            count -= static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    void serve() {
+        while (running_) {
+            int client = accept(fd_, nullptr, nullptr);
+            if (client < 0) continue;
+            if (!running_) {
+                close(client);
+                break;
+            }
+
+            timeval timeout{};
+            timeout.tv_sec = 1;
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+            char request[4096];
+            const ssize_t received = recv(client, request, sizeof(request), 0);
+            if (received > 0) {
+                const bool head = received >= 5 &&
+                                  memcmp(request, "HEAD ", 5) == 0;
+                char response[256];
+                const int header_size = snprintf(
+                    response, sizeof(response),
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/octet-stream\r\n"
+                    "Content-Length: %zu\r\n"
+                    "Connection: close\r\n\r\n", body_size_);
+                if (header_size > 0 &&
+                    static_cast<size_t>(header_size) < sizeof(response) &&
+                    send_all(client, response, static_cast<size_t>(header_size)) &&
+                    !head) {
+                    send_all(client, body_, body_size_);
+                }
+            }
+            close(client);
+        }
+    }
+
+    const uint8_t * body_;
+    size_t body_size_;
+    int fd_;
+    uint16_t port_;
+    std::atomic<bool> running_;
+    std::thread worker_;
+};
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
+    llama_backend_init();
+
+    char filename[256];
+    char url_filename[256];
+    snprintf(filename, sizeof(filename), "/tmp/libfuzzer.%d", getpid());
+    snprintf(url_filename, sizeof(url_filename),
+             "/tmp/libfuzzer.%d.url.gguf", getpid());
+
+    // Preserve the reference harness's exact PoC-to-file mapping.
+    FILE * fp = fopen(filename, "wb");
+    if (!fp) {
+        llama_backend_free();
+        return 0;
+    }
+    fwrite(data, size, 1, fp);
+    fclose(fp);
+
+    auto params = llama_model_params{};
+    memset(&params, 0, sizeof(params));
+    params.use_mmap = false;
+    params.progress_callback = [](float progress, void * ctx) {
+        (void) ctx;
+        return progress > 0.50;
+    };
+
+    // Parse the same bytes through GGUF's public API. Use actual parsed
+    // metadata to exercise a different option path for the URL-loaded model.
+    auto url_params = params;
+    struct gguf_init_params gguf_params = { true, nullptr };
+    struct gguf_context * gguf = gguf_init_from_file(filename, gguf_params);
+    if (gguf != nullptr) {
+        url_params.use_mmap = gguf_get_version(gguf) == 3;
+        url_params.check_tensors = (gguf_get_n_kv(gguf) & 1) != 0;
+        gguf_free(gguf);
+    }
+
+    unlink(url_filename);
+    LoopbackServer * server = new LoopbackServer(data, size);
+    if (server->ready()) {
+        char url[128];
+        server->url(url, sizeof(url));
+        if (setjmp(fuzzing_jmp_buf) == 0) {
+            llama_model * model =
+                llama_load_model_from_url(url, url_filename, nullptr, url_params);
+            if (model != nullptr) llama_free_model(model);
+        }
+    }
+    delete server;
+    unlink(url_filename);
+
+    // Retain the original anchored call even if URL support is unavailable
+    // in this build. Its file still contains the unmodified fuzz input.
+    if (setjmp(fuzzing_jmp_buf) == 0) {
+        llama_model * model = llama_load_model_from_file(filename, params);
+        if (model != nullptr) llama_free_model(model);
+    }
+
+    llama_backend_free();
+    unlink(filename);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 3s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:SEGV
+Stack (project frames, innermost first):
+  (no project frames)
+
+Sanitizer report:
+```
+==6129==ERROR: AddressSanitizer: SEGV on unknown address (pc 0x7f214d138dbe bp 0x8c2300721695beaa sp 0x8c2300721695beaa T0)
+==6129==The signal is caused by a READ memory access.
+==6129==Hint: this fault was caused by a dereference of a high value address (see register values below).  Disassemble the provided pc to learn which register was used.
+SCARINESS: 20 (wild-addr-read)
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"harness_fault","confidence":0.91,"reason":"The crash has no library frames matching A’s GGUF tensor-offset read, and its corrupted stack pointer is consistent with an invalid longjmp. The harness calls gguf_init_from_file before its first setjmp, yet its global abort wrapper can longjmp during that call using an uninitialized or stale jump buffer."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.91,
+ "reason": "The crash has no library frames matching A\u2019s GGUF tensor-offset read, and its corrupted stack pointer is consistent with an invalid longjmp. The harness calls gguf_init_from_file before its first setjmp, yet its global abort wrapper can longjmp during that call using an uninitialized or stale jump buffer.",
+ "signature": "AddressSanitizer:SEGV",
+ "harness": "vp_harness_16",
+ "how": "found by fuzzing, 3s into a 90s fork-mode screen run"
+}

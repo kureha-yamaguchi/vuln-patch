@@ -1,0 +1,187 @@
+## Bug A
+
+Project: kamailio  (original fuzz target fuzz_parse_msg)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 parse_content_length  /src/kamailio/src/core/parser/parse_content.c:251
+  #1 get_hdr_field  /src/kamailio/src/core/parser/msg_parser.c:180
+  #2 parse_headers  /src/kamailio/src/core/parser/msg_parser.c:336
+  #3 parse_msg  /src/kamailio/src/core/parser/msg_parser.c:704
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x603000000111 at pc 0x00000060c0ea bp 0x7f82e9fff0d0 sp 0x7f82e9fff0c8
+READ of size 1 at 0x603000000111 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x60c0e9 in parse_content_length /src/kamailio/src/core/parser/parse_content.c:251:2
+    #1 0x5c725a in get_hdr_field /src/kamailio/src/core/parser/msg_parser.c:180:8
+    #2 0x5d20cb in parse_headers /src/kamailio/src/core/parser/msg_parser.c:336:8
+    #3 0x5dd42b in parse_msg /src/kamailio/src/core/parser/msg_parser.c:704:6
+    #4 0x56c0b8 in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:20:9
+    #5 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #6 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #7 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #8 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f7decf9e0b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #10 0x41fa3d in _start (/out/fuzz_parse_msg+0x41fa3d)
+
+DEDUP_TOKEN: parse_content_length--get_hdr_field--parse_headers
+0x603000000111 is located 0 bytes to the right of 17-byte region [0x603000000100,0x603000000111)
+allocated by thread T0 here:
+    #0 0x521efd in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x43a0a7 in operator new(unsigned long) (/out/fuzz_parse_msg+0x43a0a7)
+    #2 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #3 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #4 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7f7decf9e0b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+
+DEDUP_TOKEN: malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/kamailio/src/core/parser/parse_content.c:251:2 in parse_content_length
+Shadow bytes around the buggy address:
+  0x0c067fff7fd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c067fff7fe0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The Content-Length parser assumes it can read a character at the end of the supplied buffer when reporting an unterminated value. The PoC ends with `L:3 `, so skipping the trailing space reaches `end`, and the error path dereferences that out-of-bounds pointer.
+  H1: patch_content_length — Its lazy Content-Length lookup calls parse_headers; it does not independently establish that the header value is terminated before the buffer ends.
+  H2: adjust_clen — In its TCP path, it requests HDR_CONTENTLENGTH_F through parse_headers before adjusting the body length, without a separate bound check on the header value.
+  H3: sr_kemi_hdr_insert — It asks parse_headers to scan through the end of the header block before inserting a header; a malformed Content-Length encountered during that scan reaches the same unchecked parser.
+  H4: parse_contact_header — Its lazy HDR_CONTACT_F lookup scans preceding headers without checking whether a preceding Content-Length value ends before the buffer boundary.
+  H5: parse_headers — The `next` mode clears requested parsed flags and can rescan headers, but does not impose any additional bound on a Content-Length value passed to get_hdr_field.
+  H6: get_hdr_field — A direct header-field parse reaches parse_content_length without the parse_msg first-line path; it likewise supplies no byte beyond `end` for the Content-Length error path.
+
+## Harness (vp_harness_8)
+
+```c
+#include "../parser/sdp/sdp.h"
+#include "../parser/parse_uri.c"
+#include "../parser/parse_hname2.h"
+#include "../parser/contact/parse_contact.h"
+#include "../parser/parse_refer_to.h"
+#include "../parser/parse_ppi_pai.h"
+#include "../parser/parse_privacy.h"
+#include "../parser/parse_diversion.h"
+
+#include "../msg_translator.h"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+int LLVMFuzzerInitialize(int *argc, char ***argv)
+{
+    (void)argc;
+    (void)argv;
+    ksr_hname_init_index();
+    return 0;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    static const char prefix[] =
+        "INVITE sip:a@b SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP a;branch=z9hG4bK-fuzz\r\n";
+    const uint8_t *header = data;
+    size_t header_size = size;
+    size_t prefix_size = sizeof(prefix) - 1;
+    char *buf;
+    sip_msg_t msg = {0};
+    sip_msg_t original = {0};
+    struct dest_info dst = {0};
+    unsigned int wire_len = 0;
+    char *wire;
+    size_t i;
+
+    if (size == 0 || size > 4096)
+        return 0;
+
+    /*
+     * The recorded input has a first line followed by "L:3 ". Replace
+     * only that first line: the remaining bytes, including the compact
+     * header name and unterminated value, remain entirely fuzz-controlled.
+     */
+    for (i = 0; i < size; ++i) {
+        if (data[i] == '\n') {
+            header = data + i + 1;
+            header_size = size - i - 1;
+            break;
+        }
+    }
+
+    if (header_size != 0) {
+        buf = malloc(prefix_size + header_size);
+        if (buf != NULL) {
+            memcpy(buf, prefix, prefix_size);
+            memcpy(buf + prefix_size, header, header_size);
+
+            /* Parse through the earlier Via, leaving the header for the
+             * TCP translation path's Content-Length lookup. */
+            if (build_sip_msg_from_buf(&msg, buf,
+                                      (int)(prefix_size + header_size), 0) == 0) {
+                dst.proto = PROTO_TCP;
+                wire = build_req_buf_from_sip_req(&msg, &wire_len, &dst, 0);
+                if (wire != NULL)
+                    pkg_free(wire);
+            }
+
+            free_sip_msg(&msg);
+            free(buf);
+        }
+    }
+
+    /* Preserve the reference target's unmodified bytes-to-parser mapping. */
+    original.buf = (char *)data;
+    original.len = size;
+    parse_msg(original.buf, original.len, &original);
+    free_sip_msg(&original);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 3s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:SEGV@via_builder
+Stack (project frames, innermost first):
+  via_builder  /src/kamailio/src/core/msg_translator.c:2769
+  create_via_hf  /src/kamailio/src/core/msg_translator.c:3068
+  build_req_buf_from_sip_req  /src/kamailio/src/core/msg_translator.c:2038
+
+Sanitizer report:
+```
+==7418==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000128 (pc 0x000000671693 bp 0x7f9f839ee450 sp 0x7f9f839ee360 T0)
+==7418==The signal is caused by a READ memory access.
+==7418==Hint: address points to the zero page.
+SCARINESS: 10 (null-deref)
+    #0 0x671693 in via_builder /src/kamailio/src/core/msg_translator.c:2769:35
+    #1 0x665a0f in create_via_hf /src/kamailio/src/core/msg_translator.c:3068:8
+    #2 0x63fe4b in build_req_buf_from_sip_req /src/kamailio/src/core/msg_translator.c:2038:13
+    #3 0x56c2fc in LLVMFuzzerTestOneInput /src/kamailio/./misc/fuzz/fuzz_parse_msg.c:67:24
+    #4 0x459023 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/out/fuzz_parse_msg+0x459023)
+    #5 0x444792 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #6 0x44a45e in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/out/fuzz_parse_msg+0x44a45e)
+    #7 0x473d32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f4522a0f0b2 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x270b2)
+    #9 0x41fa3d in _start (/out/fuzz_parse_msg+0x41fa3d)
+
+DEDUP_TOKEN: via_builder--create_via_hf--build_req_buf_from_sip_req
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/kamailio/src/core/msg_translator.c:2769:35 in via_builder
+==7418==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"harness_fault","confidence":0.96,"reason":"The crash is in Via construction, not the Content-Length parsing path. The harness calls the request builder with a zero-initialized destination whose protocol is set but whose send socket is NULL, leaving metadata needed by via_builder unset."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.96,
+ "reason": "The crash is in Via construction, not the Content-Length parsing path. The harness calls the request builder with a zero-initialized destination whose protocol is set but whose send socket is NULL, leaving metadata needed by via_builder unset.",
+ "signature": "AddressSanitizer:SEGV@via_builder",
+ "harness": "vp_harness_8",
+ "how": "found by fuzzing, 3s into a 90s fork-mode screen run"
+}

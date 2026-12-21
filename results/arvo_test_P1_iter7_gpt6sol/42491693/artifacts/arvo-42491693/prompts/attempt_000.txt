@@ -1,0 +1,944 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : SEGV
+  crash stack (innermost first):
+    #0 Mat_H5ReadNextReferenceData  [src/mat73.c:1125]
+    #1 Mat_VarRead73  [src/mat73.c:2577]
+    #2 ReadData  [src/mat.c:108]
+    #3 Mat_VarReadDataAll  [src/mat.c:2402]
+    #4 MatioRead(char const*)  [ossfuzz/./matio_wrap.h:36]
+  the recorded PoC is 37256 bytes
+  its first bytes: ad 80 00 00 00 00 00 00 00 00 00 ad ad ad ad 66 69 6c 65 2c 20 50 6c 61 74 66 6f 72 6d 3a 20 47 4c 4e 58 41 36 34 2c 20 43 72 65 61 74 65 64 20 6f 6e 3a 20 46 72 69 20 53 65 70 20 31 33 20 32  |...............file, Platform: GLNXA64, Created on: Fri Sep 13 2|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `Mat_H5ReadNextReferenceData` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `Mat_H5ReadNextReferenceData` in src/mat73.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+Mat_H5ReadNextReferenceData(hid_t ref_id,matvar_t *matvar,mat_t *mat)
+{
+    size_t nelems = 1;
+
+    if ( ref_id < 0 || matvar == NULL )
+        return;
+
+    /* If the datatype with references is a cell, we've already read info into
+     * the variable data, so just loop over each cell element and call
+     * Mat_H5ReadNextReferenceData on it.
+     */
+    if ( MAT_C_CELL == matvar->class_type ) {
+        size_t i;
+        matvar_t **cells = (matvar_t**)matvar->data;
+        int err = Mat_MulDims(matvar, &nelems);
+        if ( err )
+            return;
+
+        for ( i = 0; i < nelems; i++ )
+            Mat_H5ReadNextReferenceData(cells[i]->internal->id,cells[i],mat);
+        return;
+    }
+
+    switch ( H5Iget_type(ref_id) ) {
+        case H5I_DATASET:
+        {
+            int err;
+            hid_t data_type_id, dset_id;
+            if ( MAT_C_CHAR == matvar->class_type ) {
+                matvar->data_type = MAT_T_UINT8;
+                matvar->data_size = Mat_SizeOf(MAT_T_UINT8);
+                data_type_id      = DataType2H5T(MAT_T_UINT8);
+            } else if ( MAT_C_STRUCT == matvar->class_type ) {
+                /* Empty structure array */
+                break;
+            } else {
+                matvar->data_size = Mat_SizeOfClass(matvar->class_type);
+                data_type_id      = ClassType2H5T(matvar->class_type);
+            }
+
+            err = Mat_MulDims(matvar, &nelems);
+            err |= Mul(&matvar->nbytes, nelems, matvar->data_size);
+            if ( err || matvar->nbytes < 1 ) {
+                H5Dclose(ref_id);
+                break;
+            }
+
+            dset_id = ref_id;
+
+            if ( !matvar->isComplex ) {
+                matvar->data = malloc(matvar->nbytes);
+            } else {
+                matvar->data = ComplexMalloc(matvar->nbytes);
+            }
+            if ( NULL != matvar->data ) {
+                Mat_H5ReadData(dset_id, data_type_id,
+                    H5S_ALL, H5S_ALL, matvar->isComplex, matvar->data);
+            }
+            H5Dclose(dset_id);
+            break;
+        }
+        case H5I_GROUP:
+        {
+            if ( MAT_C_SPARSE == matvar->class_type ) {
+                Mat_VarRead73(mat,matvar);
+            } else {
+                matvar_t **fields;
+                size_t i;
+
+                if ( !matvar->nbytes || !matvar->data_size || NULL == matvar->data )
+                    break;
+                nelems = matvar->nbytes / matvar->data_size;
+                fields  = (matvar_t**)matvar->data;
+                for ( i = 0; i < nelems; i++ ) {
+                    if ( NULL != fields[i] &&
+                          0 < fields[i]->internal->hdf5_ref &&
+                         -1 < fields[i]->internal->id ) {
+                        /* Dataset of references */
+                        Mat_H5ReadNextReferenceData(fields[i]->internal->id,fields[i],mat);
+                    } else {
+                        Mat_VarRead73(mat,fields[i]);
+                    }
+                }
+            }
+            break;
+        }
+        default:
+            break;
+    }
+
+    return;
+}
+```
+
+Function `Mat_VarRead73` in src/mat73.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+Mat_VarRead73(mat_t *mat,matvar_t *matvar)
+{
+    int err = MATIO_E_NO_ERROR;
+    hid_t fid,dset_id,ref_id;
+
+    if ( NULL == mat || NULL == matvar )
+        return MATIO_E_BAD_ARGUMENT;
+    else if ( NULL == matvar->internal->hdf5_name && 0 > matvar->internal->id )
+        return MATIO_E_READ_VARIABLE_DOES_NOT_EXIST;
+
+    fid = *(hid_t*)mat->fp;
+
+    switch ( matvar->class_type ) {
+        case MAT_C_DOUBLE:
+        case MAT_C_SINGLE:
+        case MAT_C_INT64:
+        case MAT_C_UINT64:
+        case MAT_C_INT32:
+        case MAT_C_UINT32:
+        case MAT_C_INT16:
+        case MAT_C_UINT16:
+        case MAT_C_INT8:
+        case MAT_C_UINT8:
+        {
+            size_t nelems = 1;
+            matvar->data_size = Mat_SizeOfClass(matvar->class_type);
+            err = Mat_MulDims(matvar, &nelems);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+            err = Mul(&matvar->nbytes, nelems, matvar->data_size);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+
+            if ( nelems < 1 )
+                break;
+
+            if ( NULL != matvar->internal->hdf5_name ) {
+                ref_id = H5Dopen(fid,matvar->internal->hdf5_name,H5P_DEFAULT);
+            } else {
+                ref_id = matvar->internal->id;
+                H5Iinc_ref(ref_id);
+            }
+            if ( 0 < matvar->internal->hdf5_ref ) {
+                dset_id = H5RDEREFERENCE(ref_id,H5R_OBJECT,&matvar->internal->hdf5_ref);
+            } else {
+                dset_id = ref_id;
+                H5Iinc_ref(dset_id);
+            }
+
+            if ( !matvar->isComplex ) {
+                matvar->data = malloc(matvar->nbytes);
+            } else {
+                matvar->data = ComplexMalloc(matvar->nbytes);
+            }
+            if ( NULL != matvar->data ) {
+                Mat_H5ReadData(dset_id, ClassType2H5T(matvar->class_type),
+                    H5S_ALL, H5S_ALL, matvar->isComplex, matvar->data);
+            }
+            H5Dclose(dset_id);
+            H5Dclose(ref_id);
+            break;
+        }
+        case MAT_C_CHAR:
+        {
+            size_t nelems = 1;
+            matvar->data_size = Mat_SizeOf(matvar->data_type);
+            err = Mat_MulDims(matvar, &nelems);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+            err = Mul(&matvar->nbytes, nelems, matvar->data_size);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+
+            if ( NULL != matvar->internal->hdf5_name ) {
+                dset_id = H5Dopen(fid,matvar->internal->hdf5_name,H5P_DEFAULT);
+            } else {
+                dset_id = matvar->internal->id;
+                H5Iinc_ref(dset_id);
+            }
+            if ( matvar->nbytes > 0 ) {
+                matvar->data = malloc(matvar->nbytes);
+                if ( NULL != matvar->data ) {
+                    H5Dread(dset_id,DataType2H5T(matvar->data_type),
+                            H5S_ALL,H5S_ALL,H5P_DEFAULT,matvar->data);
+                }
+            }
+            H5Dclose(dset_id);
+            break;
+        }
+        case MAT_C_STRUCT:
+        {
+            matvar_t **fields;
+            size_t i, nelems_x_nfields, nelems = 1;
+
+            if ( !matvar->internal->num_fields || NULL == matvar->data )
+                break;
+
+            err = Mat_MulDims(matvar, &nelems);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+            err = Mul(&nelems_x_nfields, nelems, matvar->internal->num_fields);
+            if ( err ) {
+                Mat_Critical("Integer multiplication overflow");
+                return err;
+            }
+
+            fields = (matvar_t**)matvar->data;
+            for ( i
+/*...*/
+```
+
+Function `ReadData` in src/mat.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+ReadData(mat_t *mat, matvar_t *matvar)
+{
+    if ( mat == NULL || matvar == NULL || mat->fp == NULL )
+        return MATIO_E_BAD_ARGUMENT;
+    else if ( mat->version == MAT_FT_MAT5 )
+        return Mat_VarRead5(mat,matvar);
+#if defined(MAT73) && MAT73
+    else if ( mat->version == MAT_FT_MAT73 )
+        return Mat_VarRead73(mat,matvar);
+#endif
+    else if ( mat->version == MAT_FT_MAT4 )
+        return Mat_VarRead4(mat,matvar);
+    return MATIO_E_FAIL_TO_IDENTIFY;
+}
+```
+
+Function `Mat_VarReadDataAll` in src/mat.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int
+Mat_VarReadDataAll(mat_t *mat,matvar_t *matvar)
+{
+    int err = MATIO_E_NO_ERROR;
+
+    if ( mat == NULL || matvar == NULL )
+        err = MATIO_E_BAD_ARGUMENT;
+    else
+        err = ReadData(mat,matvar);
+
+    return err;
+}
+```
+
+Function `MatioRead` in ossfuzz/matio_wrap.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int MatioRead(const char* file_name) {
+  mat_t* matfd = Mat_Open(file_name, MAT_ACC_RDONLY);
+  if (matfd == nullptr) {
+    return 0;
+  }
+
+  size_t n = 0;
+  Mat_GetDir(matfd, &n);
+  Mat_Rewind(matfd);
+
+  matvar_t* matvar = nullptr;
+  while ((matvar = Mat_VarReadNextInfo(matfd)) != nullptr) {
+    Mat_VarReadDataAll(matfd, matvar);
+    Mat_VarGetSize(matvar);
+    Mat_VarFree(matvar);
+  }
+
+  Mat_Close(matfd);
+
+  return 0;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- Mat_VarRead73:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> MatioRead -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73
+    called by: ReadData, Mat_H5ReadNextReferenceData, Mat_VarRead73
+- Mat_VarReadDataAll:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> MatioRead -> Mat_VarReadDataAll
+    called by: MatioRead, read_selected_data, main
+- MatioRead:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> MatioRead
+    called by: LLVMFuzzerTestOneInput
+- Mat_H5ReadNextReferenceData:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> MatioRead -> Mat_VarReadDataAll -> ReadData -> Mat_VarRead73 -> Mat_H5ReadNextReferenceData
+    called by: Mat_H5ReadNextReferenceData, Mat_VarRead73
+- ReadData:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> MatioRead -> Mat_VarReadDataAll -> ReadData
+    called by: Mat_VarReadDataAll
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `Mat_VarCreate` in src/mat.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+matvar_t *
+Mat_VarCreate(const char *name,enum matio_classes class_type,
+    enum matio_types data_type,int rank,size_t *dims,void *data,int opt)
+{
+    size_t nelems = 1, data_size;
+    matvar_t *matvar = NULL;
+    int j, err;
+
+    if ( dims == NULL )
+        return NULL;
+
+    matvar = Mat_VarCalloc();
+    if ( NULL == matvar )
+        return NULL;
+
+    matvar->compression = MAT_COMPRESSION_NONE;
+    matvar->isComplex   = opt & MAT_F_COMPLEX;
+    matvar->isGlobal    = opt & MAT_F_GLOBAL;
+    matvar->isLogical   = opt & MAT_F_LOGICAL;
+    if ( name )
+        matvar->name = strdup(name);
+    matvar->rank = rank;
+    matvar->dims = (size_t*)malloc(matvar->rank*sizeof(*matvar->dims));
+    for ( j = 0; j < matvar->rank; j++ ) {
+        matvar->dims[j] = dims[j];
+        nelems *= dims[j];
+    }
+    matvar->class_type = class_type;
+    matvar->data_type  = data_type;
+    switch ( data_type ) {
+        case MAT_T_INT8:
+            data_size = 1;
+            break;
+        case MAT_T_UINT8:
+            data_size = 1;
+            break;
+        case MAT_T_INT16:
+            data_size = 2;
+            break;
+        case MAT_T_UINT16:
+            data_size = 2;
+            break;
+        case MAT_T_INT64:
+            data_size = 8;
+            break;
+        case MAT_T_UINT64:
+            data_size = 8;
+            break;
+        case MAT_T_INT32:
+            data_size = 4;
+            break;
+        case MAT_T_UINT32:
+            data_size = 4;
+            break;
+        case MAT_T_SINGLE:
+            data_size = sizeof(float);
+            break;
+        case MAT_T_DOUBLE:
+            data_size = sizeof(double);
+            break;
+        case MAT_T_UTF8:
+```
+
+Function `Mat_VarWrite4` in src/mat4.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+int
+Mat_VarWrite4(mat_t *mat,matvar_t *matvar)
+{
+    typedef struct {
+        mat_int32_t type;
+        mat_int32_t mrows;
+        mat_int32_t ncols;
+        mat_int32_t imagf;
+        mat_int32_t namelen;
+    } Fmatrix;
+
+    mat_uint32_t i;
+    Fmatrix x;
+
+    if ( NULL == mat || NULL == matvar )
+        return MATIO_E_BAD_ARGUMENT;
+    if ( NULL == matvar->name || matvar->rank != 2 )
+        return MATIO_E_OUTPUT_BAD_DATA;
+
+    switch ( matvar->data_type ) {
+        case MAT_T_DOUBLE:
+            x.type = 0;
+            break;
+        case MAT_T_SINGLE:
+            x.type = 10;
+            break;
+        case MAT_T_INT32:
+            x.type = 20;
+            break;
+        case MAT_T_INT16:
+            x.type = 30;
+            break;
+        case MAT_T_UINT16:
+            x.type = 40;
+            break;
+        case MAT_T_UINT8:
+            x.type = 50;
+            break;
+        default:
+            return MATIO_E_OUTPUT_BAD_DATA;
+    }
+
+#if defined(__GLIBC__)
+#if (__BYTE_ORDER == __LITTLE_ENDIAN)
+#elif (__BYTE_ORDER == __BIG_ENDIAN)
+    x.type += 1000;
+#else
+    return MATIO_E_OPERATION_NOT_SUPPORTED;
+#endif
+#elif defined(_BIG_ENDIAN) && !defined(_LITTLE_ENDIAN)
+    x.type += 1000;
+#elif defined(_LITTLE_ENDIAN) && !defined(_BIG_ENDIAN)
+#elif defined(__sparc) || defined(__sparc__) || defined(_POWER) || defined(__powerpc__) || \
+      defined(__ppc__) || defined(__hpux) || defined(_MIPSEB) || defined(_POWER) || defined(__s390__)
+    x.type += 1000;
+#elif defined(__i386__) || defined(__alpha__) || defined(__ia64) || defined(__ia64__) || \
+      defined(_M_IX86) || defined(_M_IA64) || defined(_M_ALPHA) || defined(__amd64) || \
+      defined(__amd64__) || defined(_M_AMD64) || defined(__x86_64) || defined(__x86_64__) || \
+      defined(_M_X64) || defined(__bfin__)
+#else
+    return MATIO_E_OPERATION_NOT_SUPPORTED;
+```
+
+Function `Mat_VarReadDataLinear5` in src/mat5.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+int
+Mat_VarReadDataLinear5(mat_t *mat,matvar_t *matvar,void *data,int start,
+                      int stride,int edge)
+{
+    int err = MATIO_E_NO_ERROR, real_bytes = 0;
+    mat_int32_t tag[2];
+#if HAVE_ZLIB
+    z_stream z;
+#endif
+    size_t nelems = 1;
+
+    if ( mat->version == MAT_FT_MAT4 )
+        return -1;
+    (void)fseek((FILE*)mat->fp,matvar->internal->datapos,SEEK_SET);
+    if ( matvar->compression == MAT_COMPRESSION_NONE ) {
+        err = Read(tag, 4, 2, (FILE*)mat->fp, NULL);
+        if ( err ) {
+            return err;
+        }
+        if ( mat->byteswap ) {
+            (void)Mat_int32Swap(tag);
+            (void)Mat_int32Swap(tag+1);
+        }
+        matvar->data_type = (enum matio_types)(tag[0] & 0x000000ff);
+        if ( tag[0] & 0xffff0000 ) { /* Data is packed in the tag */
+            (void)fseek((FILE*)mat->fp,-4,SEEK_CUR);
+            real_bytes = 4+(tag[0] >> 16);
+        } else {
+            real_bytes = 8+tag[1];
+        }
+#if HAVE_ZLIB
+    } else if ( matvar->compression == MAT_COMPRESSION_ZLIB ) {
+        if ( NULL != matvar->internal->data ) {
+            /* Data already read in ReadNextStructField or ReadNextCell */
+            if ( matvar->isComplex ) {
+                mat_complex_split_t *ci, *co;
+
+                co = (mat_complex_split_t*)data;
+                ci = (mat_complex_split_t*)matvar->internal->data;
+                err = GetDataLinear(ci->Re, co->Re, matvar->class_type,
+                    matvar->data_type, start, stride, edge);
+                if ( err == MATIO_E_NO_ERROR )
+                    err = GetDataLinear(ci->Im, co->Im, matvar->class_type,
+                        matvar->data_type, start, stride, edge);
+                return err;
+            } else {
+                return GetDataLinear(matvar->internal->data, data, matvar->class_type,
+                    matvar->data_type, start, stride, edge);
+            }
+        }
+
+        matvar->internal->z->avail_in = 0;
+        err = inflateCopy(&z,matvar->internal->z);
+        if ( err != Z_OK ) {
+            Mat_Critical("inflateCopy returned error %s",zError(err));
+            return MATIO_E_FILE_FORMAT_VIOLATION;
+        }
+        err = Inflate(mat, &z, tag, 4, NULL);
+        if ( err ) {
+            return err;
+        }
+```
+
+Function `Mat_VarReadDataLinear73` in src/mat73.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+int
+Mat_VarReadDataLinear73(mat_t *mat,matvar_t *matvar,void *data,
+    int start,int stride,int edge)
+{
+    int err = MATIO_E_NO_ERROR, k;
+    hid_t fid,dset_id,dset_space,mem_space;
+    hsize_t *points, dset_edge, *dimp;
+
+    if ( NULL == mat || NULL == matvar || NULL == data )
+        return MATIO_E_BAD_ARGUMENT;
+    else if ( NULL == matvar->internal->hdf5_name && 0 > matvar->internal->id )
+        return MATIO_E_FAIL_TO_IDENTIFY;
+
+    fid = *(hid_t*)mat->fp;
+
+    dset_edge = edge;
+    mem_space = H5Screate_simple(1, &dset_edge, NULL);
+
+    switch ( matvar->class_type ) {
+        case MAT_C_DOUBLE:
+        case MAT_C_SINGLE:
+        case MAT_C_INT64:
+        case MAT_C_UINT64:
+        case MAT_C_INT32:
+        case MAT_C_UINT32:
+        case MAT_C_INT16:
+        case MAT_C_UINT16:
+        case MAT_C_INT8:
+        case MAT_C_UINT8:
+            points = (hsize_t*)malloc(matvar->rank*(size_t)dset_edge*sizeof(*points));
+            if ( NULL == points ) {
+                err = MATIO_E_OUT_OF_MEMORY;
+                break;
+            }
+            dimp = (hsize_t*)malloc(matvar->rank*sizeof(hsize_t));
+            if ( NULL == dimp ) {
+                err = MATIO_E_OUT_OF_MEMORY;
+                free(points);
+                break;
+            }
+            dimp[0] = 1;
+            for ( k = 1; k < matvar->rank; k++ )
+                dimp[k] = dimp[k-1]*matvar->dims[k-1];
+            for ( k = 0; k < edge; k++ ) {
+                size_t l, coord;
+                coord = (size_t)(start + k*stride);
+                for ( l = matvar->rank; l--; ) {
+                    size_t idx = (size_t)(coord / dimp[l]);
+                    points[matvar->rank*(k+1)-1-l] = idx;
+                    coord -= idx*(size_t)dimp[l];
+                }
+            }
+            free(dimp);
+
+            if ( NULL != matvar->internal->hdf5_name ) {
+                dset_id = H5Dopen(fid,matvar->internal->hdf5_name,H5P_DEFAULT);
+            } else {
+                dset_id = matvar->internal->id;
+                H5Iinc_ref(dset_id);
+            }
+            dset_space = H5Dget_space(dset_id);
+```
+
+Function `Mat_VarDelete` in src/mat.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+int
+Mat_VarDelete(mat_t *mat, const char *name)
+{
+    int err = MATIO_E_BAD_ARGUMENT;
+    char path_buf[MAT_MKTEMP_BUF_SIZE];
+    char dir_buf[MAT_MKTEMP_BUF_SIZE];
+
+    if ( NULL == mat || NULL == name )
+        return err;
+
+    if ( NULL != Mat_mktemp(path_buf, dir_buf) ) {
+        enum mat_ft mat_file_ver;
+        mat_t *tmp;
+
+        switch ( mat->version ) {
+            case 0x0100:
+                mat_file_ver = MAT_FT_MAT5;
+                break;
+            case 0x0200:
+                mat_file_ver = MAT_FT_MAT73;
+                break;
+            case 0x0010:
+                mat_file_ver = MAT_FT_MAT4;
+                break;
+            default:
+                mat_file_ver = MAT_FT_DEFAULT;
+                break;
+        }
+
+        tmp = Mat_CreateVer(path_buf,mat->header,mat_file_ver);
+        if ( tmp != NULL ) {
+            matvar_t *matvar;
+            char **dir;
+            size_t n;
+
+            Mat_Rewind(mat);
+            while ( NULL != (matvar = Mat_VarReadNext(mat)) ) {
+                if ( 0 != strcmp(matvar->name,name) )
+                    err = Mat_VarWrite(tmp,matvar,matvar->compression);
+                else
+                    err = MATIO_E_NO_ERROR;
+                Mat_VarFree(matvar);
+            }
+            dir = tmp->dir; /* Keep directory for later assignment */
+            tmp->dir = NULL;
+            n = tmp->num_datasets;
+            Mat_Close(tmp);
+
+            if ( MATIO_E_NO_ERROR == err ) {
+                char *new_name = strdup(mat->filename);
+#if defined(MAT73) && MAT73
+                if ( mat_file_ver == MAT_FT_MAT73 ) {
+                    err = Mat_Close73(mat);
+                }
+#endif
+                if ( mat->fp != NULL ) {
+                    fclose((FILE*)mat->fp);
+                    mat->fp = NULL;
+                }
+
+                if ( (err = Mat_CopyFile(path_buf,new_name)) != MATIO_E_NO_ERROR ) {
+```
+
+Function `Mat_VarReadDataLinear4` in src/mat4.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+int
+Mat_VarReadDataLinear4(mat_t *mat,matvar_t *matvar,void *data,int start,
+                       int stride,int edge)
+{
+    int err;
+    size_t nelems = 1;
+
+    err = Mat_MulDims(matvar, &nelems);
+    if ( err ) {
+        Mat_Critical("Integer multiplication overflow");
+        return err;
+    }
+
+    (void)fseek((FILE*)mat->fp,matvar->internal->datapos,SEEK_SET);
+
+    matvar->data_size = Mat_SizeOf(matvar->data_type);
+
+    if ( (size_t)stride*(edge-1)+start+1 > nelems ) {
+        return MATIO_E_BAD_ARGUMENT;
+    }
+    if ( matvar->isComplex ) {
+        mat_complex_split_t *complex_data = (mat_complex_split_t*)data;
+        err = Mul(&nelems, nelems, matvar->data_size);
+        if ( err ) {
+            Mat_Critical("Integer multiplication overflow");
+            return err;
+        }
+
+        ReadDataSlab1(mat,complex_data->Re,matvar->class_type,
+                      matvar->data_type,start,stride,edge);
+        (void)fseek((FILE*)mat->fp,matvar->internal->datapos+nelems,SEEK_SET);
+        ReadDataSlab1(mat,complex_data->Im,matvar->class_type,
+                      matvar->data_type,start,stride,edge);
+    } else {
+        ReadDataSlab1(mat,data,matvar->class_type,matvar->data_type,start,
+                      stride,edge);
+    }
+
+    return err;
+}
+```
+
+Function `Mat_VarDuplicate` in src/mat.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+matvar_t *
+Mat_VarDuplicate(const matvar_t *in, int opt)
+{
+    matvar_t *out;
+    size_t i;
+
+    out = Mat_VarCalloc();
+    if ( out == NULL )
+        return NULL;
+
+    out->nbytes       = in->nbytes;
+    out->rank         = in->rank;
+    out->data_type    = in->data_type;
+    out->data_size    = in->data_size;
+    out->class_type   = in->class_type;
+    out->isComplex    = in->isComplex;
+    out->isGlobal     = in->isGlobal;
+    out->isLogical    = in->isLogical;
+    out->mem_conserve = in->mem_conserve;
+    out->compression  = in->compression;
+
+    if ( NULL != in->name ) {
+        size_t len = strlen(in->name) + 1;
+        out->name = (char*)malloc(len);
+        if ( NULL != out->name )
+            memcpy(out->name,in->name,len);
+    }
+
+    out->dims = (size_t*)malloc(in->rank*sizeof(*out->dims));
+    if ( out->dims != NULL )
+        memcpy(out->dims,in->dims,in->rank*sizeof(*out->dims));
+
+    if ( NULL != in->internal ) {
+#if defined(MAT73) && MAT73
+        if ( NULL != in->internal->hdf5_name )
+            out->internal->hdf5_name = strdup(in->internal->hdf5_name);
+
+        out->internal->hdf5_ref = in->internal->hdf5_ref;
+        out->internal->id       = in->internal->id;
+#endif
+        out->internal->datapos  = in->internal->datapos;
+#if HAVE_ZLIB
+        out->internal->z        = NULL;
+        out->internal->data     = NULL;
+#endif
+        out->internal->num_fields = in->internal->num_fields;
+        if ( NULL != in->internal->fieldnames && in->internal->num_fields > 0 ) {
+            out->internal->fieldnames = (char**)calloc(in->internal->num_fields,
+                                               sizeof(*in->internal->fieldnames));
+            if ( NULL != out->internal->fieldnames ) {
+                for ( i = 0; i < in->internal->num_fields; i++ ) {
+                    if ( NULL != in->internal->fieldnames[i] )
+                        out->internal->fieldnames[i] =
+                            strdup(in->internal->fieldnames[i]);
+                }
+            }
+        }
+
+#if HAVE_ZLIB
+        if ( in->internal->z != NULL ) {
+            out->internal->z = (z_streamp)malloc(sizeof(z_stream));
+```
+
+Function `Mat_VarPrint` in src/mat.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+void
+Mat_VarPrint( matvar_t *matvar, int printdata )
+{
+    size_t nelems = 0, i, j;
+    const char *class_type_desc[18] = {"Undefined","Cell Array","Structure",
+       "Object","Character Array","Sparse Array","Double Precision Array",
+       "Single Precision Array", "8-bit, signed integer array",
+       "8-bit, unsigned integer array","16-bit, signed integer array",
+       "16-bit, unsigned integer array","32-bit, signed integer array",
+       "32-bit, unsigned integer array","64-bit, signed integer array",
+       "64-bit, unsigned integer array","Function","Opaque"};
+
+    if ( matvar == NULL )
+        return;
+    if ( NULL != matvar->name )
+        printf("      Name: %s\n", matvar->name);
+    printf("      Rank: %d\n", matvar->rank);
+    if ( matvar->rank <= 0 )
+        return;
+    if ( NULL != matvar->dims ) {
+        int err;
+        nelems = 1;
+        err = Mat_MulDims(matvar, &nelems);
+        printf("Dimensions: %" SIZE_T_FMTSTR,matvar->dims[0]);
+        if ( MATIO_E_NO_ERROR == err ) {
+            int k;
+            for ( k = 1; k < matvar->rank; k++ ) {
+                printf(" x %" SIZE_T_FMTSTR,matvar->dims[k]);
+            }
+        }
+        printf("\n");
+    }
+    printf("Class Type: %s",class_type_desc[matvar->class_type]);
+    if ( matvar->isComplex )
+        printf(" (complex)");
+    else if ( matvar->isLogical )
+        printf(" (logical)");
+    printf("\n");
+    if ( matvar->data_type ) {
+        const char *data_type_desc[25] = {"Unknown","8-bit, signed integer",
+           "8-bit, unsigned integer","16-bit, signed integer",
+           "16-bit, unsigned integer","32-bit, signed integer",
+           "32-bit, unsigned integer","IEEE 754 single-precision","RESERVED",
+           "IEEE 754 double-precision","RESERVED","RESERVED",
+           "64-bit, signed integer","64-bit, unsigned integer", "Matlab Array",
+           "Compressed Data","Unicode UTF-8 Encoded Character Data",
+           "Unicode UTF-16 Encoded Character Data",
+           "Unicode UTF-32 Encoded Character Data","RESERVED","String","Cell Array",
+           "Structure","Array","Function"};
+        printf(" Data Type: %s\n", data_type_desc[matvar->data_type]);
+    }
+
+    if ( MAT_C_STRUCT == matvar->class_type ) {
+        matvar_t **fields = (matvar_t **)matvar->data;
+        size_t nfields = matvar->internal->num_fields;
+        size_t nelems_x_nfields = 1;
+        int err = Mul(&nelems_x_nfields, nelems, nfields);
+        if ( MATIO_E_NO_ERROR == err && nelems_x_nfields > 0 ) {
+            printf("Fields[%" SIZE_T_FMTSTR "] {\n", nelems_x_nfields);
+            for ( i = 0; i < nelems_x_nfields; i++ ) {
+                if ( NULL == fields[i] ) {
+```
+
+Function `Mat_VarRead` in src/mat.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+matvar_t *
+Mat_VarRead( mat_t *mat, const char *name )
+{
+    matvar_t *matvar = NULL;
+
+    if ( mat == NULL || name == NULL )
+        return NULL;
+
+    if ( MAT_FT_MAT73 != mat->version ) {
+        long fpos = ftell((FILE*)mat->fp);
+        if ( fpos == -1L ) {
+            Mat_Critical("Couldn't determine file position");
+            return NULL;
+        }
+        matvar = Mat_VarReadInfo(mat,name);
+        if ( matvar ) {
+            const int err = ReadData(mat,matvar);
+            if ( err ) {
+                Mat_VarFree(matvar);
+                matvar = NULL;
+            }
+        }
+        (void)fseek((FILE*)mat->fp,fpos,SEEK_SET);
+    } else {
+        size_t fpos = mat->next_index;
+        mat->next_index = 0;
+        matvar = Mat_VarReadInfo(mat,name);
+        if ( matvar ) {
+            const int err = ReadData(mat,matvar);
+            if ( err ) {
+                Mat_VarFree(matvar);
+                matvar = NULL;
+            }
+        }
+        mat->next_index = fpos;
+    }
+
+    return matvar;
+}
+```
+
+Function `Mat_VarWrite` in src/mat.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```cpp
+int
+Mat_VarWrite(mat_t *mat,matvar_t *matvar,enum matio_compression compress)
+{
+    int err;
+
+    if ( NULL == mat || NULL == matvar )
+        return MATIO_E_BAD_ARGUMENT;
+
+    if ( NULL == mat->dir ) {
+        size_t n = 0;
+        (void)Mat_GetDir(mat, &n);
+    }
+
+    {
+        /* Error if MAT variable already exists in MAT file */
+        size_t i;
+        for ( i = 0; i < mat->num_datasets; i++ ) {
+            if ( NULL != mat->dir[i] &&
+                0 == strcmp(mat->dir[i], matvar->name) ) {
+                Mat_Critical("Variable %s already exists.", matvar->name);
+                return MATIO_E_OUTPUT_BAD_DATA;
+            }
+        }
+    }
+
+    if ( mat->version == MAT_FT_MAT5 )
+        err = Mat_VarWrite5(mat,matvar,compress);
+    else if ( mat->version == MAT_FT_MAT73 )
+#if defined(MAT73) && MAT73
+        err = Mat_VarWrite73(mat,matvar,compress);
+#else
+        err = MATIO_E_OPERATION_NOT_SUPPORTED;
+#endif
+    else if ( mat->version == MAT_FT_MAT4 )
+        err = Mat_VarWrite4(mat,matvar);
+    else
+        err = MATIO_E_FAIL_TO_IDENTIFY;
+
+    if ( err == MATIO_E_NO_ERROR ) {
+        /* Update directory */
+        char **dir;
+        if ( NULL == mat->dir ) {
+            dir = (char**)malloc(sizeof(char*));
+        } else {
+            dir = (char**)realloc(mat->dir,
+            (mat->num_datasets + 1)*(sizeof(char*)));
+        }
+        if ( NULL != dir ) {
+            mat->dir = dir;
+            if ( NULL != matvar->name ) {
+                mat->dir[mat->num_datasets++] = strdup(matvar->name);
+            } else {
+                mat->dir[mat->num_datasets++] = NULL;
+            }
+        } else {
+            err = MATIO_E_OUT_OF_MEMORY;
+            Mat_Critical("Couldn't allocate memory for the directory");
+        }
+    }
+
+    return err;
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

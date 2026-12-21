@@ -1,0 +1,194 @@
+## Bug A
+
+Project: poco  (original fuzz target http_message_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 void std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::__assign_trivial[abi:v180000]<unsigned char const*, unsigned char const*>  /usr/local/bin/../include/c++/v1/string:2604
+  #1 std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>& std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::assign<unsigned char const*, 0>  /usr/local/bin/../include/c++/v1/string:2575
+  #2 Poco::Net::NTLMCredentials::parseChallengeMessage  /src/poco/Net/src/NTLMCredentials.cpp:254
+  #3 Poco::Net::HTTPNTLMCredentials::createNTLMMessage  /src/poco/Net/src/HTTPNTLMCredentials.cpp:154
+  #4 Poco::Net::HTTPNTLMCredentials::authenticate  /src/poco/Net/src/HTTPNTLMCredentials.cpp:92
+  #5 Poco::Net::HTTPCredentials::authenticate  /src/poco/Net/src/HTTPCredentials.cpp:104
+  #6 void catchExceptions<LLVMFuzzerTestOneInput::$_2>  /src/http_message_fuzzer.cc:30
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: SEGV on unknown address 0x50310000064f (pc 0x55fb805a2fd8 bp 0x7ff587356170 sp 0x7ff587356120 T0)
+==14==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x55fb805a2fd8 in void std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::__assign_trivial[abi:v180000]<unsigned char const*, unsigned char const*>(unsigned char const*, unsigned char const*, unsigned long) /usr/local/bin/../include/c++/v1/string:2604:35
+    #1 0x55fb805a2fd8 in std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>& std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::assign<unsigned char const*, 0>(unsigned char const*, unsigned char const*) /usr/local/bin/../include/c++/v1/string:2575:5
+    #2 0x55fb805a2562 in Poco::Net::NTLMCredentials::parseChallengeMessage(unsigned char const*, unsigned long, Poco::Net::NTLMCredentials::ChallengeMessage&) /src/poco/Net/src/NTLMCredentials.cpp:254:19
+    #3 0x55fb80577c19 in Poco::Net::HTTPNTLMCredentials::createNTLMMessage(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) /src/poco/Net/src/HTTPNTLMCredentials.cpp:154:8
+    #4 0x55fb80576f86 in Poco::Net::HTTPNTLMCredentials::authenticate(Poco::Net::HTTPRequest&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) /src/poco/Net/src/HTTPNTLMCredentials.cpp:92:28
+    #5 0x55fb8055caac in Poco::Net::HTTPCredentials::authenticate(Poco::Net::HTTPRequest&, Poco::Net::HTTPResponse const&) /src/poco/Net/src/HTTPCredentials.cpp:104:10
+    #6 0x55fb805478da in LLVMFuzzerTestOneInput::$_2::operator()() const /src/http_message_fuzzer.cc:64:11
+    #7 0x55fb805478da in void catchExceptions<LLVMFuzzerTestOneInput::$_2>(LLVMFuzzerTestOneInput::$_2 const&) /src/http_message_fuzzer.cc:30:5
+    #8 0x55fb805478da in LLVMFuzzerTestOneInput /src/http_message_fuzzer.cc:55:3
+    #9 0x55fb803f9be0 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #10 0x55fb803e4374 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #11 0x55fb803e9e0a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #12 0x55fb80416202 in main /
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The parser assumes that checking `offset + length <= size` proves an NTLM buffer descriptor is in bounds. The descriptor fields are narrow unsigned integers, so their sum can wrap; the PoC supplies an out-of-bounds target offset that passes the check and is then used to form the string-assignment range.
+  H1: Poco::Net::NTLMCredentials::parseChallengeMessage — The target-info descriptor has a separate `offset + length` check with the same wraparound assumption, followed by an unchecked `message.targetInfo.assign` range.
+  H2: Poco::Net::HTTPNTLMCredentials::createNTLMMessage — The direct-token route also passes a decoded challenge to the parser and does not independently establish that descriptor ranges fit the decoded buffer. Hardening only the `HTTPCredentials` response-h
+  H3: Poco::Net::SMTPClientSession::loginUsingNTLM — This is a separate protocol caller of `parseChallengeMessage`; it can deliver a server-controlled Type-2 descriptor without passing through HTTP challenge handling.
+  H4: Poco::Net::NTLMCredentials::parseChallengeMessage — With Unicode negotiation enabled, the target name takes a different decoding branch after the same insufficient target-descriptor check. A separate malformed target-info descriptor can still reach the
+  H5: Poco::Net::NTLMCredentials::parseChallengeMessage — Calling the parser as a public raw-message API bypasses any size or token filtering performed by HTTP or SMTP wrappers while exercising its target-descriptor bound check.
+
+## Harness (vp_harness_8)
+
+```c
+#include "Poco/MemoryStream.h"
+#include "Poco/Net/EscapeHTMLStream.h"
+#include "Poco/Net/HTMLForm.h"
+#include "Poco/Net/HTTPCredentials.h"
+#include "Poco/Net/HTTPRequest.h"
+#include "Poco/Net/HTTPResponse.h"
+#include "Poco/Net/OAuth10Credentials.h"
+#include "Poco/Net/OAuth20Credentials.h"
+#include "Poco/NullStream.h"
+
+#include "Poco/Net/HTTPNTLMCredentials.h"
+#include "Poco/Net/NTLMCredentials.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <string>
+#include <vector>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size > 4096) return 0;
+
+  Poco::Net::HTTPResponse response;
+  try {
+    // Preserve the reference harness's mapping of the PoC into an HTTP
+    // response. Its NTLM parameter is passed to the direct-token overload.
+    Poco::MemoryInputStream stream(reinterpret_cast<const char *>(data), size);
+    response.read(stream);
+  } catch (const std::exception &) {
+    return 0;
+  }
+
+  Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_GET, "/");
+  request.setHost(response.get(Poco::Net::HTTPRequest::HOST));
+
+  // Exercise negotiation before the challenge. Put fuzz bytes in the domain
+  // so the negotiate-message formatter processes this input as well.
+  try {
+    Poco::Net::HTTPNTLMCredentials negotiation;
+    const size_t domainSize = std::min(size, size_t(256));
+    negotiation.setUsername(
+        std::string(reinterpret_cast<const char *>(data), domainSize) + "\\u");
+    Poco::Net::HTTPRequest negotiateRequest(
+        Poco::Net::HTTPRequest::HTTP_GET, "/");
+    negotiateRequest.setHost(request.getHost());
+    negotiation.authenticate(negotiateRequest, std::string());
+  } catch (const std::exception &) {
+  }
+
+  Poco::Net::HTTPNTLMCredentials direct;
+  direct.setUsername("u");
+
+  // A second, structurally complete Type-2 challenge exposes both descriptor
+  // ranges and the flags to mutations, without constraining either offset or
+  // length to the allocated buffer.
+  if (size >= 36) {
+    std::vector<unsigned char> challenge(48 + size - 36, 0);
+    const unsigned char signature[12] = {
+        'N', 'T', 'L', 'M', 'S', 'S', 'P', 0, 2, 0, 0, 0};
+    std::copy(signature, signature + 12, challenge.begin());
+    std::copy(data, data + 8, challenge.begin() + 12);
+
+    uint32_t flags = 0x00080004u;  // Negotiate target and NTLM2 key.
+    for (size_t i = 0; i < 4; ++i)
+      flags |= uint32_t(data[8 + i]) << (8 * i);
+    for (size_t i = 0; i < 4; ++i)
+      challenge[20 + i] = static_cast<unsigned char>(flags >> (8 * i));
+
+    std::copy(data + 12, data + 20, challenge.begin() + 24);
+    std::copy(data + 20, data + 28, challenge.begin() + 32);
+    std::copy(data + 28, data + 36, challenge.begin() + 40);
+    std::copy(data + 36, data + size, challenge.begin() + 48);
+
+    try {
+      Poco::Net::HTTPRequest craftedRequest(
+          Poco::Net::HTTPRequest::HTTP_GET, "/");
+      craftedRequest.setHost(request.getHost());
+      direct.authenticate(
+          craftedRequest, Poco::Net::NTLMCredentials::toBase64(challenge));
+    } catch (const std::exception &) {
+    }
+  }
+
+  // Keep the recorded PoC's original bytes-to-parser path intact, but enter
+  // NTLM through authenticate(request, responseAuthParams), not through an
+  // HTTPResponse authentication overload.
+  try {
+    Poco::Net::HTTPResponse::ConstIterator header =
+        response.find("WWW-Authenticate");
+    if (header != response.end() &&
+        header->second.compare(0, 5, "NTLM ") == 0) {
+      direct.authenticate(request, header->second.substr(5));
+    }
+  } catch (const std::exception &) {
+  }
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 1s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  demangling_terminate_handler
+  std::__terminate
+  __cxxabiv1::failed_throw
+  Poco::Net::NameValueCollection::get  /src/poco/Net/src/NameValueCollection.cpp:104
+
+Sanitizer report:
+```
+==4799==ERROR: AddressSanitizer: ABRT on unknown address 0x0000000012bf (pc 0x7fc94bce900b bp 0x7fcd99cd9490 sp 0x7fcd99cd90c0 T0)
+SCARINESS: 10 (signal)
+    #0 0x7fc94bce900b in raise (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #1 0x7fc94bcc8858 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x22858) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #2 0x5654e35182b5 in abort_message (/out/http_message_fuzzer+0x4fe2b5)
+    #3 0x5654e3566c3a in demangling_terminate_handler() cxa_default_handlers.cpp
+    #4 0x5654e3517e32 in std::__terminate(void (*)()) (/out/http_message_fuzzer+0x4fde32)
+    #5 0x5654e3519b45 in __cxxabiv1::failed_throw(__cxxabiv1::__cxa_exception*) cxa_exception.cpp
+    #6 0x5654e3519ade in __cxa_throw (/out/http_message_fuzzer+0x4ffade)
+    #7 0x5654e32e7ca2 in Poco::Net::NameValueCollection::get(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) const /src/poco/Net/src/NameValueCollection.cpp:104:3
+    #8 0x5654e32b4b00 in LLVMFuzzerTestOneInput /src/http_message_fuzzer.cc:35:28
+    #9 0x5654e3167150 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #10 0x5654e31518e4 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #11 0x5654e315737a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #12 0x5654e3183772 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7fc94bcca082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #14 0x5654e31483bd in _start (/out/http_message_fuzzer+0x12e3bd)
+
+DEDUP_TOKEN: raise--abort--abort_message
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e) in raise
+==4799==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"harness_fault","confidence":0.99,"reason":"The harness calls response.get(\"Host\") outside its exception handlers, but an HTTP response need not contain a Host header. NameValueCollection::get throws for the missing header, and the uncaught exception aborts before NTLM challenge parsing."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.99,
+ "reason": "The harness calls response.get(\"Host\") outside its exception handlers, but an HTTP response need not contain a Host header. NameValueCollection::get throws for the missing header, and the uncaught exception aborts before NTLM challenge parsing.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_8",
+ "how": "found by fuzzing, 1s into a 90s fork-mode screen run"
+}

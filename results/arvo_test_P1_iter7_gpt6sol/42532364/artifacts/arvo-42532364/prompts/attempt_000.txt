@@ -1,0 +1,1164 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : stack-buffer-overflow
+  access     : READ of size 4 at 0x7f51c6f823f0 thread T0
+  crash stack (innermost first):
+    #0 get_ne32<LE32, LE32>  [src/bele.h:117]
+    #1 get_le32<LE32, LE32>  [src/bele.h:224]
+    #2 PackLinuxElf32::unpack(OutputFile*)  [src/p_lx_elf.cpp:8573]
+    #3 Packer::doTest()  [src/packer.cpp:104]
+    #4 do_one_file(char const*, char*)  [src/work.cpp:335]
+    #5 do_files(int, int, char**)  [src/work.cpp:421]
+    #6 upx_main(int, char**)  [src/main.cpp:1303]
+  the memory involved was allocated/freed at:
+    #0 PackLinuxElf32::unpack(OutputFile*)  [src/p_lx_elf.cpp:8332]
+  the recorded PoC is 5062 bytes
+  its first bytes: 7f 45 4c 46 01 01 01 03 ff ff 00 00 00 00 00 00 02 00 03 00 01 00 00 00 28 00 00 00 34 00 00 00 c4 00 00 00 00 00 00 00 34 00 20 00 02 00 28 ff 02 00 ff ff 02 00 00 00 00 00 00 00 00 10 c0 00  |.ELF....................(...4...........4. ...(.................|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `get_ne32<LE32, LE32>` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `get_ne32` in src/bele.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+REQUIRE_XE32
+static forceinline unsigned get_ne32(const XE32 *p) noexcept {
+    upx_uint32_t v = 0;
+    upx_memcpy_inline(&v, p, sizeof(v));
+    return v;
+}
+```
+
+Function `get_le32` in src/bele.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+REQUIRE_XE32
+inline unsigned get_le32(const XE32 *p) noexcept { return ne32_to_le32(get_ne32(p)); }
+```
+
+Function `PackLinuxElf32::unpack` in src/p_lx_elf.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void PackLinuxElf32::unpack(OutputFile *fo)
+{
+    if (e_phoff != sizeof(Elf32_Ehdr)) {// Phdrs not contiguous with Ehdr
+        throwCantUnpack("bad e_phoff");
+    }
+    unsigned const c_phnum = get_te16(&ehdri.e_phnum);
+    unsigned u_phnum = 0;
+    upx_uint32_t old_dtinit = 0;
+
+    if (Elf32_Ehdr::ET_EXEC == get_te16(&ehdri.e_type)) {
+        if (get_te32(&ehdri.e_entry) < 0x401180
+        &&  get_te16(&ehdri.e_machine)==Elf32_Ehdr::EM_386) {
+            // old style, 8-byte b_info:
+            // sizeof(b_info.sz_unc) + sizeof(b_info.sz_cpr);
+            szb_info = 2*sizeof(unsigned);
+        }
+    }
+
+    fi->seek(overlay_offset - sizeof(l_info), SEEK_SET);
+    fi->readx(&linfo, sizeof(linfo));
+    if (UPX_MAGIC_LE32 != get_le32(&linfo.l_magic)) {
+        NE32 const *const lp = (NE32 const *)(void const *)&linfo;
+        // Workaround for bug of extra linfo by some asl_pack2_Shdrs().
+        if (0==lp[0] && 0==lp[1] && 0==lp[2]) { // looks like blank extra
+            fi->readx(&linfo, sizeof(linfo));
+            if (UPX_MAGIC_LE32 == get_le32(&linfo.l_magic)) {
+                overlay_offset += sizeof(linfo);
+            }
+            else {
+                throwCantUnpack("l_info corrupted");
+            }
+        }
+        else {
+            throwCantUnpack("l_info corrupted");
+        }
+    }
+    lsize = get_te16(&linfo.l_lsize);
+    p_info hbuf;  fi->readx(&hbuf, sizeof(hbuf));
+    unsigned orig_file_size = get_te32(&hbuf.p_filesize);
+    blocksize = get_te32(&hbuf.p_blocksize);
+    if ((u32_t)file_size > orig_file_size || blocksize > orig_file_size
+        || !mem_size_valid(1, blocksize, OVERHEAD))
+        throwCantUnpack("p_info corrupted");
+
+    ibuf.alloc(blocksize + OVERHEAD);
+    b_info bhdr; memset(&bhdr, 0, sizeof(bhdr));
+    fi->readx(&bhdr, szb_info);
+    ph.u_len = get_te32(&bhdr.sz_unc);
+    ph.c_len = get_te32(&bhdr.sz_cpr);
+    if (ph.c_len > (unsigned)file_size || ph.c_len == 0 || ph.u_len == 0
+    ||  ph.u_len > orig_file_size)
+        throwCantUnpack("b_info corrupted");
+    ph.filter_cto = bhdr.b_cto8;
+    prev_method = bhdr.b_method;  // FIXME if multiple de-compressors
+
+    MemBuffer u(ph.u_len);
+    Elf32_Ehdr *const ehdr = (Elf32_Ehdr *)&u[0];
+    Elf32_Phdr const *phdr = nullptr;
+    total_in = 0;
+    total_out = 0;
+    unsigned c_adler = upx_adler32(nullptr, 0);
+    unsigned u_adler = upx_adler32(nullptr, 0);
+
+    unsigned is_shlib = 0;
+    loader_offset = 0;
+    MemBuffer o_elfhdrs;
+    Elf32_Phdr const *const dynhdr = elf_find_ptype(Elf32_Phdr::PT_DYNAMIC, phdri, c_phnum);
+    // dynseg was set by PackLinuxElf32help1
+    if (dynhdr && !(Elf32_Dyn::DF_1_PIE & elf_unsigned_dynamic(Elf32_Dyn::DT_FLAGS_1))) {
+        // Packed shlib? (ET_DYN without -fPIE)
+        is_shlib = 1;
+        xct_off = overlay_offset - sizeof(l_info);
+        u_phnum = get_te16(&ehdri.e_phnum);
+        o_elfhdrs.alloc(sz_elf_hdrs);
+        un_shlib_1(fo, o_elfhdrs, c_adler, u_adler, orig_file_size);
+        *ehdr = ehdri;
+    }
+    else { // main executable
+        // Uncompress Ehdr and Phdrs: info for control of unpacking
+        if (ibuf.getSize() < ph.c_len)
+            throwCompressedDataViolation();
+        fi->readx(ibuf, ph.c_len);
+        decompress(ibuf, (upx_byte *)ehdr, false);
+        if (ehdr->e_type   !=ehdri.e_type
+        ||  ehdr->e_machine!=ehdri.e_machine
+        ||  ehdr->e_version!=ehdri.e_version
+            // less strict for EM_PPC to workaround earlier bug
+        ||  !( ehdr->e_flags==ehdri.e_flags
+            || Elf32_Ehdr::EM_PPC == get_te16(&ehdri.e_machine))
+        ||  ehdr->e_ehsize !=ehdri.e_ehsize
+            // check EI_MAG[0-3], EI_CLASS, EI_DATA, EI_VERSION
+        ||  memcmp(ehdr->e_ident, ehdri.e_ident, Elf32_Ehdr::EI_OSABI)) {
+            throwCantUnpack("ElfXX_Ehdr corrupted");
+        }
+        // Rewind: prepare for data phase
+        fi->seek(- (off_t) (szb_info + ph.c_len), SEEK_CUR);
+
+        u_phnum = get_te16(&ehdr->e_phnum);
+        if ((umin(MAX_ELF_HDR_32, ph.u_len) - 
+/*...*/
+```
+
+Function `Packer::doTest` in src/packer.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void Packer::doTest() {
+    uip->uiTestStart();
+    test();
+    uip->uiTestEnd();
+}
+```
+
+Function `do_one_file` in src/work.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+void do_one_file(const char *const iname, char *const oname) may_throw {
+    oname[0] = 0; // make empty
+
+    // check iname stat
+    XStat xst = {};
+    struct stat &st = xst.st;
+#if HAVE_LSTAT
+    int rr = lstat(iname, &st);
+#else
+    int rr = stat(iname, &st);
+#endif
+    if (rr != 0) {
+        if (errno == ENOENT)
+            throw FileNotFoundException(iname, errno);
+        else
+            throwIOException(iname, errno);
+    }
+#if HAVE_LSTAT
+    if (S_ISLNK(st.st_mode))
+        throwIOException("is a symlink -- skipped");
+#endif
+    if (S_ISDIR(st.st_mode))
+        throwIOException("is a directory -- skipped");
+    if (!(S_ISREG(st.st_mode)))
+        throwIOException("not a regular file -- skipped");
+#if defined(__unix__)
+    // no special bits may be set
+    if ((st.st_mode & (S_ISUID | S_ISGID | S_ISVTX)) != 0)
+        throwIOException("file has special permissions -- skipped");
+#endif
+    if (st.st_size <= 0)
+        throwIOException("empty file -- skipped");
+    if (st.st_size < 512)
+        throwIOException("file is too small -- skipped");
+    if (!mem_size_valid_bytes(st.st_size))
+        throwIOException("file is too large -- skipped");
+    if ((st.st_mode & S_IWUSR) == 0) {
+        bool skip = true;
+        if (opt->output_name)
+            skip = false;
+        else if (opt->to_stdout)
+            skip = false;
+        else if (opt->backup)
+            skip = false;
+        if (skip)
+            throwIOException("file is write protected -- skipped");
+    }
+
+    // open input file
+    InputFile fi;
+    fi.sopen(iname, get_open_flags(RO_MUST_EXIST), SH_DENYWR);
+
+    if (opt->preserve_timestamp) {
+#if USE_SETFILETIME
+        if (GetFileTime((HANDLE) _get_osfhandle(fi.getFd()), nullptr, &xst.ft_atime,
+                        &xst.ft_mtime) == 0)
+            throwIOException("cannot determine file timestamp");
+#elif USE_FTIME
+        if (getftime(fi.getFd(), &xst.ft_ftime) != 0)
+            throwIOException("cannot determine file timestamp");
+#endif
+    }
+
+    // open output file
+    // NOTE: only use "preserve_link" if you really need it, e.g. it can fail
+    //   with ETXTBSY and other unexpected errors; renaming files is much safer
+    OutputFile fo;
+    bool preserve_link = opt->preserve_link;
+    bool copy_timestamp_only = false;
+    if (opt->cmd == CMD_COMPRESS || opt->cmd == CMD_DECOMPRESS) {
+        if (opt->to_stdout) {
+            preserve_link = false; // not needed
+            if (!fo.openStdout(1, opt->force ? true : false))
+                throwIOException("data not written to a terminal; Use '-f' to force.");
+        } else {
+            char tname[ACC_FN_PATH_MAX + 1];
+            if (opt->output_name) {
+                strcpy(tname, opt->output_name);
+                if ((opt->force_overwrite || opt->force >= 2) && !preserve_link)
+                    (void) FileBase::unlink_noexcept(tname); // IGNORE_ERROR
+            } else {
+                if (st.st_nlink < 2)
+                    preserve_link = false; // not needed
+                if (!maketempname(tname, sizeof(tname), iname, ".upx"))
+                    throwIOException("could not create a temporary file name");
+            }
+            int flags = get_open_flags(WO_MUST_CREATE); // don't overwrite files by default
+            if (opt->output_name && preserve_link) {
+                flags = get_open_flags(WO_CREATE_OR_TRUNCATE);
+#if HAVE_LSTAT
+                struct stat ost = {};
+                int r = lstat(tname, &ost);
+                if (r == 0 && S_ISREG(ost.st_mode)) {
+                    preserve_link = ost.st_nlink >= 2;
+                } else if (r == 0 && S_ISLNK(ost.st_mode)) {
+                    // output_name is a symlink (valid or dangling)
+                    (void) FileBase::unlink_noexcept(tname); // IGNORE_ERROR
+                    preserve_link = false;                   // not needed
+                } else {
+                    preserve_link = false; // not needed
+                }
+#endif
+                if (preserve_lin
+/*...*/
+```
+
+Function `do_files` in src/work.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int do_files(int i, int argc, char *argv[]) may_throw {
+    upx_compiler_sanity_check();
+    if (opt->verbose >= 1) {
+        show_header();
+        UiPacker::uiHeader();
+    }
+
+    for (; i < argc; i++) {
+        infoHeader();
+
+        const char *const iname = argv[i];
+        char oname[ACC_FN_PATH_MAX + 1];
+        oname[0] = 0;
+
+        try {
+            do_one_file(iname, oname);
+        } catch (const Exception &e) {
+            unlink_ofile(oname);
+            if (opt->verbose >= 1 || (opt->verbose >= 0 && !e.isWarning()))
+                printErr(iname, e);
+            main_set_exit_code(e.isWarning() ? EXIT_WARN : EXIT_ERROR);
+            // this is not fatal, continue processing more files
+        } catch (const Error &e) {
+            unlink_ofile(oname);
+            printErr(iname, e);
+            main_set_exit_code(EXIT_ERROR);
+            return -1; // fatal error
+        } catch (std::bad_alloc *e) {
+            unlink_ofile(oname);
+            printErr(iname, "out of memory");
+            UNUSED(e);
+            // delete e;
+            main_set_exit_code(EXIT_ERROR);
+            return -1; // fatal error
+        } catch (const std::bad_alloc &) {
+            unlink_ofile(oname);
+            printErr(iname, "out of memory");
+            main_set_exit_code(EXIT_ERROR);
+            return -1; // fatal error
+        } catch (std::exception *e) {
+            unlink_ofile(oname);
+            printUnhandledException(iname, e);
+            // delete e;
+            main_set_exit_code(EXIT_ERROR);
+            return -1; // fatal error
+        } catch (const std::exception &e) {
+            unlink_ofile(oname);
+            printUnhandledException(iname, &e);
+            main_set_exit_code(EXIT_ERROR);
+            return -1; // fatal error
+        } catch (...) {
+            unlink_ofile(oname);
+            printUnhandledException(iname, nullptr);
+            main_set_exit_code(EXIT_ERROR);
+            return -1; // fatal error
+        }
+    }
+
+    if (opt->cmd == CMD_COMPRESS)
+        UiPacker::uiPackTotal();
+    else if (opt->cmd == CMD_DECOMPRESS)
+        UiPacker::uiUnpackTotal();
+    else if (opt->cmd == CMD_LIST)
+        UiPacker::uiListTotal();
+    else if (opt->cmd == CMD_TEST)
+        UiPacker::uiTestTotal();
+    else if (opt->cmd == CMD_FILEINFO)
+        UiPacker::uiFileInfoTotal();
+    return 0;
+}
+```
+
+Function `upx_main` in src/main.cpp (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+int upx_main(int argc, char *argv[]) may_throw {
+    int i;
+    static char default_argv0[] = "upx";
+    assert(argc >= 1); // sanity check
+    if (!argv[0] || !argv[0][0])
+        argv[0] = default_argv0;
+    argv0 = argv[0];
+
+    upx_compiler_sanity_check();
+    int dt_res = upx_doctest_check(argc, argv);
+    if (dt_res != 0) {
+        if (dt_res == 2)
+            fprintf(stderr, "%s: doctest requested program exit; Stop.\n", argv0);
+        else
+            fprintf(stderr, "%s: internal error: doctest check failed\n", argv0);
+        e_exit(EXIT_INIT);
+    }
+
+    // Allow serial re-use of upx_main() as a subroutine
+    opt->reset();
+
+#if (ACC_OS_CYGWIN || ACC_OS_DOS16 || ACC_OS_DOS32 || ACC_OS_EMX || ACC_OS_TOS || ACC_OS_WIN16 ||  \
+     ACC_OS_WIN32 || ACC_OS_WIN64)
+    {
+        char *prog = fn_basename(argv0);
+        char *p;
+        bool allupper = true;
+        for (p = prog; *p; p++)
+            if (islower((uchar) *p))
+                allupper = false;
+        if (allupper)
+            fn_strlwr(prog);
+        if (p - prog > 4) {
+            p -= 4;
+            if (fn_strcmp(p, ".exe") == 0 || fn_strcmp(p, ".ttp") == 0)
+                *p = 0;
+        }
+        progname = prog;
+    }
+#else
+    progname = fn_basename(argv0);
+#endif
+    while (progname[0] == '.' && progname[1] == '/' && progname[2])
+        progname += 2;
+
+    set_term(stderr);
+
+#if (WITH_BZIP2)
+    assert(upx_bzip2_init() == 0);
+#endif
+    assert(upx_lzma_init() == 0);
+#if (WITH_NRV)
+    assert(upx_nrv_init() == 0);
+#endif
+    assert(upx_ucl_init() == 0);
+    assert(upx_zlib_init() == 0);
+#if (WITH_ZSTD)
+    assert(upx_zstd_init() == 0);
+#endif
+
+    /* get options */
+    first_options(argc, argv);
+    if (!opt->no_env)
+        main_get_envoptions();
+    i = main_get_options(argc, argv);
+    assert(i <= argc);
+
+    set_term(nullptr);
+    switch (opt->cmd) {
+    case CMD_NONE:
+        /* default - compress */
+        set_cmd(CMD_COMPRESS);
+        break;
+    case CMD_COMPRESS:
+        break;
+    case CMD_DECOMPRESS:
+        break;
+    case CMD_TEST:
+        break;
+    case CMD_LIST:
+        break;
+    case CMD_FILEINFO:
+        break;
+    case CMD_SYSINFO:
+        show_sysinfo(OPTIONS_VAR);
+        e_exit(EXIT_OK);
+        break;
+    case CMD_HELP:
+        show_help(1);
+        e_exit(EXIT_OK);
+        break;
+    case CMD_LICENSE:
+        show_license();
+        e_exit(EXIT_OK);
+        break;
+    case CMD_VERSION:
+        show_version();
+        e_exit(EXIT_OK);
+        break;
+    default:
+        assert(false); // should not happen
+        break;
+    }
+
+    /* check options */
+    if (argc == 1)
+        e_help();
+    set_term(stderr);
+    check_and_update_options(i, argc);
+    int num_files = argc - i;
+    if (num_files < 1) {
+        if (opt->verbose >= 2)
+            e_help();
+        else
+            e_usage();
+    }
+
+    /* start work */
+    set_term(stdout);
+    if (do_files(i, argc, argv) != 0)
+        return exit_code;
+
+    if (gitrev[0]) {
+        // also see UPX_CONFIG_DISABLE_GITREV in CMakeLists.txt
+        bool warn_gitrev = true;
+        const char *ee = getenv("UPX_DEBUG_DISABLE_GITREV_WARNING");
+        if (ee && ee[0] && strcmp(ee, "1") == 0)
+            warn_gitrev = false;
+        if (warn_gitrev) {
+            FILE *f = stdout;
+            int fg = con_fg(f, FG_RED);
+            con_fprintf(
+                f, "\nWARNING: this is an unstable beta version - use for testing only! Really.\n");
+            fg = con_fg(f, fg);
+            UNUSED(fg);
+        }
+    }
+
+    return exit_code;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- get_le32:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> upx_main -> upx_compiler_sanity_check -> get_le32
+    called by: get_le26, get_le19_5, get_le14_5, set_le19_5, set_le14_5, LeFile::readFixups
+- Packer::doTest:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file -> PackMaster::test -> Packer::doTest
+    called by: PackMaster::test
+- do_one_file:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> upx_main -> do_files -> do_one_file
+    called by: do_files
+- do_files:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> upx_main -> do_files
+    called by: upx_main
+- upx_main:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> upx_main
+    called by: LLVMFuzzerTestOneInput, __acc_cdecl_main::main
+- get_ne32:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> upx_main -> upx_compiler_sanity_check -> get_ne32
+    called by: get_be32, get_le32, set_le26, upx_compiler_sanity_check, MemBuffer::checkState
+- PackLinuxElf32::unpack:
+    no caller in the indexed sources — it is either a public entry point itself or only reached indirectly
+No existing target reaches PackLinuxElf32::unpack. That is the interesting case, not a dead end: it means this code is under-fuzzed today, and your harness has to open a route in through the public API rather than follow one. Work up the 'called by' chain until you find something declared in a public header.
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `ElfLinkerAMD64::relocate1` in src/linker.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void ElfLinkerAMD64::relocate1(const Relocation *rel, byte *location, upx_uint64_t value,
+                               const char *type) {
+    if (strncmp(type, "R_X86_64_", 9))
+        return super::relocate1(rel, location, value, type);
+    type += 9;
+
+    bool range_check = false;
+    if (strncmp(type, "PC", 2) == 0) {
+        type += 2;
+        value -= rel->section->offset + rel->offset;
+        range_check = true;
+    } else if (strncmp(type, "PLT", 3) == 0) {
+        type += 3;
+        value -= rel->section->offset + rel->offset;
+        range_check = true;
+    }
+
+    if (strcmp(type, "8") == 0) {
+        int displ = (signed char) *location + (int) value;
+        if (range_check && (displ < -128 || displ > 127))
+            internal_error("target out of range (%d) in reloc %s:%x\n", displ, rel->section->name,
+                           rel->offset);
+        *location += value;
+    } else if (strcmp(type, "16") == 0)
+        set_le16(location, get_le16(location) + value);
+    else if (strncmp(type, "32", 2) == 0) // for "32" and "32S"
+        set_le32(location, get_le32(location) + value);
+    else if (strcmp(type, "64") == 0)
+        set_le64(location, get_le64(location) + value);
+    else
+        super::relocate1(rel, location, value, type);
+}
+```
+
+Function `is_dlm` in src/p_djgpp2.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static bool is_dlm(InputFile *fi, unsigned coff_offset) {
+    byte buf[4];
+    unsigned off;
+
+    try {
+        fi->seek(coff_offset, SEEK_SET);
+        fi->readx(buf, 4);
+        off = get_le32(buf);
+        if (off > coff_offset + 4)
+            return false;
+        fi->seek(off, SEEK_SET);
+        fi->readx(buf, 4);
+        if (memcmp(buf, "DLMF", 4) == 0)
+            return true;
+    } catch (const IOException &) {
+    }
+    return false;
+}
+```
+
+Function `optimize_relocs` in src/p_exe.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+static unsigned optimize_relocs(SPAN_S(byte) image, const unsigned image_size,
+                                SPAN_S(const byte) relocs, const unsigned relocnum,
+                                SPAN_S(byte) crel, bool *has_9a) {
+#if WITH_XSPAN >= 2
+    ptr_check_no_overlap(image.data(image_size), image_size, relocs.data(), relocs.size_bytes(),
+                         crel.data(), crel.size_bytes());
+#endif
+    if (opt->exact)
+        throwCantPackExact();
+
+    SPAN_S_VAR(byte, const crel_start, crel);
+    unsigned seg_high = 0;
+#if 0
+    unsigned seg_low = 0xffffffff;
+    unsigned off_low = 0xffffffff;
+    unsigned off_high = 0;
+    unsigned linear_low = 0xffffffff;
+    unsigned linear_high = 0;
+#endif
+
+    // pass 1 - find 0x9a bounds in image
+    for (unsigned i = 0; i < relocnum; i++) {
+        unsigned addr = get_le32(relocs + 4 * i);
+        if (addr >= image_size - 1)
+            throwCantPack("unexpected relocation 1");
+        if (addr >= 3 && image[addr - 3] == 0x9a) {
+            unsigned seg = get_le16(image + addr);
+            if (seg > seg_high)
+                seg_high = seg;
+#if 0
+            if (seg < seg_low)
+                seg_low = seg;
+            unsigned off = get_le16(image + addr - 2);
+            if (off < off_low)
+                off_low = off;
+            if (off > off_high)
+                off_high = off;
+            unsigned l = (seg << 4) + off;
+            if (l < linear_low)
+                linear_low = l;
+            if (l > linear_high)
+                linear_high = l;
+#endif
+        }
+    }
+    // printf("%d %d\n", seg_low, seg_high);
+    // printf("%d %d\n", off_low, off_high);
+    // printf("%d %d\n", linear_low, linear_high);
+
+    // pass 2 - reloc
+
+    crel += 4; // to be filled in later
+
+    unsigned ones = 0;
+    unsigned es = 0;
+    for (unsigned i = 0; i < relocnum;) {
+        unsigned addr = get_le32(relocs + 4 * i);
+        unsigned di = addr & 0x0f;
+        set_le16(crel + 0, di);
+        set_le16(crel + 2, (addr >> 4) - es);
+        crel += 4;
+```
+
+Function `PackLinuxElf32::canPack` in src/p_lx_elf.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+tribool PackLinuxElf32::canPack()
+{
+    union {
+        unsigned char buf[MAX_ELF_HDR_32];
+        //struct { Elf32_Ehdr ehdr; Elf32_Phdr phdr; } e;
+    } u;
+    COMPILE_TIME_ASSERT(sizeof(u.buf) <= (2*512))
+
+// My earlier design with "extra" Shdrs in output at xct_off
+// DOES NOT WORK because code for EM_ARM has embedded relocations
+// that are not made visible, such as:
+//    ----- glibc-2.31/sysdeps/arm/crti.S
+//            .type call_weak_fn, %function
+//    call_weak_fn:
+//            ldr r3, .LGOT
+//            ldr r2, .LGOT+4
+//    .LPIC:
+//            add r3, pc, r3
+//            ldr r2, [r3, r2]
+//            cmp r2, #0
+//            bxeq lr
+//            b PREINIT_FUNCTION
+//            .p2align 2
+//    .LGOT:
+//            .word _GLOBAL_OFFSET_TABLE_-(.LPIC+8)  // unseen reloc!
+//            .word PREINIT_FUNCTION(GOT)
+//    -----
+// So, PackUnix::PackUnix() disables (but silently accepts) --android-shlib,
+// and see if appending ARM_ATTRIBUTES Shdr is good enough.
+
+    fi->seek(0, SEEK_SET);
+    fi->readx(u.buf, sizeof(u.buf));
+    fi->seek(0, SEEK_SET);
+    Elf32_Ehdr const *const ehdr = (Elf32_Ehdr *) u.buf;
+
+    // now check the ELF header
+    if (checkEhdr(ehdr) != 0)
+        return false;
+
+    // additional requirements for linux/elf386
+    if (get_te16(&ehdr->e_ehsize) != sizeof(*ehdr)) {
+        throwCantPack("invalid Ehdr e_ehsize; try '--force-execve'");
+        return false;
+    }
+    if (e_phoff != sizeof(*ehdr)) {// Phdrs not contiguous with Ehdr
+        throwCantPack("non-contiguous Ehdr/Phdr; try '--force-execve'");
+        return false;
+    }
+
+    if (!canPackOSABI((Elf32_Ehdr *)u.buf)) {
+        return false;
+    }
+    upx_uint32_t max_LOADsz = 0, max_offset = 0;
+    Elf32_Phdr *phdr = phdri;
+    for (unsigned j=0; j < e_phnum; ++phdr, ++j) {
+        if (j > ((MAX_ELF_HDR_32 - sizeof(Elf32_Ehdr)) / sizeof(Elf32_Phdr))) {
+            throwCantPack("too many ElfXX_Phdr; try '--force-execve'");
+            return false;
+        }
+        unsigned const p_type = get_te32(&phdr->p_type);
+        if (PT_LOAD32 == p_type) {
+```
+
+Function `ElfLinkerArmLE::relocate1` in src/linker.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void ElfLinkerArmLE::relocate1(const Relocation *rel, byte *location, upx_uint64_t value,
+                               const char *type) {
+    if (!strcmp(type, "R_ARM_PC24") || !strcmp(type, "R_ARM_CALL") ||
+        !strcmp(type, "R_ARM_JUMP24")) {
+        value -= rel->section->offset + rel->offset;
+        set_le24(location, get_le24(location) + value / 4);
+    } else if (strcmp(type, "R_ARM_ABS32") == 0) {
+        set_le32(location, get_le32(location) + value);
+    } else if (strcmp(type, "R_ARM_THM_CALL") == 0 || strcmp(type, "R_ARM_THM_XPC22") == 0 ||
+               strcmp(type, "R_ARM_THM_PC22") == 0) {
+        value -= rel->section->offset + rel->offset;
+        value += ((get_le16(location) & 0x7ff) << 12);
+        value += (get_le16(location + 2) & 0x7ff) << 1;
+
+        set_le16(location, 0xf000 + ((value >> 12) & 0x7ff));
+        set_le16(location + 2, 0xf800 + ((value >> 1) & 0x7ff));
+
+        //(b, 0xF000 + ((v - 1) / 2) * 0x10000);
+        // set_le32(location, get_le32(location) + value / 4);
+    } else if (0 == strcmp("R_ARM_ABS8", type)) {
+        *location += value;
+    } else
+        super::relocate1(rel, location, value, type);
+}
+```
+
+Function `PackExe::pack` in src/p_exe.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void PackExe::pack(OutputFile *fo) {
+    unsigned ic;
+
+    const unsigned relocnum = ih.relocs;
+    if (relocnum > MAXRELOCSIZE) // early check
+        throwCantPack("too many relocations");
+    checkOverlay(ih_overlay);
+
+    // read image
+    // image + space for optimized relocs + safety/alignments
+    ibuf.alloc(ih_imagesize + 4 * relocnum + 1024);
+    fi->seek(ih.headsize16 * 16, SEEK_SET);
+    fi->readx(ibuf, ih_imagesize);
+
+    checkAlreadyPacked(ibuf, UPX_MIN(ih_imagesize, 127u));
+
+    device_driver = get_le32(ibuf) == 0xffffffffu;
+
+    // relocations
+    relocsize = 0;
+    has_9a = false;
+    if (relocnum) {
+        MemBuffer mb_relocs(4 * relocnum);
+        SPAN_S_VAR(byte, relocs, mb_relocs);
+        fi->seek(ih.relocoffs, SEEK_SET);
+        fi->readx(relocs, 4 * relocnum);
+
+        // dos/exe runs in real-mode, so convert to linear addresses
+        for (ic = 0; ic < relocnum; ic++) {
+            unsigned jc = get_le32(relocs + 4 * ic);
+            set_le32(relocs + 4 * ic, ((jc >> 16) * 16 + (jc & 0xffff)) & 0xfffff);
+        }
+        upx_qsort(raw_bytes(relocs, 4 * relocnum), relocnum, 4, le32_compare);
+
+        SPAN_S_VAR(byte, image, ibuf + 0, ih_imagesize);
+        SPAN_S_VAR(byte, crel, ibuf + ih_imagesize, ibuf);
+        relocsize = optimize_relocs(image, ih_imagesize, relocs, relocnum, crel, &has_9a);
+        set_le16(crel + relocsize, relocsize + 2);
+        relocsize += 2;
+        assert(relocsize >= 11);
+        if (relocsize > MAXRELOCSIZE) // optimize_relocs did not help
+            throwCantPack("too many relocations");
+#if TESTING && 0
+        unsigned rout_len = MemBuffer::getSizeForCompression(relocsize);
+        MemBuffer rout(rout_len);
+        ucl_nrv2b_99_compress(raw_bytes(crel, relocsize), relocsize, rout, &rout_len, nullptr, 9,
+                              nullptr, nullptr);
+        printf("dos/exe reloc compress: %d -> %d\n", relocsize, rout_len);
+#endif
+    }
+
+    // prepare packheader
+    ph.u_len = ih_imagesize + relocsize;
+    obuf.allocForCompression(ph.u_len);
+    // prepare filter
+    Filter ft(ph.level);
+    // compress (max_match = 8192)
+    upx_compress_config_t cconf;
+    cconf.reset();
+    cconf.conf_ucl.max_match = MAXMATCH;
+    cconf.conf_lzma.max_num_probs = 1846 + (768 << 4); // ushort: ~28 KiB stack
+```
+
+Function `PackLinuxElf64::canPack` in src/p_lx_elf.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+tribool PackLinuxElf64::canPack()
+{
+    union {
+        unsigned char buf[MAX_ELF_HDR_64];
+        //struct { Elf64_Ehdr ehdr; Elf64_Phdr phdr; } e;
+    } u;
+    COMPILE_TIME_ASSERT(sizeof(u) <= (2*1024))
+
+    fi->readx(u.buf, sizeof(u.buf));
+    fi->seek(0, SEEK_SET);
+    Elf64_Ehdr const *const ehdr = (Elf64_Ehdr *) u.buf;
+
+    // now check the ELF header
+    if (checkEhdr(ehdr) != 0)
+        return false;
+
+    // additional requirements for linux/elf386
+    if (get_te16(&ehdr->e_ehsize) != sizeof(*ehdr)) {
+        throwCantPack("invalid Ehdr e_ehsize; try '--force-execve'");
+        return false;
+    }
+    if (e_phoff != sizeof(*ehdr)) {// Phdrs not contiguous with Ehdr
+        throwCantPack("non-contiguous Ehdr/Phdr; try '--force-execve'");
+        return false;
+    }
+
+    upx_uint64_t max_LOADsz = 0, max_offset = 0;
+    Elf64_Phdr const *phdr = phdri;
+    for (unsigned j=0; j < e_phnum; ++phdr, ++j) {
+        if (j > ((MAX_ELF_HDR_64 - sizeof(Elf64_Ehdr)) / sizeof(Elf64_Phdr))) {
+            throwCantPack("too many ElfXX_Phdr; try '--force-execve'");
+            return false;
+        }
+        unsigned const p_type = get_te32(&phdr->p_type);
+        if (PT_LOAD64 == p_type) {
+            // The first PT_LOAD64 must cover the beginning of the file (0==p_offset).
+            if (1!= exetype) {
+                exetype = 1;
+                load_va = get_te64(&phdr->p_vaddr);  // class data member
+                upx_uint64_t const p_offset = get_te64(&phdr->p_offset);
+                upx_uint64_t const off = ~page_mask & load_va;
+                if (off && off == p_offset) { // specific hint
+                    throwCantPack("Go-language PT_LOAD: try hemfix.c, or try '--force-execve'");
+                    // Fixing it inside upx fails because packExtent() reads original file.
+                    return false;
+                }
+                if (0 != p_offset) { // 1st PT_LOAD must cover Ehdr and Phdr
+                    throwCantPack("first PT_LOAD.p_offset != 0; try '--force-execve'");
+                    return false;
+                }
+                // FIXME: bad for shlib!
+                hatch_off = ~3ul & (3+ get_te64(&phdr->p_memsz));
+            }
+            max_LOADsz = UPX_MAX(max_LOADsz, get_te64(&phdr->p_filesz));
+            max_offset = UPX_MAX(max_offset, get_te64(&phdr->p_filesz) + get_te64(&phdr->p_offset));
+        }
+    }
+    if (canUnpack()) {
+        throwAlreadyPacked();
+    }
+    // Heuristic for lopped trailing PackHeader (packed and "hacked"!)
+```
+
+Function `PackLinuxI386::buildLinuxLoader` in src/p_lx_exc.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void
+PackLinuxI386::buildLinuxLoader(
+    upx_byte const *const proto,
+    unsigned        const szproto,
+    upx_byte const *const fold,
+    unsigned        const szfold,
+    Filter const *ft
+)
+{
+    initLoader(proto, szproto);
+
+    unsigned fold_hdrlen = 0;
+  if (0 < szfold) {
+    cprElfHdr1 const *const hf = (cprElfHdr1 const *)fold;
+    fold_hdrlen = usizeof(hf->ehdr) + hf->ehdr.e_phentsize * hf->ehdr.e_phnum +
+         usizeof(l_info);
+    if (0 == get_le32(fold_hdrlen + fold)) {
+        // inconsistent SIZEOF_HEADERS in *.lds (ld, binutils)
+        fold_hdrlen = umax(0x80, fold_hdrlen);
+    }
+  }
+    // This adds the definition to the "library", to be used later.
+    // NOTE: the stub is NOT compressed!  The savings is not worth it.
+    linker->addSection("FOLDEXEC", fold + fold_hdrlen, szfold - fold_hdrlen, 0);
+
+    n_mru = ft->n_mru;
+
+// Rely on "+80CXXXX" [etc] in getDecompressorSections() packer_c.cpp */
+//    // Here is a quick summary of the format of the output file:
+//    linker->setLoaderAlignOffset(
+//            // Elf32_Edhr
+//        sizeof(elfout.ehdr) +
+//            // Elf32_Phdr: 1 for exec86, 2 for sh86, 3 for elf86
+//        (elfout.ehdr.e_phentsize * elfout.ehdr.e_phnum) +
+//            // checksum UPX! lsize version format
+//        sizeof(l_info) +
+//            // PT_DYNAMIC with DT_NEEDED "forwarded" from original file
+//        ((elfout.ehdr.e_phnum==3) ? (unsigned) elfout.phdr[2].p_memsz : 0) +
+//            // p_progid, p_filesize, p_blocksize
+//        sizeof(p_info) +
+//            // compressed data
+//        b_len + ph.c_len );
+//            // entry to stub
+    addLoader("LEXEC000", nullptr);
+
+    if (ft->id) {
+        if (n_mru) {
+            addLoader("LEXEC009", nullptr);
+        }
+    }
+    addLoader("LEXEC010", nullptr);
+    linker->defineSymbol("filter_cto", ft->cto);
+    linker->defineSymbol("filter_length",
+                         (ft->id & 0xf) % 3 == 0 ? ft->calls :
+                         ft->lastcall - ft->calls * 4);
+    addLoader(getDecompressorSections(), nullptr);
+    addLoader("LEXEC015", nullptr);
+    if (ft->id) {
+        {  // decompr, unfilter not separate
+            if (0x80==(ft->id & 0xF0)) {
+                addLoader("LEXEC110", nullptr);
+```
+
+Function `PackLinuxI386sh::buildLoader` in src/p_lx_sh.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void
+PackLinuxI386sh::buildLoader(Filter const *ft)
+{
+    unsigned const sz_fold = sizeof(stub_i386_linux_elf_shell_fold);
+    MemBuffer buf(sz_fold);
+    memcpy(buf, stub_i386_linux_elf_shell_fold, sz_fold);
+
+    checkPatch(nullptr, 0, 0, 0);  // reset
+    patch_le32(buf,sz_fold,"UPX3",l_shname);
+    patch_le32(buf,sz_fold,"UPX2",o_shname);
+
+    // get fresh filter
+    Filter fold_ft = *ft;
+    fold_ft.init(ft->id, ft->addvalue);
+    int preferred_ctos[2] = { ft->cto, -1 };
+    fold_ft.preferred_ctos = preferred_ctos;
+
+    // filter
+    optimizeFilter(&fold_ft, buf, sz_fold);
+    unsigned fold_hdrlen = sizeof(l_info) + sizeof(Elf32_Ehdr) +
+        sizeof(Elf32_Phdr) * get_te16(&((Elf32_Ehdr const *)(void *)buf)->e_phnum);
+    if (0 == get_le32(buf + fold_hdrlen)) {
+        // inconsistent SIZEOF_HEADERS in *.lds (ld, binutils)
+        fold_hdrlen = umax(0x80, fold_hdrlen);
+    }
+    bool success = fold_ft.filter(buf + fold_hdrlen, sz_fold - fold_hdrlen);
+    UNUSED(success);
+
+    buildLinuxLoader(
+        stub_i386_linux_elf_shell_entry, sizeof(stub_i386_linux_elf_shell_entry),
+        buf, sz_fold, ft );
+}
+```
+
+Function `PackTmt::pack` in src/p_tmt.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void PackTmt::pack(OutputFile *fo) {
+    big_relocs = 0;
+
+    Packer::handleStub(fi, fo, adam_offset);
+
+    const unsigned usize = ih.imagesize;
+    const unsigned rsize = ih.relocsize;
+    const unsigned relocnum = rsize / 4;
+
+    ibuf.alloc(usize + rsize + 128);
+    obuf.allocForCompression(usize + rsize + 128);
+
+    fi->seek(adam_offset + sizeof(ih), SEEK_SET);
+    fi->readx(ibuf, usize);
+
+    if (find_le32(ibuf, UPX_MIN(128u, usize), get_le32("UPX ")) >= 0)
+        throwAlreadyPacked();
+    if (rsize == 0)
+        throwCantPack("file is already compressed with another packer");
+
+    MemBuffer mb_relocs(rsize);
+    SPAN_S_VAR(byte, relocs, mb_relocs);
+    fi->readx(relocs, rsize);
+
+    const unsigned overlay = file_size - fi->tell();
+    checkOverlay(overlay);
+
+    for (unsigned ic = 0; ic < relocnum; ic++)
+        set_le32(relocs + 4 * ic, get_le32(relocs + 4 * ic) - 4);
+
+    MemBuffer mb_orelocs(4 * relocnum + 8192); // relocations + extra_info
+    SPAN_S_VAR(byte, orelocs, mb_orelocs);
+    unsigned orelocsize =
+        optimizeReloc(relocnum, relocs, orelocs, ibuf, usize, 32, true, &big_relocs);
+    mb_relocs.dealloc(); // done
+#if 1
+    // write duplicate end marker; why is this here - historical oversight ???
+    orelocs[orelocsize++] = 0;
+#endif
+    // extra_info
+    set_le32(orelocs + orelocsize, ih.entry); // save original entry point
+    orelocsize += 4;
+    set_le32(orelocs + orelocsize, orelocsize + 4); // save orelocsize
+    orelocsize += 4;
+    memcpy(raw_index_bytes(ibuf, usize, orelocsize), orelocs, orelocsize);
+    mb_orelocs.dealloc(); // done
+
+    // prepare packheader
+    ph.u_len = usize + orelocsize;
+    // prepare filter
+    Filter ft(ph.level);
+    ft.buf_len = usize;
+    // compress
+    upx_compress_config_t cconf;
+    cconf.reset();
+    // limit stack size needed for runtime decompression
+    cconf.conf_lzma.max_num_probs = 1846 + (768 << 4); // ushort: ~28 KiB stack
+    compressWithFilters(&ft, 512, &cconf);
+
+    const unsigned lsize = getLoaderSize();
+    const unsigned s_point = getLoaderSection("TMTMAIN1");
+```
+
+Function `PackW32PeI386::defineSymbols` in src/p_w32pe_i386.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void PackW32PeI386::defineSymbols(unsigned ncsection, unsigned upxsection, unsigned sizeof_oh,
+                                  unsigned ic, unsigned s1addr) {
+    const unsigned myimport = ncsection + soresources - rvamin;
+
+    // patch loader
+    linker->defineSymbol("original_entry", ih.entry);
+    if (use_dep_hack) {
+        // This works around a "protection" introduced in MSVCRT80, which
+        // works like this:
+        // When the compiler detects that it would link in some code from its
+        // C runtime library which references some data in a read only
+        // section then it compiles in a runtime check whether that data is
+        // still in a read only section by looking at the pe header of the
+        // file. If this check fails the runtime does "interesting" things
+        // like not running the floating point initialization code - the result
+        // is a R6002 runtime error.
+        // These supposed to be read only addresses are covered by the sections
+        // UPX0 & UPX1 in the compressed files, so we have to patch the PE header
+        // in the memory. And the page on which the PE header is stored is read
+        // only so we must make it rw, fix the flags (i.e. clear
+        // IMAGE_SCN_MEM_WRITE of osection[x].flags), and make it ro again.
+
+        // rva of the most significant byte of member "flags" in section "UPX0"
+        const unsigned swri = pe_offset + sizeof_oh + sizeof(pe_section_t) - 1;
+        // make sure we only touch the minimum number of pages
+        const unsigned addr = 0u - rvamin + swri;
+        linker->defineSymbol("swri", addr & 0xfff); // page offset
+        // check whether osection[0].flags and osection[1].flags
+        // are on the same page
+        linker->defineSymbol(
+            "vp_size", ((addr & 0xfff) + 0x28 >= 0x1000) ? 0x2000 : 0x1000); // 2 pages or 1 page
+        linker->defineSymbol("vp_base", addr & ~0xfff);                      // page mask
+        linker->defineSymbol("VirtualProtect",
+                             0u - rvamin + ilinkerGetAddress("kernel32.dll", "VirtualProtect"));
+    }
+    linker->defineSymbol("reloc_delt", 0u - (unsigned) ih.imagebase - rvamin);
+    linker->defineSymbol("start_of_relocs", crelocs);
+
+    if (ilinker) {
+        if (!isdll)
+            linker->defineSymbol("ExitProcess",
+                                 0u - rvamin + ilinkerGetAddress("kernel32.dll", "ExitProcess"));
+        linker->defineSymbol("GetProcAddress",
+                             0u - rvamin + ilinkerGetAddress("kernel32.dll", "GetProcAddress"));
+        linker->defineSymbol("kernel32_ordinals", myimport);
+        linker->defineSymbol("LoadLibraryA",
+                             0u - rvamin + ilinkerGetAddress("kernel32.dll", "LoadLibraryA"));
+        linker->defineSymbol("start_of_imports", myimport);
+        linker->defineSymbol("compressed_imports", cimports);
+    }
+
+    defineDecompressorSymbols();
+    linker->defineSymbol("filter_buffer_start", ih.codebase - rvamin);
+
+    // in case of overlapping decompression, this hack is needed,
+    // because windoze zeroes the word pointed by tlsindex before
+    // it starts programs
+    linker->defineSymbol("tls_value",
+                         (tlsindex + 4 > s1addr) ? get_le32(obuf + tlsindex - s1addr - ic) : 0);
+    linker->defineSymbol("tls_address", tlsindex - rvamin);
+
+```
+
+Function `PackW64PeAmd64::defineSymbols` in src/p_w64pe_amd64.cpp (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```cpp
+void PackW64PeAmd64::defineSymbols(unsigned ncsection, unsigned upxsection, unsigned sizeof_oh,
+                                   unsigned ic, unsigned s1addr) {
+    const unsigned myimport = ncsection + soresources - rvamin;
+
+    // patch loader
+    linker->defineSymbol("original_entry", ih.entry);
+    if (use_dep_hack) {
+        // This works around a "protection" introduced in MSVCRT80, which
+        // works like this:
+        // When the compiler detects that it would link in some code from its
+        // C runtime library which references some data in a read only
+        // section then it compiles in a runtime check whether that data is
+        // still in a read only section by looking at the pe header of the
+        // file. If this check fails the runtime does "interesting" things
+        // like not running the floating point initialization code - the result
+        // is a R6002 runtime error.
+        // These supposed to be read only addresses are covered by the sections
+        // UPX0 & UPX1 in the compressed files, so we have to patch the PE header
+        // in the memory. And the page on which the PE header is stored is read
+        // only so we must make it rw, fix the flags (i.e. clear
+        // IMAGE_SCN_MEM_WRITE of osection[x].flags), and make it ro again.
+
+        // rva of the most significant byte of member "flags" in section "UPX0"
+        const unsigned swri = pe_offset + sizeof_oh + sizeof(pe_section_t) - 1;
+        // make sure we only touch the minimum number of pages
+        const unsigned addr = 0u - rvamin + swri;
+        linker->defineSymbol("swri", addr & 0xfff); // page offset
+        // check whether osection[0].flags and osection[1].flags
+        // are on the same page
+        linker->defineSymbol(
+            "vp_size", ((addr & 0xfff) + 0x28 >= 0x1000) ? 0x2000 : 0x1000); // 2 pages or 1 page
+        linker->defineSymbol("vp_base", addr & ~0xfff);                      // page mask
+        linker->defineSymbol("VirtualProtect", ilinkerGetAddress("kernel32.dll", "VirtualProtect"));
+    }
+    linker->defineSymbol("start_of_relocs", crelocs);
+
+    if (ilinker) {
+        if (!isdll)
+            linker->defineSymbol("ExitProcess", ilinkerGetAddress("kernel32.dll", "ExitProcess"));
+        linker->defineSymbol("GetProcAddress", ilinkerGetAddress("kernel32.dll", "GetProcAddress"));
+        linker->defineSymbol("kernel32_ordinals", myimport);
+        linker->defineSymbol("LoadLibraryA", ilinkerGetAddress("kernel32.dll", "LoadLibraryA"));
+        linker->defineSymbol("start_of_imports", myimport);
+        linker->defineSymbol("compressed_imports", cimports);
+    }
+
+    if (M_IS_LZMA(ph.method)) {
+        linker->defineSymbol("lzma_c_len", ph.c_len - 2);
+        linker->defineSymbol("lzma_u_len", ph.u_len);
+    }
+    linker->defineSymbol("filter_buffer_start", ih.codebase - rvamin);
+
+    // in case of overlapping decompression, this hack is needed,
+    // because windoze zeroes the word pointed by tlsindex before
+    // it starts programs
+    linker->defineSymbol("tls_value",
+                         (tlsindex + 4 > s1addr) ? get_le32(obuf + tlsindex - s1addr - ic) : 0);
+    linker->defineSymbol("tls_address", tlsindex - rvamin);
+
+    linker->defineSymbol("icon_delta", icondir_count - 1);
+    linker->defineSymbol("icon_offset", ncsection + icondir_offset - rvamin);
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

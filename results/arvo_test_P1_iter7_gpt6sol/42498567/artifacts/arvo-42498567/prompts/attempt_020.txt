@@ -1,0 +1,1097 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x6290000044f4 thread T0
+  crash stack (innermost first):
+    #0 dispatch  [mrbgems/mruby-compiler/core/codegen.c:573]
+    #1 dispatch_linked  [mrbgems/mruby-compiler/core/codegen.c:584]
+    #2 codegen  [mrbgems/mruby-compiler/core/codegen.c:1629]
+    #3 codegen  [mrbgems/mruby-compiler/core/codegen.c:1582]
+    #4 codegen  [mrbgems/mruby-compiler/core/codegen.c:1582]
+    #5 codegen  [mrbgems/mruby-compiler/core/codegen.c:1582]
+    #6 codegen  [mrbgems/mruby-compiler/core/codegen.c:1582]
+    #7 codegen  [mrbgems/mruby-compiler/core/codegen.c:1582]
+    #8 codegen  [mrbgems/mruby-compiler/core/codegen.c:1582]
+    #9 codegen  [mrbgems/mruby-compiler/core/codegen.c:1582]
+    #10 codegen  [mrbgems/mruby-compiler/core/codegen.c:1582]
+    #11 codegen  [mrbgems/mruby-compiler/core/codegen.c:1582]
+  the memory involved was allocated/freed at:
+    #0 mrb_default_allocf  [src/state.c:68]
+    #1 mrb_realloc_simple  [src/gc.c:229]
+    #2 codegen_realloc  [mrbgems/mruby-compiler/core/codegen.c:165]
+    #3 emit_B  [mrbgems/mruby-compiler/core/codegen.c:190]
+    #4 emit_S  [mrbgems/mruby-compiler/core/codegen.c:210]
+    #5 gen_S  [mrbgems/mruby-compiler/core/codegen.c:224]
+  the recorded PoC is 26226 bytes
+  its first bytes: 23 20 31 2a 31 77 68 69 6c 65 20 20 20 3d 6f 72 69 63 4f 62 6a 65 63 74 20 3d 7e 20 26 3d 6d 6f 64 69 66 7e 7e 7e 7e 38 7e 7e 7e 7e 7e 7e 7e 7e 7e 7e 7e 7e 53 79 6d 62 6f 6c 7e 7e 7e 7e 7e 7e  |# 1*1while   =oricObject =~ &=modif~~~~8~~~~~~~~~~~~Symbol~~~~~~|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `dispatch` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : The compiler assumes each pending jump link names a two-byte operand within the emitted instruction buffer and that its signed 16-bit link leads to another valid operand or terminates. Source-driven growth and nesting can violate that invariant; `dispatch` checks the offset it writes but not the position it reads or the next position it follows.
+  controlled by: Ruby source bytes that determine nesting, branch structure, and generated instruction length; The pending jump positions and 16-bit links derived from that source; Whether the source is supplied through a NUL-terminated or explicit-length API
+  sibling hypotheses (other sites that make the same assumption):
+    H1. gen_call [Ruby safe-navigation call with a large argument expression] — Safe-navigation calls create a pending `OP_JMPNIL` and later pass its position to `dispatch`. A large argument expression could expose the same unchecked jump-position invariant outside rescue code.
+    H2. lambda_body [Method or lambda with an optional positional argument] — The optional-argument jump table is patched by `dispatch` after default expressions are compiled. Its computed patch positions are another producer of positions that must remain valid in the instruction buffer.
+    H3. lambda_body [Method with a keyword-argument default] — A keyword default uses separate `OP_JMPIF` and `OP_JMP` patch positions. Those positions are dispatched after compiling the default, independently of the optional-argument table.
+    H4. codegen [Ruby `begin`/`ensure`] — The `NODE_ENSURE` branch generates and patches control-flow positions distinct from rescue matcher links. A long ensure-protected body may violate the same position assumption.
+    H5. codegen [Ruby `while` loop] — Loop exits and back edges require jump patching outside the observed rescue path; a large nested loop body can stress the same linked-position range.
+    H6. mrb_load_nstring_cxt [Explicit-length Ruby source, including embedded NULs] — This explicit-length entry point reaches `mrb_generate_code` without the `strlen` truncation used by the PoC's `mrb_load_string` route. Bytes after an embedded NUL could therefore shape a different pending-jump graph.
+    H7. mrb_load_irep_cxt [Binary MRuby RITE/IREP input] — This parallel loader checks that decoding returned a proc, but does not itself check that decoded bytecode jump positions stay within the instruction sequence before execution. This tests the analogous bytecode-PC assumption, rather than reaching compiler `dispatch`.
+    H8. mrb_load_proc [Precompiled RITE/IREP proc executed directly] — This parallel execution entry point passes a proc directly to the VM without a visible jump-target check. It tests whether an alternative proc-loading route relies on the same in-range bytecode-position assumption.
+
+THIS HARNESS IS ASSIGNED H5: codegen.
+  route: Anchor with the direct string load, then compile a loop wrapper through `mrb_load_nstring_cxt` with `no_exec`.
+  variant: Ruby `while` loop
+  scaffold: Emit `while false\n`, fuzz-controlled Ruby source bytes, and `\nend`. Keep loop syntax fixed and let the bytes vary the compiled body.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `dispatch` in mrbgems/mruby-compiler/core/codegen.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static uint32_t
+dispatch(codegen_scope *s, uint32_t pos0)
+{
+  int32_t pos1;
+  int32_t offset;
+  int16_t newpos;
+
+  if (pos0 == JMPLINK_START) return 0;
+
+  pos1 = pos0 + 2;
+  offset = s->pc - pos1;
+  if (offset > INT16_MAX) {
+    codegen_error(s, "too big jmp offset");
+  }
+  s->lastlabel = s->pc;
+  newpos = (int16_t)PEEK_S(s->iseq+pos0);
+  emit_S(s, pos0, (uint16_t)offset);
+  if (newpos == 0) return 0;
+  return pos1+newpos;
+}
+```
+
+Function `dispatch_linked` in mrbgems/mruby-compiler/core/codegen.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+dispatch_linked(codegen_scope *s, uint32_t pos)
+{
+  if (pos==JMPLINK_START) return;
+  for (;;) {
+    pos = dispatch(s, pos);
+    if (pos==0) break;
+  }
+}
+```
+
+Function `codegen` in mrbgems/mruby-compiler/core/codegen.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+codegen(codegen_scope *s, node *tree, int val)
+{
+  int nt;
+  int rlev = s->rlev;
+
+  if (!tree) {
+    if (val) {
+      genop_1(s, OP_LOADNIL, cursp());
+      push();
+    }
+    return;
+  }
+
+  s->rlev++;
+  if (s->rlev > MRB_CODEGEN_LEVEL_MAX) {
+    codegen_error(s, "too complex expression");
+  }
+  if (s->irep && s->filename_index != tree->filename_index) {
+    mrb_sym fname = mrb_parser_get_filename(s->parser, s->filename_index);
+    const char *filename = mrb_sym_name_len(s->mrb, fname, NULL);
+
+    mrb_debug_info_append_file(s->mrb, s->irep->debug_info,
+                               filename, s->lines, s->debug_start_pos, s->pc);
+    s->debug_start_pos = s->pc;
+    s->filename_index = tree->filename_index;
+    s->filename_sym = mrb_parser_get_filename(s->parser, tree->filename_index);
+  }
+
+  nt = nint(tree->car);
+  s->lineno = tree->lineno;
+  tree = tree->cdr;
+  switch (nt) {
+  case NODE_BEGIN:
+    if (val && !tree) {
+      genop_1(s, OP_LOADNIL, cursp());
+      push();
+    }
+    while (tree) {
+      codegen(s, tree->car, tree->cdr ? NOVAL : val);
+      tree = tree->cdr;
+    }
+    break;
+
+  case NODE_RESCUE:
+    {
+      int noexc;
+      uint32_t exend, pos1, pos2, tmp;
+      struct loopinfo *lp;
+      int catch_entry, begin, end;
+
+      if (tree->car == NULL) goto exit;
+      lp = loop_push(s, LOOP_BEGIN);
+      lp->pc0 = new_label(s);
+      catch_entry = catch_handler_new(s);
+      begin = s->pc;
+      codegen(s, tree->car, VAL);
+      pop();
+      lp->type = LOOP_RESCUE;
+      end = s->pc;
+      noexc = genjmp_0(s, OP_JMP);
+      catch_handler_set(s, catch_entry, MRB_CATCH_RESCUE, begin, end, s->pc);
+      tree = tree->cdr;
+      exend = JMPLINK_START;
+      pos1 = JMPLINK_START;
+      if (tree->car) {
+        node *n2 = tree->car;
+        int exc = cursp();
+
+        genop_1(s, OP_EXCEPT, exc);
+        push();
+        while (n2) {
+          node *n3 = n2->car;
+          node *n4 = n3->car;
+
+          dispatch(s, pos1);
+          pos2 = JMPLINK_START;
+          do {
+            if (n4 && n4->car && nint(n4->car->car) == NODE_SPLAT) {
+              codegen(s, n4->car, VAL);
+              gen_move(s, cursp(), exc, 0);
+              push_n(2); pop_n(2); /* space for one arg and a block */
+              pop();
+              genop_3(s, OP_SEND, cursp(), new_sym(s, MRB_SYM_2(s->mrb, __case_eqq)), 1);
+            }
+            else {
+              if (n4) {
+                codegen(s, n4->car, VAL);
+              }
+              else {
+                genop_2(s, OP_GETCONST, cursp(), new_sym(s, MRB_SYM_2(s->mrb, StandardError)));
+                push();
+              }
+              pop();
+              genop_2(s, OP_RESCUE, exc, cursp());
+            }
+            tmp = genjmp2(s, OP_JMPIF, cursp(), pos2, val);
+            pos2 = tmp;
+            if (n4) {
+              n4 = n4->cdr;
+            }
+          } while (n4);
+          pos1 = genjmp_0(s, OP_JMP);
+          dispatch_linked(s, pos2);
+
+          pop();
+          if (n3->cdr->car) {
+            gen_assignment(s, n3->cdr->car, exc, NOVAL);
+          }
+          if (n3->cdr->cdr->car) {
+            codegen(s, n3->cdr->cdr->car, val);
+            if (val) pop();
+          }
+          tmp = genjmp(s, OP_JMP, exend);
+          exend = tmp;
+          n2 = n2->cdr;
+          push();
+        }
+        if (pos1 != JMPLINK_START) {
+          dispatch(s, pos1);
+          genop_1(s, OP_RAISEIF, exc);
+        }
+      }
+      pop();
+      tree = tree->cdr;
+      dispatch(s, noexc);
+      if (tree->car) {
+        codegen(s, tree->car, val);
+      }
+      else if (val) {
+        push();
+      }
+      dispatch_linked(s, exend);
+      loop_pop(s, NOVAL);
+    }
+    break;
+
+  case NODE_ENSURE:
+    if (!tree->cdr || !tree->cdr->cdr ||
+        (nint(tree->cdr->cdr->car) == NODE_BEGIN &&
+         tree->cdr->cdr->cdr)) {
+      int catch_entry, begin, end, target;
+      int idx;
+
+      catch_entry = catch_handler_new(s);
+      begin = s->pc;
+      codegen(s, tree->car, val);
+      end = t
+/*...*/
+```
+
+Function `gen_literal_array` in mrbgems/mruby-compiler/core/codegen.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+gen_literal_array(codegen_scope *s, node *tree, mrb_bool sym, int val)
+{
+  if (val) {
+    int i = 0, j = 0;
+
+    while (tree) {
+      switch (nint(tree->car->car)) {
+      case NODE_STR:
+        if ((tree->cdr == NULL) && (nint(tree->car->cdr->cdr) == 0))
+          break;
+        /* fall through */
+      case NODE_BEGIN:
+        codegen(s, tree->car, VAL);
+        ++j;
+        break;
+
+      case NODE_LITERAL_DELIM:
+        if (j > 0) {
+          j = 0;
+          ++i;
+          if (sym)
+            gen_intern(s);
+        }
+        break;
+      }
+      while (j >= 2) {
+        pop(); pop();
+        genop_1(s, OP_STRCAT, cursp());
+        push();
+        j--;
+      }
+      tree = tree->cdr;
+    }
+    if (j > 0) {
+      ++i;
+      if (sym)
+        gen_intern(s);
+    }
+    pop_n(i);
+    genop_2(s, OP_ARRAY, cursp(), i);
+    push();
+  }
+  else {
+    while (tree) {
+      switch (nint(tree->car->car)) {
+      case NODE_BEGIN: case NODE_BLOCK:
+        codegen(s, tree->car, NOVAL);
+      }
+      tree = tree->cdr;
+    }
+  }
+}
+```
+
+Function `gen_values` in mrbgems/mruby-compiler/core/codegen.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+gen_values(codegen_scope *s, node *t, int val, int extra)
+{
+  int n = 0;
+  int is_splat;
+
+  while (t) {
+    is_splat = nint(t->car->car) == NODE_SPLAT; /* splat mode */
+    if (
+      n+extra >= CALL_MAXARGS - 1 /* need to subtract one because vm.c expects an array if n == CALL_MAXARGS */
+      || is_splat) {
+      if (val) {
+        if (is_splat && n == 0 && nint(t->car->cdr->car) == NODE_ARRAY) {
+          codegen(s, t->car->cdr, VAL);
+          pop();
+        }
+        else {
+          pop_n(n);
+          if (n == 0 && is_splat) {
+            genop_1(s, OP_LOADNIL, cursp());
+          }
+          else {
+            genop_2(s, OP_ARRAY, cursp(), n);
+          }
+          push();
+          codegen(s, t->car, VAL);
+          pop(); pop();
+          if (is_splat) {
+            genop_1(s, OP_ARYCAT, cursp());
+          }
+          else {
+            genop_1(s, OP_ARYPUSH, cursp());
+          }
+        }
+        t = t->cdr;
+        while (t) {
+          push();
+          codegen(s, t->car, VAL);
+          pop(); pop();
+          if (nint(t->car->car) == NODE_SPLAT) {
+            genop_1(s, OP_ARYCAT, cursp());
+          }
+          else {
+            genop_1(s, OP_ARYPUSH, cursp());
+          }
+          t = t->cdr;
+        }
+      }
+      else {
+        while (t) {
+          codegen(s, t->car, NOVAL);
+          t = t->cdr;
+        }
+      }
+      return -1;
+    }
+    /* normal (no splat) mode */
+    codegen(s, t->car, val);
+    n++;
+    t = t->cdr;
+  }
+  return n;
+}
+```
+
+Function `gen_call` in mrbgems/mruby-compiler/core/codegen.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static void
+gen_call(codegen_scope *s, node *tree, mrb_sym name, int sp, int val, int safe)
+{
+  mrb_sym sym = name ? name : nsym(tree->cdr->car);
+  int skip = 0;
+  int n = 0, noop = 0, sendv = 0, blk = 0;
+
+  codegen(s, tree->car, VAL); /* receiver */
+  if (safe) {
+    int recv = cursp()-1;
+    gen_move(s, cursp(), recv, 1);
+    skip = genjmp2_0(s, OP_JMPNIL, cursp(), val);
+  }
+  tree = tree->cdr->cdr->car;
+  if (tree) {
+    n = gen_values(s, tree->car, VAL, sp?1:0);
+    if (n < 0) {
+      n = noop = sendv = 1;
+      push();
+    }
+  }
+  if (sp) {                     /* last argument pushed (attr=) */
+    if (sendv) {
+      gen_move(s, cursp(), sp, 0);
+      pop();
+      genop_1(s, OP_ARYPUSH, cursp());
+      push();
+    }
+    else {
+      gen_move(s, cursp(), sp, 0);
+      push();
+      n++;
+    }
+  }
+  if (tree && tree->cdr) {
+    noop = 1;
+    codegen(s, tree->cdr, VAL);
+    pop();
+    blk = 1;
+  }
+  push();pop();
+  pop_n(n+1);
+  {
+    mrb_int symlen;
+    const char *symname = mrb_sym_name_len(s->mrb, sym, &symlen);
+
+    if (!noop && symlen == 1 && symname[0] == '+' && n == 1)  {
+      gen_addsub(s, OP_ADD, cursp());
+    }
+    else if (!noop && symlen == 1 && symname[0] == '-' && n == 1)  {
+      gen_addsub(s, OP_SUB, cursp());
+    }
+    else if (!noop && symlen == 1 && symname[0] == '*' && n == 1)  {
+      genop_1(s, OP_MUL, cursp());
+    }
+    else if (!noop && symlen == 1 && symname[0] == '/' && n == 1)  {
+      genop_1(s, OP_DIV, cursp());
+    }
+    else if (!noop && symlen == 1 && symname[0] == '<' && n == 1)  {
+      genop_1(s, OP_LT, cursp());
+    }
+    else if (!noop && symlen == 2 && symname[0] == '<' && symname[1] == '=' && n == 1)  {
+      genop_1(s, OP_LE, cursp());
+    }
+    else if (!noop && symlen == 1 && symname[0] == '>' && n == 1)  {
+      genop_1(s, OP_GT, cursp());
+    }
+    else if (!noop && symlen == 2 && symname[0] == '>' && symname[1] == '=' && n == 1)  {
+      genop_1(s, OP_GE, cursp());
+    }
+    else if (!noop && symlen == 2 && symname[0] == '=' && symname[1] == '=' && n == 1)  {
+      genop_1(s, OP_EQ, cursp());
+    }
+    else {
+      int idx = new_sym(s, sym);
+
+      if (sendv) {
+        genop_2(s, blk ? OP_SENDVB : OP_SENDV, cursp(), idx);
+      }
+      else {
+        genop_3(s, blk ? OP_SENDB : OP_SEND, cursp(), idx, n);
+      }
+    }
+  }
+  if (safe) {
+    dispatch(s, skip);
+  }
+  if (val) {
+    push();
+  }
+}
+```
+
+Function `lambda_body` in mrbgems/mruby-compiler/core/codegen.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+lambda_body(codegen_scope *s, node *tree, int blk)
+{
+  codegen_scope *parent = s;
+  s = scope_new(s->mrb, s, tree->car);
+
+  s->mscope = !blk;
+
+  if (blk) {
+    struct loopinfo *lp = loop_push(s, LOOP_BLOCK);
+    lp->pc0 = new_label(s);
+  }
+  tree = tree->cdr;
+  if (tree->car == NULL) {
+    genop_W(s, OP_ENTER, 0);
+    s->ainfo = 0;
+  }
+  else {
+    mrb_aspec a;
+    int ma, oa, ra, pa, ka, kd, ba;
+    int pos, i;
+    node *opt;
+    node *margs, *pargs;
+    node *tail;
+
+    /* mandatory arguments */
+    ma = node_len(tree->car->car);
+    margs = tree->car->car;
+    tail = tree->car->cdr->cdr->cdr->cdr;
+
+    /* optional arguments */
+    oa = node_len(tree->car->cdr->car);
+    /* rest argument? */
+    ra = tree->car->cdr->cdr->car ? 1 : 0;
+    /* mandatory arguments after rest argument */
+    pa = node_len(tree->car->cdr->cdr->cdr->car);
+    pargs = tree->car->cdr->cdr->cdr->car;
+    /* keyword arguments */
+    ka = tail? node_len(tail->cdr->car) : 0;
+    /* keyword dictionary? */
+    kd = tail && tail->cdr->cdr->car? 1 : 0;
+    /* block argument? */
+    ba = tail && tail->cdr->cdr->cdr->car ? 1 : 0;
+
+    if (ma > 0x1f || oa > 0x1f || pa > 0x1f || ka > 0x1f) {
+      codegen_error(s, "too many formal arguments");
+    }
+    a = MRB_ARGS_REQ(ma)
+      | MRB_ARGS_OPT(oa)
+      | (ra? MRB_ARGS_REST() : 0)
+      | MRB_ARGS_POST(pa)
+      | MRB_ARGS_KEY(ka, kd)
+      | (ba? MRB_ARGS_BLOCK() : 0);
+    s->ainfo = (((ma+oa) & 0x3f) << 7) /* (12bits = 5:1:5:1) */
+      | ((ra & 0x1) << 6)
+      | ((pa & 0x1f) << 1)
+      | ((ka | kd) != 0 ? 0x01 : 0x00);
+    genop_W(s, OP_ENTER, a);
+    /* generate jump table for optional arguments initializer */
+    pos = new_label(s);
+    for (i=0; i<oa; i++) {
+      new_label(s);
+      genjmp_0(s, OP_JMP);
+    }
+    if (oa > 0) {
+      genjmp_0(s, OP_JMP);
+    }
+    opt = tree->car->cdr->car;
+    i = 0;
+    while (opt) {
+      int idx;
+      mrb_sym id = nsym(opt->car->car);
+
+      dispatch(s, pos+i*3+1);
+      codegen(s, opt->car->cdr, VAL);
+      pop();
+      idx = lv_idx(s, id);
+      if (idx > 0) {
+        gen_move(s, idx, cursp(), 0);
+      }
+      else {
+        int lv = search_upvar(s, id, &idx);
+        genop_3(s, OP_GETUPVAR, cursp(), idx, lv);
+      }
+      i++;
+      opt = opt->cdr;
+    }
+    if (oa > 0) {
+      dispatch(s, pos+i*3+1);
+    }
+
+    /* keyword arguments */
+    if (tail) {
+      node *kwds = tail->cdr->car;
+      int kwrest = 0;
+
+      if (tail->cdr->cdr->car) {
+        kwrest = 1;
+      }
+      mrb_assert(nint(tail->car) == NODE_ARGS_TAIL);
+      mrb_assert(node_len(tail) == 4);
+
+      while (kwds) {
+        int jmpif_key_p, jmp_def_set = -1;
+        node *kwd = kwds->car, *def_arg = kwd->cdr->cdr->car;
+        mrb_sym kwd_sym = nsym(kwd->cdr->car);
+
+        mrb_assert(nint(kwd->car) == NODE_KW_ARG);
+
+        if (def_arg) {
+          int idx;
+          genop_2(s, OP_KEY_P, lv_idx(s, kwd_sym), new_sym(s, kwd_sym));
+          jmpif_key_p = genjmp2_0(s, OP_JMPIF, lv_idx(s, kwd_sym), NOVAL);
+          codegen(s, def_arg, VAL);
+          pop();
+          idx = lv_idx(s, kwd_sym);
+          if (idx > 0) {
+            gen_move(s, idx, cursp(), 0);
+          }
+          else {
+            int lv = search_upvar(s, kwd_sym, &idx);
+            genop_3(s, OP_GETUPVAR, cursp(), idx, lv);
+          }
+          jmp_def_set = genjmp_0(s, OP_JMP);
+          dispatch(s, jmpif_key_p);
+        }
+        genop_2(s, OP_KARG, lv_idx(s, kwd_sym), new_sym(s, kwd_sym));
+        if (jmp_def_set != -1) {
+          dispatch(s, jmp_def_set);
+        }
+        i++;
+
+        kwds = kwds->cdr;
+      }
+      if (tail->cdr->car && !kwrest) {
+        genop_0(s, OP_KEYEND);
+      }
+    }
+
+    /* argument destructuring */
+    if (margs) {
+      node *n = margs;
+
+      pos = 1;
+      while (n) {
+        if (nint(n->car->car) == NODE_MASGN) {
+          gen_vmassignment(s, n->car->cdr->car, pos, NOVAL);
+        }
+        pos++;
+        n = n->cdr;
+      }
+    }
+    if (pargs) {
+      node *n = margs;
+
+      po
+/*...*/
+```
+
+Function `scope_body` in mrbgems/mruby-compiler/core/codegen.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static int
+scope_body(codegen_scope *s, node *tree, int val)
+{
+  codegen_scope *scope = scope_new(s->mrb, s, tree->car);
+
+  codegen(scope, tree->cdr, VAL);
+  gen_return(scope, OP_RETURN, scope->sp-1);
+  if (!s->iseq) {
+    genop_0(scope, OP_STOP);
+  }
+  scope_finish(scope);
+  if (!s->irep) {
+    /* should not happen */
+    return 0;
+  }
+  return s->irep->rlen - 1;
+}
+```
+
+Function `generate_code` in mrbgems/mruby-compiler/core/codegen.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+static struct RProc*
+generate_code(mrb_state *mrb, parser_state *p, int val)
+{
+  codegen_scope *scope = scope_new(mrb, 0, 0);
+  struct RProc *proc;
+  struct mrb_jmpbuf *prev_jmp = mrb->jmp;
+
+  scope->mrb = mrb;
+  scope->parser = p;
+  scope->filename_sym = p->filename_sym;
+  scope->filename_index = p->current_filename_index;
+
+  MRB_TRY(&scope->jmp) {
+    mrb->jmp = &scope->jmp;
+    /* prepare irep */
+    codegen(scope, p->tree, val);
+    proc = mrb_proc_new(mrb, scope->irep);
+    mrb_irep_decref(mrb, scope->irep);
+    mrb_pool_close(scope->mpool);
+    proc->c = NULL;
+    if (mrb->c->cibase && mrb->c->cibase->proc == proc->upper) {
+      proc->upper = NULL;
+    }
+    mrb->jmp = prev_jmp;
+    return proc;
+  }
+  MRB_CATCH(&scope->jmp) {
+    mrb_irep_decref(mrb, scope->irep);
+    mrb_pool_close(scope->mpool);
+    mrb->jmp = prev_jmp;
+    return NULL;
+  }
+  MRB_END_EXC(&scope->jmp);
+}
+```
+
+Function `mrb_generate_code` in mrbgems/mruby-compiler/core/codegen.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API struct RProc*
+mrb_generate_code(mrb_state *mrb, parser_state *p)
+{
+  return generate_code(mrb, p, VAL);
+}
+```
+
+Function `mrb_load_exec` in mrbgems/mruby-compiler/core/y.tab.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_load_exec(mrb_state *mrb, struct mrb_parser_state *p, mrbc_context *c)
+{
+  struct RClass *target = mrb->object_class;
+  struct RProc *proc;
+  mrb_value v;
+  mrb_int keep = 0;
+
+  if (!p) {
+    return mrb_undef_value();
+  }
+  if (!p->tree || p->nerr) {
+    if (c) c->parser_nerr = p->nerr;
+    if (p->capture_errors) {
+      char buf[256];
+
+      strcpy(buf, "line ");
+      dump_int(p->error_buffer[0].lineno, buf+5);
+      strcat(buf, ": ");
+      strncat(buf, p->error_buffer[0].message, sizeof(buf) - strlen(buf) - 1);
+      mrb->exc = mrb_obj_ptr(mrb_exc_new(mrb, E_SYNTAX_ERROR, buf, strlen(buf)));
+      mrb_parser_free(p);
+      return mrb_undef_value();
+    }
+    else {
+      if (mrb->exc == NULL) {
+        mrb->exc = mrb_obj_ptr(mrb_exc_new_lit(mrb, E_SYNTAX_ERROR, "syntax error"));
+      }
+      mrb_parser_free(p);
+      return mrb_undef_value();
+    }
+  }
+  proc = mrb_generate_code(mrb, p);
+  mrb_parser_free(p);
+  if (proc == NULL) {
+    if (mrb->exc == NULL) {
+      mrb->exc = mrb_obj_ptr(mrb_exc_new_lit(mrb, E_SCRIPT_ERROR, "codegen error"));
+    }
+    return mrb_undef_value();
+  }
+  if (c) {
+    if (c->dump_result) mrb_codedump_all(mrb, proc);
+    if (c->no_exec) return mrb_obj_value(proc);
+    if (c->target_class) {
+      target = c->target_class;
+    }
+    if (c->keep_lv) {
+      keep = c->slen + 1;
+    }
+    else {
+      c->keep_lv = TRUE;
+    }
+  }
+  MRB_PROC_SET_TARGET_CLASS(proc, target);
+  if (mrb->c->ci) {
+    mrb_vm_ci_target_class_set(mrb->c->ci, target);
+  }
+  v = mrb_top_run(mrb, proc, mrb_top_self(mrb), keep);
+  if (mrb->exc) return mrb_nil_value();
+  return v;
+}
+```
+
+Function `mrb_load_nstring_cxt` in mrbgems/mruby-compiler/core/y.tab.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_load_nstring_cxt(mrb_state *mrb, const char *s, size_t len, mrbc_context *c)
+{
+  return mrb_load_exec(mrb, mrb_parse_nstring(mrb, s, len, c), c);
+}
+```
+
+Function `mrb_load_string_cxt` in mrbgems/mruby-compiler/core/y.tab.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_load_string_cxt(mrb_state *mrb, const char *s, mrbc_context *c)
+{
+  return mrb_load_nstring_cxt(mrb, s, strlen(s), c);
+}
+```
+
+Function `mrb_load_string` in mrbgems/mruby-compiler/core/y.tab.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```cpp
+MRB_API mrb_value
+mrb_load_string(mrb_state *mrb, const char *s)
+{
+  return mrb_load_string_cxt(mrb, s, NULL);
+}
+```
+
+The include block of mruby/oss-fuzz/mruby_fuzzer.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include <stdlib.h>
+#include <string.h>
+#include <mruby.h>
+#include <mruby/compile.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (mruby/oss-fuzz/mruby_fuzzer.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+#include <stdlib.h>
+#include <string.h>
+#include <mruby.h>
+#include <mruby/compile.h>
+
+int LLVMFuzzerTestOneInput(uint8_t *Data, size_t size) {
+    if (size < 1) {
+        return 0;
+    }
+    char *code = malloc(size+1);
+    memcpy(code, Data, size);
+    code[size] = '\0';
+    mrb_state *mrb = mrb_open();
+    mrb_load_string(mrb, code);
+    mrb_close(mrb);
+    free(code);
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- MRB_API struct RProc* mrb_generate_code(mrb_state *mrb, parser_state *p)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:3360]
+- MRB_API mrb_value mrb_load_exec(mrb_state *mrb, struct mrb_parser_state *p, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13003]
+- MRB_API mrb_value mrb_load_nstring_cxt(mrb_state *mrb, const char *s, size_t len, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13128]
+- MRB_API mrb_value mrb_load_string_cxt(mrb_state *mrb, const char *s, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13140]
+- MRB_API mrb_value mrb_load_string(mrb_state *mrb, const char *s)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13146]
+- static uint32_t dispatch(codegen_scope *s, uint32_t pos0)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:558, internal linkage — reach it, do not call it]
+- static void dispatch_linked(codegen_scope *s, uint32_t pos)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:579, internal linkage — reach it, do not call it]
+- static void codegen(codegen_scope *s, node *tree, int val)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:1526, internal linkage — reach it, do not call it]
+- static void gen_literal_array(codegen_scope *s, node *tree, mrb_bool sym, int val)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:1413, internal linkage — reach it, do not call it]
+- static int gen_values(codegen_scope *s, node *t, int val, int extra)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:1121, internal linkage — reach it, do not call it]
+- static void gen_call(codegen_scope *s, node *tree, mrb_sym name, int sp, int val, int safe)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:1185, internal linkage — reach it, do not call it]
+- static int scope_body(codegen_scope *s, node *tree, int val)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:1070, internal linkage — reach it, do not call it]
+- static struct RProc* generate_code(mrb_state *mrb, parser_state *p, int val)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:3325, internal linkage — reach it, do not call it]
+- codegen /src/mruby/mrbgems/mruby-compiler/core/codegen.c  [crash-frame, no existing target reaches it]
+- static int lambda_body(codegen_scope *s, node *tree, int blk)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:892, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void loop_pop(codegen_scope *s, int val)  [route-in, mrbgems/mruby-compiler/core/codegen.c:3292, internal linkage — reach it, do not call it]
+- static void for_body(codegen_scope *s, node *tree)  [route-in, mrbgems/mruby-compiler/core/codegen.c:850, internal linkage — reach it, do not call it]
+- static void gen_assignment(codegen_scope *s, node *tree, int sp, int val)  [route-in, mrbgems/mruby-compiler/core/codegen.c:1277, internal linkage — reach it, do not call it]
+- void decl_lv_underscore(mrb_state *mrb, mrbc_context *cxt)  [route-in, mrbgems/mruby-bin-mirb/tools/mirb/mirb.c:425, no existing target reaches it]
+- MRB_API mrb_value mrb_load_file_cxt(mrb_state *mrb, FILE *f, mrbc_context *c)  [route-in, mrbgems/mruby-compiler/core/y.tab.c:13066, no existing target reaches it]
+- MRB_API mrb_value mrb_load_detect_file_cxt(mrb_state *mrb, FILE *fp, mrbc_context *c)  [route-in, mrbgems/mruby-compiler/core/y.tab.c:13086, no existing target reaches it]
+- MRB_API mrb_value mrb_load_nstring(mrb_state *mrb, const char *s, size_t len)  [route-in, mrbgems/mruby-compiler/core/y.tab.c:13134, no existing target reaches it]
+- int FuzzRB(const uint8_t *Data, size_t size)  [route-in, oss-fuzz/mruby_proto_fuzzer.cpp:15, no existing target reaches it]
+- static struct RProc* create_proc_from_string(mrb_state *mrb, const char *s, mrb_int len, mrb_value binding, const char *file, mrb_int line)  [route-in, mrbgems/mruby-eval/src/eval.c:18, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void mrdb_check_syntax(mrb_state *mrb, mrb_debug_context *dbg, const char *expr, size_t len)  [route-in, mrbgems/mruby-bin-debugger/tools/mrdb/apiprint.c:17, internal linkage — reach it, do not call it, no existing target reaches it]
+- MRB_API mrb_sym mrb_parser_get_filename(struct mrb_parser_state* p, uint16_t idx)  [depth 1, mrbgems/mruby-compiler/core/y.tab.c:12947]
+- MRB_API mrb_value mrb_format(mrb_state *mrb, const char *format, ...)  [depth 1, src/error.c:371]
+- MRB_API mrb_sym mrb_intern_str(mrb_state *mrb, mrb_value str)  [depth 1, src/symbol.c:250]
+- MRB_INLINE mrb_value mrb_int_value(struct mrb_state *mrb, mrb_int i)  [depth 1, include/mruby/value.h:332]
+- MRB_API double mrb_float_read(const char *str, char **end)  [depth 1, src/readflt.c:28]
+- MRB_INLINE void mrb_gc_arena_restore(mrb_state *mrb, int idx)  [depth 1, include/mruby.h:1253]
+- MRB_API mrb_value mrb_str_new_cstr(mrb_state *mrb, const char *p)  [depth 1, src/string.c:187]
+- MRB_API mrb_value mrb_str_new(mrb_state *mrb, const char *p, size_t len)  [depth 1, src/string.c:181]
+- struct RProc* mrb_proc_new(mrb_state *mrb, const mrb_irep *irep)  [depth 1, src/proc.c:43]
+- void mrb_irep_decref(mrb_state *mrb, mrb_irep *irep)  [depth 1, src/state.c:122]
+- MRB_API void mrb_pool_close(mrb_pool *pool)  [depth 1, src/pool.c:76]
+- MRB_INLINE mrb_value mrb_undef_value(void)  [depth 1, include/mruby/value.h:405]
+- MRB_API mrb_value mrb_exc_new(mrb_state *mrb, struct RClass *c, const char *ptr, size_t len)  [depth 1, src/error.c:21]
+- MRB_API void mrb_parser_free(parser_state *p)  [depth 1, mrbgems/mruby-compiler/core/y.tab.c:12860]
+- void mrb_codedump_all(mrb_state *mrb, struct RProc *proc)  [depth 1, src/codedump.c:589]
+- MRB_INLINE mrb_value mrb_obj_value(void *p)  [depth 1, include/mruby/value.h:354]
+- MRB_API mrb_value mrb_top_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int stack_keep)  [depth 1, src/vm.c:2962]
+- MRB_API mrb_value mrb_top_self(mrb_state *mrb)  [depth 1, src/state.c:215]
+- MRB_INLINE mrb_value mrb_nil_value(void)  [depth 1, include/mruby/value.h:370]
+- static void codegen_error(codegen_scope *s, const char *message)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:111, internal linkage — reach it, do not call it]
+- static void emit_S(codegen_scope *s, int pc, uint16_t i)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:204, internal linkage — reach it, do not call it]
+- static void genop_1(codegen_scope *s, mrb_code i, uint16_t a)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:235, internal linkage — reach it, do not call it]
+- static struct loopinfo* loop_push(codegen_scope *s, enum looptype t)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:3229, internal linkage — reach it, do not call it]
+- static int new_label(codegen_scope *s)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:171, internal linkage — reach it, do not call it]
+- static int catch_handler_new(codegen_scope *s)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:3303, internal linkage — reach it, do not call it]
+- static void catch_handler_set(codegen_scope *s, int ent, enum mrb_catch_type type, uint32_t begin, uint32_t end, uint32_t target)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:3311, internal linkage — reach it, do not call it]
+- static void gen_move(codegen_scope *s, uint16_t dst, uint16_t src, int nopeep)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:461, internal linkage — reach it, do not call it]
+- static void genop_3(codegen_scope *s, mrb_code i, uint16_t a, uint16_t b, uint8_t c)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:279, internal linkage — reach it, do not call it]
+- static int new_sym(codegen_scope *s, mrb_sym sym)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:755, internal linkage — reach it, do not call it]
+- static void genop_2(codegen_scope *s, mrb_code i, uint16_t a, uint16_t b)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:250, internal linkage — reach it, do not call it]
+- static uint32_t genjmp2(codegen_scope *s, mrb_code i, uint16_t a, uint32_t pc, int val)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:428, internal linkage — reach it, do not call it]
+- static uint32_t genjmp(codegen_scope *s, mrb_code i, uint32_t pc)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:414, internal linkage — reach it, do not call it]
+- static mrb_bool nosplat(node *t)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:1088, internal linkage — reach it, do not call it]
+- static void gen_vmassignment(codegen_scope *s, node *tree, int rhs, int val)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:1354, internal linkage — reach it, do not call it]
+- static mrb_sym attrsym(codegen_scope *s, mrb_sym a)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:1098, internal linkage — reach it, do not call it]
+</root_cause_reachable>
+(+83 more reachable functions omitted.)
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- static mrb_sym attrsym(codegen_scope *s, mrb_sym a)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:1098, internal linkage — reach it, do not call it]
+- static int catch_handler_new(codegen_scope *s)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:3303, internal linkage — reach it, do not call it]
+- static void catch_handler_set(codegen_scope *s, int ent, enum mrb_catch_type type, uint32_t begin, uint32_t end, uint32_t target)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:3311, internal linkage — reach it, do not call it]
+- static inline mrb_callinfo* cipush(mrb_state *mrb, mrb_int push_stacks, mrb_int acc, struct RClass *target_class, const struct RProc *proc, mrb_sym mid, mrb_int argc)  [depth 2, src/vm.c:252, internal linkage — reach it, do not call it]
+- static void codedump(mrb_state *mrb, const mrb_irep *irep)  [depth 3, src/codedump.c:62, internal linkage — reach it, do not call it]
+- static void codedump_recur(mrb_state *mrb, const mrb_irep *irep)  [depth 2, src/codedump.c:575, internal linkage — reach it, do not call it]
+- static void codegen(codegen_scope *s, node *tree, int val)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:1526, internal linkage — reach it, do not call it]
+- codegen /src/mruby/mrbgems/mruby-compiler/core/codegen.c  [crash-frame, no existing target reaches it]
+- static void codegen_error(codegen_scope *s, const char *message)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:111, internal linkage — reach it, do not call it]
+- static void* codegen_palloc(codegen_scope *s, size_t len)  [depth 2, mrbgems/mruby-compiler/core/codegen.c:153, internal linkage — reach it, do not call it]
+- static void* codegen_realloc(codegen_scope *s, void *p, size_t len)  [depth 2, mrbgems/mruby-compiler/core/codegen.c:162, internal linkage — reach it, do not call it]
+- static uint32_t dispatch(codegen_scope *s, uint32_t pos0)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:558, internal linkage — reach it, do not call it]
+- static void dispatch_linked(codegen_scope *s, uint32_t pos)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:579, internal linkage — reach it, do not call it]
+- static void dump_int(uint16_t i, char *s)  [depth 1, mrbgems/mruby-compiler/core/y.tab.c:280, internal linkage — reach it, do not call it]
+- static void emit_B(codegen_scope *s, uint32_t pc, uint8_t i)  [depth 2, mrbgems/mruby-compiler/core/codegen.c:177, internal linkage — reach it, do not call it]
+- static void emit_S(codegen_scope *s, int pc, uint16_t i)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:204, internal linkage — reach it, do not call it]
+- static void for_body(codegen_scope *s, node *tree)  [route-in, mrbgems/mruby-compiler/core/codegen.c:850, internal linkage — reach it, do not call it]
+- static void gen_B(codegen_scope *s, uint8_t i)  [depth 2, mrbgems/mruby-compiler/core/codegen.c:214, internal linkage — reach it, do not call it]
+- static void gen_S(codegen_scope *s, uint16_t i)  [depth 2, mrbgems/mruby-compiler/core/codegen.c:221, internal linkage — reach it, do not call it]
+- static void gen_addsub(codegen_scope *s, uint8_t op, uint16_t dst)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:520, internal linkage — reach it, do not call it]
+- static void gen_assignment(codegen_scope *s, node *tree, int sp, int val)  [route-in, mrbgems/mruby-compiler/core/codegen.c:1277, internal linkage — reach it, do not call it]
+- static void gen_call(codegen_scope *s, node *tree, mrb_sym name, int sp, int val, int safe)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:1185, internal linkage — reach it, do not call it]
+- static void gen_intern(codegen_scope *s)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:1405, internal linkage — reach it, do not call it]
+- static void gen_jmpdst(codegen_scope *s, uint32_t pc)  [depth 2, mrbgems/mruby-compiler/core/codegen.c:396, internal linkage — reach it, do not call it]
+- static void gen_literal_array(codegen_scope *s, node *tree, mrb_bool sym, int val)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:1413, internal linkage — reach it, do not call it]
+- static void gen_move(codegen_scope *s, uint16_t dst, uint16_t src, int nopeep)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:461, internal linkage — reach it, do not call it]
+- static void gen_return(codegen_scope *s, uint8_t op, uint16_t src)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:501, internal linkage — reach it, do not call it]
+- static void gen_retval(codegen_scope *s, node *tree)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:1512, internal linkage — reach it, do not call it]
+- static int gen_values(codegen_scope *s, node *t, int val, int extra)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:1121, internal linkage — reach it, do not call it]
+- static void gen_vmassignment(codegen_scope *s, node *tree, int rhs, int val)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:1354, internal linkage — reach it, do not call it]
+- static struct RProc* generate_code(mrb_state *mrb, parser_state *p, int val)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:3325, internal linkage — reach it, do not call it]
+- static uint32_t genjmp(codegen_scope *s, mrb_code i, uint32_t pc)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:414, internal linkage — reach it, do not call it]
+- static uint32_t genjmp2(codegen_scope *s, mrb_code i, uint16_t a, uint32_t pc, int val)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:428, internal linkage — reach it, do not call it]
+- static void genop_0(codegen_scope *s, mrb_code i)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:228, internal linkage — reach it, do not call it]
+- static void genop_1(codegen_scope *s, mrb_code i, uint16_t a)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:235, internal linkage — reach it, do not call it]
+- static void genop_2(codegen_scope *s, mrb_code i, uint16_t a, uint16_t b)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:250, internal linkage — reach it, do not call it]
+- static void genop_2S(codegen_scope *s, mrb_code i, uint16_t a, uint16_t b)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:286, internal linkage — reach it, do not call it]
+- static void genop_2SS(codegen_scope *s, mrb_code i, uint16_t a, uint32_t b)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:293, internal linkage — reach it, do not call it]
+- static void genop_3(codegen_scope *s, mrb_code i, uint16_t a, uint16_t b, uint8_t c)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:279, internal linkage — reach it, do not call it]
+- static void genop_W(codegen_scope *s, mrb_code i, uint32_t a)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:301, internal linkage — reach it, do not call it]
+- static int lambda_body(codegen_scope *s, node *tree, int blk)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:892, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void loop_break(codegen_scope *s, node *tree)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:3243, internal linkage — reach it, do not call it]
+- static void loop_pop(codegen_scope *s, int val)  [route-in, mrbgems/mruby-compiler/core/codegen.c:3292, internal linkage — reach it, do not call it]
+- static struct loopinfo* loop_push(codegen_scope *s, enum looptype t)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:3229, internal linkage — reach it, do not call it]
+- static int lv_idx(codegen_scope *s, mrb_sym id)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:795, internal linkage — reach it, do not call it]
+- MRB_API mrb_irep* mrb_add_irep(mrb_state *mrb)  [depth 3, src/state.c:202]
+- MRB_INLINE struct RClass* mrb_class(mrb_state *mrb, mrb_value v)  [depth 3, include/mruby/class.h:26]
+- void mrb_codedump_all(mrb_state *mrb, struct RProc *proc)  [depth 1, src/codedump.c:589]
+- MRB_API void mrb_debug_info_free(mrb_state *mrb, mrb_irep_debug_info *d)  [depth 3, src/debug.c:200]
+- struct mrb_insn_data mrb_decode_insn(const mrb_code *pc)  [depth 3, mrbgems/mruby-compiler/core/codegen.c:326]
+- MRB_INLINE mrb_value mrb_fixnum_value(mrb_int i)  [depth 3, include/mruby/value.h:339]
+- MRB_API double mrb_float_read(const char *str, char **end)  [depth 1, src/readflt.c:28]
+- MRB_INLINE mrb_value mrb_float_value(struct mrb_state *mrb, mrb_float f)  [depth 3, include/mruby/value.h:311]
+- MRB_API void mrb_free(mrb_state *mrb, void *p)  [depth 2, src/gc.c:288]
+- MRB_API mrb_bool mrb_func_basic_p(mrb_state *mrb, mrb_value obj, mrb_sym mid, mrb_func_t func)  [depth 3, src/kernel.c:18]
+- MRB_API mrb_value mrb_funcall_argv(mrb_state *mrb, mrb_value self, mrb_sym mid, mrb_int argc, const mrb_value *argv)  [depth 3, src/vm.c:523]
+- MRB_INLINE void mrb_gc_arena_restore(mrb_state *mrb, int idx)  [depth 1, include/mruby.h:1253]
+- MRB_INLINE int mrb_gc_arena_save(mrb_state *mrb)  [depth 2, include/mruby.h:1247]
+- MRB_API struct RProc* mrb_generate_code(mrb_state *mrb, parser_state *p)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:3360]
+- static mrb_value mrb_instance_alloc(mrb_state *mrb, mrb_value cv)  [depth 3, src/class.c:1909, internal linkage — reach it, do not call it]
+- static inline mrb_bool mrb_int_add_overflow(mrb_int augend, mrb_int addend, mrb_int *sum)  [depth 2, include/mruby/numeric.h:71, internal linkage — reach it, do not call it]
+- static inline mrb_bool mrb_int_mul_overflow(mrb_int multiplier, mrb_int multiplicand, mrb_int *product)  [depth 2, include/mruby/numeric.h:83, internal linkage — reach it, do not call it]
+- MRB_INLINE mrb_value mrb_int_value(struct mrb_state *mrb, mrb_int i)  [depth 1, include/mruby/value.h:332]
+- MRB_API mrb_sym mrb_intern(mrb_state *mrb, const char *name, size_t len)  [depth 2, src/symbol.c:232]
+- void mrb_irep_decref(mrb_state *mrb, mrb_irep *irep)  [depth 1, src/state.c:122]
+- void mrb_irep_free(mrb_state *mrb, mrb_irep *irep)  [depth 2, src/state.c:147]
+- void mrb_irep_incref(mrb_state *mrb, mrb_irep *irep)  [depth 2, src/state.c:109]
+- static struct mrb_insn_data mrb_last_insn(codegen_scope *s)  [depth 2, mrbgems/mruby-compiler/core/codegen.c:376, internal linkage — reach it, do not call it]
+- MRB_API mrb_value mrb_load_detect_file_cxt(mrb_state *mrb, FILE *fp, mrbc_context *c)  [route-in, mrbgems/mruby-compiler/core/y.tab.c:13086, no existing target reaches it]
+- MRB_API mrb_value mrb_load_exec(mrb_state *mrb, struct mrb_parser_state *p, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13003]
+- MRB_API mrb_value mrb_load_file_cxt(mrb_state *mrb, FILE *f, mrbc_context *c)  [route-in, mrbgems/mruby-compiler/core/y.tab.c:13066, no existing target reaches it]
+- MRB_API mrb_value mrb_load_nstring(mrb_state *mrb, const char *s, size_t len)  [route-in, mrbgems/mruby-compiler/core/y.tab.c:13134, no existing target reaches it]
+- MRB_API mrb_value mrb_load_nstring_cxt(mrb_state *mrb, const char *s, size_t len, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13128]
+- MRB_API mrb_value mrb_load_string(mrb_state *mrb, const char *s)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13146]
+- MRB_API mrb_value mrb_load_string_cxt(mrb_state *mrb, const char *s, mrbc_context *c)  [crash-frame, mrbgems/mruby-compiler/core/y.tab.c:13140]
+- MRB_API void* mrb_malloc(mrb_state *mrb, size_t len)  [depth 2, src/gc.c:256]
+- MRB_API void* mrb_malloc_simple(mrb_state *mrb, size_t len)  [depth 3, src/gc.c:262]
+- MRB_API mrb_value mrb_obj_new(mrb_state *mrb, struct RClass *c, mrb_int argc, const mrb_value *argv)  [depth 2, src/class.c:1956]
+- MRB_INLINE mrb_value mrb_obj_value(void *p)  [depth 1, include/mruby/value.h:354]
+- MRB_API void mrb_parser_free(parser_state *p)  [depth 1, mrbgems/mruby-compiler/core/y.tab.c:12860]
+- MRB_API mrb_sym mrb_parser_get_filename(struct mrb_parser_state* p, uint16_t idx)  [depth 1, mrbgems/mruby-compiler/core/y.tab.c:12947]
+- MRB_API void* mrb_pool_alloc(mrb_pool *pool, size_t len)  [depth 2, src/pool.c:107]
+- MRB_API void mrb_pool_close(mrb_pool *pool)  [depth 1, src/pool.c:76]
+- MRB_API mrb_pool* mrb_pool_open(mrb_state *mrb)  [depth 2, src/pool.c:63]
+- struct RProc* mrb_proc_new(mrb_state *mrb, const mrb_irep *irep)  [depth 1, src/proc.c:43]
+- MRB_API void* mrb_realloc(mrb_state *mrb, void *p, size_t len)  [depth 3, src/gc.c:238]
+- MRB_API void* mrb_realloc_simple(mrb_state *mrb, void *p, size_t len)  [depth 3, src/gc.c:224]
+- MRB_API void mrb_stack_extend(mrb_state *mrb, mrb_int room)  [depth 3, src/vm.c:203]
+- MRB_API mrb_value mrb_str_cat(mrb_state *mrb, mrb_value str, const char *ptr, size_t len)  [depth 3, src/string.c:2639]
+- MRB_API mrb_value mrb_str_new(mrb_state *mrb, const char *p, size_t len)  [depth 1, src/string.c:181]
+- MRB_API mrb_value mrb_str_new_capa(mrb_state *mrb, size_t capa)  [depth 3, src/string.c:144]
+- MRB_API mrb_value mrb_str_new_cstr(mrb_state *mrb, const char *p)  [depth 1, src/string.c:187]
+- MRB_API const char* mrb_sym_name_len(mrb_state *mrb, mrb_sym sym, mrb_int *lenp)  [depth 2, src/symbol.c:327]
+- MRB_INLINE mrb_value mrb_symbol_value(mrb_sym i)  [depth 3, include/mruby/value.h:346]
+- MRB_API mrb_value mrb_top_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int stack_keep)  [depth 1, src/vm.c:2962]
+- MRB_API mrb_value mrb_top_self(mrb_state *mrb)  [depth 1, src/state.c:215]
+- MRB_INLINE enum mrb_vtype mrb_type(mrb_value o)  [depth 2, include/mruby/boxing_word.h:194]
+- static inline union mrb_value_ mrb_val_union(mrb_value v)  [depth 3, include/mruby/boxing_nan.h:59, internal linkage — reach it, do not call it]
+- MRB_API mrb_value mrb_vformat(mrb_state *mrb, const char *format, va_list ap)  [depth 2, src/error.c:257]
+- static inline void mrb_vm_ci_env_set(mrb_callinfo *ci, struct REnv *e)  [depth 2, include/mruby/proc.h:182, internal linkage — reach it, do not call it]
+- static inline void mrb_vm_ci_proc_set(mrb_callinfo *ci, const struct RProc *p)  [depth 3, include/mruby/proc.h:139, internal linkage — reach it, do not call it]
+- static inline struct RClass * mrb_vm_ci_target_class(const mrb_callinfo *ci)  [depth 2, include/mruby/proc.h:146, internal linkage — reach it, do not call it]
+- static inline void mrb_vm_ci_target_class_set(mrb_callinfo *ci, struct RClass *tc)  [depth 1, include/mruby/proc.h:157, internal linkage — reach it, do not call it]
+- MRB_API mrb_value mrb_vm_exec(mrb_state *mrb, const struct RProc *proc, const mrb_code *pc)  [depth 3, src/vm.c:1088]
+- MRB_API mrb_value mrb_vm_run(mrb_state *mrb, const struct RProc *proc, mrb_value self, mrb_int stack_keep)  [depth 2, src/vm.c:1023]
+- MRB_API void mrb_write_barrier(mrb_state *mrb, struct RBasic *obj)  [depth 3, src/gc.c:1395]
+- static int new_label(codegen_scope *s)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:171, internal linkage — reach it, do not call it]
+- static int new_lit(codegen_scope *s, mrb_value val)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:656, internal linkage — reach it, do not call it]
+- static int new_sym(codegen_scope *s, mrb_sym sym)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:755, internal linkage — reach it, do not call it]
+- static mrb_bool no_optimize(codegen_scope *s)  [depth 3, mrbgems/mruby-compiler/core/codegen.c:318, internal linkage — reach it, do not call it]
+- static mrb_bool no_peephole(codegen_scope *s)  [depth 2, mrbgems/mruby-compiler/core/codegen.c:388, internal linkage — reach it, do not call it]
+- static int node_len(node *tree)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:777, internal linkage — reach it, do not call it]
+- static mrb_bool nosplat(node *t)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:1088, internal linkage — reach it, do not call it]
+- static struct mrb_pool_page* page_alloc(mrb_pool *pool, size_t len)  [depth 3, src/pool.c:91, internal linkage — reach it, do not call it]
+- static mrb_int readint(codegen_scope *s, const char *p, int base, mrb_bool *overflow)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:1475, internal linkage — reach it, do not call it]
+- static void scope_add_irep(codegen_scope *s)  [depth 2, mrbgems/mruby-compiler/core/codegen.c:3090, internal linkage — reach it, do not call it]
+- static int scope_body(codegen_scope *s, node *tree, int val)  [crash-frame, mrbgems/mruby-compiler/core/codegen.c:1070, internal linkage — reach it, do not call it]
+- static void scope_finish(codegen_scope *s)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:3187, internal linkage — reach it, do not call it]
+- static codegen_scope* scope_new(mrb_state *mrb, codegen_scope *prev, node *nlv)  [depth 1, mrbgems/mruby-compiler/core/codegen.c:3115, internal linkage — reach it, do not call it]
+- static inline void stack_clear(mrb_value *from, size_t count)  [depth 3, src/vm.c:91, internal linkage — reach it, do not call it]
+- static void stack_init(mrb_state *mrb)  [depth 3, src/vm.c:110, internal linkage — reach it, do not call it]
+- static struct RString* str_init_embed(struct RString *s, const char *p, size_t len)  [depth 3, src/string.c:57, internal linkage — reach it, do not call it]
+- static struct RString* str_init_nofree(struct RString *s, const char *p, size_t len)  [depth 3, src/string.c:67, internal linkage — reach it, do not call it]
+- static struct RString* str_init_normal(mrb_state *mrb, struct RString *s, const char *p, size_t len)  [depth 3, src/string.c:51, internal linkage — reach it, do not call it]
+- static struct RString* str_new(mrb_state *mrb, const char *p, size_t len)  [depth 2, src/string.c:129, internal linkage — reach it, do not call it]
+- static const char* sym2name_len(mrb_state *mrb, mrb_sym sym, char *buf, mrb_int *lenp)  [depth 3, src/symbol.c:303, internal linkage — reach it, do not call it]
+- static mrb_sym sym_intern(mrb_state *mrb, const char *name, size_t len, mrb_bool lit)  [depth 3, src/symbol.c:184, internal linkage — reach it, do not call it]
+- static inline size_t uint8_to_bin(uint8_t s, uint8_t *bin)  [depth 2, include/mruby/dump.h:112, internal linkage — reach it, do not call it]
+Crashes already found:
+- AddressSanitizer:heap-buffer-overflow@dispatch
+Region functions not yet exercised by this set (pick a different entry point among these):
+- void decl_lv_underscore(mrb_state *mrb, mrbc_context *cxt)
+- int FuzzRB(const uint8_t *Data, size_t size)
+- static struct RProc* create_proc_from_string(mrb_state *mrb, const char *s, mrb_int len, mrb_value binding, const char *file, mrb_int line)
+- static void mrdb_check_syntax(mrb_state *mrb, mrb_debug_context *dbg, const char *expr, size_t len)
+- MRB_API mrb_value mrb_format(mrb_state *mrb, const char *format, ...)
+- MRB_API mrb_sym mrb_intern_str(mrb_state *mrb, mrb_value str)
+- MRB_INLINE mrb_value mrb_undef_value(void)
+- MRB_API mrb_value mrb_exc_new(mrb_state *mrb, struct RClass *c, const char *ptr, size_t len)
+- MRB_INLINE mrb_value mrb_nil_value(void)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- mrb_generate_code:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_generate_code
+    called by: mrb_load_exec, create_proc_from_string, decl_lv_underscore
+- mrb_load_exec:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec
+    called by: mrb_load_file_cxt, mrb_load_detect_file_cxt, mrb_load_nstring_cxt
+- mrb_load_nstring_cxt:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt
+    called by: mrb_load_nstring, mrb_load_string_cxt, mrdb_check_syntax
+- mrb_load_string_cxt:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt
+    called by: mrb_load_string
+- mrb_load_string:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string
+    called by: LLVMFuzzerTestOneInput, FuzzRB
+- dispatch:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_generate_code -> ...(2 frames) -> dispatch
+    called by: dispatch_linked, lambda_body, gen_call, codegen
+- dispatch_linked:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_generate_code -> ...(2 frames) -> dispatch_linked
+    called by: codegen, loop_pop
+- codegen:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_generate_code -> generate_code -> codegen
+    called by: for_body, lambda_body, scope_body, gen_values, gen_call, gen_assignment
+- gen_literal_array:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_generate_code -> ...(2 frames) -> gen_literal_array
+    called by: codegen
+- gen_values:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_generate_code -> ...(2 frames) -> gen_values
+    called by: gen_call, codegen
+- gen_call:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_generate_code -> ...(2 frames) -> gen_call
+    called by: gen_assignment, codegen
+- scope_body:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> mrb_load_string -> mrb_load_string_cxt -> mrb_load_nstring_cxt -> mrb_load_exec -> mrb_generate_code -> ...(2 frames) -> scope_body
+    called by: codegen
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as mruby_fuzzer.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: mrb_open, mrb_load_string, mrb_load_nstring_cxt, mrb_close, mrb_load_nstring, mrbc_context_free, mrb_load_exec, mrb_load_string_cxt, mrb_generate_code, mrb_parser_free, mrb_load_irep_cxt, mrb_load_proc, mrb_parser_get_filename, mrb_load_file_cxt, mrb_load_detect_file_cxt. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.

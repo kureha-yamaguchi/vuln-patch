@@ -1,0 +1,176 @@
+## Bug A
+
+Project: pcl  (original fuzz target ply_reader_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 pcl::PLYReader::read  /src/pcl/io/include/pcl/io/ply_io.h:188
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6110000007b6 at pc 0x000000523967 bp 0x7f00866cb410 sp 0x7f00866cabd8
+READ of size 10 at 0x6110000007b6 thread T0
+SCARINESS: 36 (multi-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x523966 in __asan_memcpy /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:22:3
+    #1 0x56caef in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int) /src/pcl/io/src/ply_io.cpp:626:9
+    #2 0x558c23 in pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int) /src/pcl/io/include/pcl/io/ply_io.h:188:16
+    #3 0x558c23 in LLVMFuzzerTestOneInput /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:20:12
+    #4 0x45aff3 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #5 0x444eb2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #6 0x44acad in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #7 0x476452 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #8 0x7f97440da83f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #9 0x41fb78 in _start (/out/ply_reader_fuzzer+0x41fb78)
+
+DEDUP_TOKEN: __asan_memcpy--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int)--pcl::PLYReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int)
+0x6110000007b6 is located 1670 bytes to the right of 240-byte region [0x611000000040,0x611000000130)
+allocated by thread T0 here:
+    #0 0x55567d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:99:3
+    #1 0x5a5efa in void* std::__1::__libcpp_operator_new<unsigned long>(unsigned long) /usr/local/bin/../include/c++/v1/new:235:10
+    #2 0x5a5efa in std::__1::__libcpp_allocate(unsigned long, unsigned long) /usr/local/bin/../include/c++/v1/new:261:10
+   
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The PLY reader assumes that a range-grid vertex reference identifies a complete point record in the allocated vertex-data buffer. The input can supply a reference outside the declared or decoded vertices, so copying a point_step-sized record reads beyond that buffer.
+  H1: pcl::PLYReader::read — The ASCII range-grid path may decode vertex indices without checking each one against the available complete point records before remapping them.
+  H2: pcl::PLYReader::read — The little-endian binary decoder supplies range-grid references to the point-remapping code; its decoded indices need an independent bound against the decoded vertex buffer.
+  H3: pcl::PLYReader::read — The big-endian binary path decodes the same index-bearing lists through a different format branch and may pass an out-of-range vertex reference to the record copy.
+  H4: pcl::PCDReader::readBodyBinaryCompressed — This parallel reader reconstructs point records from field-major decompressed data. Inconsistent declared point counts, field widths, and decompressed length could likewise make a computed source reco
+  H5: pcl::PCDReader::readBodyBinary — The uncompressed binary reader also derives point-record offsets from header metadata; a short body or inconsistent dimensions may violate its assumption that every declared record is present.
+
+## Harness (vp_harness_8)
+
+```c
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+
+#include <pcl/io/pcd_io.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <unistd.h>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 4 || size > (1u << 20))
+        return 0;
+
+    const unsigned width = 1u + data[0];
+    const unsigned height = 1u + (data[1] & 7u);
+    const unsigned field_size = 1u << (data[2] & 3u);
+    const unsigned field_count = 1u + (data[3] & 7u);
+    const unsigned points = width * height;
+
+    char filename[256];
+    std::snprintf(filename, sizeof(filename), "/tmp/libfuzzer-pcd.%ld",
+                  static_cast<long>(getpid()));
+
+    FILE *fp = std::fopen(filename, "wb");
+    if (!fp)
+        return 0;
+
+    const int header_result = std::fprintf(
+        fp,
+        "# .PCD v0.7 - Point Cloud Data file format\n"
+        "VERSION 0.7\n"
+        "FIELDS x y z extra\n"
+        "SIZE 4 4 4 %u\n"
+        "TYPE F F F U\n"
+        "COUNT 1 1 1 %u\n"
+        "WIDTH %u\n"
+        "HEIGHT %u\n"
+        "VIEWPOINT 0 0 0 1 0 0 0\n"
+        "POINTS %u\n"
+        "DATA binary\n",
+        field_size, field_count, width, height, points);
+
+    // Preserve the entire fuzz input, including the recorded seed, as raw
+    // binary body bytes. Only the valid PCD header is constructed here.
+    const bool written =
+        header_result >= 0 && std::fwrite(data, 1, size, fp) == size;
+    const bool closed = std::fclose(fp) == 0;
+
+    if (written && closed) {
+        pcl::PCLPointCloud2 cloud_blob;
+        pcl::PCDReader reader;
+        reader.read(filename, cloud_blob);
+    }
+
+    unlink(filename);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  demangling_terminate_handler
+  std::__terminate
+  __cxxabiv1::failed_throw
+  std::__1::__throw_out_of_range
+  std::__1::__vector_base_common<true>::__throw_out_of_range
+  std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, std::__1::allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > >::at  /usr/local/bin/../include/c++/v1/vector:1567
+  pcl::PCDReader::readHeader  /src/pcl/io/src/pcd_io.cpp:315
+  pcl::PCDReader::readHeader  /src/pcl/io/src/pcd_io.cpp:400
+  pcl::PCDReader::read  /src/pcl/io/src/pcd_io.cpp:714
+  pcl::PCDReader::read  /src/pcl/io/src/pcd_io.cpp:853
+
+Sanitizer report:
+```
+==7093==ERROR: AddressSanitizer: ABRT on unknown address 0x000000001bb5 (pc 0x7f233176d438 bp 0x7fa4ca74b0a0 sp 0x7fa4ca74a578 T0)
+SCARINESS: 10 (signal)
+    #0 0x7f233176d438 in raise (/lib/x86_64-linux-gnu/libc.so.6+0x35438)
+    #1 0x7f233176f039 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x37039)
+    #2 0x5f6ab5 in abort_message (/out/ply_reader_fuzzer+0x5f6ab5)
+    #3 0x5fa7ae in demangling_terminate_handler() (/out/ply_reader_fuzzer+0x5fa7ae)
+    #4 0x5f6522 in std::__terminate(void (*)()) (/out/ply_reader_fuzzer+0x5f6522)
+    #5 0x5f8265 in __cxxabiv1::failed_throw(__cxxabiv1::__cxa_exception*) (/out/ply_reader_fuzzer+0x5f8265)
+    #6 0x5f81ff in __cxa_throw (/out/ply_reader_fuzzer+0x5f81ff)
+    #7 0x5b0154 in std::__1::__throw_out_of_range(char const*) (/out/ply_reader_fuzzer+0x5b0154)
+    #8 0x5b8b0c in std::__1::__vector_base_common<true>::__throw_out_of_range() const (/out/ply_reader_fuzzer+0x5b8b0c)
+    #9 0x55fc10 in std::__1::vector<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> >, std::__1::allocator<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > > >::at(unsigned long) /usr/local/bin/../include/c++/v1/vector:1567:15
+    #10 0x55fc10 in pcl::PCDReader::readHeader(std::__1::basic_istream<char, std::__1::char_traits<char> >&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int&, unsigned int&) /src/pcl/io/src/pcd_io.cpp:315:16
+    #11 0x5635ca in pcl::PCDReader::readHeader(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int&, unsigned int&, int) /src/pcl/io/src/pcd_io.cpp:400:16
+    #12 0x56998c in pcl::PCDReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, Eigen::Matrix<float, 4, 1, 0, 4, 1>&, Eigen::Quaternion<float, 0>&, int&, int) /src/pcl/io/src/pcd_io.cpp:714:13
+    #13 0x56b608 in pcl::PCDReader::read(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, pcl::PCLPointCloud2&, int) /src/pcl/io/src/pcd_io.cpp:853:13
+    #14 0x558704 in LLVMFuzzerTestOneInput /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:57:16
+    #15 0x45b183 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #16 0x45a68a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:505:3
+    #17 0x45c3e7 in fuzzer::Fuzzer::MutateAndTestOne() /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:745:19
+    #18 0x45cf75 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:883:5
+    #19 0x44ad17 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:906:6
+    #20 0x4765e2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #21 0x7f233175883f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #22 0x41fd08 in _start (/out/ply_reader_fuzzer+0x41fd08)
+
+DEDUP_TOKEN: raise--abort--abort_message
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x35438) in raise
+==7093==ABORTING
+MS: 3 CrossOver-InsertByte-CMP- DE: "DATA"-; base unit: 8bbce04338c43239bc33d3dadb7b4584ae0043f9
+artifact_prefix='/tmp/vp-art-auvrvryl/'; Test unit written to /tmp/vp-art-auvrvryl/crash-ea0a2954ef1b8d6db66a27344191eb5df6fa2110
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/5 __cxx_global_var_init.6 /src/pcl/test/fuzz/ply_reader_fuzzer.cpp:0
+UNCOVERED_FUNC: hits: 0 edges: 0/1 _GLOBAL__sub_I_print.cpp /src/pcl/common/src/print.cpp:
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"unrelated","confidence":0.98,"reason":"The crash is an uncaught out_of_range exception in PCDReader::readHeader, before the binary body is read. It does not involve PLY range-grid vertex references or the point-record copy that caused A, and the harness calls the PCD reader through its normal file API."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.98,
+ "reason": "The crash is an uncaught out_of_range exception in PCDReader::readHeader, before the binary body is read. It does not involve PLY range-grid vertex references or the point-record copy that caused A, and the harness calls the PCD reader through its normal file API.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_8",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

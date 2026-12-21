@@ -1,0 +1,215 @@
+## Bug A
+
+Project: md4c  (original fuzz target fuzz-mdhtml)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 md_is_inline_link_spec  /src/md4c/src/md4c.c:2321
+  #1 md_resolve_links  /src/md4c/src/md4c.c:3543
+  #2 md_analyze_inlines  /src/md4c/src/md4c.c:4004
+  #3 md_process_normal_block_contents  /src/md4c/src/md4c.c:4580
+  #4 md_process_leaf_block  /src/md4c/src/md4c.c:4760
+  #5 md_process_all_blocks  /src/md4c/src/md4c.c:4842
+  #6 md_process_doc  /src/md4c/src/md4c.c:6269
+  #7 md_parse  /src/md4c/src/md4c.c:6337
+  #8 md_html  /src/md4c/src/md4c-html.c:571
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x622000002e70 at pc 0x00000058e0b5 bp 0x7fcd45dafe10 sp 0x7fcd45dafe08
+READ of size 1 at 0x622000002e70 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x58e0b4 in md_is_inline_link_spec /src/md4c/src/md4c.c:2321:42
+    #1 0x58e0b4 in md_resolve_links /src/md4c/src/md4c.c:3543:27
+    #2 0x58e0b4 in md_analyze_inlines /src/md4c/src/md4c.c:4004:5
+    #3 0x57803f in md_process_normal_block_contents /src/md4c/src/md4c.c:4580:5
+    #4 0x569a1d in md_process_leaf_block /src/md4c/src/md4c.c:4760:13
+    #5 0x569a1d in md_process_all_blocks /src/md4c/src/md4c.c:4842:13
+    #6 0x569a1d in md_process_doc /src/md4c/src/md4c.c:6269:5
+    #7 0x55ab2f in md_parse /src/md4c/src/md4c.c:6337:11
+    #8 0x553f6c in md_html /src/md4c/src/md4c-html.c:571:12
+    #9 0x553917 in LLVMFuzzerTestOneInput /src/md4c/build/../test/fuzzers/fuzz-mdhtml.c:24:5
+    #10 0x459a91 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #11 0x443752 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #12 0x449aa6 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #13 0x473a92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #14 0x7f2fbc91483f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #15 0x41e118 in _start (/out/fuzz-mdhtml+0x41e118)
+
+DEDUP_TOKEN: md_is_inline_link_spec--md_resolve_links--md_analyze_inlines
+0x622000002e70 is located 0 bytes to the right of 5488-byte region [0x622000001900,0x622000002e70)
+allocated by thread T0 here:
+    #0 0x52255d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x437267 in operator new(unsigned long) (/out/fuzz-mdhtml+0x437267)
+    #2 0x443752 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #3 0x449aa6 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #4 0x473a92 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7f2fbc91483f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+
+DEDUP_TOKEN: malloc--operator 
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The inline-link parser assumes an offset at the end of a parsed line still denotes a readable input character. When a candidate `(...)` reaches the end of the supplied buffer, it can test for a newline or closing `)` without first checking `off < ctx->size`.
+  H1: md_resolve_links — The image-link path can pass a `![](...)` candidate to `md_is_inline_link_spec` without establishing that a character remains after its destination.
+  H2: md_parse — The direct parser entry point uses the supplied text and exact size without adding a readable byte at EOF, independently of the HTML wrapper.
+  H3: md_process_table_row — Table-row inline analysis also reaches link resolution; row boundaries need not guarantee that a candidate link has a readable closing delimiter before EOF.
+  H4: md_process_table_cell — A table cell is processed through the normal-inline path after row analysis, providing a separate opportunity to pass a cell-ending link candidate to the helper without an EOF guard.
+  H5: md_is_link_title — Successful optional-title parsing can return an offset at EOF; the surrounding link-spec path still expects to inspect a subsequent closing `)`.
+  H6: md_html — The BOM-skipping branch rebases the pointer and length but does not provide a readable character after the resulting buffer, so it can expose the same EOF assumption through a distinct wrapper path.
+  H7: md_process_leaf_block — Heading contents take the normal-inline branch as well as paragraphs; that branch does not itself establish an in-buffer closing delimiter for a link at EOF.
+
+## Harness (vp_harness_1)
+
+```c
+#include <stdint.h>
+#include <stdlib.h>
+#include "md4c-html.h"
+#include <string.h>
+
+static int
+block_callback(MD_BLOCKTYPE type, void *detail, void *userdata)
+{
+    (void)type;
+    (void)detail;
+    (void)userdata;
+    return 0;
+}
+
+static int
+span_callback(MD_SPANTYPE type, void *detail, void *userdata)
+{
+    (void)type;
+    (void)detail;
+    (void)userdata;
+    return 0;
+}
+
+static int
+text_callback(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size,
+              void *userdata)
+{
+    (void)type;
+    (void)text;
+    (void)size;
+    (void)userdata;
+    return 0;
+}
+
+int
+LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    unsigned int parser_flags;
+    MD_PARSER parser;
+
+    if(size < 8)
+        return 0;
+
+    /* Preserve the reference target's four-byte parser flags and its
+     * eight-byte header; pass the remaining bytes and exact length unchanged. */
+    memcpy(&parser_flags, data, sizeof(parser_flags));
+
+    parser = (MD_PARSER) {
+        0,
+        parser_flags,
+        block_callback,
+        block_callback,
+        span_callback,
+        span_callback,
+        text_callback,
+        NULL,
+        NULL
+    };
+
+    (void)md_parse((const MD_CHAR *)(data + 8), (MD_SIZE)(size - 8),
+                   &parser, NULL);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 10s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@md_is_container_mark
+Stack (project frames, innermost first):
+  md_is_container_mark  /src/md4c/src/md4c.c:5659
+  md_analyze_line  /src/md4c/src/md4c.c:5942
+  md_process_doc  /src/md4c/src/md4c.c:6259
+  md_parse  /src/md4c/src/md4c.c:6337
+
+Sanitizer report:
+```
+==385==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000000be at pc 0x00000056c4b0 bp 0x7fa000f6b1b0 sp 0x7fa000f6b1a8
+READ of size 1 at 0x6020000000be thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x56c4af in md_is_container_mark /src/md4c/src/md4c.c:5659:9
+    #1 0x55733b in md_analyze_line /src/md4c/src/md4c.c:5942:12
+    #2 0x55733b in md_process_doc /src/md4c/src/md4c.c:6259:9
+    #3 0x5544bf in md_parse /src/md4c/src/md4c.c:6337:11
+    #4 0x553a86 in LLVMFuzzerTestOneInput /src/md4c/build/../test/fuzzers/fuzz-mdhtml.c:60:11
+    #5 0x459a81 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #6 0x443742 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #7 0x449a96 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #8 0x473a82 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f9dff1c983f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #10 0x41e108 in _start (/out/fuzz-mdhtml+0x41e108)
+
+DEDUP_TOKEN: md_is_container_mark--md_analyze_line--md_process_doc
+0x6020000000be is located 0 bytes to the right of 14-byte region [0x6020000000b0,0x6020000000be)
+allocated by thread T0 here:
+    #0 0x52254d in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:145:3
+    #1 0x437257 in operator new(unsigned long) (/out/fuzz-mdhtml+0x437257)
+    #2 0x443742 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #3 0x449a96 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #4 0x473a82 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7f9dff1c983f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+
+DEDUP_TOKEN: malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/md4c/src/md4c.c:5659:9 in md_is_container_mark
+Shadow bytes around the buggy address:
+  0x0c047fff7fc0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c047fff7fd0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c047fff7fe0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c047fff7ff0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x0c047fff8000: fa fa 00 00 fa fa 00 fa fa fa 00 fa fa fa 00 fa
+=>0x0c047fff8010: fa fa 00 06 fa fa 00[06]fa fa fa fa fa fa fa fa
+  0x0c047fff8020: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c047fff8030: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c047fff8040: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c047fff8050: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x0c047fff8060: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+  Shadow gap:              cc
+==385==ABORTING
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"unrelated","confidence":0.88,"reason":"The out-of-bounds read occurs while detecting container marks during line analysis, before the inline-link resolution path where A crashes. Both parse the same input, but this is a separate parser stage with a different bounds check, not a harness misuse."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.88,
+ "reason": "The out-of-bounds read occurs while detecting container marks during line analysis, before the inline-link resolution path where A crashes. Both parse the same input, but this is a separate parser stage with a different bounds check, not a harness misuse.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@md_is_container_mark",
+ "harness": "vp_harness_1",
+ "how": "found by fuzzing, 10s into a 90s fork-mode screen run"
+}

@@ -1,0 +1,215 @@
+## Bug A
+
+Project: matio  (original fuzz target matio_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 Mat_H5ReadNextReferenceData  /src/matio/src/mat73.c:1125
+  #1 Mat_VarRead73  /src/matio/src/mat73.c:2577
+  #2 ReadData  /src/matio/src/mat.c:108
+  #3 Mat_VarReadDataAll  /src/matio/src/mat.c:2402
+  #4 MatioRead  /src/matio/ossfuzz/./matio_wrap.h:36
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: SEGV on unknown address (pc 0x000000566d45 bp 0x7f3b4933c510 sp 0x7f3b4933c460 T0)
+==11==The signal is caused by a READ memory access.
+==11==Hint: this fault was caused by a dereference of a high value address (see register values below).  Dissassemble the provided pc to learn which register was used.
+SCARINESS: 60 (wild-jump)
+    #0 0x566d45 in Mat_H5ReadNextReferenceData /src/matio/src/mat73.c:1125:42
+    #1 0x565b87 in Mat_VarRead73 /src/matio/src/mat73.c:2577:21
+    #2 0x562ea6 in ReadData /src/matio/src/mat.c:108:16
+    #3 0x562da1 in Mat_VarReadDataAll /src/matio/src/mat.c:2402:15
+    #4 0x55604a in MatioRead(char const*) /src/matio/ossfuzz/./matio_wrap.h:36:5
+    #5 0x5561b9 in LLVMFuzzerTestOneInput /src/matio/ossfuzz/./matio_fuzzer.cpp:28:10
+    #6 0x45ac21 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #7 0x4449b2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:323:6
+    #8 0x44acf5 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:856:9
+    #9 0x474ba2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f1920dd883f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #11 0x41f8c8 in _start (/out/matio_fuzzer+0x41f8c8)
+
+DEDUP_TOKEN: Mat_H5ReadNextReferenceData--Mat_VarRead73--ReadData
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/matio/src/mat73.c:1125:42 in Mat_H5ReadNextReferenceData
+==11==ABORTING
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The cell-reference branch assumes that every slot implied by the cell dimensions contains a non-NULL matvar_t with a valid internal object. A malformed MAT v7.3 reference array can leave a slot absent or incompletely initialized, but the loop dereferences it without checking.
+  H1: Mat_H5ReadNextReferenceData — Its H5I_GROUP branch checks whether a field pointer is NULL, but dereferences fields[i]->internal without checking that a non-NULL field has an internal object. This is a different branch from the fau
+  H2: Mat_VarRead — The named-variable entry point sends parsed metadata to ReadData without checking that all cell-reference children were constructed. It reaches the reference reader through a different public API than
+  H3: Mat_VarRead73 — The MAT_C_STRUCT branch checks multiplication of dimensions and field count, but the shown checks do not establish that the resulting number of field slots are all populated with usable child variable
+  H4: Mat_VarPrint — For a structure with a positive computed field count, the shown code indexes fields[i] without first verifying that matvar->data points to an array of that length. This is another consumer of potentia
+  H5: Mat_VarDelete — Deletion reads variables through Mat_VarReadNext before rewriting the file; that alternate public path can consume an incomplete reference-child array without validating it at the deletion entry point
+
+## Harness (vp_harness_22)
+
+```c
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include "fuzzer_temp_file.h"
+#include "matio_wrap.h"
+
+#include <cstring>
+#include <string>
+
+namespace {
+
+bool HasHdf5Signature(const uint8_t* data, size_t size) {
+  static const uint8_t signature[] = {
+      0x89, 'H', 'D', 'F', 0x0d, 0x0a, 0x1a, 0x0a};
+
+  if (size >= sizeof(signature) &&
+      std::memcmp(data, signature, sizeof(signature)) == 0) {
+    return true;
+  }
+
+  // HDF5 also permits a user block at a power-of-two offset.
+  for (size_t offset = 512; offset <= size &&
+                              size - offset >= sizeof(signature);) {
+    if (std::memcmp(data + offset, signature, sizeof(signature)) == 0) {
+      return true;
+    }
+    if (offset > size / 2) break;
+    offset *= 2;
+  }
+  return false;
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  if (!HasHdf5Signature(data, size)) return 0;
+
+  // Keep the recorded PoC's bytes-to-file mapping unchanged. Deletion gets a
+  // separate writable copy so the subsequent read still sees the raw input.
+  FuzzerTemporaryFile original(data, size);
+  FuzzerTemporaryFile writable_copy(data, size);
+
+  mat_t* mat = Mat_Open(writable_copy.filename(), MAT_ACC_RDWR);
+  if (mat == nullptr) return 0;
+
+  size_t count = 0;
+  char** names = Mat_GetDir(mat, &count);
+  bool safe_to_delete = names != nullptr && count > 0 && count <= 64;
+  if (safe_to_delete) {
+    for (size_t i = 0; i < count; ++i) {
+      if (names[i] == nullptr || names[i][0] == '\0') {
+        safe_to_delete = false;
+        break;
+      }
+    }
+  }
+
+  // Mat_VarDelete compares the names returned by Mat_VarReadNext. Screen
+  // metadata first so malformed, nameless variables do not send this target
+  // into the unrelated strcmp failure.
+  if (safe_to_delete) {
+    Mat_Rewind(mat);
+    size_t seen = 0;
+    matvar_t* var = nullptr;
+    while (seen <= count && (var = Mat_VarReadNextInfo(mat)) != nullptr) {
+      if (var->name == nullptr || var->name[0] == '\0') {
+        safe_to_delete = false;
+      }
+      Mat_VarFree(var);
+      ++seen;
+      if (!safe_to_delete) break;
+    }
+    if (seen != count) safe_to_delete = false;
+  }
+
+  if (safe_to_delete) {
+    // Own the name independently: deletion may replace the MAT directory.
+    const std::string name(names[0]);
+    Mat_Rewind(mat);
+    Mat_VarDelete(mat, name.c_str());
+  }
+
+  Mat_Close(mat);
+  if (safe_to_delete) MatioRead(original.filename());
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@Mat_VarFree
+Stack (project frames, innermost first):
+  Mat_VarFree  /src/matio/src/mat.c:1630
+  Mat_VarFree  /src/matio/src/mat.c:1648
+  Mat_VarFree  /src/matio/src/mat.c:1648
+
+Sanitizer report:
+```
+==20527==ERROR: AddressSanitizer: SEGV on unknown address (pc 0x000000559528 bp 0x7f5202c2a330 sp 0x7f5202c2a2a0 T0)
+==20527==The signal is caused by a READ memory access.
+==20527==Hint: this fault was caused by a dereference of a high value address (see register values below).  Dissassemble the provided pc to learn which register was used.
+SCARINESS: 60 (wild-jump)
+    #0 0x559528 in Mat_VarFree /src/matio/src/mat.c:1630:26
+    #1 0x559b3a in Mat_VarFree /src/matio/src/mat.c:1648:33
+    #2 0x559b3a in Mat_VarFree /src/matio/src/mat.c:1648:33
+    #3 0x556511 in LLVMFuzzerTestOneInput /src/matio/ossfuzz/./matio_fuzzer.cpp:69:7
+    #4 0x45ac21 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:599:15
+    #5 0x45a12a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:505:3
+    #6 0x45c4d4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:814:7
+    #7 0x45c6e9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, fuzzer::fuzzer_allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:845:3
+    #8 0x44ab6b in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:906:6
+    #9 0x474ba2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7efccee4383f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)
+    #11 0x41f8c8 in _start (/out/matio_fuzzer+0x41f8c8)
+
+DEDUP_TOKEN: Mat_VarFree--Mat_VarFree--Mat_VarFree
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/matio/src/mat.c:1630:26 in Mat_VarFree
+==20527==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+artifact_prefix='/tmp/vp-art-wjpeqq12/'; Test unit written to /tmp/vp-art-wjpeqq12/crash-209b7c2cc6d129c8ce16395a0525589e05e39ea3
+COVERAGE:
+COVERED_FUNC: hits: 1 edges: 3/5 MatioRead(char const*) /src/matio/ossfuzz/./matio_wrap.h:24
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_wrap.h:26
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_wrap.h:35
+COVERED_FUNC: hits: 4 edges: 16/38 LLVMFuzzerTestOneInput /src/matio/ossfuzz/./matio_fuzzer.cpp:35
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:44
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:0
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:0
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:48
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:48
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:49
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:50
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:0
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:51
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:51
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:61
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:65
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:66
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:66
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:0
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:0
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:71
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:73
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:76
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:0
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:0
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:84
+COVERED_FUNC: hits: 4 edges: 8/12 (anonymous namespace)::HasHdf5Signature(unsigned char const*, unsigned long) /src/matio/ossfuzz/./matio_fuzzer.cpp:12
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:16
+  UNCOVERED_PC: /src/matio/ossfuzz/./matio_fuzzer.cpp:16
+  UNCOVERED_PC: /src/matio/ossfu
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"unrelated","confidence":0.9,"reason":"The crash occurs in recursive Mat_VarFree while the harness frees metadata returned by Mat_VarReadNextInfo, before deletion or the original-input read. That is library cleanup of a malformed variable, not A’s MAT v7.3 reference-reading path or an evident harness API misuse."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.9,
+ "reason": "The crash occurs in recursive Mat_VarFree while the harness frees metadata returned by Mat_VarReadNextInfo, before deletion or the original-input read. That is library cleanup of a malformed variable, not A\u2019s MAT v7.3 reference-reading path or an evident harness API misuse.",
+ "signature": "AddressSanitizer:SEGV@Mat_VarFree",
+ "harness": "vp_harness_22",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

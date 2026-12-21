@@ -1,0 +1,462 @@
+## Bug A
+
+Project: libavc  (original fuzz target svc_dec_fuzzer)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 ih264_inter_pred_luma_vert_ssse3  /src/libavc/common/x86/ih264_inter_pred_filters_ssse3.c:650
+  #1 ih264d_motion_compensate_mp  /src/libavc/decoder/ih264d_inter_pred.c:1125
+  #2 isvcd_decode_recon_tfr_nmb_non_base_lyr  /src/libavc/decoder/svc/isvcd_process_epslice.c:1215
+  #3 isvcd_parse_inter_slice_data_cabac_enh_lyr  /src/libavc/decoder/svc/isvcd_parse_epslice.c:1527
+  #4 isvcd_parse_epslice  /src/libavc/decoder/svc/isvcd_parse_epslice.c:475
+  #5 isvcd_parse_decode_slice_ext_nal  /src/libavc/decoder/svc/isvcd_parse_slice.c:1496
+  #6 isvcd_parse_nal_unit  /src/libavc/decoder/svc/isvcd_parse_headers.c:1063
+  #7 isvcd_video_decode  /src/libavc/decoder/svc/isvcd_api.c:5290
+  #8 isvcd_api_function  /src/libavc/decoder/svc/isvcd_api.c:7265
+  #9 Codec::decodeFrame  /src/libavc/fuzzer/svc_dec_fuzzer.cpp:375
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-use-after-free on address 0x7fa38b7bc638 at pc 0x00000064a319 bp 0x7fb197d4b6b0 sp 0x7fb197d4b6a8
+READ of size 16 at 0x7fa38b7bc638 thread T0
+SCARINESS: 54 (multi-byte-read-heap-use-after-free)
+    #0 0x64a318 in ih264_inter_pred_luma_vert_ssse3 /src/libavc/common/x86/ih264_inter_pred_filters_ssse3.c:650:24
+    #1 0x6a2c61 in ih264d_motion_compensate_mp /src/libavc/decoder/ih264d_inter_pred.c:1125:13
+    #2 0x5d8b00 in isvcd_decode_recon_tfr_nmb_non_base_lyr /src/libavc/decoder/svc/isvcd_process_epslice.c:1215:17
+    #3 0x5a4340 in isvcd_parse_inter_slice_data_cabac_enh_lyr /src/libavc/decoder/svc/isvcd_parse_epslice.c:1527:23
+    #4 0x5a1d51 in isvcd_parse_epslice /src/libavc/decoder/svc/isvcd_parse_epslice.c:475:11
+    #5 0x5c4061 in isvcd_parse_decode_slice_ext_nal /src/libavc/decoder/svc/isvcd_parse_slice.c:1496:15
+    #6 0x5b7e15 in isvcd_parse_nal_unit /src/libavc/decoder/svc/isvcd_parse_headers.c:1063:44
+    #7 0x583133 in isvcd_video_decode /src/libavc/decoder/svc/isvcd_api.c:5290:27
+    #8 0x58ffff in isvcd_api_function /src/libavc/decoder/svc/isvcd_api.c:7265:26
+    #9 0x56f07b in Codec::decodeFrame(unsigned char const*, unsigned long, unsigned long*) /src/libavc/fuzzer/svc_dec_fuzzer.cpp:375:11
+    #10 0x57019d in LLVMFuzzerTestOneInput /src/libavc/fuzzer/svc_dec_fuzzer.cpp:437:22
+    #11 0x43de33 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #12 0x429592 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #13 0x42ee3c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #14 0x458372 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #15 0x7fa38fbe9082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #16 0x41f75d in _start (/out/svc_dec_fuzzer+0x41f75d)
+
+DEDUP_TOKEN: ih264_inter_pred_luma_vert_ssse3--ih264d_motion_compensate_mp--isvcd_decode_recon_tfr_nmb_non_base_lyr
+0x7fa38b7bc638 is located 986680 bytes inside of 1204224-byte region [0x7fa38b6cb800,0x7fa38b7f1800)
+freed by thread T0 here:
+    #0 0x52ed22 in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:52:3
+    #1 0x56c592 in iv_aligned_free(void*, void*) /src/libavc/fuzzer/s
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): Motion compensation assumes that a reference-picture pointer remains valid across decoder reset and reinitialization. The observed reset freed dynamic picture buffers, but a subsequent SVC enhancement-layer decode reached the SSSE3 luma filter with a pointer into freed storage.
+  H1: isvcd_decode_recon_tfr_nmb_non_base_lyr — The CAVLC enhancement-slice caller reaches this reconstruction routine separately from the observed CABAC caller. Its target-layer motion-compensation path likewise assumes selected reference pictures
+  H2: ih264d_motion_compensate_mp — Its bidirectional loop selects a second reference and destination independently of the forward-prediction path. That second selected reference can also be stale after reinitialization; a vertically fr
+  H3: isvcd_parse_inter_slice_data_cabac_enh_lyr — Its B-slice setup and macroblock parsing are distinct from its P-slice setup, but both can send target-layer references to reconstruction without establishing that their backing buffers remain live.
+  H4: isvcd_parse_nal_unit — Its ordinary SLICE_NAL/IDR_SLICE_NAL branch is separate from the observed CODED_SLICE_EXTENSION_NAL branch. Base-layer inter prediction could retain a freed reference through the same reset sequence.
+  H5: ih264d_video_decode — The standalone AVC decoder has a separate decode and reset lifecycle from SVC. It may make the same unchecked assumption that a reference selected after reset still owns live picture storage.
+  H6: ih264d_parse_nal_unit — The standalone AVC NAL parser also accepts picture structures excluded by the shown SVC slice checks. A field or MBAFF slice can form references through different parsing and prediction paths while re
+  H7: isvcd_parse_sps — An SPS update can change the picture-buffer requirements that lead to reinitialization. Test whether changing parameter sets leaves an older layer's references reachable after their storage is freed.
+
+## Harness (vp_harness_8)
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <memory>
+#include "ih264_typedefs.h"
+#include "ithread.h"
+#include "iv.h"
+#include "ivd.h"
+#include "ih264d.h"
+#include "isvcd.h"
+
+#include <vector>
+
+/* This decoder entry point is also reached through isvcd_api_function. */
+extern "C" WORD32 isvcd_video_decode(iv_obj_t *, void *, void *);
+
+namespace {
+
+void *AlignedAlloc(void *, WORD32 alignment, WORD32 size) {
+  void *p = nullptr;
+  return posix_memalign(&p, alignment, size) == 0 ? p : nullptr;
+}
+
+void AlignedFree(void *, void *p) { free(p); }
+
+class Bits {
+ public:
+  void Bit(unsigned value) {
+    if (used_ == 0) bytes_.push_back(0);
+    bytes_.back() |= static_cast<uint8_t>((value & 1) << (7 - used_));
+    used_ = (used_ + 1) & 7;
+  }
+
+  void N(unsigned value, unsigned count) {
+    for (unsigned i = count; i != 0; --i) Bit(value >> (i - 1));
+  }
+
+  void UE(unsigned value) {
+    uint64_t code = static_cast<uint64_t>(value) + 1;
+    unsigned length = 0;
+    for (uint64_t v = code; v != 0; v >>= 1) ++length;
+    for (unsigned i = 1; i < length; ++i) Bit(0);
+    for (unsigned i = length; i != 0; --i)
+      Bit(static_cast<unsigned>(code >> (i - 1)));
+  }
+
+  void SE(int value) {
+    UE(value <= 0 ? static_cast<unsigned>(-2 * value)
+                  : static_cast<unsigned>(2 * value - 1));
+  }
+
+  void Trailing() {
+    Bit(1);
+    while (used_ != 0) Bit(0);
+  }
+
+  const std::vector<uint8_t> &Bytes() const { return bytes_; }
+
+ private:
+  std::vector<uint8_t> bytes_;
+  unsigned used_ = 0;
+};
+
+void StartNal(std::vector<uint8_t> &out, uint8_t header) {
+  out.insert(out.end(), {0, 0, 0, 1, header});
+}
+
+void AppendEbsp(std::vector<uint8_t> &out, const uint8_t *p, size_t n) {
+  unsigned zeros = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (zeros == 2 && p[i] <= 3) {
+      out.push_back(3);
+      zeros = 0;
+    }
+    out.push_back(p[i]);
+    zeros = p[i] == 0 ? zeros + 1 : 0;
+  }
+}
+
+void AppendBits(std::vector<uint8_t> &out, const Bits &bits) {
+  const auto &b = bits.Bytes();
+  AppendEbsp(out, b.data(), b.size());
+}
+
+void AppendSps(std::vector<uint8_t> &out, bool subset) {
+  StartNal(out, subset ? 0x6f : 0x67);
+  Bits b;
+  b.N(subset ? 86 : 100, 8);  // Scalable High / High profile.
+  b.N(0, 8);
+  b.N(30, 8);
+  b.UE(subset ? 1 : 0);
+  b.UE(1);                    // 4:2:0.
+  b.UE(0);
+  b.UE(0);
+  b.Bit(0);
+  b.Bit(0);
+  b.UE(4);                    // Eight-bit frame_num.
+  b.UE(0);                    // POC type 0.
+  b.UE(4);                    // Eight-bit POC LSB.
+  b.UE(2);
+  b.Bit(0);
+  b.UE(1);                    // 32 by 32 pixels.
+  b.UE(1);
+  b.Bit(1);
+  b.Bit(1);
+  b.Bit(0);
+  b.Bit(0);
+  if (subset) {
+    b.Bit(1);                 // Inter-layer deblocking control present.
+    b.N(0, 2);                // No extended spatial scalability.
+    b.Bit(0);                 // Chroma phase X.
+    b.N(0, 2);                // Chroma phase Y.
+    b.Bit(0);                 // No coefficient-level prediction.
+    b.Bit(1);                 // Slice-header restriction.
+    b.Bit(0);                 // No SVC VUI.
+    b.Bit(0);                 // No additional extension.
+  }
+  b.Trailing();
+  AppendBits(out, b);
+}
+
+void AppendPps(std::vector<uint8_t> &out, unsigned id) {
+  StartNal(out, 0x68);
+  Bits b;
+  b.UE(id);
+  b.UE(id);
+  b.Bit(1);                   // CABAC, including in the enhancement layer.
+  b.Bit(0);
+  b.UE(0);
+  b.UE(0);
+  b.UE(0);
+  b.Bit(0);
+  b.N(0, 2);
+  b.SE(0);
+  b.SE(0);
+  b.SE(0);
+  b.Bit(1);
+  b.Bit(0);
+  b.Bit(0);
+  b.Trailing();
+  AppendBits(out, b);
+}
+
+size_t StartCode(const uint8_t *data, size_t size, size_t from) {
+  for (size_t i = from; i + 3 < size; ++i)
+    if (data[i] == 0 && data[i + 1] == 0 &&
+        (data[i + 2] == 1 ||
+         (data[i + 2] == 0 && data[i + 3] == 1)))
+      return i;
+  return size;
+}
+
+/*
+ * Keep SPS/PPS and one base picture supplied by the mutated seed when
+ * available. Construct a separate CABAC enhancement B slice rather than
+ * changing the bytes passed to the anchored decode.
+ */
+std::vector<uint8_t> MakeBSliceStream(const uint8_t *data, size_t size) {
+  std::vector<uint8_t> out;
+  out.reserve(std::min(size, size_t(1 << 20)) + 256);
+  AppendSps(out, false);
+  AppendSps(out, true);
+  AppendPps(out, 0);
+  AppendPps(out, 1);
+
+  bool copied_base = false;
+  for (size_t at = StartCode(data, size, 0); at < size;) {
+    const size_t prefix = data[at + 2] == 1 ? 3 : 4;
+    const size_t nal = at + prefix;
+    if (nal >= size) break;
+    const size_t next = StartCode(data, size, nal + 1);
+    const unsigned type = data[nal] & 31;
+    if ((type == 7 || type == 8 || type == 15 ||
+         ((type == 1 || type == 5) && !copied_base)) &&
+        next - at <= 65536) {
+      out.insert(out.end(), data + at, data + next);
+      if (type == 1 || type == 5) copied_base = true;
+    }
+    at = next;
+  }
+
+  if (!copied_base) {
+    StartNal(out, 0x65);
+    Bits base;
+    base.UE(0);
+    base.UE(2);               // Base-layer I picture.
+    base.UE(0);
+    base.N(0, 8);
+    base.UE(0);
+    base.N(0, 8);
+    base.Bit(0);
+    base.Bit(0);
+    base.SE(0);
+    base.UE(1);
+    base.Trailing();
+    AppendBits(out, base);
+    AppendEbsp(out, data, std::min(size, size_t(4096)));
+  }
+
+  StartNal(out, 0x14);        // Non-reference coded slice extension.
+  out.insert(out.end(), {0x80, 0x90, 0x07});  // SVC, dependency_id 1.
+  Bits b;
+  b.UE(0);                    // first_mb_in_slice.
+  b.UE(1);                    // B slice, not the PoC's P-slice route.
+  b.UE(1);                    // Enhancement-layer CABAC PPS.
+  b.N(size > 10 ? data[10] : 1, 8);
+  b.N(size > 11 ? data[11] : 1, 8);
+  b.Bit(1);                   // direct_spatial_mv_pred_flag.
+  b.Bit(1);                   // Reference-count override.
+  b.UE(size > 12 ? data[12] : 0);  // Full fuzzed range, list 0.
+  b.UE(size > 13 ? data[13] : 0);  // Full fuzzed range, list 1.
+  b.Bit(0);                   // No list-0 reordering.
+  b.Bit(0);                   // No list-1 reordering.
+  b.UE(size > 14 ? data[14] : 0);  // CABAC initialization syntax.
+  b.SE(size > 15 ? static_cast<int8_t>(data[15]) : 0);
+  b.UE(1);                    // Disable deblocking.
+  b.Bit(1);                   // No inter-layer prediction.
+  b.Bit(0);                   // Do not skip the slice.
+  b.Trailing();
+  AppendBits(out, b);
+
+  // Mutations of the seed also vary CABAC MB, reference and motion syntax.
+  AppendEbsp(out, data, std::min(size, size_t(1 << 20)));
+  out.push_back(0x80);
+  return out;
+}
+
+class Decoder {
+ public:
+  Decoder() {
+    ih264d_create_ip_t ip{};
+    ih264d_create_op_t op{};
+    ip.s_ivd_create_ip_t.u4_size = sizeof(ip);
+    ip.s_ivd_create_ip_t.e_cmd = IVD_CMD_CREATE;
+    ip.s_ivd_create_ip_t.e_output_format = IV_YUV_420P;
+    ip.s_ivd_create_ip_t.pf_aligned_alloc = AlignedAlloc;
+    ip.s_ivd_create_ip_t.pf_aligned_free = AlignedFree;
+    op.s_ivd_create_op_t.u4_size = sizeof(op);
+    if (isvcd_api_function(nullptr, &ip, &op) != IV_SUCCESS) return;
+    handle_ = static_cast<iv_obj_t *>(op.s_ivd_create_op_t.pv_handle);
+    if (handle_) {
+      handle_->u4_size = sizeof(*handle_);
+      handle_->pv_fxns = reinterpret_cast<void *>(&isvcd_api_function);
+    }
+
+    buffers_.u4_num_bufs = 3;
+    buffers_.pu1_bufs[0] = y_;
+    buffers_.pu1_bufs[1] = u_;
+    buffers_.pu1_bufs[2] = v_;
+    buffers_.u4_min_out_buf_size[0] = sizeof(y_);
+    buffers_.u4_min_out_buf_size[1] = sizeof(u_);
+    buffers_.u4_min_out_buf_size[2] = sizeof(v_);
+  }
+
+  bool Ready() const { return handle_ != nullptr; }
+
+  void Reset() {
+    ivd_ctl_reset_ip_t ip{};
+    ivd_ctl_reset_op_t op{};
+    ip.u4_size = sizeof(ip);
+    ip.e_cmd = IVD_CMD_VIDEO_CTL;
+    ip.e_sub_cmd = IVD_CMD_CTL_RESET;
+    op.u4_size = sizeof(op);
+    isvcd_api_function(handle_, &ip, &op);
+  }
+
+  void Mode(IVD_VIDEO_DECODE_MODE_T mode) {
+    ivd_ctl_set_config_ip_t ip{};
+    ivd_ctl_set_config_op_t op{};
+    ip.u4_size = sizeof(ip);
+    ip.e_cmd = IVD_CMD_VIDEO_CTL;
+    ip.e_sub_cmd = IVD_CMD_CTL_SETPARAMS;
+    ip.e_vid_dec_mode = mode;
+    ip.e_frm_skip_mode = IVD_SKIP_NONE;
+    ip.e_frm_out_mode = IVD_DISPLAY_FRAME_OUT;
+    op.u4_size = sizeof(op);
+    isvcd_api_function(handle_, &ip, &op);
+  }
+
+  void Decode(const uint8_t *data, size_t size, bool direct,
+              bool retry_resolution_change) {
+    ivd_video_decode_ip_t ip{};
+    ivd_video_decode_op_t op{};
+    ip.u4_size = sizeof(ip);
+    ip.e_cmd = IVD_CMD_VIDEO_DECODE;
+    ip.pv_stream_buffer = const_cast<uint8_t *>(data);
+    ip.u4_num_Bytes = static_cast<UWORD32>(size);
+    ip.s_out_buffer = buffers_;
+    op.u4_size = sizeof(op);
+
+    if (direct)
+      isvcd_video_decode(handle_, &ip, &op);
+    else
+      isvcd_api_function(handle_, &ip, &op);
+
+    if (retry_resolution_change &&
+        (op.u4_error_code & 0xff) == IVD_RES_CHANGED) {
+      Reset();
+      op.u4_size = sizeof(op);
+      isvcd_api_function(handle_, &ip, &op);
+    }
+  }
+
+ private:
+  iv_obj_t *handle_ = nullptr;
+  ivd_out_bufdes
+... [truncated]
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:stack-buffer-overflow@__asan_memset
+Stack (project frames, innermost first):
+  isvcd_video_decode  /src/libavc/decoder/svc/isvcd_api.c:4751
+  Decode  /src/libavc/fuzzer/svc_dec_fuzzer.cpp:295
+
+Sanitizer report:
+```
+==7255==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7f7dbe3c2bf8 at pc 0x00000052e88e bp 0x7f224b338ef0 sp 0x7f224b3386c0
+WRITE of size 184 at 0x7f7dbe3c2bf8 thread T0
+SCARINESS: 60 (multi-byte-write-stack-buffer-overflow)
+    #0 0x52e88d in __asan_memset /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:26:3
+    #1 0x5860e1 in isvcd_video_decode /src/libavc/decoder/svc/isvcd_api.c:4751:9
+    #2 0x56ebbc in Decode /src/libavc/fuzzer/svc_dec_fuzzer.cpp:295:7
+    #3 0x56ebbc in LLVMFuzzerTestOneInput /src/libavc/fuzzer/svc_dec_fuzzer.cpp:334:11
+    #4 0x43e083 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #5 0x43d86a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #6 0x43f6d4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #7 0x43f909 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #8 0x42ef6f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #9 0x4585c2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #10 0x7f7dbeb2d082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #11 0x41f9ad in _start (/out/svc_dec_fuzzer+0x41f9ad)
+
+DEDUP_TOKEN: __asan_memset--isvcd_video_decode--Decode
+Address 0x7f7dbe3c2bf8 is located in stack of thread T0 at offset 5112 in frame
+    #0 0x56c65f in LLVMFuzzerTestOneInput /src/libavc/fuzzer/svc_dec_fuzzer.cpp:321
+
+DEDUP_TOKEN: LLVMFuzzerTestOneInput
+  This frame has 40 object(s):
+    [32, 44) 'ip.i.i130' (line 261)
+    [64, 72) 'op.i.i131' (line 262)
+    [96, 896) 'ip.i132' (line 285)
+    [1024, 1176) 'op.i133' (line 286)
+    [1248, 1276) 'ip.i119' (line 271)
+    [1312, 1320) 'op.i120' (line 272)
+    [1344, 2144) 'ip.i106' (line 285)
+    [2272, 2424) 'op.i107' (line 286)
+    [2496, 2524) 'ip.i93' (line 271)
+    [2560, 2568) 'op.i94' (line 272)
+    [2592, 2604) 'ip.i85' (line 261)
+    [2624, 2632) 'op.i86' (line 262)
+    [2656, 2668) 'ip.i.i' (line 261)
+    [2688, 2696) 'op.i.i' (line 262)
+    [2720, 3520) 'ip.i69' (line 285)
+    [3648, 3800) 'op.i70' (line 286)
+    [3872, 3884) 'ip.i55' (line 261)
+    [3904, 3912) 'op.i56' (line 262)
+    [3936, 3964) 'ip.i44' (line 271)
+    [4000, 4008) 'op.i45' (line 272)
+    [4032, 4832) 'ip.i38' (line 285)
+    [4960, 5112) 'op.i39' (line 286)
+    [5184, 5212) 'ip.i30' (line 271) <== Memory access at offset 5112 partially underflows this variable
+    [5248, 5256) 'op.i31' (line 272) <== Memory access at offset 5112 partially underflows this variable
+    [5280, 5292) 'ip.i' (line 261) <== Memory access at offset 5112 partially underflows this variable
+    [5312, 5320) 'op.i' (line 262)
+    [5344, 5345) 'ref.tmp.i504.i' (line 32)
+    [5360, 5361) 'ref.tmp.i472.i' (line 32)
+    [5376, 5377) 'ref.tmp.i397.i' (line 32)
+    [5392, 5393) 'ref.tmp.i361.i' (line 32)
+    [5408, 5409) 'ref.tmp.i329.i' (line 32)
+    [5424, 5429) 'ref.tmp2.i302.i' (line 68)
+    [5456, 5457) 'ref.tmp.i258.i' (line 32)
+    [5472, 5473) 'ref.tmp.i.i' (line 32)
+    [5488, 5493) 'ref.tmp2.i.i' (line 68)
+    [5520, 5552) 'base.i' (line 187)
+    [5584, 5587) 'ref.tmp83.i' (line 204)
+    [5600, 5632) 'b.i' (line 205)
+    [5664, 5665) 'ref.tmp157.i' (line 227)
+    [5680, 5704) 'b_stream' (line 327)
+HINT: this may be a false positive if your program uses some custom stack unwind mechanism, swapcontext or vfork
+      (longjmp and C++ exceptions *are* supported)
+SUMMARY: AddressSanitizer: 
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"harness_fault","confidence":0.99,"reason":"The harness calls isvcd_video_decode directly with a stack-allocated ivd_video_decode_op_t; the decoder’s memset starts immediately beyond that 152-byte output object. This is an undersized output structure supplied by the harness, not A’s stale reference-picture defect."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.99,
+ "reason": "The harness calls isvcd_video_decode directly with a stack-allocated ivd_video_decode_op_t; the decoder\u2019s memset starts immediately beyond that 152-byte output object. This is an undersized output structure supplied by the harness, not A\u2019s stale reference-picture defect.",
+ "signature": "AddressSanitizer:stack-buffer-overflow@__asan_memset",
+ "harness": "vp_harness_8",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

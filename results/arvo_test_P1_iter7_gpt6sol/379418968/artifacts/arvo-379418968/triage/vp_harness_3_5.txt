@@ -1,0 +1,221 @@
+## Bug A
+
+Project: assimp  (original fuzz target assimp_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 Assimp::FBXExporter::WriteObjects  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:2053
+  #1 WriteAllNodes  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:308
+  #2 Assimp::FBXExporter::ExportBinary  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:178
+  #3 Assimp::ExportSceneFBX  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:115
+  #4 Assimp::Exporter::Export  /src/assimp/code/Common/Exporter.cpp:495
+  #5 Assimp::Exporter::ExportToBlob  /src/assimp/code/Common/Exporter.cpp:353
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x616000003290 at pc 0x00000162f0f5 bp 0x7fcb1fcab370 sp 0x7fcb1fcab368
+READ of size 4 at 0x616000003290 thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x162f0f4 in Assimp::FBXExporter::WriteObjects() /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:2053:34
+    #1 0x15c954f in WriteAllNodes /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:308:5
+    #2 0x15c954f in Assimp::FBXExporter::ExportBinary(char const*, Assimp::IOSystem*) /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:178:5
+    #3 0x15c9143 in Assimp::ExportSceneFBX(char const*, Assimp::IOSystem*, aiScene const*, Assimp::ExportProperties const*) /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:115:18
+    #4 0x5f1262 in Assimp::Exporter::Export(aiScene const*, char const*, char const*, unsigned int, Assimp::ExportProperties const*) /src/assimp/code/Common/Exporter.cpp:495:17
+    #5 0x5ef203 in Assimp::Exporter::ExportToBlob(aiScene const*, char const*, unsigned int, Assimp::ExportProperties const*) /src/assimp/code/Common/Exporter.cpp:353:23
+    #6 0x577698 in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:62:14
+    #7 0x448f53 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x4346b2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #9 0x439f5c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #10 0x463492 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7fc101580082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #12 0x42a87d in _start (/out/assimp_fuzzer+0x42a87d)
+
+DEDUP_TOKEN: Assimp::FBXExporter::WriteObjects()--WriteAllNodes--Assimp::FBXExporter::ExportBinary(char const*, Assimp::IOSystem*)
+0x616000003290 is located 0 bytes to the right of 528-byte region [0x616000003080,0x616000003290)
+allocated by thread T0 here:
+    #0 0x574f2d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:95:3
+    #1 0x12db15d in __libcpp_operator_new<unsigned long> /usr/local/bin/../include/c++/v1/new:245:10
+    #2 0x12db15d in __libcpp_allocate /usr/local/bin/../include/c++/v1/new:271:10
+    #3 0x12db15d in allocate /usr/l
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): FBXExporter assumes every aiFace vertex index is smaller than its mesh's mNumVertices and uses it to index a per-vertex remapping vector without checking. The PoC produces a scene that violates that invariant.
+  H1: FBXExporter::WriteObjects — The ASCII export path reaches the same face-index remapping code; changing the output encoding does not validate face indices.
+  H2: FBXExporter::WriteObjects — With vertex joining disabled, vertex_indices is still sized from mNumVertices and subsequently indexed using face indices without a bounds check.
+  H3: Assimp::ExportSceneSTL — STL geometry export is a parallel place to test whether face indices are assumed to identify existing mesh vertices when producing triangles.
+  H4: Assimp::ExportSceneStep — STEP mesh conversion is another exporter path that may resolve face vertex references without enforcing the mesh's vertex bound.
+  H5: Assimp::Exporter::Export — The direct-file public entry point reaches binary FBX WriteObjects without going through the PoC's ExportToBlob entry point; it tests whether any guard is confined to blob export.
+
+## Harness (vp_harness_3)
+
+```c
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/Exporter.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 4 || size > 65536) {
+        return 0;
+    }
+
+    // Keep the PoC's bytes-to-import mapping. Omit the post-processing stage
+    // that can crash before the FBX exporter is reached.
+    Assimp::Importer importer;
+    const aiScene *imported = importer.ReadFileFromMemory(
+            data, size,
+            aiProcessPreset_TargetRealtime_Quality &
+                    ~static_cast<unsigned int>(aiProcess_SplitLargeMeshes),
+            nullptr);
+    if (!imported || !imported->mMeshes) {
+        return 0;
+    }
+
+    const aiMesh *source = nullptr;
+    for (unsigned int i = 0; i < imported->mNumMeshes; ++i) {
+        const aiMesh *candidate = imported->mMeshes[i];
+        if (!candidate || !candidate->mVertices || !candidate->mFaces ||
+                candidate->mNumVertices == 0 ||
+                candidate->mNumVertices > 4096 ||
+                candidate->mNumFaces == 0 ||
+                candidate->mNumFaces > 256) {
+            continue;
+        }
+
+        bool usable = true;
+        for (unsigned int f = 0; f < candidate->mNumFaces; ++f) {
+            const aiFace &face = candidate->mFaces[f];
+            if (!face.mIndices || face.mNumIndices == 0 ||
+                    face.mNumIndices > 4) {
+                usable = false;
+                break;
+            }
+        }
+        if (usable) {
+            source = candidate;
+            break;
+        }
+    }
+    if (!source) {
+        return 0;
+    }
+
+    // Give Exporter::Export a canonical node/material structure rather than
+    // copying potentially malformed imported nodes. Preserve the imported
+    // mesh's vertex and face counts and its face indices.
+    std::unique_ptr<aiScene> scene(new aiScene());
+    scene->mNumMaterials = 1;
+    scene->mMaterials = new aiMaterial *[1]{new aiMaterial()};
+
+    scene->mNumMeshes = 1;
+    scene->mMeshes = new aiMesh *[1]{new aiMesh()};
+    aiMesh *mesh = scene->mMeshes[0];
+    mesh->mMaterialIndex = 0;
+    mesh->mPrimitiveTypes = source->mPrimitiveTypes;
+    mesh->mNumVertices = source->mNumVertices;
+    mesh->mVertices = new aiVector3D[mesh->mNumVertices];
+    for (unsigned int v = 0; v < mesh->mNumVertices; ++v) {
+        mesh->mVertices[v] = source->mVertices[v];
+    }
+
+    mesh->mNumFaces = source->mNumFaces;
+    mesh->mFaces = new aiFace[mesh->mNumFaces];
+    for (unsigned int f = 0; f < mesh->mNumFaces; ++f) {
+        const aiFace &from = source->mFaces[f];
+        aiFace &to = mesh->mFaces[f];
+        to.mNumIndices = from.mNumIndices;
+        to.mIndices = new unsigned int[to.mNumIndices];
+        for (unsigned int j = 0; j < to.mNumIndices; ++j) {
+            to.mIndices[j] = from.mIndices[j];
+        }
+    }
+
+    scene->mRootNode = new aiNode();
+    scene->mRootNode->mName.Set("root");
+    scene->mRootNode->mNumMeshes = 1;
+    scene->mRootNode->mMeshes = new unsigned int[1]{0};
+
+    // Use all 32 bits: values at, below, and above mNumVertices remain
+    // discoverable. Place the controlled reference in a face FBX will emit.
+    const uint32_t faceIndex =
+            uint32_t(data[size - 4]) |
+            (uint32_t(data[size - 3]) << 8) |
+            (uint32_t(data[size - 2]) << 16) |
+            (uint32_t(data[size - 1]) << 24);
+    aiFace &face = mesh->mFaces[0];
+    face.mIndices[face.mNumIndices - 1] = faceIndex;
+
+    Assimp::ExportProperties properties;
+    properties.SetPropertyBool("bJoinIdenticalVertices", false);
+    Assimp::Exporter exporter;
+    exporter.ExportToBlob(scene.get(), "fbx", 0, &properties);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:SEGV@Assimp::FBXExporter::WriteObjects()
+Stack (project frames, innermost first):
+  Assimp::FBXExporter::WriteObjects  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:1161
+  WriteAllNodes  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:308
+  Assimp::FBXExporter::ExportBinary  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:178
+  Assimp::ExportSceneFBX  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:115
+  Assimp::Exporter::Export  /src/assimp/code/Common/Exporter.cpp:495
+  Assimp::Exporter::ExportToBlob  /src/assimp/code/Common/Exporter.cpp:353
+
+Sanitizer report:
+```
+==1330==ERROR: AddressSanitizer: SEGV on unknown address 0x61602bfc474c (pc 0x000000705f74 bp 0x7f994e51ce30 sp 0x7f994e51c140 T0)
+==1330==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x705f74 in Assimp::FBXExporter::WriteObjects() /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:1161:22
+    #1 0x6ccaef in WriteAllNodes /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:308:5
+    #2 0x6ccaef in Assimp::FBXExporter::ExportBinary(char const*, Assimp::IOSystem*) /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:178:5
+    #3 0x6cc6e3 in Assimp::ExportSceneFBX(char const*, Assimp::IOSystem*, aiScene const*, Assimp::ExportProperties const*) /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:115:18
+    #4 0x5b17c2 in Assimp::Exporter::Export(aiScene const*, char const*, char const*, unsigned int, Assimp::ExportProperties const*) /src/assimp/code/Common/Exporter.cpp:495:17
+    #5 0x5af763 in Assimp::Exporter::ExportToBlob(aiScene const*, char const*, unsigned int, Assimp::ExportProperties const*) /src/assimp/code/Common/Exporter.cpp:353:23
+    #6 0x5785fb in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:105:14
+    #7 0x448f53 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x44873a in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:514:3
+    #9 0x44a5a4 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:826:7
+    #10 0x44a7d9 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile> >&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:857:3
+    #11 0x439e3f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:912:6
+    #12 0x463492 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #13 0x7fbf83fc6082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #14 0x42a87d in _start (/out/assimp_fuzzer+0x42a87d)
+
+DEDUP_TOKEN: Assimp::FBXExporter::WriteObjects()--WriteAllNodes--Assimp::FBXExporter::ExportBinary(char const*, Assimp::IOSystem*)
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:1161:22 in Assimp::FBXExporter::WriteObjects()
+==1330==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+artifact_prefix='/tmp/vp-art-abklu6z0/'; Test unit written to /tmp/vp-art-abklu6z0/crash-cc6884be0ee2412b350ed5604b8a834b25c1db31
+COVERAGE:
+UNCOVERED_FUNC: hits: 0 edges: 0/58 LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:11
+UNCOVERED_FUNC: hits: 0 edges: 0/1 Assimp::ExportProperties::~ExportProperties() /src/assimp/include/assimp/Exporter.hpp:323
+UNCOVERED_FUNC: hits: 0 edges: 0/3 std::__1::unique_ptr<aiScene, std::__1::default_delete<aiScene> >::~unique_ptr() /usr/local/bin/../include/c++/v1/__memory/unique_ptr.h:268
+UNCOVERED_FUNC: hits: 0 edges: 0/5 std::__1::__tree<std::__1::__value_type<unsigned int, std::__1::function<void* (void*)> >, std::__1::__map_value_compare<unsigned int, std::__1::__value_type<unsigned int, std::__1::function<void* (void*)> >, std::__1::less<unsigned int>, true>, std::__1::allocator<std::__1::__value_type<unsigned int, std::__1::function<void* (void*)> > > >::destroy(std::__1::__tree_node<std::__1::__value_type<unsigned int, std::__1::function<void* (void*)> >, void*>*) /usr/local/bin/../include/c++/v1/__tree:1797
+UNCOVERED_FUNC: hits: 0 edges: 0/3 std::__1::__tree<std::__1::__value_type<unsigned int, aiMatrix4x4t<float> >, std::__1::__map_value_compare<unsigned int, std::__1::__value_type<unsigned int, aiMatrix4x4t<f
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"same_root_cause","confidence":0.97,"reason":"The crash follows A’s identical FBX export stack and occurs in WriteObjects after the harness plants an out-of-range aiFace vertex index. The different line and wild-read sanitizer result are consistent with another unchecked use of that index in the same data flow."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.97,
+ "reason": "The crash follows A\u2019s identical FBX export stack and occurs in WriteObjects after the harness plants an out-of-range aiFace vertex index. The different line and wild-read sanitizer result are consistent with another unchecked use of that index in the same data flow.",
+ "signature": "AddressSanitizer:SEGV@Assimp::FBXExporter::WriteObjects()",
+ "harness": "vp_harness_3",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

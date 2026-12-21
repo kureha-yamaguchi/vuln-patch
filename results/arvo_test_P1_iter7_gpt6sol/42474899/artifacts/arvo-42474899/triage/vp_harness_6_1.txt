@@ -1,0 +1,394 @@
+## Bug A
+
+Project: openh264  (original fuzz target decoder_fuzzer)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 WelsDec::DecreasePicBuff  /src/openh264/codec/decoder/core/src/decoder.cpp:217
+  #1 WelsRequestMem  /src/openh264/codec/decoder/core/src/decoder.cpp:424
+  #2 SyncPictureResolutionExt  /src/openh264/codec/decoder/core/src/decoder.cpp:857
+  #3 WelsDec::ConstructAccessUnit  /src/openh264/codec/decoder/core/src/decoder_core.cpp:2249
+  #4 WelsDecodeBs  /src/openh264/codec/decoder/core/src/decoder.cpp:820
+  #5 WelsDec::CWelsDecoder::DecodeFrame2  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:575
+  #6 WelsDec::CWelsDecoder::DecodeFrameNoDelay  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:500
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: heap-use-after-free on address 0x615000000618 at pc 0x000000562cb2 bp 0x7f08795bd550 sp 0x7f08795bd548
+READ of size 8 at 0x615000000618 thread T0
+SCARINESS: 51 (8-byte-read-heap-use-after-free)
+    #0 0x562cb1 in WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*, WelsDec::TagPicBuff**, int, int, int, int) /src/openh264/codec/decoder/core/src/decoder.cpp:217:87
+    #1 0x5612ca in WelsRequestMem /src/openh264/codec/decoder/core/src/decoder.cpp:424:14
+    #2 0x566259 in SyncPictureResolutionExt /src/openh264/codec/decoder/core/src/decoder.cpp:857:10
+    #3 0x578e66 in WelsDec::ConstructAccessUnit(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/core/src/decoder_core.cpp:2249:12
+    #4 0x564a99 in WelsDecodeBs /src/openh264/codec/decoder/core/src/decoder.cpp:820:7
+    #5 0x5594aa in WelsDec::CWelsDecoder::DecodeFrame2(unsigned char const*, int, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:575:3
+    #6 0x558fb5 in WelsDec::CWelsDecoder::DecodeFrameNoDelay(unsigned char const*, int, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:500:11
+    #7 0x555ff5 in LLVMFuzzerTestOneInput /src/decoder_fuzzer.cpp:75:15
+    #8 0x50ae11 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:552:15
+    #9 0x4c87cf in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:286:6
+    #10 0x4d40d3 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:717:9
+    #11 0x4c7e27 in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #12 0x7fafa066682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #13 0x41e958 in _start (/out/decoder_fuzzer+0x41e958)
+
+DEDUP_TOKEN: WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*, WelsDec::TagPicBuff**, int, int, int, int)--WelsRequestMem--SyncPictureResolutionExt
+0x615000000618 is located 152 bytes inside of 499-byte region [0x615000000580,0x615000000773)
+freed by thread T0 here:
+    #0 0x49678d in __interceptor_free /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:123:3
+    #1 0x55f004 in WelsCommon::WelsFree(void*, char const*) /src/openh264/codec/common/src/memory_align.cpp:113:5
+    #2 0x55f27a in WelsCommon::CMemoryAlign::WelsFree(void*, char const*) /src/openh264/codec/common/src/memory_align.cpp:154:3
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): During picture-queue shrinkage, DecreasePicBuff assumes every non-NULL per-picture pRefPic entry still points to a live picture when it reads that picture's timestamp. The PoC violates that ownership assumption: an earlier queue replacement freed a picture while a reference to it remained reachable from a surviving picture.
+  H1: WelsDec::WelsRequestMem — Its resolution-change branch destroys the old queue and resets pPreviousDecodedPictureInDpb, but does not visibly invalidate every per-picture reference to freed pictures. A later same-resolution shri
+  H2: WelsDec::ConstructAccessUnit — On a new sequence it resets the decoder reference list before requesting memory, but the shown path does not establish that references stored inside retained pictures are live. Completing a delayed ac
+  H3: WelsDec::WelsRequestMem — Its same-resolution decrease path relies on DecreasePicBuff to preserve a live previous picture and live references in the copied pictures. A previous picture in the discarded tail selects a different
+  H4: WelsDec::CWelsDecoder::DecodeFrame2 — This public entry point reaches WelsDecodeBs without DecodeFrameNoDelay's immediate second, zero-length call. Its distinct buffering and completion timing may leave stale picture references in place w
+  H5: WelsActualDecodeMbCavlcPSlice — Its inter-MB path fills a reference cache and parses reference choices, with no picture-generation or ownership check visible before those references are used. Test whether references surviving a queu
+  H6: WelsDecodeMbCabacPSliceBaseMode0 — The CABAC P-slice inter path fills and consumes cached motion/reference information without a visible check that referenced pictures still belong to a live queue.
+  H7: WelsActualDecodeMbCavlcBSlice — Its inter-B path obtains reference information through the CAVLC cache and ParseInterBInfo, but the excerpt shows no independent lifetime check after a queue replacement.
+  H8: WelsDecodeMbCabacBSliceBaseMode0 — Its B-slice inter path additionally fills a direct-reference cache, a distinct consumer of picture references whose visible code does not check whether cached pictures survived DPB reallocation.
+
+## Harness (vp_harness_6)
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <memory>
+#include "codec_def.h"
+#include "codec_app_def.h"
+#include "codec_api.h"
+#include "read_config.h"
+#include "typedefs.h"
+#include "measure_time.h"
+
+#include <vector>
+
+namespace {
+
+struct BitWriter {
+  std::vector<uint8_t> bytes;
+  unsigned bits = 0;
+
+  void Bit(unsigned value) {
+    if (bits == 0) bytes.push_back(0);
+    bytes.back() |= static_cast<uint8_t>((value & 1u) << (7 - bits));
+    bits = (bits + 1) & 7u;
+  }
+
+  void Fixed(unsigned value, unsigned count) {
+    for (unsigned i = count; i != 0; --i)
+      Bit(value >> (i - 1));
+  }
+
+  void Ue(uint32_t value) {
+    const uint32_t code = value + 1;
+    unsigned width = 0;
+    for (uint32_t n = code; n; n >>= 1) ++width;
+    for (unsigned i = 1; i < width; ++i) Bit(0);
+    Fixed(code, width);
+  }
+
+  void Se(int value) {
+    Ue(value <= 0 ? static_cast<uint32_t>(-2 * value)
+                  : static_cast<uint32_t>(2 * value - 1));
+  }
+
+  void Trailing() {
+    Bit(1);
+    while (bits) Bit(0);
+  }
+
+  void AlignWithZero() {
+    while (bits) Bit(0);
+  }
+
+  void Byte(uint8_t value) {
+    Fixed(value, 8);
+  }
+};
+
+void Nal(std::vector<uint8_t>& stream, uint8_t header,
+         const std::vector<uint8_t>& rbsp) {
+  stream.push_back(0);
+  stream.push_back(0);
+  stream.push_back(1);
+  stream.push_back(header);
+
+  unsigned zeros = 0;
+  for (uint8_t byte : rbsp) {
+    if (zeros >= 2 && byte <= 3) {
+      stream.push_back(3);
+      zeros = 0;
+    }
+    stream.push_back(byte);
+    zeros = byte == 0 ? zeros + 1 : 0;
+  }
+}
+
+void Sps(std::vector<uint8_t>& stream, unsigned id, unsigned refs) {
+  BitWriter b;
+  b.Fixed(66, 8);  // Baseline profile.
+  b.Fixed(0, 8);
+  b.Fixed(30, 8);
+  b.Ue(id);
+  b.Ue(4);          // Eight-bit frame_num.
+  b.Ue(0);          // POC type 0.
+  b.Ue(4);          // Eight-bit POC LSB.
+  b.Ue(refs);
+  b.Bit(0);         // No frame_num gaps.
+  b.Ue(0);          // One macroblock wide.
+  b.Ue(0);          // One macroblock high.
+  b.Bit(1);         // Frame-only.
+  b.Bit(1);         // Direct 8x8 inference.
+  b.Bit(0);         // No cropping.
+  b.Bit(0);         // No VUI.
+  b.Trailing();
+  Nal(stream, 0x67, b.bytes);
+}
+
+void Pps(std::vector<uint8_t>& stream, unsigned id) {
+  BitWriter b;
+  b.Ue(id);
+  b.Ue(id);
+  b.Bit(0);         // CAVLC, not CABAC.
+  b.Bit(0);         // No picture-order field in slice header.
+  b.Ue(0);          // One slice group.
+  b.Ue(0);          // Default L0 reference count: one.
+  b.Ue(0);          // Default L1 reference count: one.
+  b.Bit(0);         // No weighted prediction.
+  b.Fixed(0, 2);
+  b.Se(0);
+  b.Se(0);
+  b.Se(0);
+  b.Bit(1);         // Deblocking-filter syntax is present.
+  b.Bit(0);
+  b.Bit(0);
+  b.Trailing();
+  Nal(stream, 0x68, b.bytes);
+}
+
+void Idr(std::vector<uint8_t>& stream, const uint8_t* data, size_t size) {
+  BitWriter b;
+  b.Ue(0);          // first_mb_in_slice
+  b.Ue(2);          // I slice
+  b.Ue(0);          // PPS 0
+  b.Fixed(0, 8);    // frame_num
+  b.Ue(0);          // idr_pic_id
+  b.Fixed(0, 8);    // POC LSB
+  b.Bit(0);         // no_output_of_prior_pics_flag
+  b.Bit(0);         // long_term_reference_flag
+  b.Se(0);          // slice_qp_delta
+  b.Ue(1);          // Disable deblocking.
+  b.Ue(25);         // I_PCM macroblock.
+  b.AlignWithZero();
+  for (size_t i = 0; i < 384; ++i)
+    b.Byte(data[i % size]);
+  b.Trailing();
+  Nal(stream, 0x65, b.bytes);
+}
+
+void PSlice(std::vector<uint8_t>& stream, unsigned pps, uint8_t frame_num,
+            uint8_t poc, unsigned active_minus1, uint8_t reference_index,
+            int motion_x, int motion_y) {
+  BitWriter b;
+  b.Ue(0);          // first_mb_in_slice
+  b.Ue(0);          // P slice
+  b.Ue(pps);
+  b.Fixed(frame_num, 8);
+  b.Fixed(poc, 8);
+  b.Bit(1);         // Override active L0 reference count.
+  b.Ue(active_minus1);
+  b.Bit(0);         // No L0 list modification.
+  b.Bit(0);         // No adaptive reference marking.
+  b.Se(0);          // slice_qp_delta
+  b.Ue(1);          // Disable deblocking.
+  b.Ue(0);          // mb_skip_run: decode the macroblock.
+  b.Ue(0);          // P_L0_16x16 inter macroblock.
+  if (active_minus1 != 0) b.Ue(reference_index);
+  b.Se(motion_x);
+  b.Se(motion_y);
+  b.Ue(0);          // No coded residual blocks.
+  b.Trailing();
+  Nal(stream, 0x41, b.bytes);
+}
+
+void DecodeReferenceMapping(ISVCDecoder* decoder, const uint8_t* data,
+                            size_t size) {
+  std::vector<uint8_t> buffer(data, data + size);
+  buffer.push_back(0);
+  buffer.push_back(0);
+  buffer.push_back(0);
+  buffer.push_back(1);
+
+  uint8_t* planes[3] = {NULL, NULL, NULL};
+  SBufferInfo info = {};
+  size_t position = 0;
+  while (position < size) {
+    size_t length = 1;
+    while (position + length < size) {
+      const size_t at = position + length;
+      if (buffer[at] == 0 && buffer[at + 1] == 0 &&
+          (buffer[at + 2] == 1 ||
+           (buffer[at + 2] == 0 && buffer[at + 3] == 1)))
+        break;
+      ++length;
+    }
+    if (length >= 4) {
+      decoder->DecodeFrameNoDelay(buffer.data() + position,
+                                  static_cast<int>(length), planes, &info);
+    }
+    position += length;
+  }
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  if (size < 16 || size > 65536) return 0;
+
+  // The seed gives an initial capacity of two references and then one.
+  // Both counts remain directly fuzz-controlled; unsupported counts are
+  // left for the decoder to reject, rather than clamped by this harness.
+  const unsigned initial_refs = static_cast<unsigned>(data[2]) + 1;
+  const unsigned reduced_refs = static_cast<unsigned>(data[1]) + 1;
+  const unsigned active_minus1 = static_cast<unsigned>(data[1]) + 1;
+
+  std::vector<uint8_t> cavlc;
+  Sps(cavlc, 0, initial_refs);
+  Pps(cavlc, 0);
+  Idr(cavlc, data, size);
+  PSlice(cavlc, 0, 1, 2, 1, data[0],
+         static_cast<int>(static_cast<int8_t>(data[0])), 0);
+  PSlice(cavlc, 0, 2, 4, 1, data[1], 0,
+         static_cast<int>(static_cast<int8_t>(data[1])));
+  Sps(cavlc, 1, reduced_refs);
+  Pps(cavlc, 1);
+  PSlice(cavlc, 1, 3, 6, active_minus1, data[0], 0, 0);
+  PSlice(cavlc, 1, data[3], data[4], active_minus1, data[1],
+         static_cast<int>(static_cast<int8_t>(data[0])),
+         static_cast<int>(static_cast<int8_t>(data[1])));
+  Nal(cavlc, 0x09, std::vector<uint8_t>(1, 0x10));
+  cavlc.insert(cavlc.end(), {0, 0, 0, 1});
+
+  ISVCDecoder* decoder = NULL;
+  if (WelsCreateDecoder(&decoder) != 0 || decoder == NULL) return 0;
+
+  int trace_level = static_cast<int>(WELS_LOG_QUIET);
+  SDecodingParam parameters = {};
+  parameters.eEcActiveIdc = ERROR_CON_SLICE_COPY;
+  parameters.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
+
+  // This is a separate public route through WelsDecodeBs, exercised with
+  // fuzz-derived bytes before the original DecodeFrameNoDelay route.
+  parameters.bParseOnly = true;
+  if (decoder->Initialize(&parameters) == 0) {
+    decoder->SetOption(DECODER_OPTION_TRACE_LEVEL, &trace_level);
+    SParserBsInfo parsed = {};
+    decoder->DecodeParser(cavlc.data(), static_cast<int>(cavlc.size()),
+                          &parsed);
+
+    std::vector<uint8_t> original(data, data + size);
+    original.insert(original.end(), {0, 0, 0, 1});
+    parsed = {};
+    decoder->DecodeParser(original.data(), static_cast<int>(original.size()),
+                          &parsed);
+    decoder->Uninitialize();
+  }
+
+  parameters.bParseOnly = false;
+  if (decoder->Initialize(&parameters) == 0) {
+    decoder->SetOption(DECODER_OPTION_TRACE_LEVEL, &trace_level);
+    uint8_t* planes[3] = {NULL, NULL, NULL};
+    SBufferInfo info = {};
+    decoder->DecodeFrameNoDelay(cavlc.data(), static_cast<int>(cavlc.size()),
+                                planes, &info);
+    decoder->Uninitialize();
+  }
+
+  // Restore fresh decoder history so the recorded PoC retains the reference
+  // harness's unchanged per-NAL bytes-to-API mapping.
+  if (decoder->Initialize(&parameters) == 0) {
+    decoder->SetOption(DECODER_OPTION_TRACE_LEVEL, &trace_level);
+    DecodeReferenceMapping(decoder, data, size);
+    int end_of_stream = 1;
+    decoder->SetOption(DECODER_OPTION_END_OF_STREAM, &end_of_stream);
+    decoder->Uninitialize();
+  }
+
+  WelsDestroyDecoder(decoder);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 41s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@WelsDec::NeedErrorCon(WelsDec::TagWelsDecoderContext*)
+Stack (project frames, innermost first):
+  WelsDec::NeedErrorCon  /src/openh264/codec/decoder/core/src/error_concealment.cpp:450
+  WelsDec::CheckAndFinishLastPic  /src/openh264/codec/decoder/core/src/decoder_core.cpp:2713
+  WelsDecodeBs  /src/openh264/codec/decoder/core/src/decoder.cpp:727
+  WelsDec::CWelsDecoder::DecodeParser  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:947
+
+Sanitizer report:
+```
+==591==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x60300000041c at pc 0x00000058d20b bp 0x7f3d111077b0 sp 0x7f3d111077a8
+READ of size 1 at 0x60300000041c thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x58d20a in WelsDec::NeedErrorCon(WelsDec::TagWelsDecoderContext*) /src/openh264/codec/decoder/core/src/error_concealment.cpp:450:10
+    #1 0x5882ac in WelsDec::CheckAndFinishLastPic(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/core/src/decoder_core.cpp:2713:57
+    #2 0x56bdae in WelsDecodeBs /src/openh264/codec/decoder/core/src/decoder.cpp:727:13
+    #3 0x564579 in WelsDec::CWelsDecoder::DecodeParser(unsigned char const*, int, TagParserBsInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:947:3
+    #4 0x5562d3 in LLVMFuzzerTestOneInput /src/decoder_fuzzer.cpp:243:14
+    #5 0x50ae11 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:552:15
+    #6 0x4c87cf in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:286:6
+    #7 0x4d40d3 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:717:9
+    #8 0x4c7e27 in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #9 0x7f67773ab82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #10 0x41e958 in _start (/out/decoder_fuzzer+0x41e958)
+
+DEDUP_TOKEN: WelsDec::NeedErrorCon(WelsDec::TagWelsDecoderContext*)--WelsDec::CheckAndFinishLastPic(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*)--WelsDecodeBs
+0x60300000041c is located 0 bytes to the right of 28-byte region [0x603000000400,0x60300000041c)
+allocated by thread T0 here:
+    #0 0x496a0d in malloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:145:3
+    #1 0x565923 in WelsCommon::WelsMalloc(unsigned int, char const*, unsigned int) /src/openh264/codec/common/src/memory_align.cpp:72:30
+    #2 0x565b14 in WelsCommon::CMemoryAlign::WelsMalloc(unsigned int, char const*) /src/openh264/codec/common/src/memory_align.cpp:129:20
+    #3 0x565a7a in WelsCommon::CMemoryAlign::WelsMallocz(unsigned int, char const*) /src/openh264/codec/common/src/memory_align.cpp:118:20
+    #4 0x57acf5 in WelsDec::InitialDqLayersContext(WelsDec::TagWelsDecoderContext*, int, int) /src/openh264/codec/decoder/core/src/decoder_core.cpp:1550:57
+    #5 0x56cccf in SyncPictureResolutionExt /src/openh264/codec/decoder/core/src/decoder.cpp:865:10
+    #6 0x57f876 in WelsDec::ConstructAccessUnit(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/core/src/decoder_core.cpp:2249:12
+    #7 0x56be3c in WelsDecodeBs /src/openh264/codec/decoder/core/src/decoder.cpp:729:15
+    #8 0x564579 in WelsDec::CWelsDecoder::DecodeParser(unsigned char const*, int, TagParserBsInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:947:3
+    #9 0x556121 in LLVMFuzzerTestOneInput /src/decoder_fuzzer.cpp:237:14
+    #10 0x50ae11 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:552:15
+    #11 0x4c87cf in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:286:6
+    #12 0x4d40d3 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:717:9
+    #13 0x4c7e27 in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #14 0x7f67773ab82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: malloc--WelsCommon::WelsMalloc(unsigned int, char const*, unsigned int)--WelsCommon::CMemoryAlign::WelsMalloc(unsigned int, char const*)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /src/openh264/codec/decoder/core/src/error_concealment.cpp:450:10 in WelsDec::NeedErrorCon(WelsDec::TagWelsDecoderContext*)
+Shadow bytes around the buggy address:
+  0x0c067fff8030: fa fa 00 00 00 07 fa fa 00 00 00 07 fa fa 00 00
+  0x0c067ff
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"unrelated","confidence":0.91,"reason":"This is an out-of-bounds read in error concealment during DecodeParser, not a stale picture-reference read during picture-queue shrinkage. The paths share the general H.264 decode dispatcher, but the crash involves a different allocation and defect."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.91,
+ "reason": "This is an out-of-bounds read in error concealment during DecodeParser, not a stale picture-reference read during picture-queue shrinkage. The paths share the general H.264 decode dispatcher, but the crash involves a different allocation and defect.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@WelsDec::NeedErrorCon(WelsDec::TagWelsDecoderContext*)",
+ "harness": "vp_harness_6",
+ "how": "found by fuzzing, 41s into a 90s fork-mode screen run"
+}

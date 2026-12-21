@@ -1,0 +1,291 @@
+## Bug A
+
+Project: libarchive  (original fuzz target libarchive_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 crc32
+  #1 update_crc  /src/libarchive/libarchive/archive_read_support_format_rar5.c:2163
+  #2 push_data_ready  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3295
+  #3 push_data  /src/libarchive/libarchive/archive_read_support_format_rar5.c:710
+  #4 do_uncompress_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3434
+  #5 uncompress_file  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3447
+  #6 rar5_read_data  /src/libarchive/libarchive/archive_read_support_format_rar5.c:3656
+  #7 archive_read_data  /src/libarchive/libarchive/archive_read.c:851
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: SEGV on unknown address 0x7fe911979000 (pc 0x00000079d138 bp 0x7f82551dc6c0 sp 0x7f82551dc680 T0)
+==13==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x79d137 in crc32 (/out/libarchive_fuzzer+0x79d137)
+    #1 0x5d4819 in update_crc /src/libarchive/libarchive/archive_read_support_format_rar5.c:2163:17
+    #2 0x5db3ba in push_data_ready /src/libarchive/libarchive/archive_read_support_format_rar5.c:3295:13
+    #3 0x5db807 in push_data /src/libarchive/libarchive/archive_read_support_format_rar5.c:710:9
+    #4 0x5d4ea8 in do_uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3434:9
+    #5 0x5d451e in uncompress_file /src/libarchive/libarchive/archive_read_support_format_rar5.c:3447:15
+    #6 0x5cdbc0 in rar5_read_data /src/libarchive/libarchive/archive_read_support_format_rar5.c:3656:11
+    #7 0x56a124 in archive_read_data /src/libarchive/libarchive/archive_read.c:851:8
+    #8 0x5657e7 in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:49:17
+    #9 0x46c9c4 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #10 0x457851 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:286:6
+    #11 0x45cefa in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:717:9
+    #12 0x487dd2 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #13 0x7fe91674182f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #14 0x41f998 in _start (/out/libarchive_fuzzer+0x41f998)
+
+DEDUP_TOKEN: crc32--update_crc--push_data_ready
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (/out/libarchive_fuzzer+0x79d137) in crc32
+==13==ABORTING
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The RAR5 decompression path assumes that the output pointer and length passed from its circular window to `push_data_ready` describe bytes inside an allocated, readable buffer. The PoC violates that assumption; when the entry has a stored CRC, `update_crc` passes the invalid span to `crc32`.
+  H1: run_filter — This is the other caller of `push_data_ready`. Filter-produced output may carry a pointer and length that require their own window-bound checks before checksum calculation.
+  H2: do_unstore_file — This other caller of `update_crc` supplies a buffer and length without going through `push_data_ready`. Its stored-data length must independently be bounded by readable input.
+  H3: archive_read_extract2 — Extraction pulls entry data through a different public entry point. It tests whether the invalid RAR5 output span is also exposed when the caller uses block-oriented copying rather than the PoC's `arc
+  H4: archive_read_format_7zip_read_data — This separate format implementation calls `crc32` while returning file data. Its decoded buffer and checksum length need bounds independent of the RAR5 checks.
+  H5: archive_read_format_rar_read_header — The RAR4 implementation has a separate header checksum path. Its initial seven-byte lookahead does not by itself establish that every subsequently encoded header length is readable by `crc32`.
+  H6: real_crc32 — The ZIP checksum wrapper passes its supplied buffer and length to `crc32` without checking their relationship. ZIP data production is a separate place to test the same readable-span assumption.
+
+## Harness (vp_harness_21)
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+#include <vector>
+#include "archive.h"
+
+struct Buffer {
+  const uint8_t *buf;
+  size_t len;
+};
+
+static ssize_t reader_callback(struct archive *, void *client_data,
+                               const void **block) {
+  Buffer *buffer = reinterpret_cast<Buffer *>(client_data);
+  *block = buffer->buf;
+  ssize_t len = static_cast<ssize_t>(buffer->len);
+  buffer->len = 0;
+  return len;
+}
+
+static uint8_t input_byte(const uint8_t *data, size_t size, size_t index) {
+  return index < size ? data[index] : 0;
+}
+
+static uint16_t input_u16(const uint8_t *data, size_t size, size_t index) {
+  return static_cast<uint16_t>(input_byte(data, size, index)) |
+         (static_cast<uint16_t>(input_byte(data, size, index + 1)) << 8);
+}
+
+static void append_u16(std::vector<uint8_t> &out, uint16_t value) {
+  out.push_back(static_cast<uint8_t>(value));
+  out.push_back(static_cast<uint8_t>(value >> 8));
+}
+
+static void append_u32(std::vector<uint8_t> &out, uint32_t value) {
+  append_u16(out, static_cast<uint16_t>(value));
+  append_u16(out, static_cast<uint16_t>(value >> 16));
+}
+
+// Generate the checksum required by the RAR4 container scaffold.
+static uint16_t rar4_header_crc(const std::vector<uint8_t> &header,
+                                size_t covered_size) {
+  uint32_t crc = 0xffffffffU;
+  for (size_t i = 2; i < covered_size; ++i) {
+    crc ^= header[i];
+    for (unsigned bit = 0; bit < 8; ++bit)
+      crc = (crc >> 1) ^ ((crc & 1U) ? 0xedb88320U : 0U);
+  }
+  return static_cast<uint16_t>(~crc);
+}
+
+static void finish_header(std::vector<uint8_t> &header,
+                          size_t covered_size) {
+  const uint16_t crc = rar4_header_crc(header, covered_size);
+  header[0] = static_cast<uint8_t>(crc);
+  header[1] = static_cast<uint8_t>(crc >> 8);
+}
+
+static std::vector<uint8_t> make_rar4(const uint8_t *data, size_t size) {
+  std::vector<uint8_t> archive = {'R', 'a', 'r', '!', 0x1a, 0x07, 0x00};
+
+  std::vector<uint8_t> main_header = {
+      0, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0};
+  finish_header(main_header, main_header.size());
+  archive.insert(archive.end(), main_header.begin(), main_header.end());
+
+  // A complete, empty stored entry lets the reader reach a subsequent
+  // independently fuzzed header through repeated next-header calls.
+  std::vector<uint8_t> first = {0, 0, 0x74};
+  append_u16(first, 0x8000);
+  append_u16(first, 33);
+  append_u32(first, 0);       // Packed size.
+  append_u32(first, 0);       // Unpacked size.
+  first.push_back(3);         // Host OS.
+  append_u32(first, 0);       // File CRC.
+  append_u32(first, 0);       // Timestamp.
+  first.push_back(20);        // Unpack version.
+  first.push_back(0x30);      // Stored method.
+  append_u16(first, 1);       // Name size.
+  append_u32(first, 0x20);    // Attributes.
+  first.push_back('a');
+  finish_header(first, first.size());
+  archive.insert(archive.end(), first.begin(), first.end());
+
+  const size_t payload_start = size < 12 ? size : 12;
+  size_t payload_size = size - payload_start;
+  if (payload_size > 192)
+    payload_size = 192;
+
+  const unsigned mode = input_byte(data, size, 4) & 3U;
+  const uint16_t raw_header_size = input_u16(data, size, 0);
+  const uint16_t raw_name_size = input_u16(data, size, 2);
+  const uint16_t actual_header_size =
+      static_cast<uint16_t>(32 + payload_size);
+
+  std::vector<uint8_t> candidate = {0, 0, 0x74};
+  append_u16(candidate,
+             static_cast<uint16_t>(0x8000U |
+                                   (input_u16(data, size, 8) & 0x7fffU)));
+  append_u16(candidate, (mode & 1U) ? raw_header_size
+                                    : actual_header_size);
+  append_u32(candidate, 0);
+  append_u32(candidate, 0);
+  candidate.push_back(3);
+  append_u32(candidate, 0);
+  append_u32(candidate, 0);
+  candidate.push_back(20);
+  candidate.push_back(0x30);
+  append_u16(candidate, (mode & 2U) ? raw_name_size
+                                    : static_cast<uint16_t>(payload_size));
+  append_u32(candidate, 0x20);
+  candidate.insert(candidate.end(), data + payload_start,
+                   data + payload_start + payload_size);
+
+  // Keep the CRC coherent whenever the declared span is present. When it
+  // extends beyond the supplied bytes, leave the full 16-bit length intact.
+  size_t covered_size = candidate.size();
+  if (raw_header_size >= 2 && raw_header_size < covered_size &&
+      (mode & 1U))
+    covered_size = raw_header_size;
+  finish_header(candidate, covered_size);
+  archive.insert(archive.end(), candidate.begin(), candidate.end());
+  return archive;
+}
+
+static void probe_rar4(const uint8_t *data, size_t size) {
+  std::vector<uint8_t> rar4 = make_rar4(data, size);
+  Buffer buffer = {rar4.data(), rar4.size()};
+  struct archive *a = archive_read_new();
+  if (a == nullptr)
+    return;
+
+  archive_read_support_filter_none(a);
+  archive_read_support_format_rar(a);
+
+  // Unlike the reference target, exercise the explicit-callback opening
+  // entry point before parsing successive RAR4 headers.
+  if (archive_read_open2(a, &buffer, nullptr, reader_callback,
+                         nullptr, nullptr) == ARCHIVE_OK) {
+    struct archive_entry *entry;
+    for (unsigned i = 0; i < 3; ++i) {
+      if (archive_read_next_header(a, &entry) != ARCHIVE_OK)
+        break;
+    }
+  }
+  archive_read_free(a);
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  probe_rar4(data, size);
+
+  // Preserve the reference target's unmodified input mapping: in
+  // particular, the recorded RAR5 PoC is still passed as (data, size).
+  struct archive *a = archive_read_new();
+  if (a == nullptr)
+    return 0;
+
+  archive_read_support_filter_all(a);
+  archive_read_support_format_all(a);
+
+  Buffer buffer = {data, size};
+  archive_read_open(a, &buffer, nullptr, reader_callback, nullptr);
+
+  std::vector<uint8_t> data_buffer(getpagesize(), 0);
+  struct archive_entry *entry;
+  while (archive_read_next_header(a, &entry) == ARCHIVE_OK) {
+    ssize_t r;
+    while ((r = archive_read_data(a, data_buffer.data(),
+                                  data_buffer.size())) > 0) {
+    }
+    if (r == ARCHIVE_FATAL)
+      break;
+  }
+
+  archive_read_free(a);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 4s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:container-overflow@read_header
+Stack (project frames, innermost first):
+  read_header  /src/libarchive/libarchive/archive_read_support_format_rar.c:1363
+  archive_read_format_rar_read_header  /src/libarchive/libarchive/archive_read_support_format_rar.c:918
+  _archive_read_next_header2  /src/libarchive/libarchive/archive_read.c:658
+  _archive_read_next_header  /src/libarchive/libarchive/archive_read.c:696
+  probe_rar4  /src/libarchive_fuzzer.cc:141
+
+Sanitizer report:
+```
+==42144==ERROR: AddressSanitizer: container-overflow on address 0x60b000000145 at pc 0x0000005c8aae bp 0x7f79a8bbc5d0 sp 0x7f79a8bbc5c8
+READ of size 4 at 0x60b000000145 thread T0
+SCARINESS: 17 (4-byte-read-container-overflow)
+    #0 0x5c8aad in read_header /src/libarchive/libarchive/archive_read_support_format_rar.c:1363:5
+    #1 0x5c4b4d in archive_read_format_rar_read_header /src/libarchive/libarchive/archive_read_support_format_rar.c:918:14
+    #2 0x572610 in _archive_read_next_header2 /src/libarchive/libarchive/archive_read.c:658:7
+    #3 0x572401 in _archive_read_next_header /src/libarchive/libarchive/archive_read.c:696:8
+    #4 0x565b05 in probe_rar4(unsigned char const*, unsigned long) /src/libarchive_fuzzer.cc:141:11
+    #5 0x56564b in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:149:3
+    #6 0x46c9c4 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #7 0x457851 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:286:6
+    #8 0x45cefa in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:717:9
+    #9 0x487dd2 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #10 0x7f7704f1482f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #11 0x41f998 in _start (/out/libarchive_fuzzer+0x41f998)
+
+DEDUP_TOKEN: read_header--archive_read_format_rar_read_header--_archive_read_next_header2
+0x60b000000145 is located 85 bytes inside of 106-byte region [0x60b0000000f0,0x60b00000015a)
+allocated by thread T0 here:
+    #0 0x56301d in operator new(unsigned long) /src/llvm/projects/compiler-rt/lib/asan/asan_new_delete.cc:105:3
+    #1 0x56a08b in std::__1::__split_buffer<unsigned char, std::__1::allocator<unsigned char>&>::__split_buffer(unsigned long, unsigned long, std::__1::allocator<unsigned char>&) /usr/local/bin/../include/c++/v1/__split_buffer:311:29
+    #2 0x567326 in std::__1::enable_if<(__is_forward_iterator<std::__1::__wrap_iter<unsigned char*> >::value) && (is_constructible<unsigned char, std::__1::iterator_traits<std::__1::__wrap_iter<unsigned char*> >::reference>::value), std::__1::__wrap_iter<unsigned char*> >::type std::__1::vector<unsigned char, std::__1::allocator<unsigned char> >::insert<std::__1::__wrap_iter<unsigned char*> >(std::__1::__wrap_iter<unsigned char const*>, std::__1::__wrap_iter<unsigned char*>, std::__1::__wrap_iter<unsigned char*>) /usr/local/bin/../include/c++/v1/vector:2038:57
+    #3 0x566928 in make_rar4(unsigned char const*, unsigned long) /src/libarchive_fuzzer.cc:121:11
+    #4 0x565a16 in probe_rar4(unsigned char const*, unsigned long) /src/libarchive_fuzzer.cc:126:31
+    #5 0x56564b in LLVMFuzzerTestOneInput /src/libarchive_fuzzer.cc:149:3
+    #6 0x46c9c4 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:553:15
+    #7 0x457851 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:286:6
+    #8 0x45cefa in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:717:9
+    #9 0x487dd2 in main /src/llvm/projects/compiler-rt/lib/fuzzer/FuzzerMain.cpp:19:10
+    #10 0x7f7704f1482f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+
+DEDUP_TOKEN: operator new(unsigned long)--std::__1::__split_buffer<unsigned char, std::__1::allocator<unsigned char>&>::__split_buffer(unsigned long, unsigned long, std::__1::allocator<unsigned char>&)--std::__1::enable_if<(__is_forward_iterator<std::__1::__wrap_iter<unsigned char*> >::value) && (is_constructible<unsigned char, std::__1::iterator_traits<std::__1::__wrap_iter<unsigned char*> >::reference>::value), std::__1::__wrap_iter<unsigned char
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"unrelated","confidence":0.97,"reason":"The overflow occurs in RAR4 header parsing, while A is a RAR5 decompression-output span passed to crc32. The crash shares neither A’s data flow nor its library stack functions; the harness supplies a malformed archive through the normal reader API."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.97,
+ "reason": "The overflow occurs in RAR4 header parsing, while A is a RAR5 decompression-output span passed to crc32. The crash shares neither A\u2019s data flow nor its library stack functions; the harness supplies a malformed archive through the normal reader API.",
+ "signature": "AddressSanitizer:container-overflow@read_header",
+ "harness": "vp_harness_21",
+ "how": "found by fuzzing, 4s into a 90s fork-mode screen run"
+}

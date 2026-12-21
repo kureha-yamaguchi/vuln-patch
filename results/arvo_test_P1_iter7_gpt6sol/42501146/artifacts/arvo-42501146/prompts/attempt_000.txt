@@ -1,0 +1,1089 @@
+----- system -----
+You are an expert C/C++ security engineer doing root-cause analysis of a publicly disclosed, already-fixed OSS-Fuzz crash (the ARVO corpus) for defensive variant analysis. You answer with one JSON object and nothing else.
+
+----- user -----
+You are given a sanitizer report for a known crash and the source of the functions it names. Write a ROOT-CAUSE STATEMENT and a list of SIBLING HYPOTHESES, as JSON, nothing else.
+
+Definitions:
+  * root cause — the assumption the faulting code makes about its input or state that the PoC violates (a missing bound on a length field, a count trusted from the file, a pointer assumed non-NULL after a lookup that can fail, ...). State it as the assumption, not as the symptom.
+  * controlled_by — the concrete input fields / API arguments / state that decide whether the assumption holds.
+  * sibling hypothesis — a DIFFERENT place where the same assumption is made and not checked: another function in the excerpts that reads the same field, another caller of the faulting helper, another code path (format variant, mode, encoding, multi-threaded path) that reaches equivalent code, or the same function reached through a different public entry point. A different fix site is what makes a sibling worth a harness; the PoC's own site is NOT a hypothesis.
+  * variant — the input format / dialect / version / mode a hypothesis needs (a DWARF v5 line table where the PoC is v2, a PLY with an `element range_grid`, a Mach-O where the PoC is PE, a chunked HTTP body, the threaded decode path). A fuzzer seeded only with the PoC stays in the PoC's dialect, so a sibling in another dialect is only reachable if the harness builds that dialect's container itself.
+  * scaffold — the fixed bytes/structure the harness must emit so the library takes that variant's branch (magic, version fields, mandatory headers, a minimal valid outer container), with the controlling fields left to the fuzz bytes.
+
+Give between 3 and 12 hypotheses, most likely first, each naming a function that appears in the material below (or a public API from the reference harness) and the route a libFuzzer harness would take to reach it. Spread them: when the fix touched several files or functions, at least one hypothesis per touched file; when the faulting function has format/version branches, at least one hypothesis per branch that reads the same field; no two hypotheses with the same site AND variant. When PARALLEL SITES are listed below, at least two hypotheses must be at parallel sites (functions in a different file from the faulting one): the copy of a bug in a sibling implementation is what an incomplete fix most often misses.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-buffer-overflow
+  access     : READ of size 1 at 0x603000000111 thread T0
+  crash stack (innermost first):
+    #0 parse_content_length  [src/core/parser/parse_content.c:251]
+    #1 get_hdr_field  [src/core/parser/msg_parser.c:180]
+    #2 parse_headers  [src/core/parser/msg_parser.c:336]
+    #3 parse_msg  [src/core/parser/msg_parser.c:704]
+  the recorded PoC is 17 bytes
+  its first bytes: ff ff 20 ff 20 20 20 20 20 20 20 ff 0a 4c 3a 33 20  |.. .       ..L:3 |
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `parse_content_length` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+Function `parse_content_length` in src/core/parser/parse_content.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+char* parse_content_length(char* const buffer, const char* const end,
+		int* const length)
+{
+	int number;
+	char *p;
+	int  size;
+
+	p = buffer;
+	/* search the begining of the number */
+	while ( p<end && (*p==' ' || *p=='\t' ||
+	(*p=='\n' && (*(p+1)==' '||*(p+1)=='\t')) ))
+		p++;
+	if (p==end)
+		goto error;
+	/* parse the number */
+	size = 0;
+	number = 0;
+	while (p<end && *p>='0' && *p<='9') {
+		number = number*10 + (*p)-'0';
+		size ++;
+		p++;
+	}
+	if (p==end || size==0)
+		goto error;
+	/* now we should have only spaces at the end */
+	while ( p<end && (*p==' ' || *p=='\t' ||
+	(*p=='\n' && (*(p+1)==' '||*(p+1)=='\t')) ))
+		p++;
+	if (p==end)
+		goto error;
+	/* the header ends proper? */
+	if ( (*(p++)!='\n') && (*(p-1)!='\r' || *(p++)!='\n' ) )
+		goto error;
+
+	*length = number;
+	return p;
+error:
+	LM_ERR("parse error near char [%d][%c]\n", *p, *p);
+	return 0;
+}
+```
+
+Function `get_hdr_field` in src/core/parser/msg_parser.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+char* get_hdr_field(char* const buf, char* const end, struct hdr_field* const hdr)
+{
+
+	char *tmp = 0;
+	char *match;
+	struct via_body *vb;
+	struct cseq_body* cseq_b;
+	struct to_body* to_b;
+	int integer, err;
+	unsigned uval;
+
+	if(!buf) {
+		DBG("null buffer pointer\n");
+		goto error;
+	}
+
+	if ((*buf)=='\n' || (*buf)=='\r'){
+		/* double crlf or lflf or crcr */
+		DBG("found end of header\n");
+		hdr->type=HDR_EOH_T;
+		return buf;
+	}
+
+	tmp=parse_hname(buf, end, hdr);
+	if (hdr->type==HDR_ERROR_T){
+		ERR("bad header\n");
+		goto error;
+	}
+
+	/* eliminate leading whitespace */
+	tmp=eat_lws_end(tmp, end);
+	if (tmp>=end) {
+		ERR("HF empty\n");
+		goto error;
+	}
+
+	/* if header-field well-known, parse it, find its end otherwise ;
+	 * after leaving the hdr->type switch, tmp should be set to the
+	 * next header field
+	 */
+	switch(hdr->type){
+		case HDR_VIA_T:
+			/* keep number of vias parsed -- we want to report it in
+			   replies for diagnostic purposes */
+			via_cnt++;
+			vb=pkg_malloc(sizeof(struct via_body));
+			if (vb==0){
+				PKG_MEM_ERROR;
+				goto error;
+			}
+			memset(vb,0,sizeof(struct via_body));
+			hdr->body.s=tmp;
+			tmp=parse_via(tmp, end, vb);
+			if (vb->error==PARSE_ERROR){
+				ERR("bad via\n");
+				free_via_list(vb);
+				goto error;
+			}
+			hdr->parsed=vb;
+			vb->hdr.s=hdr->name.s;
+			vb->hdr.len=hdr->name.len;
+			hdr->body.len=tmp-hdr->body.s;
+			break;
+		case HDR_CSEQ_T:
+			cseq_b=pkg_malloc(sizeof(struct cseq_body));
+			if (cseq_b==0){
+				PKG_MEM_ERROR;
+				goto error;
+			}
+			memset(cseq_b, 0, sizeof(struct cseq_body));
+			hdr->body.s=tmp;
+			tmp=parse_cseq(tmp, end, cseq_b);
+			if (cseq_b->error==PARSE_ERROR){
+				ERR("bad cseq\n");
+				free_cseq(cseq_b);
+				goto error;
+			}
+			hdr->parsed=cseq_b;
+			hdr->body.len=tmp-hdr->body.s;
+			DBG("cseq <%.*s>: <%.*s> <%.*s>\n", hdr->name.len, ZSW(hdr->name.s),
+					cseq_b->number.len, ZSW(cseq_b->number.s), cseq_b->method.len,
+					cseq_b->method.s);
+			break;
+		case HDR_TO_T:
+			to_b=pkg_malloc(sizeof(struct to_body));
+			if (to_b==0){
+				PKG_MEM_ERROR;
+				goto error;
+			}
+			memset(to_b, 0, sizeof(struct to_body));
+			hdr->body.s=tmp;
+			tmp=parse_to(tmp, end,to_b);
+			if (to_b->error==PARSE_ERROR){
+				ERR("bad to header\n");
+				free_to(to_b);
+				goto error;
+			}
+			hdr->parsed=to_b;
+			hdr->body.len=tmp-hdr->body.s;
+			DBG("<%.*s> [%d]; uri=[%.*s]\n", hdr->name.len, ZSW(hdr->name.s),
+					hdr->body.len, to_b->uri.len, ZSW(to_b->uri.s));
+			DBG("to body (%d)[%.*s], to tag (%d)[%.*s]\n", to_b->body.len,
+					to_b->body.len, ZSW(to_b->body.s), to_b->tag_value.len,
+					to_b->tag_value.len, ZSW(to_b->tag_value.s));
+			break;
+		case HDR_CONTENTLENGTH_T:
+			hdr->body.s=tmp;
+			tmp=parse_content_length(tmp,end, &integer);
+			if (tmp==0){
+				ERR("bad content_length header\n");
+				goto error;
+			}
+			hdr->parsed=(void*)(long)integer;
+			hdr->body.len=tmp-hdr->body.s;
+			DBG("content_length=%d\n", (int)(long)hdr->parsed);
+			break;
+		case HDR_RETRY_AFTER_T:
+			hdr->body.s=tmp;
+			tmp=parse_retry_after(tmp,end, &uval, &err);
+			if (err){
+				ERR("bad retry_after header\n");
+				goto error;
+			}
+			hdr->parsed=(void*)(unsigned long)uval;
+			hdr->body.len=tmp-hdr->body.s;
+			DBG("retry_after=%d\n", (unsigned)(long)hdr->parsed);
+			break;
+		case HDR_IDENTITY_T:
+		case HDR_DATE_T:
+		case HDR_IDENTITY_INFO_T:
+		case HDR_SUPPORTED_T:
+		case HDR_REQUIRE_T:
+		case HDR_CONTENTTYPE_T:
+		case HDR_FROM_T:
+		case HDR_CALLID_T:
+		case HDR_CONTACT_T:
+		case HDR_ROUTE_T:
+		case HDR_RECORDROUTE_T:
+		case HDR_MAXFORWARDS_T:
+		case HDR_AUTHORIZATION_T:
+		case HDR_EXPIRES_T:
+		case HDR_MIN_EXPIRES_T:
+		case HDR_PROXYAUTH_T:
+		case HDR_PROXYREQUIRE_T:
+		case HDR_UNSUPPORTED_T:
+		case HDR_ALLOW_T:
+		case HDR_EVENT_T:
+		case HDR_ACCEPT_T:
+		case HDR_ACCEPTLANGUAGE_T:
+		case HDR_ORGANIZATION_T:
+		case HDR_PRIORITY_T:
+		case HDR_SUBJECT_T:
+		case HDR_USERAGENT_T:
+		case HDR_SERVER_T:
+		case HDR_CONTENTDISPOSITION_T:
+		case HDR_DIVERSION_T:
+		case HDR_RPID_T:
+		case HDR_SIPIFMATCH_T:
+		case HDR_REFER_TO_T:
+
+/*...*/
+```
+
+Function `parse_headers` in src/core/parser/msg_parser.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int parse_headers(struct sip_msg* const msg, const hdr_flags_t flags, const int next)
+{
+	struct hdr_field* hf;
+	char* tmp;
+	char* rest;
+	char* end;
+	hdr_flags_t orig_flag;
+
+	end=msg->buf+msg->len;
+	tmp=msg->unparsed;
+
+	if (unlikely(next)) {
+		orig_flag = msg->parsed_flag;
+		msg->parsed_flag &= ~flags;
+	} else {
+		orig_flag=0;
+	}
+
+#ifdef EXTRA_DEBUG
+	DBG("flags=%llx\n", (unsigned long long)flags);
+#endif
+	while(tmp<end && (flags & msg->parsed_flag) != flags) {
+		prefetch_loc_r(tmp+64, 1);
+		hf=pkg_malloc(sizeof(struct hdr_field));
+		if (unlikely(hf==0)){
+			PKG_MEM_ERROR;
+			ser_error=E_OUT_OF_MEM;
+			goto error;
+		}
+		memset(hf,0, sizeof(struct hdr_field));
+		hf->type=HDR_ERROR_T;
+		rest=get_hdr_field(tmp, end, hf);
+		switch (hf->type){
+			case HDR_ERROR_T:
+				ERR("bad header field [%.*s]\n",
+						(end-tmp>100)?100:(int)(end-tmp), tmp);
+				goto  error;
+			case HDR_EOH_T:
+				msg->eoh=tmp; /* or rest?*/
+				msg->parsed_flag|=HDR_EOH_F;
+				pkg_free(hf);
+				goto skip;
+			case HDR_ACCEPTCONTACT_T:
+			case HDR_ALLOWEVENTS_T:
+			case HDR_CONTENTENCODING_T:
+			case HDR_REFERREDBY_T:
+			case HDR_REJECTCONTACT_T:
+			case HDR_REQUESTDISPOSITION_T:
+			case HDR_WWW_AUTHENTICATE_T:
+			case HDR_PROXY_AUTHENTICATE_T:
+			case HDR_RETRY_AFTER_T:
+			case HDR_OTHER_T: /* mark the type as found/parsed*/
+				msg->parsed_flag|=HDR_T2F(hf->type);
+				break;
+			case HDR_CALLID_T:
+				if (msg->callid==0) {
+					msg->callid=hf;
+				} else if(ksr_sip_parser_mode & KSR_SIP_PARSER_MODE_STRICT) {
+					if(IS_SIP(msg)) {
+						LOG(cfg_get(core, core_cfg, sip_parser_log),
+								"duplicate Call-ID header field [%.*s]\n",
+								(end-tmp>100)?100:(int)(end-tmp), tmp);
+						goto  error;
+					}
+				}
+				msg->parsed_flag|=HDR_CALLID_F;
+				break;
+			case HDR_SIPIFMATCH_T:
+				if (msg->sipifmatch==0) msg->sipifmatch=hf;
+				msg->parsed_flag|=HDR_SIPIFMATCH_F;
+				break;
+			case HDR_TO_T:
+				if (msg->to==0) {
+					msg->to=hf;
+				} else if(ksr_sip_parser_mode & KSR_SIP_PARSER_MODE_STRICT) {
+					if(IS_SIP(msg)) {
+						LOG(cfg_get(core, core_cfg, sip_parser_log),
+								"duplicate To header field [%.*s]\n",
+								(end-tmp>100)?100:(int)(end-tmp), tmp);
+						goto  error;
+					}
+				}
+				msg->parsed_flag|=HDR_TO_F;
+				break;
+			case HDR_CSEQ_T:
+				if (msg->cseq==0) {
+					msg->cseq=hf;
+				} else if(ksr_sip_parser_mode & KSR_SIP_PARSER_MODE_STRICT) {
+					if(IS_SIP(msg)) {
+						LOG(cfg_get(core, core_cfg, sip_parser_log),
+								"duplicate CSeq header field [%.*s]\n",
+								(end-tmp>100)?100:(int)(end-tmp), tmp);
+						goto  error;
+					}
+				}
+				msg->parsed_flag|=HDR_CSEQ_F;
+				break;
+			case HDR_FROM_T:
+				if (msg->from==0) {
+					msg->from=hf;
+				} else if(ksr_sip_parser_mode & KSR_SIP_PARSER_MODE_STRICT) {
+					if(IS_SIP(msg)) {
+						LOG(cfg_get(core, core_cfg, sip_parser_log),
+								"duplicate From header field [%.*s]\n",
+								(end-tmp>100)?100:(int)(end-tmp), tmp);
+						goto  error;
+					}
+				}
+				msg->parsed_flag|=HDR_FROM_F;
+				break;
+			case HDR_CONTACT_T:
+				if (msg->contact==0) msg->contact=hf;
+				msg->parsed_flag|=HDR_CONTACT_F;
+				break;
+			case HDR_MAXFORWARDS_T:
+				if(msg->maxforwards==0) {
+					msg->maxforwards=hf;
+				} else {
+					if(IS_SIP(msg)) {
+						LOG(cfg_get(core, core_cfg, sip_parser_log),
+								"duplicate Max-Forwards header field [%.*s]\n",
+								(end-tmp>100)?100:(int)(end-tmp), tmp);
+						goto  error;
+					}
+				}
+				msg->parsed_flag|=HDR_MAXFORWARDS_F;
+				break;
+			case HDR_ROUTE_T:
+				if (msg->route==0) msg->route=hf;
+				msg->parsed_flag|=HDR_ROUTE_F;
+				break;
+			case HDR_RECORDROUTE_T:
+				if (msg->record_route==0) msg->record_route = hf;
+				msg->parsed_flag|=HDR_RECORDROUTE_F;
+				break;
+			case HDR_CONTENTTYPE_T:
+				if (msg->content_type==0) msg->content_type = hf;
+				msg->parsed_flag|=HDR_CONTENTTYPE_F;
+				break;
+			case HDR_CONTENTLENGTH_T:
+				if (msg->content_length==0) {
+					msg->content_length = hf;
+				} else if(ksr_sip_parser_mode & KSR_SIP_PARSER_MODE_STRICT) {
+					i
+/*...*/
+```
+
+Function `parse_msg` in src/core/parser/msg_parser.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+int parse_msg(char* const buf, const unsigned int len, struct sip_msg* const msg)
+{
+
+	char *tmp;
+	char* rest;
+	struct msg_start *fl;
+	int offset;
+	hdr_flags_t flags;
+
+	/* eat crlf & whitespaces from the beginning */
+	for (tmp=buf; (tmp-buf < len)
+			&& (*tmp=='\n' || *tmp=='\r' || *tmp=='\0'
+				|| *tmp=='\t' || *tmp==' ');
+			tmp++);
+	offset=tmp-buf;
+	fl=&(msg->first_line);
+	rest=parse_first_line(tmp, len-offset, fl);
+	offset+=rest-tmp;
+	tmp=rest;
+	switch(fl->type){
+		case SIP_INVALID:
+			DBG("invalid message\n");
+			goto error;
+			break;
+		case SIP_REQUEST:
+			DBG("SIP Request:\n");
+			DBG(" method:  <%.*s>\n", fl->u.request.method.len,
+					ZSW(fl->u.request.method.s));
+			DBG(" uri:     <%.*s>\n", fl->u.request.uri.len,
+					ZSW(fl->u.request.uri.s));
+			DBG(" version: <%.*s>\n", fl->u.request.version.len,
+					ZSW(fl->u.request.version.s));
+			flags=HDR_VIA_F;
+			break;
+		case SIP_REPLY:
+			DBG("SIP Reply  (status):\n");
+			DBG(" version: <%.*s>\n", fl->u.reply.version.len,
+					ZSW(fl->u.reply.version.s));
+			DBG(" status:  <%.*s>\n", fl->u.reply.status.len,
+					ZSW(fl->u.reply.status.s));
+			DBG(" reason:  <%.*s>\n", fl->u.reply.reason.len,
+					ZSW(fl->u.reply.reason.s));
+			/* flags=HDR_VIA | HDR_VIA2; */
+			/* we don't try to parse VIA2 for local messages; -Jiri */
+			flags=HDR_VIA_F;
+			break;
+		default:
+			DBG("unknown type %d\n", fl->type);
+			goto error;
+	}
+	msg->unparsed=tmp;
+	/*find first Via: */
+	if (parse_headers(msg, flags, 0)==-1) goto error;
+
+#ifdef EXTRA_DEBUG
+	/* dump parsed data */
+	if (msg->via1){
+		DBG("first via: <%.*s/%.*s/%.*s> <%.*s:%.*s(%d)>",
+				msg->via1->name.len, ZSW(msg->via1->name.s),
+				msg->via1->version.len, ZSW(msg->via1->version.s),
+				msg->via1->transport.len, ZSW(msg->via1->transport.s),
+				msg->via1->host.len, ZSW(msg->via1->host.s),
+				msg->via1->port_str.len, ZSW(msg->via1->port_str.s),
+				msg->via1->port);
+		if (msg->via1->params.s)
+			DBG(";<%.*s>", msg->via1->params.len, ZSW(msg->via1->params.s));
+		if (msg->via1->comment.s)
+			DBG(" <%.*s>", msg->via1->comment.len, ZSW(msg->via1->comment.s));
+		DBG ("\n");
+	}
+	if (msg->via2){
+		DBG("second via: <%.*s/%.*s/%.*s> <%.*s:%.*s(%d)>",
+				msg->via2->name.len, ZSW(msg->via2->name.s),
+				msg->via2->version.len, ZSW(msg->via2->version.s),
+				msg->via2->transport.len, ZSW(msg->via2->transport.s),
+				msg->via2->host.len, ZSW(msg->via2->host.s),
+				msg->via2->port_str.len, ZSW(msg->via2->port_str.s),
+				msg->via2->port);
+		if (msg->via2->params.s)
+			DBG(";<%.*s>", msg->via2->params.len, ZSW(msg->via2->params.s));
+		if (msg->via2->comment.s)
+			DBG(" <%.*s>", msg->via2->comment.len, ZSW(msg->via2->comment.s));
+		DBG ("\n");
+	}
+#endif
+
+
+#ifdef EXTRA_DEBUG
+	DBG("exiting parse_msg\n");
+#endif
+
+	return 0;
+
+error:
+	/* more debugging, msg->orig is/should be null terminated*/
+	LOG(cfg_get(core, core_cfg, sip_parser_log), "ERROR: parse_msg: message=<%.*s>\n",
+			(int)msg->len, ZSW(msg->buf));
+	return -1;
+}
+```
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- parse_content_length:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_headers -> get_hdr_field -> parse_content_length
+    called by: get_hdr_field, isc_check_session_desc, encode_header
+- get_hdr_field:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_headers -> get_hdr_field
+    called by: parse_headers, subs_cback_func, force_capture_callid
+- parse_headers:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_headers
+    called by: LLVMFuzzerTestOneInput, sr_hdr_add, log_callid_set, do_forward_reply, get_to_uid, sr_kemi_hdr_remove
+- parse_msg:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> parse_msg
+    called by: LLVMFuzzerTestOneInput, faked_msg_init_new, sip_msg_update_buffer, build_sip_msg_from_buf, receive_msg, _cfgt_parse_msg
+
+PARALLEL SITES — functions OUTSIDE the neighbourhood above that the static index relates to the faulting code: other callers of the faulting functions anywhere in the project, functions whose name differs from a faulting function's by one token (another entity, format, vendor or mode), and functions in sibling files that call the same helpers. An incomplete fix most often misses the copy of the bug in such a sibling implementation. Each is shown with its first lines; a hypothesis at one of these names it as its site.
+
+Function `dump_hdr_field` in src/core/parser/hf.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```c
+void dump_hdr_field(struct hdr_field const* const hf )
+{
+	LM_ERR("DEBUG: type=%d, name=%.*s, "
+		"body=%.*s, parsed=%p, next=%p\n",
+		hf->type, hf->name.len, ZSW(hf->name.s),
+		hf->body.len, ZSW(hf->body.s),
+		hf->parsed, hf->next );
+}
+```
+
+Function `patch_content_length` in src/modules/mangler/utils.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```c
+int
+patch_content_length (struct sip_msg *msg, unsigned int newValue)
+{
+
+	struct hdr_field *contentLength;
+	char *s, pos[11];
+	int len;
+
+	contentLength = msg->content_length;
+	if (contentLength == NULL)	/* maybe not yet parsed */
+	{
+		if (parse_headers (msg, HDR_CONTENTLENGTH_F, 0) == -1)
+		{
+			LOG (L_ERR,"ERROR: patch_content_length: parse headers on Content-Length failed\n");
+			return -1;
+		}
+		contentLength = msg->content_length;
+		if (contentLength == NULL)
+		{
+			LOG (L_ERR,"ERROR: patch_content_length: parse headers on Content-Length succeeded but msg->content_length is still NULL\n");
+			return -2;
+		}
+	}
+	/* perhaps dangerous because buffer is static ? */
+	//pos = int2str(newValue,&len);
+	len = snprintf ((char *) pos, 10, "%u", newValue);
+	s = pkg_malloc (len);
+	if (s == NULL)
+	{
+		LOG (L_ERR, "ERROR: patch_content_length: unable to allocate %d bytes\n", len);
+		return -3;
+	}
+	memcpy (s, pos, len);
+	/* perhaps we made it and no one called int2str,might use sprintf */
+	if (patch
+	    (msg, contentLength->body.s, contentLength->body.len, s, len) < 0)
+	{
+		pkg_free (s);
+		LOG (L_ERR, "ERROR: patch_content_length: lumping failed\n");
+		return -4;
+	}
+
+	DBG ("DEBUG: Succeeded in altering Content-Length to new value %u\n",newValue);
+
+	return 0;
+
+}
+```
+
+Function `print_content_length` in src/modules/tm/t_msgbuilder.c (vulnerable version, a PARALLEL SITE: its name differs from a faulting function's by one token (another entity / format / vendor / mode); the fix did not touch it):
+```c
+static inline int print_content_length(str* dest, str* body)
+{
+	static char content_length[10];
+	int len;
+	int b_len;
+	char* tmp;
+
+	/* Print Content-Length */
+	b_len=body?body->len:0;
+	tmp = int2str(b_len, &len);
+	if (len >= sizeof(content_length)) {
+		LM_ERR("content_len too big\n");
+		dest->s = 0;
+		dest->len = 0;
+		return -1;
+	}
+	memcpy(content_length, tmp, len);
+	dest->s = content_length;
+	dest->len = len;
+	return 0;
+}
+```
+
+Function `cfg_declare` in src/core/cfg/cfg.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```c
+int cfg_declare(char *group_name, cfg_def_t *def, void *values, int def_size,
+			void **handle)
+{
+	int	i, num, size, group_name_len;
+	cfg_mapping_t	*mapping = NULL;
+	cfg_group_t	*group;
+	int types;
+
+	if(def==NULL || def[0].name==NULL)
+		return -1;
+
+	/* check the number of the variables */
+	for (num=0; def[num].name; num++);
+
+	mapping = (cfg_mapping_t *)pkg_malloc(sizeof(cfg_mapping_t)*num);
+	if (!mapping) {
+		PKG_MEM_ERROR;
+		goto error;
+	}
+	memset(mapping, 0, sizeof(cfg_mapping_t)*num);
+	types=0;
+	/* calculate the size of the memory block that has to
+	be allocated for the cfg variables, and set the content of the
+	cfg_mapping array the same time */
+	for (i=0, size=0; i<num; i++) {
+		mapping[i].def = &(def[i]);
+		mapping[i].name_len = strlen(def[i].name);
+		mapping[i].pos = i;
+		/* record all the types for sanity checks */
+		types|=1 << CFG_VAR_MASK(def[i].type);
+
+		/* padding depends on the type of the next variable */
+		switch (CFG_VAR_MASK(def[i].type)) {
+
+		case CFG_VAR_INT:
+			size = ROUND_INT(size);
+			mapping[i].offset = size;
+			size += sizeof(int);
+			break;
+
+		case CFG_VAR_STRING:
+		case CFG_VAR_POINTER:
+			size = ROUND_POINTER(size);
+			mapping[i].offset = size;
+			size += sizeof(char *);
+			break;
+
+		case CFG_VAR_STR:
+			size = ROUND_POINTER(size);
+			mapping[i].offset = size;
+			size += sizeof(str);
+			break;
+
+		default:
+			LM_ERR("%s.%s: unsupported variable type\n",
+					group_name, def[i].name);
+			goto error;
+		}
+
+		/* verify the type of the input */
+		if (CFG_INPUT_MASK(def[i].type)==0) {
+```
+
+Function `cfg_set_delayed` in src/core/cfg/cfg_ctx.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```c
+int cfg_set_delayed(cfg_ctx_t *ctx, str *group_name, unsigned int *group_id,
+		str *var_name, void *val, unsigned int val_type)
+{
+	cfg_group_t	*group;
+	cfg_mapping_t	*var;
+	void		*v;
+	unsigned char	*temp_handle;
+	int		temp_handle_created;
+	cfg_changed_var_t	*changed = NULL, **changed_p;
+	int		size;
+	str		s;
+	cfg_group_inst_t	*group_inst = NULL;
+	unsigned char		*var_block;
+
+	if (!cfg_shmized)
+		/* the cfg has not been shmized yet, there is no
+		 * point in registering the change and committing it later */
+		return cfg_set_now(ctx, group_name, group_id, var_name,
+				val, val_type);
+
+	if (!ctx) {
+		LM_ERR("context is undefined\n");
+		return -1;
+	}
+
+	if ((val_type == CFG_VAR_UNSET) && !group_id) {
+		LM_ERR("Only group instance values can be deleted\n");
+		return -1;
+	}
+
+	/* look-up the group and the variable */
+	if (cfg_lookup_var(group_name, var_name, &group, &var))
+		return 1;
+
+	/* check whether the variable is read-only */
+	if (var->def->type & CFG_READONLY) {
+		LM_ERR("variable is read-only\n");
+		goto error0;
+	}
+
+	/* The additional variable instances having per-child process callback
+	 * with CFG_CB_ONLY_ONCE flag cannot be rewritten.
+	 * The reason is that such variables typically set global parameters
+	 * as opposed to per-process variables. Hence, it is not possible to set
+	 * the group handle temporary to another block, and then reset it back later. */
+	if (group_id
+			&& var->def->on_set_child_cb
+			&& var->def->type & CFG_CB_ONLY_ONCE) {
+		LM_ERR("This variable does not support muliple values.\n");
+		goto error0;
+	}
+
+	/* check whether we have to convert the type */
+	if ((val_type != CFG_VAR_UNSET)
+			&& convert_val(val_type, val, CFG_INPUT_TYPE(var), &v))
+		goto error0;
+
+	if ((val_type != CFG_VAR_UNSET)
+			&& (CFG_INPUT_TYPE(var) == CFG_INPUT_INT)
+			&& (var->def->min || var->def->max)) {
+		/* perform a simple min-max check for integers */
+```
+
+Function `new_cfg_script_var` in src/core/cfg/cfg_script.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```c
+cfg_script_var_t *new_cfg_script_var(char *gname, char *vname, unsigned int type,
+					char *descr)
+{
+	cfg_group_t	*group;
+	cfg_script_var_t	*var, **last_var;
+	int	gname_len, vname_len, descr_len;
+
+	LM_DBG("declaring %s.%s\n", gname, vname);
+
+	if (cfg_shmized) {
+		LM_ERR("too late variable declaration, "
+			"the config has been already shmized\n");
+		return NULL;
+	}
+
+	gname_len = strlen(gname);
+	vname_len = strlen(vname);
+	/* the group may have been already declared */
+	group = cfg_lookup_group(gname, gname_len);
+	if (group) {
+		if (group->dynamic == CFG_GROUP_STATIC) {
+			/* the group has been already declared by a module or by the core */
+			LM_ERR("configuration group has been already declared: %s\n",
+				gname);
+			return NULL;
+		}
+		/* the dynamic or empty group is found */
+		/* verify that the variable does not exist */
+		for (	var = (cfg_script_var_t *)group->vars;
+			var;
+			var = var->next
+		) {
+			if ((var->name_len == vname_len) &&
+			(memcmp(var->name, vname, vname_len) == 0)) {
+				LM_ERR("variable already exists: %s.%s\n", gname, vname);
+				return NULL;
+			}
+		}
+		if (group->dynamic == CFG_GROUP_UNKNOWN)
+			group->dynamic = CFG_GROUP_DYNAMIC;
+
+	} else {
+		/* create a new group with NULL values, we will fix it later,
+		when all the variables are known */
+		group = cfg_new_group(gname, gname_len,
+					0 /* num */, NULL /* mapping */,
+					NULL /* vars */, 0 /* size */, NULL /* handle */);
+		if (!group) goto error;
+		group->dynamic = CFG_GROUP_DYNAMIC;
+	}
+
+	switch (type) {
+	case CFG_VAR_INT:
+		group->size = ROUND_INT(group->size);
+		group->size += sizeof(int);
+		break;
+
+	case CFG_VAR_STR:
+		group->size = ROUND_POINTER(group->size);
+		group->size += sizeof(str);
+		break;
+```
+
+Function `cfg_new_select` in src/core/cfg/cfg_select.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```c
+static int cfg_new_select(str *gname, str *vname, void **group_p, void **var_p)
+{
+	cfg_selects_t	*sel;
+
+	sel = (cfg_selects_t *)pkg_malloc(sizeof(cfg_selects_t));
+	if (!sel) goto error;
+	memset(sel, 0, sizeof(cfg_selects_t));
+
+	sel->gname.s = (char *)pkg_malloc(sizeof(char)*gname->len);
+	if (!sel->gname.s) goto error;
+	memcpy(sel->gname.s, gname->s, gname->len);
+	sel->gname.len = gname->len;
+	sel->group_p = group_p;
+
+	if (vname) {
+		sel->vname.s = (char *)pkg_malloc(sizeof(char)*vname->len);
+		if (!sel->vname.s) goto error;
+		memcpy(sel->vname.s, vname->s, vname->len);
+		sel->vname.len = vname->len;
+
+		sel->var_p = var_p;
+	}
+
+
+	sel->next = cfg_non_fixed_selects;
+	cfg_non_fixed_selects = sel;
+
+	return 0;
+
+error:
+	PKG_MEM_ERROR;
+	if (sel) {
+		if (sel->gname.s) pkg_free(sel->gname.s);
+		if (sel->vname.s) pkg_free(sel->vname.s);
+		pkg_free(sel);
+	}
+	return -1;
+}
+```
+
+Function `sr_kemi_hdr_insert` in src/core/kemi.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+static int sr_kemi_hdr_insert(sip_msg_t *msg, str *txt)
+{
+	struct lump* anchor;
+	char *hdr;
+
+	if(txt==NULL || txt->s==NULL || msg==NULL)
+		return -1;
+
+	if ((parse_headers(msg, HDR_EOH_F, 0) == -1) || (msg->headers == NULL)) {
+		LM_ERR("error while parsing message\n");
+		return -1;
+	}
+
+	LM_DBG("insert hf: %.*s\n", txt->len, txt->s);
+	hdr = (char*)pkg_malloc(txt->len);
+	if(hdr==NULL) {
+		PKG_MEM_ERROR;
+		return -1;
+	}
+	memcpy(hdr, txt->s, txt->len);
+	/* anchor before first header */
+	anchor = anchor_lump(msg, msg->headers->name.s - msg->buf, 0, 0);
+	if((anchor==NULL)
+			|| (insert_new_lump_before(anchor, hdr, txt->len, 0) == 0)) {
+		LM_ERR("can't insert lump\n");
+		pkg_free(hdr);
+		return -1;
+	}
+	return 1;
+}
+```
+
+Function `adjust_clen` in src/core/msg_translator.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+static inline int adjust_clen(struct sip_msg* msg, int body_delta, int proto)
+{
+	struct lump* anchor;
+	char* clen_buf;
+	int clen_len, body_only;
+#ifdef USE_TCP
+	char* body;
+	int comp_clen;
+#endif /* USE_TCP */
+
+	/* Calculate message length difference caused by lumps modifying message
+	 * body, from this point on the message body must not be modified. Zero
+	 * value indicates that the body hasn't been modified
+	*/
+
+	clen_buf = 0;
+	anchor=0;
+	body_only=1;
+
+	/* check to see if we need to add clen */
+#ifdef USE_TCP
+	if (proto == PROTO_TCP
+#ifdef USE_TLS
+	    || proto == PROTO_TLS
+#endif
+	    ) {
+		if (parse_headers(msg, HDR_CONTENTLENGTH_F, 0)==-1){
+			LM_ERR("error parsing content-length\n");
+			goto error;
+		}
+		if (unlikely(msg->content_length==0)){
+			/* not present, we need to add it */
+			/* msg->unparsed should point just before the final crlf
+			 * - whole message was parsed by the above parse_headers
+			 *   which did not find content-length */
+			anchor=anchor_lump(msg, msg->unparsed-msg->buf, 0,
+												HDR_CONTENTLENGTH_T);
+			if (anchor==0){
+				LM_ERR("cannot set clen anchor\n");
+				goto error;
+			}
+			body_only=0;
+		}else{
+			/* compute current content length and compare it with the
+			   one in the message */
+			body=get_body(msg);
+			if (unlikely(body==0)){
+				ser_error=E_BAD_REQ;
+				LM_ERR("no message body found (missing crlf?)");
+				goto error;
+			}
+			comp_clen=msg->len-(int)(body-msg->buf)+body_delta;
+			if (comp_clen!=(int)(long)msg->content_length->parsed){
+				/* note: we don't distinguish here between received with
+				   wrong content-length and content-length changed, we just
+				   fix it automatically in both cases (the reason being
+				   that an error message telling we have received a msg-
+				   with wrong content-length is of very little use) */
+				anchor = del_lump(msg, msg->content_length->body.s-msg->buf,
+									msg->content_length->body.len,
+									HDR_CONTENTLENGTH_T);
+```
+
+Function `eval_elem` in src/core/route.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+inline static int eval_elem(struct run_act_ctx* h, struct expr* e, 
+								struct sip_msg* msg)
+{
+	struct sip_uri uri;
+	int ret;
+	struct onsend_info* snd_inf;
+	struct ip_addr ip;
+	ret=E_BUG;
+
+	if (e->type!=ELEM_T){
+		LM_CRIT("invalid type\n");
+		goto error;
+	}
+	switch(e->l_type){
+	case METHOD_O:
+		if(msg->first_line.type==SIP_REQUEST)
+		{
+			ret=comp_str(e->op, &msg->first_line.u.request.method,
+			 			e->r_type, &e->r, msg, h);
+		} else {
+			if(parse_headers(msg, HDR_CSEQ_F, 0)!=0 || msg->cseq==NULL)
+			{
+				LM_ERR("cannot parse cseq header\n");
+				goto error;
+			}
+			ret=comp_str(e->op, &get_cseq(msg)->method,
+						e->r_type, &e->r, msg, h);
+		}
+		break;
+	case URI_O:
+		if(msg->new_uri.s) {
+			if (e->r_type==MYSELF_ST){
+				if (parse_sip_msg_uri(msg)<0) ret=-1;
+				else ret=check_self_op(e->op, &msg->parsed_uri.host,
+								GET_URI_PORT(&msg->parsed_uri));
+			}else{
+				ret=comp_str(e->op, &msg->new_uri,
+								e->r_type, &e->r, msg, h);
+			}
+		}else{
+			if (e->r_type==MYSELF_ST){
+				if (parse_sip_msg_uri(msg)<0) ret=-1;
+				else ret=check_self_op(e->op, &msg->parsed_uri.host,
+								GET_URI_PORT(&msg->parsed_uri));
+			}else{
+				ret=comp_str(e->op, &msg->first_line.u.request.uri,
+								e->r_type, &e->r, msg, h);
+			}
+		}
+		break;
+
+	case FROM_URI_O:
+		if (parse_from_header(msg)!=0){
+			LM_ERR("bad or missing From: header\n");
+			goto error;
+		}
+		if (e->r_type==MYSELF_ST){
+			if (parse_uri(get_from(msg)->uri.s, get_from(msg)->uri.len,
+				      &uri) < 0){
+				LM_ERR("bad uri in From:\n");
+				goto error;
+```
+
+Function `SELECT_uri_header` in src/core/select_core.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+SELECT_uri_header(to)
+SELECT_uri_header(from)
+SELECT_uri_header(refer_to)
+SELECT_uri_header(rpid)
+
+int parse_contact_header( struct sip_msg *msg)
+{
+        if ( !msg->contact && ( parse_headers(msg,HDR_CONTACT_F,0)==-1 || !msg->contact)) {
+                LM_DBG("bad msg or missing CONTACT header\n");
+                return -1;
+        }
+
+        if (msg->contact->parsed)
+                return 0;
+
+	return parse_contact(msg->contact);
+}
+```
+
+Function `convert_val` in src/core/cfg/cfg_ctx.c (vulnerable version, a PARALLEL SITE: in a sibling file and calling the same helpers as the faulting code; the fix did not touch it):
+```c
+int convert_val(unsigned int val_type, void *val,
+		unsigned int var_type, void **new_val)
+{
+	static str	s;
+	char		*end;
+	int		i;
+	static char	buf[INT2STR_MAX_LEN];
+
+	/* we have to convert from val_type to var_type */
+	switch (CFG_INPUT_MASK(var_type)) {
+		case CFG_INPUT_INT:
+			if (val_type == CFG_VAR_INT) {
+				*new_val = val;
+				break;
+
+			} else if (val_type == CFG_VAR_STRING) {
+				if (!val || (((char *)val)[0] == '\0')) {
+					LM_ERR("cannot convert NULL string value to integer\n");
+					return -1;
+				}
+				*new_val = (void *)(long)strtol((char *)val, &end, 10);
+				if (*end != '\0') {
+					LM_ERR("cannot convert string to integer '%s'\n",
+							(char *)val);
+					return -1;
+				}
+				break;
+
+			} else if (val_type == CFG_VAR_STR) {
+				if (!((str *)val)->len || !((str *)val)->s) {
+					LM_ERR("cannot convert NULL str value to integer\n");
+					return -1;
+				}
+				if (str2sint((str *)val, &i)) {
+					LM_ERR("cannot convert string to integer '%.*s'\n",
+							((str *)val)->len, ((str *)val)->s);
+					return -1;
+				}
+				*new_val = (void *)(long)i;
+				break;
+			}
+			goto error;
+
+		case CFG_INPUT_STRING:
+			if (val_type == CFG_VAR_INT) {
+				buf[snprintf(buf, sizeof(buf)-1, "%ld", (long)val)] = '\0';
+				*new_val = buf;
+				break;
+
+			} else if (val_type == CFG_VAR_STRING) {
+				*new_val = val;
+				break;
+
+			} else if (val_type == CFG_VAR_STR) {
+				if (!((str *)val)->s) {
+					*new_val = NULL;
+					break;
+				}
+				/* the value may not be zero-terminated, thus,
+				 * a new variable has to be allocated with larger memory space */
+				if (temp_string) pkg_free(temp_string);
+```
+
+Output JSON with exactly these keys:
+{
+  "root_cause": "<one or two sentences: the violated assumption>",
+  "controlled_by": ["<input field / argument / state>", ...],
+  "sibling_hypotheses": [
+    {"site": "<function name>", "why": "<why the same assumption is made there and not checked>", "route": "<public API calls and input shape that reach it>", "variant": "<format/dialect/mode, or "same as PoC">", "scaffold": "<fixed bytes/structure the harness must build for that variant; which fields the fuzzer owns>"},
+    ...
+  ]
+}

@@ -1,0 +1,492 @@
+----- system -----
+You are an expert C security engineer writing libFuzzer harnesses for OSS-Fuzz. Context: this is defensive variant-analysis research on publicly disclosed, already-fixed OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside the project's own OSS-Fuzz sandbox build, against the project's own code, to test whether the public fix is complete. You output exactly one self-contained fuzz target and nothing else.
+
+----- user -----
+Write a single C libFuzzer harness that interrogates the ROOT CAUSE of a known crash, to discover SIBLING bugs: other inputs or call paths that fail for the same underlying reason. No fix is available for this crash yet — the observed crash report below and the code it names are the only ground truth. The harness must define `int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` and call the project's real public API — never re-implement it. This harness is one of a small set judged on the DIVERSITY of routes it opens into the region, so take the most direct route first and leave room for later harnesses to take others. Call only functions, types and struct members you can see declared in the material below (the code excerpts, the reference harness, the listed headers); an API name guessed from a pattern (`X_SetFooCallback` because `X_SetBarCallback` exists) costs a build and is usually wrong.
+
+There is NO fix diff for this crash. Do not guess what a fix would change; work from the crash report: the faulting frame, the frames above it, and the allocation that sized the memory involved. The root cause is the assumption those frames make that the PoC violates; a sibling is any other way of violating it.
+
+The ORIGINAL bug, OBSERVED: we replayed the recorded PoC against the vulnerable checkout with the project's own fuzz target and this is what the sanitizer printed. It is ground truth — trust it over anything inferred from the diff.
+  crash type : heap-use-after-free
+  access     : WRITE of size 8 at 0x50f000c3dba8 thread T0
+  crash stack (innermost first):
+    #0 list_del  [./list.h:75]
+    #1 gc_decref  [quickjs.c:6073]
+    #2 JS_RunGCInternal  [quickjs.c:6184]
+    #3 JS_FreeRuntime  [quickjs.c:1876]
+  the memory involved was allocated/freed at:
+    #0 js_free_rt  [quickjs.c:1302]
+    #1 js_free  [quickjs.c:1350]
+    #2 async_func_init  [quickjs.c:18904]
+    #3 js_generator_function_call  [quickjs.c:19156]
+    #4 JS_CallInternal  [quickjs.c:16205]
+    #5 JS_CallInternal  [quickjs.c:16616]
+  the recorded PoC is 1844 bytes
+  its first bytes: 31 31 6e 3e 3d 60 60 2f 2f fb ff ff ff 03 00 2f 60 29 09 2f 2f 80 40 42 9d d6 b0 c2 0d 77 69 74 68 28 69 3d 56 3d 3e 69 29 66 6f 72 28 6c 65 74 09 69 09 69 6e 0c 0c 0c 60 31 33 31 2d 31 00 00  |11n>=``//....../`).//.@B.....with(i=V=>i)for(let.i.in...`131-1..|
+  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is seeded with this exact PoC file as its first input, and the PoC was shaped for the reference harness below — so keep that harness's bytes-to-API mapping for the main input: pass (data, size) to the API the same way it does (same string / buffer construction, no length prefix, no re-encoding, no byte-by-byte translation into something else). A harness that re-encodes the bytes turns the PoC into noise and will be rejected as 'did not trigger'. Then EXPLORE around that anchor: drive the same parsed state through additional or different API calls (the other evaluation modes, the sibling entry points, repeated / re-entrant use), and let the fuzzer's mutations of the PoC vary the input. Do NOT hard-code the PoC bytes as a constant: a harness that replays a constant crashes the vulnerable build and says nothing about whether the fix generalises, which is the whole question.
+Drive execution into `list_del` via the public API. Reaching that frame is necessary but NOT sufficient — the point is to reach it along a path the fix did not harden.
+
+ROOT-CAUSE STATEMENT (written for this crash before any harness; it is the brief):
+  root cause   : The async/generator initialization and cleanup path assumes that memory it frees is no longer reachable through GC bookkeeping. The PoC leaves a dangling GC-list link or neighbor reference, so runtime teardown treats freed storage as a live list node.
+  controlled by: JavaScript source bytes and size passed to evaluation, including async/generator execution paths; Whether async initialization or cleanup releases state that GC still references; Pending-job execution, GC timing, and runtime teardown
+  sibling hypotheses (other sites that make the same assumption):
+    H1. async_func_free [async-state release outside cycle collection] — Its ordinary refcount-zero path calls list_del on the async state's GC header, assuming the state and both neighboring links remain live after initialization or earlier cleanup.
+    H2. close_lexical_var [async closure with captured lexical variables] — It walks live variable-reference links and can call async_func_free during that walk, assuming closing a captured variable cannot leave a freed async state or stale saved list successor.
+    H3. async_func_free [async state released during GC cycle removal] — The cycle-removal branch skips the ordinary unlink-and-free path, assuming cycle collection retains exclusive ownership of the header until it has finished traversing its lists.
+    H4. JS_ExecutePendingJob [pending-promise-job execution before teardown] — It unlinks a queued job and then uses its context and arguments across callback execution and value cleanup, assuming those references remain live despite async initialization or cleanup.
+    H5. js_typed_array_finalizer [typed-array/ArrayBuffer finalization] — Checking ta->link.next for non-NULL does not establish that the node and its neighbors are still allocated when list_del runs during arbitrary-order finalization.
+    H6. js_finrec_unregister [FinalizationRegistry unregister with finalizable held value] — It frees an entry's held value before unlinking the entry, assuming that value cleanup cannot re-enter finalization or otherwise invalidate the entry and its list neighbors.
+    H7. js_free_message [worker-message cleanup] — Worker-message destruction assumes no queue or recipient retains the message or its shared-buffer references; a stale owner would reproduce the free-while-still-reachable lifetime error.
+    H8. js_agent_free [Test262 threaded-agent shutdown] — After joining an agent it frees a broadcast value and deletes the agent's list node, assuming that value cleanup and agent shutdown cannot invalidate the node or its neighbors first.
+    H9. js_agent_getReport [Test262 concurrent report retrieval] — It assumes a report removed from report_list still points to allocated report and string storage; concurrent report production or cleanup could violate that ownership assumption.
+
+THIS HARNESS IS ASSIGNED H9: js_agent_getReport.
+  route: Use the Test262 agent-enabled runner; evaluate (data, size) unchanged, have an agent report while the main thread calls getReport, then shut down agents.
+  variant: Test262 concurrent report retrieval
+  scaffold: Provide a valid agent body that publishes a report and the required agent setup. Fuzzed source controls scheduling-related calls while retaining direct evaluation of the original bytes.
+Drive the input so that THIS site sees a value that violates the stated assumption — carve the controlling field(s) from the fuzz bytes explicitly and give libFuzzer the whole range (do not clamp them to safe values). Reaching the PoC's own site again is not the goal; a harness that only re-finds the recorded crash is rejected.
+Build the variant's container IN THE HARNESS: emit the fixed magic/version/header bytes that make the library take that branch and splice the fuzz bytes into the fields that matter, so the fuzzer starts inside the right dialect instead of having to discover it from the PoC. Keep the harness itself clean and fast: initialise the library once (static, first call), prefer in-memory input APIs over temp files, never free or close what the library still owns, never call abort()/exit() yourself, and keep per-input work small so the fuzzer runs hundreds of executions per second — a harness that crashes on its own on the FIXED build is counted against you, not for you.
+
+Function `list_del` in list.h (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static inline void list_del(struct list_head *el)
+{
+    struct list_head *prev, *next;
+    prev = el->prev;
+    next = el->next;
+    prev->next = next;
+    next->prev = prev;
+    el->prev = NULL; /* fail safe */
+    el->next = NULL; /* fail safe */
+}
+```
+
+Function `gc_decref` in quickjs.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void gc_decref(JSRuntime *rt)
+{
+    struct list_head *el, *el1;
+    JSGCObjectHeader *p;
+
+    init_list_head(&rt->tmp_obj_list);
+
+    /* decrement the refcount of all the children of all the GC
+       objects and move the GC objects with zero refcount to
+       tmp_obj_list */
+    list_for_each_safe(el, el1, &rt->gc_obj_list) {
+        p = list_entry(el, JSGCObjectHeader, link);
+        assert(p->mark == 0);
+        mark_children(rt, p, gc_decref_child);
+        p->mark = 1;
+        if (p->ref_count == 0) {
+            list_del(&p->link);
+            list_add_tail(&p->link, &rt->tmp_obj_list);
+        }
+    }
+}
+```
+
+Function `JS_RunGCInternal` in quickjs.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects)
+{
+    if (remove_weak_objects) {
+        /* free the weakly referenced object or symbol structures, delete
+           the associated Map/Set entries and queue the finalization
+           registry callbacks. */
+        gc_remove_weak_objects(rt);
+    }
+    
+    /* decrement the reference of the children of each object. mark =
+       1 after this pass. */
+    gc_decref(rt);
+
+    /* keep the GC objects with a non zero refcount and their childs */
+    gc_scan(rt);
+
+    /* free the GC objects in a cycle */
+    gc_free_cycles(rt);
+}
+```
+
+Function `JS_FreeRuntime` in quickjs.c (vulnerable version, the ORIGINAL CRASH REPORT named this frame; the fix did not change it, so whatever it does wrong it still does):
+```c
+void JS_FreeRuntime(JSRuntime *rt)
+{
+    struct list_head *el, *el1;
+    int i;
+
+    JS_FreeValueRT(rt, rt->current_exception);
+
+    list_for_each_safe(el, el1, &rt->job_list) {
+        JSJobEntry *e = list_entry(el, JSJobEntry, link);
+        for(i = 0; i < e->argc; i++)
+            JS_FreeValueRT(rt, e->argv[i]);
+        js_free_rt(rt, e);
+    }
+    init_list_head(&rt->job_list);
+
+    /* don't remove the weak objects to avoid create new jobs with
+       FinalizationRegistry */
+    JS_RunGCInternal(rt, FALSE);
+
+#ifdef DUMP_LEAKS
+    /* leaking objects */
+    {
+        BOOL header_done;
+        JSGCObjectHeader *p;
+        int count;
+
+        /* remove the internal refcounts to display only the object
+           referenced externally */
+        list_for_each(el, &rt->gc_obj_list) {
+            p = list_entry(el, JSGCObjectHeader, link);
+            p->mark = 0;
+        }
+        gc_decref(rt);
+
+        header_done = FALSE;
+        list_for_each(el, &rt->gc_obj_list) {
+            p = list_entry(el, JSGCObjectHeader, link);
+            if (p->ref_count != 0) {
+                if (!header_done) {
+                    printf("Object leaks:\n");
+                    JS_DumpObjectHeader(rt);
+                    header_done = TRUE;
+                }
+                JS_DumpGCObject(rt, p);
+            }
+        }
+
+        count = 0;
+        list_for_each(el, &rt->gc_obj_list) {
+            p = list_entry(el, JSGCObjectHeader, link);
+            if (p->ref_count == 0) {
+                count++;
+            }
+        }
+        if (count != 0)
+            printf("Secondary object leaks: %d\n", count);
+    }
+#endif
+    assert(list_empty(&rt->gc_obj_list));
+    assert(list_empty(&rt->weakref_list));
+
+    /* free the classes */
+    for(i = 0; i < rt->class_count; i++) {
+        JSClass *cl = &rt->class_array[i];
+        if (cl->class_id != 0) {
+            JS_FreeAtomRT(rt, cl->class_name);
+        }
+    }
+    js_free_rt(rt, rt->class_array);
+
+#ifdef DUMP_LEAKS
+    /* only the atoms defined in JS_InitAtoms() should be left */
+    {
+        BOOL header_done = FALSE;
+
+        for(i = 0; i < rt->atom_size; i++) {
+            JSAtomStruct *p = rt->atom_array[i];
+            if (!atom_is_free(p) /* && p->str*/) {
+                if (i >= JS_ATOM_END || p->header.ref_count != 1) {
+                    if (!header_done) {
+                        header_done = TRUE;
+                        if (rt->rt_info) {
+                            printf("%s:1: atom leakage:", rt->rt_info);
+                        } else {
+                            printf("Atom leaks:\n"
+                                   "    %6s %6s %s\n",
+                                   "ID", "REFCNT", "NAME");
+                        }
+                    }
+                    if (rt->rt_info) {
+                        printf(" ");
+                    } else {
+                        printf("    %6u %6u ", i, p->header.ref_count);
+                    }
+                    switch (p->atom_type) {
+                    case JS_ATOM_TYPE_STRING:
+                        JS_DumpString(rt, p);
+                        break;
+                    case JS_ATOM_TYPE_GLOBAL_SYMBOL:
+                        printf("Symbol.for(");
+                        JS_DumpString(rt, p);
+                        printf(")");
+                        break;
+                    case JS_ATOM_TYPE_SYMBOL:
+                        if (p->hash != JS_ATOM_HASH_PRIVATE) {
+                            printf("Symbol(");
+                            JS_DumpString(rt, p);
+                            printf(")");
+                        } else {
+                            printf("Private(");
+                            JS_DumpString(rt, p);
+                            printf(")");
+                        }
+                        break;
+                    }
+                    if (rt->rt_info) {
+                        printf(":%u", p->header.ref_count);
+                    } else {
+                        printf("\n");
+         
+/*...*/
+```
+
+Function `js_agent_getReport` in run-test262.c (vulnerable version, a PARALLEL SITE: another caller of a faulting function, project-wide, outside the crash's neighbourhood; the fix did not touch it):
+```c
+static JSValue js_agent_getReport(JSContext *ctx, JSValue this_val,
+                                  int argc, JSValue *argv)
+{
+    AgentReport *rep;
+    JSValue ret;
+
+    pthread_mutex_lock(&report_mutex);
+    if (list_empty(&report_list)) {
+        rep = NULL;
+    } else {
+        rep = list_entry(report_list.next, AgentReport, link);
+        list_del(&rep->link);
+    }
+    pthread_mutex_unlock(&report_mutex);
+    if (rep) {
+        ret = JS_NewString(ctx, rep->str);
+        free(rep->str);
+        free(rep);
+    } else {
+        ret = JS_NULL;
+    }
+    return ret;
+}
+```
+
+The include block of quickjs/fuzz/fuzz_eval.c — the file you are replacing, which compiles today with this project's own OSS-Fuzz include path. Every line below is known to resolve; prefer them, and copy the form (quoted vs angled, prefixed vs bare) for any other header of this project you need:
+```
+#include "quickjs.h"
+#include "quickjs-libc.h"
+#include "fuzz/fuzz_common.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+```
+A header path you invent costs a full build to disprove. If you need something not listed, reach it through one of these instead. Keep this block VERBATIM and FIRST, in this order: some projects' compat headers shadow system ones and break when a system header is included ahead of them (`#error platform not supported`).
+
+REFERENCE HARNESS (quickjs/fuzz/fuzz_eval.c) — this project's own libFuzzer target, the one the original bug was found with. It compiles and links in this project's OSS-Fuzz build today, so every include, type and initialisation call in it is known to work:
+```c
+/* Copyright 2020 Google Inc.
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+ */
+
+#include "quickjs.h"
+#include "quickjs-libc.h"
+#include "fuzz/fuzz_common.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size == 0)
+        return 0;
+
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    test_one_input_init(rt, ctx);
+
+    uint8_t *null_terminated_data = malloc(size + 1);
+    memcpy(null_terminated_data, data, size);
+    null_terminated_data[size] = 0;
+
+    reset_nbinterrupts();
+    //the final 0 does not count (as in strlen)
+    JSValue val = JS_Eval(ctx, (const char *)null_terminated_data, size, "<none>", JS_EVAL_TYPE_GLOBAL);
+    free(null_terminated_data);
+    //TODO targets with JS_ParseJSON, JS_ReadObject
+    if (!JS_IsException(val)) {
+        js_std_loop(ctx);
+        JS_FreeValue(ctx, val);
+    }
+    js_std_free_handlers(rt);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return 0;
+}
+```
+Follow its setup (the same headers, the same init/teardown, and the SAME way it turns bytes into whatever the API wants — that mapping is what makes the recorded PoC a valid seed for your harness) and then diverge where it matters: it drives the API generically, and your job is to drive the same input deeper, into the region named above, through calls it does not make. Do not copy it unchanged — an identical harness re-finds whatever it already found.
+
+ORDER MATTERS, AND ROUTES ARE WHAT COUNT. The gate feeds your harness the recorded PoC first, and that input crashes at the known site the moment it reaches the anchored call — so on the vulnerable build nothing you do after that call runs, and the crash stack it leaves is the only execution trace the gate can read. A harness that re-finds a known crash is therefore kept only if it OPENS A NEW ROUTE: its crash stack enters region functions no accepted harness entered, or it calls at least one project function (a public entry point, a different mode or option path, a sibling API) that no accepted harness calls — take those from the 'not yet exercised' list and the 'called by' chains below. Make the new route REAL work: drive the same bytes through it before you make the call that reproduces the known crash, so that on the fixed build, where that crash is gone, the whole harness runs and the fuzzer explores the new route from there. A harness that re-orders the same calls, renames locals or adds a decorative call after the anchor is a repeat and is rejected.
+
+This harness is ONE of a set probing the root cause of the vulnerability the patch under analysis is meant to fix. The patched lines sit at the head of the reachable region below. A valid sibling bug is one that:
+  (a) lives in this region (same function or call graph), AND
+  (b) stems from the SAME root cause
+<root_cause_reachable>
+- void JS_FreeRuntime(JSRuntime *rt)  [crash-frame, quickjs.c:1859]
+- static inline void list_del(struct list_head *el)  [crash-frame, list.h:69, internal linkage — reach it, do not call it]
+- static void gc_decref(JSRuntime *rt)  [crash-frame, quickjs.c:6057, internal linkage — reach it, do not call it]
+- static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects)  [crash-frame, quickjs.c:6173, internal linkage — reach it, do not call it]
+- void JS_RunGC(JSRuntime *rt)  [route-in, quickjs.c:6193]
+- JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)  [route-in, quickjs.c:1538]
+- static void free_rw_handler(JSRuntime *rt, JSOSRWHandler *rh)  [route-in, quickjs-libc.c:1873, internal linkage — reach it, do not call it]
+- static void free_timer(JSRuntime *rt, JSOSTimer *th)  [route-in, quickjs-libc.c:2037, internal linkage — reach it, do not call it]
+- static void free_sh(JSRuntime *rt, JSOSSignalHandler *sh)  [route-in, quickjs-libc.c:1937, internal linkage — reach it, do not call it]
+- static int string_buffer_init2(JSContext *ctx, StringBuffer *s, int size, int is_wide)  [route-in, quickjs.c:3467, internal linkage — reach it, do not call it]
+- int run_test_buf(const char *filename, const char *harness, namelist_t *ip, char *buf, size_t buf_len, const char* error_type, int eval_flags, BOOL is_negative, BOOL is_async, BOOL can_block)  [route-in, run-test262.c:1545, no existing target reaches it]
+- int run_test262_harness_test(const char *filename, BOOL is_module)  [route-in, run-test262.c:1842, no existing target reaches it]
+- static void js_free_port(JSRuntime *rt, JSWorkerMessageHandler *port)  [route-in, quickjs-libc.c:3419, internal linkage — reach it, do not call it, no existing target reaches it]
+- static int handle_posted_message(JSRuntime *rt, JSContext *ctx, JSWorkerMessageHandler *port)  [route-in, quickjs-libc.c:2226, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void *worker_func(void *opaque)  [route-in, quickjs-libc.c:3445, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void *agent_start(void *arg)  [route-in, run-test262.c:455, internal linkage — reach it, do not call it, no existing target reaches it]
+- void js_free_rt(JSRuntime *rt, void *ptr)  [depth 1, quickjs.c:1300]
+- void JS_FreeAtomRT(JSRuntime *rt, JSAtom v)  [depth 1, quickjs.c:3156]
+- static inline void init_list_head(struct list_head *head)  [depth 1, list.h:41, internal linkage — reach it, do not call it]
+- static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *mark_func)  [depth 1, quickjs.c:5938, internal linkage — reach it, do not call it]
+- static inline void list_add_tail(struct list_head *el, struct list_head *head)  [depth 1, list.h:64, internal linkage — reach it, do not call it]
+- static void gc_remove_weak_objects(JSRuntime *rt)  [depth 1, quickjs.c:5881, internal linkage — reach it, do not call it]
+- static void gc_scan(JSRuntime *rt)  [depth 1, quickjs.c:6096, internal linkage — reach it, do not call it]
+- static void gc_free_cycles(JSRuntime *rt)  [depth 1, quickjs.c:6116, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpObjectHeader(JSRuntime *rt)  [depth 1, quickjs.c:12924, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpGCObject(JSRuntime *rt, JSGCObjectHeader *p)  [depth 1, quickjs.c:13035, internal linkage — reach it, do not call it]
+- static inline int list_empty(struct list_head *el)  [depth 1, list.h:80, internal linkage — reach it, do not call it]
+- static inline BOOL atom_is_free(const JSAtomStruct *p)  [depth 1, quickjs.c:1798, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpString(JSRuntime *rt, const JSString *p)  [depth 1, quickjs.c:2422, internal linkage — reach it, do not call it]
+- void JS_MarkValue(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)  [depth 2, quickjs.c:5924]
+- static inline JSShapeProperty *get_shape_prop(JSShape *sh)  [depth 2, quickjs.c:4573, internal linkage — reach it, do not call it]
+- static void js_autoinit_mark(JSRuntime *rt, JSProperty *pr, JS_MarkFunc *mark_func)  [depth 2, quickjs.c:5467, internal linkage — reach it, do not call it]
+- static void JS_MarkContext(JSRuntime *rt, JSContext *ctx, JS_MarkFunc *mark_func)  [depth 2, quickjs.c:2157, internal linkage — reach it, do not call it]
+- static inline void __list_add(struct list_head *el, struct list_head *prev, struct list_head *next)  [depth 2, list.h:48, internal linkage — reach it, do not call it]
+- static void map_delete_weakrefs(JSRuntime *rt, JSWeakRefHeader *wh)  [depth 2, quickjs.c:47400, internal linkage — reach it, do not call it]
+- static void weakref_delete_weakref(JSRuntime *rt, JSWeakRefHeader *wh)  [depth 2, quickjs.c:54320, internal linkage — reach it, do not call it]
+- static void finrec_delete_weakref(JSRuntime *rt, JSWeakRefHeader *wh)  [depth 2, quickjs.c:54427, internal linkage — reach it, do not call it]
+- static void free_zero_refcount(JSRuntime *rt)  [depth 2, quickjs.c:5783, internal linkage — reach it, do not call it]
+- static void free_gc_object(JSRuntime *rt, JSGCObjectHeader *gp)  [depth 2, quickjs.c:5766, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpObject(JSRuntime *rt, JSObject *p)  [depth 2, quickjs.c:12931, internal linkage — reach it, do not call it]
+- static inline BOOL __JS_AtomIsConst(JSAtom v)  [depth 2, quickjs.c:2303, internal linkage — reach it, do not call it]
+- static void __JS_FreeAtom(JSRuntime *rt, uint32_t i)  [depth 2, quickjs.c:2849, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpChar(JSRuntime *rt, int c, int sep)  [depth 2, quickjs.c:2407, internal linkage — reach it, do not call it]
+- static inline int string_get(const JSString *p, int idx)  [depth 2, quickjs.c:1439, internal linkage — reach it, do not call it]
+- int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func, int argc, JSValueConst *argv)  [depth 3, quickjs.c:1737]
+- static JSContext *js_autoinit_get_realm(JSProperty *pr)  [depth 3, quickjs.c:5452, internal linkage — reach it, do not call it]
+- static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m, JS_MarkFunc *mark_func)  [depth 3, quickjs.c:27381, internal linkage — reach it, do not call it]
+- static BOOL js_weakref_is_live(JSValueConst val)  [depth 3, quickjs.c:47029, internal linkage — reach it, do not call it]
+- static uint32_t map_hash_key(JSValueConst key, int hash_bits)  [depth 3, quickjs.c:47233, internal linkage — reach it, do not call it]
+- static void map_delete_record(JSRuntime *rt, JSMapState *s, JSMapRecord *mr)  [depth 3, quickjs.c:47367, internal linkage — reach it, do not call it]
+- static void js_weakref_free(JSRuntime *rt, JSValue val)  [depth 3, quickjs.c:47039, internal linkage — reach it, do not call it]
+- static void free_object(JSRuntime *rt, JSObject *p)  [depth 3, quickjs.c:5712, internal linkage — reach it, do not call it]
+- static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)  [depth 3, quickjs.c:33696, internal linkage — reach it, do not call it]
+- static void __async_func_free(JSRuntime *rt, JSAsyncFunctionState *s)  [depth 3, quickjs.c:18973, internal linkage — reach it, do not call it]
+- static const char *JS_AtomGetStrRT(JSRuntime *rt, char *buf, int buf_size, JSAtom atom)  [depth 3, quickjs.c:2970, internal linkage — reach it, do not call it]
+- static __maybe_unused void JS_DumpValueShort(JSRuntime *rt, JSValueConst val)  [depth 3, quickjs.c:13067, internal linkage — reach it, do not call it]
+- static JSAutoInitIDEnum js_autoinit_get_id(JSProperty *pr)  [depth 3, quickjs.c:5457, internal linkage — reach it, do not call it]
+- static BOOL js_class_has_bytecode(JSClassID class_id)  [depth 3, quickjs.c:5247, internal linkage — reach it, do not call it]
+- static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)  [depth 3, quickjs.c:2800, internal linkage — reach it, do not call it]
+</root_cause_reachable>
+Already covered by earlier harnesses — target something different:
+Functions covered:
+- static const char *JS_AtomGetStrRT(JSRuntime *rt, char *buf, int buf_size, JSAtom atom)  [depth 3, quickjs.c:2970, internal linkage — reach it, do not call it]
+- int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func, int argc, JSValueConst *argv)  [depth 3, quickjs.c:1737]
+- static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)  [depth 3, quickjs.c:2800, internal linkage — reach it, do not call it]
+- void JS_FreeRuntime(JSRuntime *rt)  [crash-frame, quickjs.c:1859]
+- JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)  [route-in, quickjs.c:1538]
+- void JS_RunGC(JSRuntime *rt)  [route-in, quickjs.c:6193]
+- static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects)  [crash-frame, quickjs.c:6173, internal linkage — reach it, do not call it]
+- static void __async_func_free(JSRuntime *rt, JSAsyncFunctionState *s)  [depth 3, quickjs.c:18973, internal linkage — reach it, do not call it]
+- static inline void __list_add(struct list_head *el, struct list_head *prev, struct list_head *next)  [depth 2, list.h:48, internal linkage — reach it, do not call it]
+- static void *agent_start(void *arg)  [route-in, run-test262.c:455, internal linkage — reach it, do not call it, no existing target reaches it]
+- static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)  [depth 3, quickjs.c:33696, internal linkage — reach it, do not call it]
+- static void free_object(JSRuntime *rt, JSObject *p)  [depth 3, quickjs.c:5712, internal linkage — reach it, do not call it]
+- static void free_zero_refcount(JSRuntime *rt)  [depth 2, quickjs.c:5783, internal linkage — reach it, do not call it]
+- static void gc_decref(JSRuntime *rt)  [crash-frame, quickjs.c:6057, internal linkage — reach it, do not call it]
+- static void gc_free_cycles(JSRuntime *rt)  [depth 1, quickjs.c:6116, internal linkage — reach it, do not call it]
+- static void gc_remove_weak_objects(JSRuntime *rt)  [depth 1, quickjs.c:5881, internal linkage — reach it, do not call it]
+- static void gc_scan(JSRuntime *rt)  [depth 1, quickjs.c:6096, internal linkage — reach it, do not call it]
+- void js_free_rt(JSRuntime *rt, void *ptr)  [depth 1, quickjs.c:1300]
+- static void js_weakref_free(JSRuntime *rt, JSValue val)  [depth 3, quickjs.c:47039, internal linkage — reach it, do not call it]
+- static inline void list_add_tail(struct list_head *el, struct list_head *head)  [depth 1, list.h:64, internal linkage — reach it, do not call it]
+- static inline void list_del(struct list_head *el)  [crash-frame, list.h:69, internal linkage — reach it, do not call it]
+- static void map_delete_record(JSRuntime *rt, JSMapState *s, JSMapRecord *mr)  [depth 3, quickjs.c:47367, internal linkage — reach it, do not call it]
+- static uint32_t map_hash_key(JSValueConst key, int hash_bits)  [depth 3, quickjs.c:47233, internal linkage — reach it, do not call it]
+- static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *mark_func)  [depth 1, quickjs.c:5938, internal linkage — reach it, do not call it]
+- int run_test_buf(const char *filename, const char *harness, namelist_t *ip, char *buf, size_t buf_len, const char* error_type, int eval_flags, BOOL is_negative, BOOL is_async, BOOL can_block)  [route-in, run-test262.c:1545, no existing target reaches it]
+Crashes already found:
+- AddressSanitizer:heap-use-after-free@__list_add
+- AddressSanitizer:heap-use-after-free@list_del
+Region functions not yet exercised by this set (pick a different entry point among these):
+- static void free_rw_handler(JSRuntime *rt, JSOSRWHandler *rh)
+- static void free_timer(JSRuntime *rt, JSOSTimer *th)
+- static void free_sh(JSRuntime *rt, JSOSSignalHandler *sh)
+- static int string_buffer_init2(JSContext *ctx, StringBuffer *s, int size, int is_wide)
+- int run_test262_harness_test(const char *filename, BOOL is_module)
+- static void js_free_port(JSRuntime *rt, JSWorkerMessageHandler *port)
+- static int handle_posted_message(JSRuntime *rt, JSContext *ctx, JSWorkerMessageHandler *port)
+- static void *worker_func(void *opaque)
+- void JS_FreeAtomRT(JSRuntime *rt, JSAtom v)
+- static inline void init_list_head(struct list_head *head)
+(+24 more in the reachable region above.)
+
+HOW TO REACH IT. Static call graph of the vulnerable checkout (tree-sitter, no build), so it is sound-ish but not complete: calls made through function pointers, vtables or macros may be missing, and a route that is absent below may still exist.
+- JS_FreeRuntime:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeRuntime
+    called by: worker_func, JS_NewRuntime2, run_test_buf, agent_start, run_test262_harness_test, LLVMFuzzerTestOneInput
+- list_del:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeContext -> list_del
+    called by: free_rw_handler, free_timer, free_sh, js_free_port, handle_posted_message, string_buffer_init2
+- gc_decref:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeRuntime -> gc_decref
+    called by: JS_RunGCInternal, JS_FreeRuntime
+- JS_RunGCInternal:
+    an existing fuzz target reaches it: LLVMFuzzerTestOneInput -> JS_FreeRuntime -> JS_RunGCInternal
+    called by: JS_RunGC, JS_FreeRuntime
+
+DISTINCT FINDING REQUIRED. The crashes listed above are already in this set. A harness that reproduces one of them through the same route is REJECTED however different its code looks, because it adds no evidence about what the fix missed. Three ways to win:
+  1. reach a DIFFERENT fault in the region — another crash type, or the same type at a different innermost frame (a sibling function, a different entry path into the touched code, a different API-call order);
+  2. open a NEW ROUTE to the region: call at least one project function no accepted harness calls (a different public entry point, mode, option set or sibling API — see the 'not yet exercised' list and the 'already call' list when present) and drive the input through it before the anchored call;
+  3. keep this path and add a check no sanitizer performs: a relation true of any correct implementation, reported as `fprintf(stderr, "[oracle:<id>] <what disagreed>\n"); abort();`. This is the only way a set whose one reachable crash is already found can still add evidence — and it is what catches a fix that merely suppressed the reported symptom.
+
+METAMORPHIC CHECK (optional, catches wrong-output bugs that never crash): if the patched function has a natural relation — round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) (normalise/canonicalise), or equivalent-inputs mapping to equal results — compute BOTH sides from real library calls on the fuzzed input and `abort()` (or `__builtin_trap()`) on a genuine violation. Only assert relations true for ANY correct implementation; guard inputs the library rejected so you don't report false positives.
+
+Carve the fuzz input yourself from (data, size) — there is no FuzzedDataProvider in plain C. Suggested pattern:
+  - bail out early on `size < N` for whatever minimum you need;
+  - take integers/lengths from the first bytes, then treat the remainder as the payload;
+  - if the API wants a NUL-terminated string, copy into a malloc(size+1) buffer and terminate it (never assume `data` is NUL-terminated).
+For C++ targets you MAY use `FuzzedDataProvider` from <fuzzer/FuzzedDataProvider.h> instead.
+
+Output ONLY a single fenced code block containing the complete translation unit (it will be saved as fuzz_eval.c and compiled with the project's own OSS-Fuzz flags, so it must be valid C). Do not include a main(). Skeleton:
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* #include the project headers you call */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    // 1) carve inputs from (data, size)
+    // 2) call the real API in the touched region
+    // 3) (optional) metamorphic check
+    return 0;
+}
+```
+
+PROJECT FUNCTIONS THE ACCEPTED HARNESSES ALREADY CALL: JS_Eval, JS_IsException, JS_NewRuntime, JS_NewContext, JS_FreeRuntime, test_one_input_init, js_std_free_handlers, JS_FreeContext, reset_nbinterrupts, js_std_loop, JS_RunGC, JS_EnqueueJob, JS_ExecutePendingJob, JS_GetException, JS_GetGlobalObject, JS_GetPropertyStr, JS_Call, JS_EvalThis, JS_NewArrayBufferCopy, JS_SetPropertyStr, JS_NewUint32, JS_NewBool, js_init_module_std, js_init_module_os, js_std_set_worker_new_context_func, JS_SetCanBlock, run_test_buf. A new harness that re-finds a known crash is kept only if it calls at least one project function NOT in this list — pick it from the 'not yet exercised' list or from another public entry point into the same region, and make it a real route, not a decorative extra call.
+
+----- user -----
+Your harness did not compile. Fix it and re-output the complete file as one code block. Compiler errors:
++ clang -O1 -fno-omit-frame-pointer -gline-tables-only -Wno-error=enum-constexpr-conversion -Wno-error=incompatible-function-pointer-types -Wno-error=int-conversion -Wno-error=deprecated-declarations -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=vla-cxx-extension -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -fsanitize=address -fsanitize-address-use-after-scope -fsanitize=fuzzer-no-link -I. -c fuzz/fuzz_eval.c -o fuzz_eval.o
+In file included from fuzz/fuzz_eval.c:13:
+./run-test262.c:1990:35: error: expected ')'
+ 1990 |     printf("run-test262 version " CONFIG_VERSION "\n"
+      |                                   ^
+
+----- user -----
+That harness works, but it reproduces `AddressSanitizer:heap-use-after-free@list_del` along a path this set has already walked, and every project function it calls is one an accepted harness already calls (JS_Eval, JS_IsException, JS_NewRuntime, JS_NewContext, JS_FreeRuntime, test_one_input_init, js_std_free_handlers, JS_FreeContext, reset_nbinterrupts, js_std_loop, JS_RunGC, JS_EnqueueJob, JS_ExecutePendingJob, JS_GetException, JS_GetGlobalObject, JS_GetPropertyStr, JS_Call, JS_EvalThis, JS_NewArrayBufferCopy, JS_SetPropertyStr, ...), so it adds no new evidence. The fuzzer's first input is the recorded PoC, so any harness that drives it through the original call re-finds the original crash before anything else; a harness is kept only if it (a) crashes with a new signature or a crash stack through new region functions, or (b) calls at least one project function from the 'uncovered functions to steer toward' list or another public entry point that no accepted harness calls. Open a genuinely different route: a different public entry point, mode, option set or call sequence into the region — not a re-ordering of the same calls. Re-output the complete file as one code block.

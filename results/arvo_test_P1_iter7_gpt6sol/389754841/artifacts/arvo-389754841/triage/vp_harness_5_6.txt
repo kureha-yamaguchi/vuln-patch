@@ -1,0 +1,229 @@
+## Bug A
+
+Project: poco  (original fuzz target http_message_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 void std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::__assign_trivial[abi:v180000]<unsigned char const*, unsigned char const*>  /usr/local/bin/../include/c++/v1/string:2604
+  #1 std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>& std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::assign<unsigned char const*, 0>  /usr/local/bin/../include/c++/v1/string:2575
+  #2 Poco::Net::NTLMCredentials::parseChallengeMessage  /src/poco/Net/src/NTLMCredentials.cpp:254
+  #3 Poco::Net::HTTPNTLMCredentials::createNTLMMessage  /src/poco/Net/src/HTTPNTLMCredentials.cpp:154
+  #4 Poco::Net::HTTPNTLMCredentials::authenticate  /src/poco/Net/src/HTTPNTLMCredentials.cpp:92
+  #5 Poco::Net::HTTPCredentials::authenticate  /src/poco/Net/src/HTTPCredentials.cpp:104
+  #6 void catchExceptions<LLVMFuzzerTestOneInput::$_2>  /src/http_message_fuzzer.cc:30
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: SEGV on unknown address 0x50310000064f (pc 0x55fb805a2fd8 bp 0x7ff587356170 sp 0x7ff587356120 T0)
+==14==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x55fb805a2fd8 in void std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::__assign_trivial[abi:v180000]<unsigned char const*, unsigned char const*>(unsigned char const*, unsigned char const*, unsigned long) /usr/local/bin/../include/c++/v1/string:2604:35
+    #1 0x55fb805a2fd8 in std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>& std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::assign<unsigned char const*, 0>(unsigned char const*, unsigned char const*) /usr/local/bin/../include/c++/v1/string:2575:5
+    #2 0x55fb805a2562 in Poco::Net::NTLMCredentials::parseChallengeMessage(unsigned char const*, unsigned long, Poco::Net::NTLMCredentials::ChallengeMessage&) /src/poco/Net/src/NTLMCredentials.cpp:254:19
+    #3 0x55fb80577c19 in Poco::Net::HTTPNTLMCredentials::createNTLMMessage(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) /src/poco/Net/src/HTTPNTLMCredentials.cpp:154:8
+    #4 0x55fb80576f86 in Poco::Net::HTTPNTLMCredentials::authenticate(Poco::Net::HTTPRequest&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) /src/poco/Net/src/HTTPNTLMCredentials.cpp:92:28
+    #5 0x55fb8055caac in Poco::Net::HTTPCredentials::authenticate(Poco::Net::HTTPRequest&, Poco::Net::HTTPResponse const&) /src/poco/Net/src/HTTPCredentials.cpp:104:10
+    #6 0x55fb805478da in LLVMFuzzerTestOneInput::$_2::operator()() const /src/http_message_fuzzer.cc:64:11
+    #7 0x55fb805478da in void catchExceptions<LLVMFuzzerTestOneInput::$_2>(LLVMFuzzerTestOneInput::$_2 const&) /src/http_message_fuzzer.cc:30:5
+    #8 0x55fb805478da in LLVMFuzzerTestOneInput /src/http_message_fuzzer.cc:55:3
+    #9 0x55fb803f9be0 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #10 0x55fb803e4374 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #11 0x55fb803e9e0a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #12 0x55fb80416202 in main /
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The parser assumes that checking `offset + length <= size` proves an NTLM buffer descriptor is in bounds. The descriptor fields are narrow unsigned integers, so their sum can wrap; the PoC supplies an out-of-bounds target offset that passes the check and is then used to form the string-assignment range.
+  H1: Poco::Net::NTLMCredentials::parseChallengeMessage — The target-info descriptor has a separate `offset + length` check with the same wraparound assumption, followed by an unchecked `message.targetInfo.assign` range.
+  H2: Poco::Net::HTTPNTLMCredentials::createNTLMMessage — The direct-token route also passes a decoded challenge to the parser and does not independently establish that descriptor ranges fit the decoded buffer. Hardening only the `HTTPCredentials` response-h
+  H3: Poco::Net::SMTPClientSession::loginUsingNTLM — This is a separate protocol caller of `parseChallengeMessage`; it can deliver a server-controlled Type-2 descriptor without passing through HTTP challenge handling.
+  H4: Poco::Net::NTLMCredentials::parseChallengeMessage — With Unicode negotiation enabled, the target name takes a different decoding branch after the same insufficient target-descriptor check. A separate malformed target-info descriptor can still reach the
+  H5: Poco::Net::NTLMCredentials::parseChallengeMessage — Calling the parser as a public raw-message API bypasses any size or token filtering performed by HTTP or SMTP wrappers while exercising its target-descriptor bound check.
+
+## Harness (vp_harness_5)
+
+```c
+#include "Poco/MemoryStream.h"
+#include "Poco/Net/EscapeHTMLStream.h"
+#include "Poco/Net/HTMLForm.h"
+#include "Poco/Net/HTTPCredentials.h"
+#include "Poco/Net/HTTPRequest.h"
+#include "Poco/Net/HTTPResponse.h"
+#include "Poco/Net/OAuth10Credentials.h"
+#include "Poco/Net/OAuth20Credentials.h"
+#include "Poco/NullStream.h"
+
+#include "Poco/Net/NTLMCredentials.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <string>
+#include <vector>
+
+namespace {
+
+void append16(std::vector<unsigned char>& out, std::uint16_t value)
+{
+	out.push_back(static_cast<unsigned char>(value));
+	out.push_back(static_cast<unsigned char>(value >> 8));
+}
+
+void append32(std::vector<unsigned char>& out, std::uint32_t value)
+{
+	for (unsigned shift = 0; shift < 32; shift += 8)
+		out.push_back(static_cast<unsigned char>(value >> shift));
+}
+
+template <class F>
+void catchExceptions(const F& func)
+{
+	try
+	{
+		func();
+	}
+	catch (const std::exception&)
+	{
+	}
+}
+
+} // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
+{
+	// Exercise the target-info descriptor separately from the recorded PoC's
+	// malformed target descriptor. Do not narrow either fuzzed descriptor field.
+	if (size >= 6 && size <= 4096)
+	{
+		catchExceptions([&] {
+			const std::uint16_t infoLength =
+				static_cast<std::uint16_t>(data[0]) |
+				(static_cast<std::uint16_t>(data[1]) << 8);
+			const std::uint32_t infoOffset =
+				static_cast<std::uint32_t>(data[2]) |
+				(static_cast<std::uint32_t>(data[3]) << 8) |
+				(static_cast<std::uint32_t>(data[4]) << 16) |
+				(static_cast<std::uint32_t>(data[5]) << 24);
+
+			// Use the public NTLM username splitter to supply an actual,
+			// in-bounds target name for this challenge.
+			const std::string identity(
+				reinterpret_cast<const char*>(data),
+				std::min(size, size_t(32)));
+			std::string username;
+			std::string domain;
+			Poco::Net::NTLMCredentials::splitUsername(identity, username, domain);
+			const std::string& target = domain.empty() ? username : domain;
+
+			std::vector<unsigned char> challenge = {
+				'N', 'T', 'L', 'M', 'S', 'S', 'P', 0,
+				2, 0, 0, 0
+			};
+			append16(challenge, static_cast<std::uint16_t>(target.size()));
+			append16(challenge, 0);
+			append32(challenge, 48); // Target begins immediately after the header.
+			append32(challenge, 0x00880004); // Target, target-info, NTLMv2.
+			for (unsigned i = 0; i < 8; ++i)
+				challenge.push_back(data[6 + (i % (size - 6 == 0 ? 1 : size - 6))]);
+			for (unsigned i = 0; i < 8; ++i)
+				challenge.push_back(0); // Reserved.
+			append16(challenge, infoLength);
+			append16(challenge, 0);
+			append32(challenge, infoOffset);
+			challenge.insert(challenge.end(), target.begin(), target.end());
+			challenge.insert(challenge.end(), data + 6, data + size);
+
+			const std::string responseText =
+				"HTTP/1.1 401 Unauthorized\r\n"
+				"WWW-Authenticate: NTLM " +
+				Poco::Net::NTLMCredentials::toBase64(challenge) +
+				"\r\nHost: example.test\r\n\r\n";
+			Poco::MemoryInputStream stream(responseText.data(), responseText.size());
+			Poco::Net::HTTPResponse response;
+			response.read(stream);
+			Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_GET, "/");
+			request.setHost(response.get(Poco::Net::HTTPRequest::HOST));
+			Poco::Net::HTTPCredentials creds;
+			creds.authenticate(request, response);
+		});
+	}
+
+	// Preserve the reference harness's raw bytes-to-response mapping so the
+	// recorded PoC remains an anchor, without embedding or re-encoding it.
+	catchExceptions([&] {
+		Poco::MemoryInputStream stream(reinterpret_cast<const char*>(data), size);
+		Poco::Net::HTTPResponse response;
+		response.read(stream);
+
+		Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_GET, "/");
+		request.setHost(response.get(Poco::Net::HTTPRequest::HOST));
+
+		Poco::Net::HTTPCredentials creds;
+		creds.authenticate(request, response);
+		creds.updateAuthInfo(request);
+		creds.proxyAuthenticate(request, response);
+		creds.updateProxyAuthInfo(request);
+	});
+
+	return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 1s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@void
+Stack (project frames, innermost first):
+  void std::__1::allocator<unsigned char>::construct[abi:v180000]<unsigned char, unsigned char const&>  /usr/local/bin/../include/c++/v1/__memory/allocator.h:167
+  void std::__1::allocator_traits<std::__1::allocator<unsigned char>>::construct[abi:v180000]<unsigned char, unsigned char const&, void>  /usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:296
+  void std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::__push_back_slow_path<unsigned char const&>  /usr/local/bin/../include/c++/v1/vector:1618
+  std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::push_back[abi:v180000]  /usr/local/bin/../include/c++/v1/vector:1634
+  void  /src/http_message_fuzzer.cc:39
+
+Sanitizer report:
+```
+==2805==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x5020000000d6 at pc 0x56304033732d bp 0x7f6744500330 sp 0x7f6744500328
+READ of size 1 at 0x5020000000d6 thread T0
+SCARINESS: 12 (1-byte-read-heap-buffer-overflow)
+    #0 0x56304033732c in void std::__1::allocator<unsigned char>::construct[abi:v180000]<unsigned char, unsigned char const&>(unsigned char*, unsigned char const&) /usr/local/bin/../include/c++/v1/__memory/allocator.h:167:32
+    #1 0x56304033732c in void std::__1::allocator_traits<std::__1::allocator<unsigned char>>::construct[abi:v180000]<unsigned char, unsigned char const&, void>(std::__1::allocator<unsigned char>&, unsigned char*, unsigned char const&) /usr/local/bin/../include/c++/v1/__memory/allocator_traits.h:296:13
+    #2 0x56304033732c in void std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::__push_back_slow_path<unsigned char const&>(unsigned char const&) /usr/local/bin/../include/c++/v1/vector:1618:5
+    #3 0x56304033473b in std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::push_back[abi:v180000](unsigned char const&) /usr/local/bin/../include/c++/v1/vector:1634:9
+    #4 0x56304033473b in LLVMFuzzerTestOneInput::$_0::operator()() const /src/http_message_fuzzer.cc:83:15
+    #5 0x56304033473b in void (anonymous namespace)::catchExceptions<LLVMFuzzerTestOneInput::$_0>(LLVMFuzzerTestOneInput::$_0 const&) /src/http_message_fuzzer.cc:39:3
+    #6 0x56304033473b in LLVMFuzzerTestOneInput /src/http_message_fuzzer.cc:54:3
+    #7 0x5630401e6810 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #8 0x5630401d0fa4 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #9 0x5630401d6a3a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #10 0x563040202e32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7ff9b0912082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+    #12 0x5630401c7a7d in _start (/out/http_message_fuzzer+0x13aa7d)
+
+DEDUP_TOKEN: void std::__1::allocator<unsigned char>::construct[abi:v180000]<unsigned char, unsigned char const&>(unsigned char*, unsigned char const&)--void std::__1::allocator_traits<std::__1::allocator<unsigned char>>::construct[abi:v180000]<unsigned char, unsigned char const&, void>(std::__1::allocator<unsigned char>&, unsigned char*, unsigned char const&)--void std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::__push_back_slow_path<unsigned char const&>(unsigned char const&)
+0x5020000000d6 is located 0 bytes after 6-byte region [0x5020000000d0,0x5020000000d6)
+allocated by thread T0 here:
+    #0 0x5630402f4dae in malloc /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:69:3
+    #1 0x5630402045e6 in operator new(unsigned long) cxa_noexception.cpp
+    #2 0x5630401d0fa4 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #3 0x5630401d6a3a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #4 0x563040202e32 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #5 0x7ff9b0912082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0702430aef5fa3dda43986563e9ffcc47efbd75e)
+
+DEDUP_TOKEN: __interceptor_malloc--operator new(unsigned long)--fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long)
+SUMMARY: AddressSanitizer: heap-buffer-overflow /usr/local/bin/../include/c++/v1/__memory/allocator.h:167:32 in void std::__1::allocator<unsigned char>::construct[abi:v180000]<unsigned char, unsigned char const&>(unsigned char*, unsigne
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"harness_fault","confidence":0.99,"reason":"The crash occurs in the harness while it builds the challenge, before NTLM parsing. When size is 6, its challenge-byte loop reads data[6], one byte past the fuzz input."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.99,
+ "reason": "The crash occurs in the harness while it builds the challenge, before NTLM parsing. When size is 6, its challenge-byte loop reads data[6], one byte past the fuzz input.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@void",
+ "harness": "vp_harness_5",
+ "how": "found by fuzzing, 1s into a 90s fork-mode screen run"
+}

@@ -1,0 +1,227 @@
+## Bug A
+
+Project: assimp  (original fuzz target assimp_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 Assimp::FBXExporter::WriteObjects  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:2053
+  #1 WriteAllNodes  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:308
+  #2 Assimp::FBXExporter::ExportBinary  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:178
+  #3 Assimp::ExportSceneFBX  /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:115
+  #4 Assimp::Exporter::Export  /src/assimp/code/Common/Exporter.cpp:495
+  #5 Assimp::Exporter::ExportToBlob  /src/assimp/code/Common/Exporter.cpp:353
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x616000003290 at pc 0x00000162f0f5 bp 0x7fcb1fcab370 sp 0x7fcb1fcab368
+READ of size 4 at 0x616000003290 thread T0
+SCARINESS: 17 (4-byte-read-heap-buffer-overflow)
+    #0 0x162f0f4 in Assimp::FBXExporter::WriteObjects() /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:2053:34
+    #1 0x15c954f in WriteAllNodes /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:308:5
+    #2 0x15c954f in Assimp::FBXExporter::ExportBinary(char const*, Assimp::IOSystem*) /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:178:5
+    #3 0x15c9143 in Assimp::ExportSceneFBX(char const*, Assimp::IOSystem*, aiScene const*, Assimp::ExportProperties const*) /src/assimp/code/AssetLib/FBX/FBXExporter.cpp:115:18
+    #4 0x5f1262 in Assimp::Exporter::Export(aiScene const*, char const*, char const*, unsigned int, Assimp::ExportProperties const*) /src/assimp/code/Common/Exporter.cpp:495:17
+    #5 0x5ef203 in Assimp::Exporter::ExportToBlob(aiScene const*, char const*, unsigned int, Assimp::ExportProperties const*) /src/assimp/code/Common/Exporter.cpp:353:23
+    #6 0x577698 in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:62:14
+    #7 0x448f53 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #8 0x4346b2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #9 0x439f5c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #10 0x463492 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #11 0x7fc101580082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #12 0x42a87d in _start (/out/assimp_fuzzer+0x42a87d)
+
+DEDUP_TOKEN: Assimp::FBXExporter::WriteObjects()--WriteAllNodes--Assimp::FBXExporter::ExportBinary(char const*, Assimp::IOSystem*)
+0x616000003290 is located 0 bytes to the right of 528-byte region [0x616000003080,0x616000003290)
+allocated by thread T0 here:
+    #0 0x574f2d in operator new(unsigned long) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:95:3
+    #1 0x12db15d in __libcpp_operator_new<unsigned long> /usr/local/bin/../include/c++/v1/new:245:10
+    #2 0x12db15d in __libcpp_allocate /usr/local/bin/../include/c++/v1/new:271:10
+    #3 0x12db15d in allocate /usr/l
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): FBXExporter assumes every aiFace vertex index is smaller than its mesh's mNumVertices and uses it to index a per-vertex remapping vector without checking. The PoC produces a scene that violates that invariant.
+  H1: FBXExporter::WriteObjects — The ASCII export path reaches the same face-index remapping code; changing the output encoding does not validate face indices.
+  H2: FBXExporter::WriteObjects — With vertex joining disabled, vertex_indices is still sized from mNumVertices and subsequently indexed using face indices without a bounds check.
+  H3: Assimp::ExportSceneSTL — STL geometry export is a parallel place to test whether face indices are assumed to identify existing mesh vertices when producing triangles.
+  H4: Assimp::ExportSceneStep — STEP mesh conversion is another exporter path that may resolve face vertex references without enforcing the mesh's vertex bound.
+  H5: Assimp::Exporter::Export — The direct-file public entry point reaches binary FBX WriteObjects without going through the PoC's ExportToBlob entry point; it tests whether any guard is confined to blob export.
+
+## Harness (vp_harness_6)
+
+```c
+#include <assimp/cimport.h>
+#include <assimp/Importer.hpp>
+#include <assimp/Exporter.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace {
+
+unsigned int ReadU32LE(const uint8_t *p) {
+    return static_cast<unsigned int>(p[0]) |
+           (static_cast<unsigned int>(p[1]) << 8) |
+           (static_cast<unsigned int>(p[2]) << 16) |
+           (static_cast<unsigned int>(p[3]) << 24);
+}
+
+struct LogGuard {
+    aiLogStream *stream;
+    ~LogGuard() { aiDetachLogStream(stream); }
+};
+
+} // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    if (size < 17) {
+        return 0;
+    }
+
+    static aiLogStream stream =
+            aiGetPredefinedLogStream(aiDefaultLogStream_STDOUT, nullptr);
+    aiAttachLogStream(&stream);
+    LogGuard logGuard{&stream};
+
+    Assimp::Importer importer;
+
+    // Retain the PoC's raw data-and-size import mapping, but do not run the
+    // unrelated SplitLargeMeshes post-processing stage.
+    const unsigned int processing =
+            aiProcessPreset_TargetRealtime_Quality &
+            ~static_cast<unsigned int>(aiProcess_SplitLargeMeshes);
+    const aiScene *source =
+            importer.ReadFileFromMemory(data, size, processing, nullptr);
+    if (!source || !source->mMeshes) {
+        return 0;
+    }
+
+    const aiMesh *sourceMesh = nullptr;
+    for (unsigned int i = 0; i < source->mNumMeshes; ++i) {
+        const aiMesh *candidate = source->mMeshes[i];
+        if (candidate && candidate->mVertices && candidate->mNumVertices) {
+            sourceMesh = candidate;
+            break;
+        }
+    }
+    if (!sourceMesh) {
+        return 0;
+    }
+
+    // Give STL one isolated, exportable triangle. Its vertex storage is
+    // correctly sized; only its face references can violate that bound.
+    aiScene variant;
+    variant.mRootNode = new aiNode();
+    variant.mNumMeshes = 1;
+    variant.mMeshes = new aiMesh *[1];
+    aiMesh *mesh = new aiMesh();
+    variant.mMeshes[0] = mesh;
+
+    variant.mRootNode->mNumMeshes = 1;
+    variant.mRootNode->mMeshes = new unsigned int[1]{0};
+
+    mesh->mPrimitiveTypes = aiPrimitiveType_TRIANGLE;
+    mesh->mNumVertices = 1u + static_cast<unsigned int>(data[0]);
+    mesh->mVertices = new aiVector3D[mesh->mNumVertices];
+    for (unsigned int i = 0; i < mesh->mNumVertices; ++i) {
+        mesh->mVertices[i] =
+                sourceMesh->mVertices[i % sourceMesh->mNumVertices];
+    }
+
+    mesh->mNumFaces = 1;
+    mesh->mFaces = new aiFace[1];
+    aiFace &face = mesh->mFaces[0];
+    face.mNumIndices = 3;
+    face.mIndices = new unsigned int[3];
+
+    // The seeded PoC immediately supplies nearby out-of-range references.
+    // Mutations can also select unrestricted 32-bit face indices.
+    if (data[4] & 1u) {
+        face.mIndices[0] = ReadU32LE(data + 5);
+        face.mIndices[1] = ReadU32LE(data + 9);
+        face.mIndices[2] = ReadU32LE(data + 13);
+    } else {
+        face.mIndices[0] = data[1];
+        face.mIndices[1] = data[2];
+        face.mIndices[2] = data[3];
+    }
+
+    Assimp::Exporter exporter;
+    exporter.ExportToBlob(&variant, "stl");
+
+    // Keep the original FBX route after the sibling route, so it cannot
+    // prevent STL from processing the fuzz-controlled triangle first.
+    exporter.ExportToBlob(source, "fbx");
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 1s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-use-after-free@CallbackToLogRedirector(char
+Stack (project frames, innermost first):
+  CallbackToLogRedirector  /src/assimp/code/Common/Assimp.cpp:354
+  LogToCallbackRedirector::write  /src/assimp/code/Common/Assimp.cpp:150
+  Assimp::DefaultLogger::WriteToStreams  /src/assimp/code/Common/DefaultLogger.cpp:412
+  Assimp::DefaultLogger::OnInfo  /src/assimp/code/Common/DefaultLogger.cpp:292
+  Assimp::Logger::info
+  void Assimp::Logger::info<char const  /src/assimp/include/assimp/Logger.hpp:126
+  WriteLogOpening  /src/assimp/code/Common/Importer.cpp:528
+  Assimp::Importer::ReadFile  /src/assimp/code/Common/Importer.cpp:599
+  Assimp::Importer::ReadFileFromMemory  /src/assimp/code/Common/Importer.cpp:507
+
+Sanitizer report:
+```
+==2426==ERROR: AddressSanitizer: heap-use-after-free on address 0x602000000090 at pc 0x00000057960d bp 0x7f0b5cdebeb0 sp 0x7f0b5cdebea8
+READ of size 8 at 0x602000000090 thread T0
+SCARINESS: 51 (8-byte-read-heap-use-after-free)
+    #0 0x57960c in CallbackToLogRedirector(char const*, char*) /src/assimp/code/Common/Assimp.cpp:354:8
+    #1 0x59e8b2 in LogToCallbackRedirector::write(char const*) /src/assimp/code/Common/Assimp.cpp:150:9
+    #2 0x5e8694 in Assimp::DefaultLogger::WriteToStreams(char const*, Assimp::Logger::ErrorSeverity) /src/assimp/code/Common/DefaultLogger.cpp:412:31
+    #3 0x5e8b08 in Assimp::DefaultLogger::OnInfo(char const*) /src/assimp/code/Common/DefaultLogger.cpp:292:5
+    #4 0x5e7f36 in Assimp::Logger::info(char const*) /src/assimp/code/Common/DefaultLogger.cpp
+    #5 0x5cd417 in void Assimp::Logger::info<char const (&) [6], std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&>(char const (&) [6], std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) /src/assimp/include/assimp/Logger.hpp:126:9
+    #6 0x5ccc9a in WriteLogOpening(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) /src/assimp/code/Common/Importer.cpp:528:5
+    #7 0x5c76e0 in Assimp::Importer::ReadFile(char const*, unsigned int) /src/assimp/code/Common/Importer.cpp:599:5
+    #8 0x5c6fef in Assimp::Importer::ReadFileFromMemory(void const*, unsigned long, unsigned int, char const*) /src/assimp/code/Common/Importer.cpp:507:9
+    #9 0x57768e in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:44:22
+    #10 0x448f53 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #11 0x449a75 in fuzzer::Fuzzer::TryDetectingAMemoryLeak(unsigned char const*, unsigned long, bool) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:687:3
+    #12 0x4346fe in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:329:8
+    #13 0x439f5c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:860:9
+    #14 0x463492 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #15 0x7f82a8800082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 1878e6b475720c7c51969e69ab2d276fae6d1dee)
+    #16 0x42a87d in _start (/out/assimp_fuzzer+0x42a87d)
+
+DEDUP_TOKEN: CallbackToLogRedirector(char const*, char*)--LogToCallbackRedirector::write(char const*)--Assimp::DefaultLogger::WriteToStreams(char const*, Assimp::Logger::ErrorSeverity)
+0x602000000090 is located 0 bytes inside of 16-byte region [0x602000000090,0x6020000000a0)
+freed by thread T0 here:
+    #0 0x57578d in operator delete(void*) /src/llvm-project/compiler-rt/lib/asan/asan_new_delete.cpp:152:3
+    #1 0x5c242f in Assimp::Intern::AllocateFromAssimpHeap::operator delete(void*) /src/assimp/code/Common/Importer.cpp:128:12
+    #2 0x5e710f in Assimp::StdOStreamLogStream::~StdOStreamLogStream() /src/assimp/code/Common/StdOStreamLogStream.h:86:52
+    #3 0x59e736 in ~LogToCallbackRedirector /src/assimp/code/Common/Assimp.cpp:143:13
+    #4 0x59e736 in LogToCallbackRedirector::~LogToCallbackRedirector() /src/assimp/code/Common/Assimp.cpp:130:32
+    #5 0x579dd7 in aiDetachLogStream /src/assimp/code/Common/Assimp.cpp:407:5
+    #6 0x578112 in ~LogGuard /src/assimp/fuzz/assimp_fuzzer.cc:21:19
+    #7 0x578112 in LLVMFuzzerTestOneInput /src/assimp/fuzz/assimp_fuzzer.cc:106:1
+    #8 0x448f53 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:611:15
+    #9 0x4346b2 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:324:6
+    #10 0x439f5c in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"harness_fault","confidence":0.99,"reason":"The harness stores a predefined log stream in a static variable but detaches it after each input; detaching frees its backing stream, so the next input reattaches a dangling pointer. The use-after-free occurs during import logging, before either exporter runs, and does not involve Bug A’s face-index remapping."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.99,
+ "reason": "The harness stores a predefined log stream in a static variable but detaches it after each input; detaching frees its backing stream, so the next input reattaches a dangling pointer. The use-after-free occurs during import logging, before either exporter runs, and does not involve Bug A\u2019s face-index remapping.",
+ "signature": "AddressSanitizer:heap-use-after-free@CallbackToLogRedirector(char",
+ "harness": "vp_harness_6",
+ "how": "found by fuzzing, 1s into a 90s fork-mode screen run"
+}

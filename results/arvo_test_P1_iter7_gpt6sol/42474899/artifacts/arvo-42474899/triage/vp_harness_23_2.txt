@@ -1,0 +1,312 @@
+## Bug A
+
+Project: openh264  (original fuzz target decoder_fuzzer)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 WelsDec::DecreasePicBuff  /src/openh264/codec/decoder/core/src/decoder.cpp:217
+  #1 WelsRequestMem  /src/openh264/codec/decoder/core/src/decoder.cpp:424
+  #2 SyncPictureResolutionExt  /src/openh264/codec/decoder/core/src/decoder.cpp:857
+  #3 WelsDec::ConstructAccessUnit  /src/openh264/codec/decoder/core/src/decoder_core.cpp:2249
+  #4 WelsDecodeBs  /src/openh264/codec/decoder/core/src/decoder.cpp:820
+  #5 WelsDec::CWelsDecoder::DecodeFrame2  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:575
+  #6 WelsDec::CWelsDecoder::DecodeFrameNoDelay  /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:500
+
+A's sanitizer report (excerpt):
+==13==ERROR: AddressSanitizer: heap-use-after-free on address 0x615000000618 at pc 0x000000562cb2 bp 0x7f08795bd550 sp 0x7f08795bd548
+READ of size 8 at 0x615000000618 thread T0
+SCARINESS: 51 (8-byte-read-heap-use-after-free)
+    #0 0x562cb1 in WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*, WelsDec::TagPicBuff**, int, int, int, int) /src/openh264/codec/decoder/core/src/decoder.cpp:217:87
+    #1 0x5612ca in WelsRequestMem /src/openh264/codec/decoder/core/src/decoder.cpp:424:14
+    #2 0x566259 in SyncPictureResolutionExt /src/openh264/codec/decoder/core/src/decoder.cpp:857:10
+    #3 0x578e66 in WelsDec::ConstructAccessUnit(WelsDec::TagWelsDecoderContext*, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/core/src/decoder_core.cpp:2249:12
+    #4 0x564a99 in WelsDecodeBs /src/openh264/codec/decoder/core/src/decoder.cpp:820:7
+    #5 0x5594aa in WelsDec::CWelsDecoder::DecodeFrame2(unsigned char const*, int, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:575:3
+    #6 0x558fb5 in WelsDec::CWelsDecoder::DecodeFrameNoDelay(unsigned char const*, int, unsigned char**, TagBufferInfo*) /src/openh264/codec/decoder/plus/src/welsDecoderExt.cpp:500:11
+    #7 0x555ff5 in LLVMFuzzerTestOneInput /src/decoder_fuzzer.cpp:75:15
+    #8 0x50ae11 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:552:15
+    #9 0x4c87cf in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:286:6
+    #10 0x4d40d3 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:717:9
+    #11 0x4c7e27 in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #12 0x7fafa066682f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #13 0x41e958 in _start (/out/decoder_fuzzer+0x41e958)
+
+DEDUP_TOKEN: WelsDec::DecreasePicBuff(WelsDec::TagWelsDecoderContext*, WelsDec::TagPicBuff**, int, int, int, int)--WelsRequestMem--SyncPictureResolutionExt
+0x615000000618 is located 152 bytes inside of 499-byte region [0x615000000580,0x615000000773)
+freed by thread T0 here:
+    #0 0x49678d in __interceptor_free /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:123:3
+    #1 0x55f004 in WelsCommon::WelsFree(void*, char const*) /src/openh264/codec/common/src/memory_align.cpp:113:5
+    #2 0x55f27a in WelsCommon::CMemoryAlign::WelsFree(void*, char const*) /src/openh264/codec/common/src/memory_align.cpp:154:3
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): During picture-queue shrinkage, DecreasePicBuff assumes every non-NULL per-picture pRefPic entry still points to a live picture when it reads that picture's timestamp. The PoC violates that ownership assumption: an earlier queue replacement freed a picture while a reference to it remained reachable from a surviving picture.
+  H1: WelsDec::WelsRequestMem — Its resolution-change branch destroys the old queue and resets pPreviousDecodedPictureInDpb, but does not visibly invalidate every per-picture reference to freed pictures. A later same-resolution shri
+  H2: WelsDec::ConstructAccessUnit — On a new sequence it resets the decoder reference list before requesting memory, but the shown path does not establish that references stored inside retained pictures are live. Completing a delayed ac
+  H3: WelsDec::WelsRequestMem — Its same-resolution decrease path relies on DecreasePicBuff to preserve a live previous picture and live references in the copied pictures. A previous picture in the discarded tail selects a different
+  H4: WelsDec::CWelsDecoder::DecodeFrame2 — This public entry point reaches WelsDecodeBs without DecodeFrameNoDelay's immediate second, zero-length call. Its distinct buffering and completion timing may leave stale picture references in place w
+  H5: WelsActualDecodeMbCavlcPSlice — Its inter-MB path fills a reference cache and parses reference choices, with no picture-generation or ownership check visible before those references are used. Test whether references surviving a queu
+  H6: WelsDecodeMbCabacPSliceBaseMode0 — The CABAC P-slice inter path fills and consumes cached motion/reference information without a visible check that referenced pictures still belong to a live queue.
+  H7: WelsActualDecodeMbCavlcBSlice — Its inter-B path obtains reference information through the CAVLC cache and ParseInterBInfo, but the excerpt shows no independent lifetime check after a queue replacement.
+  H8: WelsDecodeMbCabacBSliceBaseMode0 — Its B-slice inter path additionally fills a direct-reference cache, a distinct consumer of picture references whose visible code does not check whether cached pictures survived DPB reallocation.
+
+## Harness (vp_harness_23)
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <memory>
+#include "codec_def.h"
+#include "codec_app_def.h"
+#include "codec_api.h"
+#include "read_config.h"
+#include "typedefs.h"
+#include "measure_time.h"
+
+static bool ConfigureEncoder(ISVCEncoder* encoder, int refs) {
+  SEncParamExt param = {};
+  if (encoder->GetDefaultParams(&param) != 0)
+    return false;
+
+  param.iPicWidth = 16;
+  param.iPicHeight = 16;
+  param.iTargetBitrate = 64000;
+  param.fMaxFrameRate = 30.0f;
+  param.iTemporalLayerNum = 1;
+  param.iSpatialLayerNum = 1;
+  param.iNumRefFrame = refs;
+  param.sSpatialLayers[0].iVideoWidth = 16;
+  param.sSpatialLayers[0].iVideoHeight = 16;
+  param.sSpatialLayers[0].fFrameRate = 30.0f;
+  param.sSpatialLayers[0].iSpatialBitrate = 64000;
+  return encoder->InitializeExt(&param) == 0;
+}
+
+static void EncodeAndDecode(ISVCEncoder* encoder, ISVCDecoder* decoder,
+                            const uint8_t* data, size_t size, int frameIndex) {
+  uint8_t pixels[16 * 16 * 3 / 2];
+  for (size_t i = 0; i < sizeof(pixels); ++i)
+    pixels[i] = data[(i + static_cast<size_t>(frameIndex) * 31) % size];
+
+  SSourcePicture picture = {};
+  picture.iColorFormat = videoFormatI420;
+  picture.iPicWidth = 16;
+  picture.iPicHeight = 16;
+  picture.iStride[0] = 16;
+  picture.iStride[1] = 8;
+  picture.iStride[2] = 8;
+  picture.pData[0] = pixels;
+  picture.pData[1] = pixels + 256;
+  picture.pData[2] = pixels + 320;
+
+  SFrameBSInfo bitstream = {};
+  if (encoder->EncodeFrame(&picture, &bitstream) != 0)
+    return;
+
+  const int layerCapacity =
+      static_cast<int>(sizeof(bitstream.sLayerInfo) /
+                       sizeof(bitstream.sLayerInfo[0]));
+  if (bitstream.iLayerNum < 0 || bitstream.iLayerNum > layerCapacity)
+    return;
+
+  for (int layer = 0; layer < bitstream.iLayerNum; ++layer) {
+    const SLayerBSInfo& output = bitstream.sLayerInfo[layer];
+    if (!output.pBsBuf || output.iNalCount <= 0 || output.iNalCount > 64 ||
+        !output.pNalLengthInByte)
+      continue;
+
+    int length = 0;
+    for (int nal = 0; nal < output.iNalCount; ++nal) {
+      const int nalLength = output.pNalLengthInByte[nal];
+      if (nalLength <= 0 || nalLength > 65536 - length) {
+        length = 0;
+        break;
+      }
+      length += nalLength;
+    }
+    if (length == 0)
+      continue;
+
+    uint8_t* decoded[3] = {NULL, NULL, NULL};
+    SBufferInfo info = {};
+    info.uiInBsTimeStamp = static_cast<unsigned long long>(frameIndex + 1);
+    decoder->DecodeFrameNoDelay(output.pBsBuf, length, decoded, &info);
+  }
+}
+
+static void ExerciseSameResolutionShrink(const uint8_t* data, size_t size) {
+  if (size <= 39)
+    return;
+
+  // These are the complete, unmasked fuzz-byte values. The encoder decides
+  // whether either reference count is valid; the harness does not clamp them.
+  const int oldRefs = data[39];
+  const int newRefs = data[2];
+  if (oldRefs <= newRefs)
+    return;
+
+  ISVCEncoder* encoder = NULL;
+  if (WelsCreateSVCEncoder(&encoder) != 0 || !encoder)
+    return;
+
+  ISVCDecoder* decoder = NULL;
+  if (WelsCreateDecoder(&decoder) != 0 || !decoder) {
+    WelsDestroySVCEncoder(encoder);
+    return;
+  }
+
+  SDecodingParam decParam = {};
+  decParam.eEcActiveIdc = ERROR_CON_SLICE_COPY;
+  decParam.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
+  if (decoder->Initialize(&decParam) == 0) {
+    int traceLevel = static_cast<int>(WELS_LOG_QUIET);
+    decoder->SetOption(DECODER_OPTION_TRACE_LEVEL, &traceLevel);
+
+    if (ConfigureEncoder(encoder, oldRefs)) {
+      // Populate and advance the picture queue before requesting a smaller
+      // queue at the same dimensions with a new SPS and IDR.
+      const int pictures = 8 + (data[37] & 7);
+      for (int i = 0; i < pictures; ++i)
+        EncodeAndDecode(encoder, decoder, data, size, i);
+
+      encoder->Uninitialize();
+      if (ConfigureEncoder(encoder, newRefs)) {
+        for (int i = 0; i < 3; ++i)
+          EncodeAndDecode(encoder, decoder, data, size, pictures + i);
+        encoder->Uninitialize();
+      }
+    }
+    decoder->Uninitialize();
+  }
+
+  WelsDestroyDecoder(decoder);
+  WelsDestroySVCEncoder(encoder);
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  if (size > 65536)
+    return 0;
+
+  // Run the independently generated, equal-dimension shrink before the
+  // recorded input: the latter can crash on the vulnerable checkout.
+  if (size != 0)
+    ExerciseSameResolutionShrink(data, size);
+
+  ISVCDecoder* decoder = NULL;
+  if (WelsCreateDecoder(&decoder) != 0 || !decoder)
+    return 0;
+
+  SDecodingParam decParam = {};
+  decParam.eEcActiveIdc = ERROR_CON_SLICE_COPY;
+  decParam.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
+  if (decoder->Initialize(&decParam) != 0) {
+    WelsDestroyDecoder(decoder);
+    return 0;
+  }
+
+  int traceLevel = static_cast<int>(WELS_LOG_QUIET);
+  decoder->SetOption(DECODER_OPTION_TRACE_LEVEL, &traceLevel);
+
+  // Preserve the reference target's Annex-B bytes-to-call mapping, including
+  // its appended start code and per-NAL DecodeFrameNoDelay submissions.
+  std::unique_ptr<uint8_t[]> buffer(new uint8_t[size + 4]);
+  if (size)
+    memcpy(buffer.get(), data, size);
+  const uint8_t startCode[4] = {0, 0, 0, 1};
+  memcpy(buffer.get() + size, startCode, sizeof(startCode));
+
+  SBufferInfo info = {};
+  uint8_t* decoded[3] = {NULL, NULL, NULL};
+  size_t position = 0;
+  while (position < size) {
+    size_t length = 0;
+    for (; position + length < size; ++length) {
+      const uint8_t* p = buffer.get() + position + length;
+      if (length > 0 && p[0] == 0 && p[1] == 0 &&
+          ((p[2] == 0 && p[3] == 1) || p[2] == 1))
+        break;
+    }
+
+    if (length == 0)
+      break;
+    if (length >= 4)
+      decoder->DecodeFrameNoDelay(buffer.get() + position,
+                                  static_cast<int>(length), decoded, &info);
+    position += length;
+  }
+
+  int endOfStream = 1;
+  decoder->SetOption(DECODER_OPTION_END_OF_STREAM, &endOfStream);
+  decoder->Uninitialize();
+  WelsDestroyDecoder(decoder);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 6s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@WelsEnc::InitDqLayers(WelsEnc::TagWelsEncCtx**,
+Stack (project frames, innermost first):
+  WelsEnc::InitDqLayers  /src/openh264/codec/encoder/core/src/encoder_ext.cpp:1054
+  WelsEnc::RequestMemorySvc  /src/openh264/codec/encoder/core/src/encoder_ext.cpp:1757
+  WelsEnc::WelsInitEncoderExt  /src/openh264/codec/encoder/core/src/encoder_ext.cpp:2343
+  WelsEnc::CWelsH264SVCEncoder::InitializeInternal  /src/openh264/codec/encoder/plus/src/welsEncoderExt.cpp:335
+  WelsEnc::CWelsH264SVCEncoder::InitializeExt  /src/openh264/codec/encoder/plus/src/welsEncoderExt.cpp:234
+  ConfigureEncoder  /src/decoder_fuzzer.cpp:30
+  ExerciseSameResolutionShrink  /src/decoder_fuzzer.cpp:113
+
+Sanitizer report:
+```
+==1281==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6130000001a0 at pc 0x00000057cf88 bp 0x7f53754513d0 sp 0x7f53754513c8
+WRITE of size 8 at 0x6130000001a0 thread T0
+SCARINESS: 42 (8-byte-write-heap-buffer-overflow)
+    #0 0x57cf87 in WelsEnc::InitDqLayers(WelsEnc::TagWelsEncCtx**, WelsEnc::TagExistingParasetList*) /src/openh264/codec/encoder/core/src/encoder_ext.cpp:1054:25
+    #1 0x57a53a in WelsEnc::RequestMemorySvc(WelsEnc::TagWelsEncCtx**, WelsEnc::TagExistingParasetList*) /src/openh264/codec/encoder/core/src/encoder_ext.cpp:1757:13
+    #2 0x580781 in WelsEnc::WelsInitEncoderExt(WelsEnc::TagWelsEncCtx**, WelsEnc::TagWelsSvcCodingParam*, TagLogContext*, WelsEnc::TagExistingParasetList*) /src/openh264/codec/encoder/core/src/encoder_ext.cpp:2343:10
+    #3 0x55bbd2 in WelsEnc::CWelsH264SVCEncoder::InitializeInternal(WelsEnc::TagWelsSvcCodingParam*) /src/openh264/codec/encoder/plus/src/welsEncoderExt.cpp:335:7
+    #4 0x55c3a4 in WelsEnc::CWelsH264SVCEncoder::InitializeExt(TagEncParamExt const*) /src/openh264/codec/encoder/plus/src/welsEncoderExt.cpp:234:10
+    #5 0x557735 in ConfigureEncoder(ISVCEncoder*, int) /src/decoder_fuzzer.cpp:30:19
+    #6 0x556e3c in ExerciseSameResolutionShrink(unsigned char const*, unsigned long) /src/decoder_fuzzer.cpp:113:9
+    #7 0x55608b in LLVMFuzzerTestOneInput /src/decoder_fuzzer.cpp:141:5
+    #8 0x50b471 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/libfuzzer/FuzzerLoop.cpp:552:15
+    #9 0x4c8e2f in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/libfuzzer/FuzzerDriver.cpp:286:6
+    #10 0x4d4733 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/libfuzzer/FuzzerDriver.cpp:717:9
+    #11 0x4c8487 in main /src/libfuzzer/FuzzerMain.cpp:19:10
+    #12 0x7fc527f4b82f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2082f)
+    #13 0x41efb8 in _start (/out/decoder_fuzzer+0x41efb8)
+
+DEDUP_TOKEN: WelsEnc::InitDqLayers(WelsEnc::TagWelsEncCtx**, WelsEnc::TagExistingParasetList*)--WelsEnc::RequestMemorySvc(WelsEnc::TagWelsEncCtx**, WelsEnc::TagExistingParasetList*)--WelsEnc::WelsInitEncoderExt(WelsEnc::TagWelsEncCtx**, WelsEnc::TagWelsSvcCodingParam*, TagLogContext*, WelsEnc::TagExistingParasetList*)
+0x6130000001a3 is located 0 bytes to the right of 355-byte region [0x613000000040,0x6130000001a3)
+allocated by thread T0 here:
+    #0 0x49706d in malloc /src/llvm/projects/compiler-rt/lib/asan/asan_malloc_linux.cc:145:3
+    #1 0x56ea13 in WelsCommon::WelsMalloc(unsigned int, char const*, unsigned int) /src/openh264/codec/common/src/memory_align.cpp:72:30
+    #2 0x56ec04 in WelsCommon::CMemoryAlign::WelsMalloc(unsigned int, char const*) /src/openh264/codec/common/src/memory_align.cpp:129:20
+    #3 0x56eb6a in WelsCommon::CMemoryAlign::WelsMallocz(unsigned int, char const*) /src/openh264/codec/common/src/memory_align.cpp:118:20
+    #4 0x57b2ac in WelsEnc::InitDqLayers(WelsEnc::TagWelsEncCtx**, WelsEnc::TagExistingParasetList*) /src/openh264/codec/encoder/core/src/encoder_ext.cpp:1051:32
+    #5 0x57a53a in WelsEnc::RequestMemorySvc(WelsEnc::TagWelsEncCtx**, WelsEnc::TagExistingParasetList*) /src/openh264/codec/encoder/core/src/encoder_ext.cpp:1757:13
+    #6 0x580781 in WelsEnc::WelsInitEncoderExt(WelsEnc::TagWelsEncCtx**, WelsEnc::TagWelsSvcCodingParam*, TagLogContext*, WelsEnc::TagExistingParasetList*) /src/openh264/codec/encoder/core/src/encoder_ext.cpp:2343:10
+    #7 0x55bbd2 in WelsEnc::CWelsH264SVCEncoder::InitializeInternal(WelsEnc::TagWelsSvcCodingParam*) /src/openh264/codec/encoder/plus/src/welsEncoderExt.cpp:335:7
+    #8 0x55c3a4 in WelsEnc::CWelsH264SVCEncoder::InitializeExt(TagEncParamExt const*) /src/openh264/codec/encoder/plus/src/welsEncoderExt.cpp:234:10
+    #9 0x557735 in ConfigureEncoder(ISVCEncoder*, int) /src/decoder_fuzzer.cpp:30:19
+    #10 0x556e3c in ExerciseSameResolutionShrink(unsigned char const*, unsigned long) /src/decoder_fuzzer.cpp:113:9
+    #11 0x55608b in LLVMFuzzerTestOn
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"unrelated","confidence":0.98,"reason":"The overflow occurs in encoder layer initialization during ConfigureEncoder, before the decoder processes a frame. Bug A is a use-after-free in the decoder’s picture-queue shrink path; none of its stack functions or reference-ownership data flow are involved."}
+
+---- parsed ----
+{
+ "relation": "unrelated",
+ "confidence": 0.98,
+ "reason": "The overflow occurs in encoder layer initialization during ConfigureEncoder, before the decoder processes a frame. Bug A is a use-after-free in the decoder\u2019s picture-queue shrink path; none of its stack functions or reference-ownership data flow are involved.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@WelsEnc::InitDqLayers(WelsEnc::TagWelsEncCtx**,",
+ "harness": "vp_harness_23",
+ "how": "found by fuzzing, 6s into a 90s fork-mode screen run"
+}

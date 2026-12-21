@@ -1,0 +1,323 @@
+## Bug A
+
+Project: quickjs  (original fuzz target fuzz_eval)
+
+A's crash type: heap-use-after-free
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 list_del  /src/quickjs/./list.h:75
+  #1 gc_decref  /src/quickjs/quickjs.c:6073
+  #2 JS_RunGCInternal  /src/quickjs/quickjs.c:6184
+  #3 JS_FreeRuntime  /src/quickjs/quickjs.c:1876
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: heap-use-after-free on address 0x50f000c3dba8 at pc 0x56286d520e89 bp 0x7ff101959370 sp 0x7ff101959368
+WRITE of size 8 at 0x50f000c3dba8 thread T0
+SCARINESS: 52 (8-byte-write-heap-use-after-free)
+    #0 0x56286d520e88 in list_del /src/quickjs/./list.h:75:16
+    #1 0x56286d520e88 in gc_decref /src/quickjs/quickjs.c:6073:13
+    #2 0x56286d520e88 in JS_RunGCInternal /src/quickjs/quickjs.c:6184:5
+    #3 0x56286d520e88 in JS_FreeRuntime /src/quickjs/quickjs.c:1876:5
+    #4 0x56286d51bafd in LLVMFuzzerTestOneInput /src/quickjs/fuzz/fuzz_eval.c:47:5
+    #5 0x56286d3d04f0 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #6 0x56286d3bb765 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #7 0x56286d3c11ff in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #8 0x56286d3ec4a2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #9 0x7f779dd96082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58)
+    #10 0x56286d3b394d in _start (/out/fuzz_eval+0x10894d)
+
+DEDUP_TOKEN: list_del--gc_decref--JS_RunGCInternal
+0x50f000c3dba8 is located 8 bytes inside of 168-byte region [0x50f000c3dba0,0x50f000c3dc48)
+freed by thread T0 here:
+    #0 0x56286d4dc026 in free /src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:52:3
+    #1 0x56286d5fbb39 in js_free_rt /src/quickjs/quickjs.c:1302:5
+    #2 0x56286d5fbb39 in js_free /src/quickjs/quickjs.c:1350:5
+    #3 0x56286d5fbb39 in async_func_init /src/quickjs/quickjs.c:18904:9
+    #4 0x56286d51f9d0 in js_generator_function_call /src/quickjs/quickjs.c:19156:21
+    #5 0x56286d55f1c1 in JS_CallInternal /src/quickjs/quickjs.c:16205:16
+    #6 0x56286d56c639 in JS_CallInternal /src/quickjs/quickjs.c:16616:27
+    #7 0x56286d58d3ad in JS_CallFree /src/quickjs/quickjs.c:18712:19
+    #8 0x56286d58d3ad in JS_EvalFunctionInternal /src/quickjs/quickjs.c:34559:19
+    #9 0x56286d5ab20c in __JS_EvalInternal /src/quickjs/quickjs.c:34692:19
+    #10 0x56286d58e662 in JS_EvalInternal /src/quickjs/quickjs.c:34718:11
+    #11 0x56286d58e662 in JS_EvalThis /src/quickjs/quickjs.c:34752:11
+    #12 0x56286d58e8af in JS_Eval /src/quickjs/quickjs.c:34760:12
+    #13 0x56286d51ba
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The async/generator initialization and cleanup path assumes that memory it frees is no longer reachable through GC bookkeeping. The PoC leaves a dangling GC-list link or neighbor reference, so runtime teardown treats freed storage as a live list node.
+  H1: async_func_free — Its ordinary refcount-zero path calls list_del on the async state's GC header, assuming the state and both neighboring links remain live after initialization or earlier cleanup.
+  H2: close_lexical_var — It walks live variable-reference links and can call async_func_free during that walk, assuming closing a captured variable cannot leave a freed async state or stale saved list successor.
+  H3: async_func_free — The cycle-removal branch skips the ordinary unlink-and-free path, assuming cycle collection retains exclusive ownership of the header until it has finished traversing its lists.
+  H4: JS_ExecutePendingJob — It unlinks a queued job and then uses its context and arguments across callback execution and value cleanup, assuming those references remain live despite async initialization or cleanup.
+  H5: js_typed_array_finalizer — Checking ta->link.next for non-NULL does not establish that the node and its neighbors are still allocated when list_del runs during arbitrary-order finalization.
+  H6: js_finrec_unregister — It frees an entry's held value before unlinking the entry, assuming that value cleanup cannot re-enter finalization or otherwise invalidate the entry and its list neighbors.
+  H7: js_free_message — Worker-message destruction assumes no queue or recipient retains the message or its shared-buffer references; a stale owner would reproduce the free-while-still-reachable lifetime error.
+  H8: js_agent_free — After joining an agent it frees a broadcast value and deletes the agent's list node, assuming that value cleanup and agent shutdown cannot invalidate the node or its neighbors first.
+  H9: js_agent_getReport — It assumes a report removed from report_list still points to allocated report and string storage; concurrent report production or cleanup could violate that ownership assumption.
+
+## Harness (vp_harness_11)
+
+```c
+#include "quickjs.h"
+#include "quickjs-libc.h"
+#include "fuzz/fuzz_common.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <stdlib.h>
+#include <unistd.h>
+
+static char worker_path[] = "/tmp/quickjs-fuzz-worker-XXXXXX";
+static int worker_module_ready;
+static int worker_module_attempted;
+
+static const char worker_source[] =
+    "import * as os from 'os';\n"
+    "const parent = os.Worker.parent;\n"
+    "parent.onmessage = function (event) {\n"
+    "  const message = event.data;\n"
+    "  const shared = message && message.shared;\n"
+    "  if (shared) {\n"
+    "    const bytes = new Uint8Array(shared);\n"
+    "    if (bytes.length) bytes[0] ^= 1;\n"
+    "  }\n"
+    "  if (message && (message.flags & 1))\n"
+    "    parent.postMessage({ shared: shared });\n"
+    "  parent.onmessage = null;\n"
+    "};\n";
+
+static JSContext *new_worker_context(JSRuntime *rt)
+{
+    JSContext *ctx = JS_NewContext(rt);
+    if (!ctx)
+        return NULL;
+
+    JS_SetModuleLoaderFunc(rt, NULL, js_module_loader, NULL);
+    js_init_module_std(ctx, "std");
+    js_init_module_os(ctx, "os");
+    return ctx;
+}
+
+static void remove_worker_module(void)
+{
+    if (worker_module_ready)
+        unlink(worker_path);
+}
+
+static int prepare_worker_module(void)
+{
+    int fd;
+    size_t written = 0;
+    const size_t length = sizeof(worker_source) - 1;
+
+    if (worker_module_attempted)
+        return worker_module_ready;
+    worker_module_attempted = 1;
+
+    fd = mkstemp(worker_path);
+    if (fd < 0)
+        return 0;
+
+    while (written < length) {
+        ssize_t n = write(fd, worker_source + written, length - written);
+        if (n <= 0)
+            break;
+        written += (size_t)n;
+    }
+    close(fd);
+
+    if (written != length) {
+        unlink(worker_path);
+        return 0;
+    }
+
+    worker_module_ready = 1;
+    atexit(remove_worker_module);
+    return 1;
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    static int worker_callback_registered;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue val;
+    uint8_t *source;
+    int worker_started = 0;
+
+    if (size == 0 || size == (size_t)-1)
+        return 0;
+
+    if (!worker_callback_registered) {
+        js_std_set_worker_new_context_func(new_worker_context);
+        worker_callback_registered = 1;
+    }
+
+    rt = JS_NewRuntime();
+    if (!rt)
+        return 0;
+    ctx = JS_NewContext(rt);
+    if (!ctx) {
+        JS_FreeRuntime(rt);
+        return 0;
+    }
+    test_one_input_init(rt, ctx);
+
+    source = malloc(size + 1);
+    if (!source) {
+        js_std_free_handlers(rt);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return 0;
+    }
+    memcpy(source, data, size);
+    source[size] = 0;
+
+    /*
+     * Date.now() and other inputs whose first byte is even do not start a
+     * thread. For worker inputs, retain the unmodified source for the
+     * anchored evaluation below. These bytes independently control the SAB
+     * length, whether the worker replies, and whether a second message is
+     * left for worker-port cleanup.
+     */
+    if ((data[0] & 1) && prepare_worker_module()) {
+        char scaffold[1024];
+        int n;
+
+        JS_SetModuleLoaderFunc(rt, NULL, js_module_loader, NULL);
+        js_init_module_os(ctx, "os");
+
+        n = snprintf(
+            scaffold, sizeof(scaffold),
+            "import * as os from 'os';\n"
+            "const w = new os.Worker(\"%s\");\n"
+            "globalThis.__fuzzWorker = w;\n"
+            "w.onmessage = function (e) {\n"
+            "  const shared = e.data && e.data.shared;\n"
+            "  if (shared && shared.byteLength)\n"
+            "    new Uint8Array(shared)[0] ^= 1;\n"
+            "};\n"
+            "const shared = new SharedArrayBuffer(%u);\n"
+            "w.postMessage({ shared: shared, flags: %u });\n"
+            "%s",
+            worker_path,
+            (unsigned)data[0],
+            (unsigned)(size > 1 ? data[1] : 0),
+            size > 2 && data[2]
+                ? "w.postMessage({ shared: shared, flags: 0 });\n"
+                : "");
+
+        if (n > 0 && (size_t)n < sizeof(scaffold)) {
+            JSValue setup = JS_Eval(ctx, scaffold, (size_t)n,
+                                    "<worker-scaffold>",
+                                    JS_EVAL_TYPE_MODULE);
+            if (JS_IsException(setup)) {
+                JSValue exception = JS_GetException(ctx);
+                JS_FreeValue(ctx, exception);
+            } else {
+                worker_started = 1;
+            }
+            JS_FreeValue(ctx, setup);
+        }
+    }
+
+    reset_nbinterrupts();
+    val = JS_Eval(ctx, (const char *)source, size, "<none>",
+                  JS_EVAL_TYPE_GLOBAL);
+    free(source);
+
+    if (!JS_IsException(val)) {
+        if (!worker_started)
+            js_std_loop(ctx);
+        JS_FreeValue(ctx, val);
+    }
+
+    js_std_free_handlers(rt);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing within 120s, seeded with A's proof of concept)
+
+Signature: AddressSanitizer:ABRT@raise
+Stack (project frames, innermost first):
+  __assert_fail
+  JS_FreeRuntime  /src/quickjs/quickjs.c:1917
+
+Sanitizer report:
+```
+==531==ERROR: AddressSanitizer: ABRT on unknown address 0x000000000213 (pc 0x7faedee1500b bp 0x7faedef8a588 sp 0x7f37d221be10 T0)
+SCARINESS: 10 (signal)
+    #0 0x7faedee1500b in raise (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58)
+    #1 0x7faededf4858 in abort (/lib/x86_64-linux-gnu/libc.so.6+0x22858) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58)
+    #2 0x7faededf4728  (/lib/x86_64-linux-gnu/libc.so.6+0x22728) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58)
+    #3 0x7faedee05fd5 in __assert_fail (/lib/x86_64-linux-gnu/libc.so.6+0x33fd5) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58)
+    #4 0x55d78a5044e3 in JS_FreeRuntime /src/quickjs/quickjs.c:1917:5
+    #5 0x55d78a4feffe in LLVMFuzzerTestOneInput /src/quickjs/./quickjs.h
+    #6 0x55d78a3b3500 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #7 0x55d78a3b2d25 in fuzzer::Fuzzer::RunOne(unsigned char const*, unsigned long, bool, fuzzer::InputInfo*, bool, bool*) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:516:7
+    #8 0x55d78a3b4cb2 in fuzzer::Fuzzer::ReadAndExecuteSeedCorpora(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile>>&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:829:7
+    #9 0x55d78a3b4fa2 in fuzzer::Fuzzer::Loop(std::__Fuzzer::vector<fuzzer::SizedFile, std::__Fuzzer::allocator<fuzzer::SizedFile>>&) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:867:3
+    #10 0x55d78a3a40db in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:914:6
+    #11 0x55d78a3cf4b2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10
+    #12 0x7faededf6082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58)
+    #13 0x55d78a39695d in _start (/out/fuzz_eval+0x10895d)
+
+DEDUP_TOKEN: raise--abort--
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x4300b) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58) in raise
+==531==ABORTING
+MS: 0 ; base unit: 0000000000000000000000000000000000000000
+0x63,0x6f,0x6e,0x73,0x6f,0x6c,0x65,0x2e,0x6c,0x6f,0x67,0x28,0x22,0x48,0x65,0x6c,0x6c,0x6f,0x20,0x57,0x6f,0x72,0x6c,0x64,0x22,0x29,0x3b,0xa,
+console.log(\"Hello World\");\012
+artifact_prefix='/tmp/vp-art-rqtmdviu/'; Test unit written to /tmp/vp-art-rqtmdviu/crash-02b6e238cf69ad21c2a438cc8732c1967a708eb2
+Base64: Y29uc29sZS5sb2coIkhlbGxvIFdvcmxkIik7Cg==
+COVERAGE:
+COVERED_FUNC: hits: 1 edges: 5/33 LLVMFuzzerTestOneInput /src/quickjs/fuzz/fuzz_eval.c:81
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:89
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:89
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:92
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:98
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:101
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:108
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:55
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:59
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:62
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:64
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:66
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:0
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:0
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:71
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:75
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:124
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:146
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:146
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:147
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:147
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:151
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:151
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:155
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:156
+  UNCOVERED_PC: /src/quickjs/fuzz/fuzz_eval.c:170
+  UNCOVE
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"harness_fault","confidence":0.94,"reason":"The input’s first byte is odd, so the harness starts a worker and posts messages, then deliberately skips js_std_loop before freeing the context and runtime. The resulting teardown assertion is consistent with outstanding worker work, not A’s use-after-free in GC list unlinking."}
+
+---- parsed ----
+{
+ "relation": "harness_fault",
+ "confidence": 0.94,
+ "reason": "The input\u2019s first byte is odd, so the harness starts a worker and posts messages, then deliberately skips js_std_loop before freeing the context and runtime. The resulting teardown assertion is consistent with outstanding worker work, not A\u2019s use-after-free in GC list unlinking.",
+ "signature": "AddressSanitizer:ABRT@raise",
+ "harness": "vp_harness_11",
+ "how": "found by fuzzing within 120s, seeded with A's proof of concept"
+}

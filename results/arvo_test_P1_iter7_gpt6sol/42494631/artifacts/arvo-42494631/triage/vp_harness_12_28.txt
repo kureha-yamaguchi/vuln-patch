@@ -1,0 +1,203 @@
+## Bug A
+
+Project: pcl  (original fuzz target ply_reader_fuzzer)
+
+A's crash type: heap-buffer-overflow
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 pcl::PLYReader::amendProperty  /src/pcl/io/src/ply_io.cpp:126
+  #1 std::__1::function<void  /usr/local/bin/../include/c++/v1/__functional_base:317
+  #2 pcl::PLYReader::parse  /src/pcl/io/src/ply_io.cpp:557
+  #3 decltype  /usr/local/bin/../include/c++/v1/type_traits:3679
+  #4 std::__1::__function::__alloc_func<pcl::PLYReader::parse  /usr/local/bin/../include/c++/v1/functional:1558
+  #5 std::__1::__function::__func<pcl::PLYReader::parse  /usr/local/bin/../include/c++/v1/functional:1732
+  #6 std::__1::__function::__value_func<std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:1885
+  #7 std::__1::function<std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:2560
+  #8 void pcl::io::ply::ply_parser::parse_scalar_property_definition<unsigned char>  /src/pcl/io/include/pcl/io/ply/ply_parser.h:488
+  #9 pcl::io::ply::ply_parser::parse  /src/pcl/io/src/ply/ply_parser.cpp:232
+  #10 pcl::PLYReader::readHeader  /src/pcl/io/src/ply_io.cpp:572
+  #11 pcl::PLYReader::read  /src/pcl/io/include/pcl/io/ply_io.h:188
+
+A's sanitizer report (excerpt):
+==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6120000004b4 at pc 0x00000055f248 bp 0x7f3b8cc98a10 sp 0x7f3b8cc98a08
+READ of size 1 at 0x6120000004b4 thread T0
+SCARINESS: 22 (1-byte-read-heap-buffer-overflow-far-from-bounds)
+    #0 0x55f247 in pcl::PLYReader::amendProperty(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, unsigned char) /src/pcl/io/src/ply_io.cpp:126:51
+    #1 0x561636 in std::__1::function<void (unsigned char)> pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) /src/pcl/io/src/ply_io.cpp:209:9
+    #2 0x5b6aaf in pcl::PLYReader::parse(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_43::operator()(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) const /src/pcl/io/src/ply_io.cpp:537:178
+    #3 0x5b6aaf in decltype(std::__1::forward<pcl::PLYReader::parse(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_43&>(fp)(std::__1::forward<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&>(fp0), std::__1::forward<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&>(fp0))) std::__1::__invoke<pcl::PLYReader::parse(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_43&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&>(pcl::PLYReader::parse(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_43&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&) /usr/local/bin/../include/c++/v1/type_traits:3679:1
+    #4 0x5b6aaf in std::__1::function<void (unsigned char)> std::__1::__invoke_void_return_wrapper<std::__1::function<void (unsigned char)
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): PLYReader::amendProperty assumes a previously created point field with old_name exists. A PLY header can cause the property-definition callback to request an amendment before that field has been created; the reverse search then reaches rend(), but the code dereferences it after an assertion that may be disabled.
+  H1: pcl::io::ply::ply_parser::parse_scalar_property_definition<unsigned char> — This dispatch site invokes the reader's property-definition callback without checking whether a field that the callback will amend already exists. The equivalent dependency can be violated in an ASCII
+  H2: pcl::io::ply::ply_parser::parse — The header parser can dispatch a dependent property definition without establishing that the reader callback's prerequisite field was defined. Its binary-big-endian format path should be checked separ
+  H3: pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char> — A different unsigned-char property name or ordering may make this callback request the same kind of field amendment without first creating the field it names.
+  H4: pcl::PLYReader::read — Full-cloud reading is a separate public entry point to the property callbacks. It must not rely on readHeader or a prior parse having supplied the field that an amendment expects.
+
+## Harness (vp_harness_12)
+
+```c
+#include <pcl/io/ply_io.h>
+#include <pcl/conversions.h>
+#include <pcl/PolygonMesh.h>
+#include <pcl/PCLPointCloud2.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+
+#include <pcl/io/ascii_io.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <unistd.h>
+
+namespace {
+
+bool write_file(const char* filename, const uint8_t* bytes, size_t size) {
+  FILE* fp = std::fopen(filename, "wb");
+  if (!fp)
+    return false;
+  const bool written = std::fwrite(bytes, 1, size, fp) == size;
+  const bool closed = std::fclose(fp) == 0;
+  return written && closed;
+}
+
+bool write_file(const char* filename, const std::string& text) {
+  return write_file(filename,
+                    reinterpret_cast<const uint8_t*>(text.data()),
+                    text.size());
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  if (size < 8 || size > 65536)
+    return 0;
+
+  char filename[256];
+  std::snprintf(filename, sizeof(filename), "/tmp/libfuzzer.%d",
+                static_cast<int>(getpid()));
+
+  // Exercise the separate public ASCII reader with complete numeric rows
+  // derived from this input before entering the PLY reader.
+  std::string coordinates;
+  for (size_t row = 0; row < 2; ++row) {
+    for (size_t column = 0; column < 3; ++column) {
+      if (column)
+        coordinates += ' ';
+      coordinates += std::to_string(data[row * 3 + column]);
+    }
+    coordinates += '\n';
+  }
+
+  if (!write_file(filename, coordinates))
+    return 0;
+  {
+    pcl::ASCIIReader ascii_reader;
+    pcl::PCLPointCloud2 ascii_cloud;
+    Eigen::Vector4f origin = Eigen::Vector4f::Zero();
+    Eigen::Quaternionf orientation = Eigen::Quaternionf::Identity();
+    int file_version = 0;
+    ascii_reader.read(filename, ascii_cloud, origin, orientation,
+                      file_version, 0);
+  }
+
+  // Keep the PLY syntax valid while allowing the input to choose color-field
+  // names and declaration order. A dependent color field can appear first.
+  static const char* const names[] = {
+      "green", "blue", "alpha", "red",
+      "diffuse_green", "diffuse_blue", "diffuse_alpha", "diffuse_red",
+      "r", "g", "b", "a", "x", "y", "z", "rgb"
+  };
+
+  const size_t property_count = 1 + (data[5] & 3);
+  const size_t vertex_count = 1 + (data[4] & 1);
+  std::string ply = "ply\nformat ascii 1.0\n";
+  ply += "element vertex " + std::to_string(vertex_count) + "\n";
+  for (size_t column = 0; column < property_count; ++column) {
+    ply += "property uchar ";
+    ply += names[data[column] & 15];
+    ply += '\n';
+  }
+  ply += "end_header\n";
+
+  for (size_t row = 0; row < vertex_count; ++row) {
+    for (size_t column = 0; column < property_count; ++column) {
+      if (column)
+        ply += ' ';
+      ply += std::to_string(data[(6 + row * property_count + column) % size]);
+    }
+    ply += '\n';
+  }
+
+  if (!write_file(filename, ply)) {
+    unlink(filename);
+    return 0;
+  }
+  {
+    pcl::PCLPointCloud2 cloud;
+    pcl::PLYReader reader;
+    reader.read(filename, cloud);
+  }
+
+  // Preserve the reference harness's unchanged bytes-to-file-to-read mapping
+  // for the recorded PoC and its mutations.
+  if (write_file(filename, data, size)) {
+    pcl::PCLPointCloud2 cloud;
+    pcl::PLYReader reader;
+    reader.read(filename, cloud);
+  }
+
+  unlink(filename);
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 25s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:heap-buffer-overflow@void
+Stack (project frames, innermost first):
+  void pcl::PLYReader::vertexScalarPropertyCallback<unsigned char>  /src/pcl/io/src/ply_io.cpp:277
+  std::__1::function<void  /src/pcl/io/src/ply_io.cpp:218
+  decltype  /usr/local/bin/../include/c++/v1/type_traits:3679
+  void std::__1::__invoke_void_return_wrapper<void>::__call<std::__1::function<void  /usr/local/bin/../include/c++/v1/__functional_base:348
+  std::__1::__function::__alloc_func<std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:1558
+  std::__1::__function::__func<std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:1732
+  std::__1::__function::__value_func<void  /usr/local/bin/../include/c++/v1/functional:1885
+  std::__1::function<void  /usr/local/bin/../include/c++/v1/functional:2560
+  bool pcl::io::ply::ply_parser::parse_scalar_property<unsigned char>  /src/pcl/io/include/pcl/io/ply/ply_parser.h:566
+  pcl::io::ply::ply_parser::parse  /src/pcl/io/src/ply/ply_parser.cpp:470
+  pcl::PLYReader::parse  /src/pcl/io/src/ply_io.cpp:557
+  pcl::PLYReader::readHeader  /src/pcl/io/src/ply_io.cpp:572
+
+Sanitizer report:
+```
+==11034==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000000d4 at pc 0x0000005ae401 bp 0x7fc7836adaa0 sp 0x7fc7836ada98
+WRITE of size 1 at 0x6020000000d4 thread T0
+SCARINESS: 31 (1-byte-write-heap-buffer-overflow)
+    #0 0x5ae400 in void pcl::PLYReader::vertexScalarPropertyCallback<unsigned char>(unsigned char) /src/pcl/io/src/ply_io.cpp:277:5
+    #1 0x5ae400 in std::__1::function<void (unsigned char)> pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_30::operator()(unsigned char) const /src/pcl/io/src/ply_io.cpp:218:52
+    #2 0x5ae400 in decltype(std::__1::forward<unsigned char>(fp)(std::__1::forward<std::__1::function<void (unsigned char)> pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_30&>(fp0)...)) std::__1::__invoke<std::__1::function<void (unsigned char)> pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_30&, unsigned char>(unsigned char&&, std::__1::function<void (unsigned char)> pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_30&...) /usr/local/bin/../include/c++/v1/type_traits:3679:1
+    #3 0x5ae400 in void std::__1::__invoke_void_return_wrapper<void>::__call<std::__1::function<void (unsigned char)> pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_30&, unsigned char>(unsigned char&&...) /usr/local/bin/../include/c++/v1/__functional_base:348:9
+    #4 0x5ae400 in std::__1::__function::__alloc_func<std::__1::function<void (unsigned char)> pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_30, std::__1::allocator<std::__1::function<void (unsigned char)> pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_30>, void (unsigned char)>::operator()(unsigned char&&) /usr/local/bin/../include/c++/v1/functional:1558:16
+    #5 0x5ae400 in std::__1::__function::__func<std::__1::function<void (unsigned char)> pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_30, std::__1::allocator<std::__1::function<void (unsigned char)> pcl::PLYReader::scalarPropertyDefinitionCallback<unsigned char>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char> > const&)::$_30>, void (unsigned char)>::operator()(unsigned char&&) /usr/local/bin/../include/c++/v1/functional:1732:12
+    #6 0x64a9a7 in std::__1::__function::__value_func<void (unsigned char)>::operator()(unsigned char&&) const /usr/local/bin/../
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"sibling_in_region","confidence":0.88,"reason":"The overflow occurs while PLYReader writes a vertex property value through a callback created by the same scalar-property-definition path as A. Unlike A’s header-time dereference of a missing field in amendProperty, this is a write past the point-data buffer during value parsing, so it appears to be a distinct defect in the same region."}
+
+---- parsed ----
+{
+ "relation": "sibling_in_region",
+ "confidence": 0.88,
+ "reason": "The overflow occurs while PLYReader writes a vertex property value through a callback created by the same scalar-property-definition path as A. Unlike A\u2019s header-time dereference of a missing field in amendProperty, this is a write past the point-data buffer during value parsing, so it appears to be a distinct defect in the same region.",
+ "signature": "AddressSanitizer:heap-buffer-overflow@void",
+ "harness": "vp_harness_12",
+ "how": "found by fuzzing, 25s into a 90s fork-mode screen run"
+}

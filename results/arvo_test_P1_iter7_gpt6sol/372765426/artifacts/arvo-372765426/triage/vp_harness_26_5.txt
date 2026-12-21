@@ -1,0 +1,225 @@
+## Bug A
+
+Project: poco  (original fuzz target http_message_fuzzer)
+
+A's crash type: SEGV
+
+A's crash stack on the unpatched build (project frames, innermost first):
+  #0 Poco::UTF16Encoding::queryConvert  /src/poco/Foundation/src/UTF16Encoding.cpp:202
+  #1 Poco::TextConverter::convert  /src/poco/Foundation/src/TextConverter.cpp:124
+  #2 Poco::Net::NTLMCredentials::parseChallengeMessage  /src/poco/Net/src/NTLMCredentials.cpp:249
+  #3 Poco::Net::HTTPNTLMCredentials::createNTLMMessage  /src/poco/Net/src/HTTPNTLMCredentials.cpp:154
+  #4 Poco::Net::HTTPNTLMCredentials::authenticate  /src/poco/Net/src/HTTPNTLMCredentials.cpp:92
+  #5 Poco::Net::HTTPCredentials::authenticate  /src/poco/Net/src/HTTPCredentials.cpp:104
+  #6 void catchExceptions<LLVMFuzzerTestOneInput::$_2>  /src/http_message_fuzzer.cc:30
+
+A's sanitizer report (excerpt):
+==14==ERROR: AddressSanitizer: SEGV on unknown address 0x50310000060f (pc 0x563d1bbb111d bp 0x7f1460376090 sp 0x7f1460376060 T0)
+==14==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x563d1bbb111d in Poco::UTF16Encoding::queryConvert(unsigned char const*, int) const /src/poco/Foundation/src/UTF16Encoding.cpp:202:10
+    #1 0x563d1bb8d9e8 in Poco::TextConverter::convert(void const*, int, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>&, int (*)(int)) /src/poco/Foundation/src/TextConverter.cpp:84:20
+    #2 0x563d1bb8d9e8 in Poco::TextConverter::convert(void const*, int, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>&) /src/poco/Foundation/src/TextConverter.cpp:124:9
+    #3 0x563d1ba7a624 in Poco::Net::NTLMCredentials::parseChallengeMessage(unsigned char const*, unsigned long, Poco::Net::NTLMCredentials::ChallengeMessage&) /src/poco/Net/src/NTLMCredentials.cpp:249:14
+    #4 0x563d1ba4fc19 in Poco::Net::HTTPNTLMCredentials::createNTLMMessage(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) /src/poco/Net/src/HTTPNTLMCredentials.cpp:154:8
+    #5 0x563d1ba4ef86 in Poco::Net::HTTPNTLMCredentials::authenticate(Poco::Net::HTTPRequest&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) /src/poco/Net/src/HTTPNTLMCredentials.cpp:92:28
+    #6 0x563d1ba34aac in Poco::Net::HTTPCredentials::authenticate(Poco::Net::HTTPRequest&, Poco::Net::HTTPResponse const&) /src/poco/Net/src/HTTPCredentials.cpp:104:10
+    #7 0x563d1ba1f8da in LLVMFuzzerTestOneInput::$_2::operator()() const /src/http_message_fuzzer.cc:64:11
+    #8 0x563d1ba1f8da in void catchExceptions<LLVMFuzzerTestOneInput::$_2>(LLVMFuzzerTestOneInput::$_2 const&) /src/http_message_fuzzer.cc:30:5
+    #9 0x563d1ba1f8da in LLVMFuzzerTestOneInput /src/http_message_fuzzer.cc:55:3
+    #10 0x563d1b8d1be0 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13
+    #11 0x563d1b8bc374 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6
+    #12 0x563d1b8c1e0a in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9
+    #13 0x563d1b8ee202 in main /src/llvm-project/compiler-rt/lib/fuzzer/Fuzz
+... [truncated]
+
+Root-cause statement written by the harness author (a hypothesis, not ground truth): The NTLM challenge parser assumes that adding a buffer descriptor's offset and length cannot overflow before it compares the result with the decoded message size. A descriptor whose 32-bit offset wraps on addition can pass that check even though its target bytes lie outside the message, and the parser passes the resulting pointer to the UTF-16 converter.
+  H1: Poco::Net::NTLMCredentials::parseChallengeMessage — The separate target-info descriptor uses the same unchecked offset-plus-length comparison before its bytes are assigned to message.targetInfo.
+  H2: Poco::Net::SMTPClientSession::loginUsingNTLM — This other caller of parseChallengeMessage can deliver the same unchecked NTLM descriptor to the UTF-16 converter without passing through HTTP authentication.
+  H3: Poco::Net::HTTPNTLMCredentials::authenticate — The direct NTLM authentication entry point accepts challenge parameters without HTTPCredentials selecting a WWW-Authenticate header; it still reaches the parser's unchecked target descriptor.
+  H4: Poco::Net::HTTPNTLMCredentials::authenticate — Its HTTPResponse overload parses authentication parameters through a different public entry point before forwarding the challenge to the same vulnerable parser.
+  H5: Poco::SevenZip::ArchiveImpl::loadEntries — This independent UTF-16 conversion path also derives a pointer and byte count from a trusted name length without first establishing that the resulting span is valid: it decrements the reported length 
+
+## Harness (vp_harness_26)
+
+```c
+#include "Poco/MemoryStream.h"
+#include "Poco/Net/EscapeHTMLStream.h"
+#include "Poco/Net/HTMLForm.h"
+#include "Poco/Net/HTTPCredentials.h"
+#include "Poco/Net/HTTPRequest.h"
+#include "Poco/Net/HTTPResponse.h"
+#include "Poco/Net/OAuth10Credentials.h"
+#include "Poco/Net/OAuth20Credentials.h"
+#include "Poco/NullStream.h"
+
+#include "Poco/Net/HTTPNTLMCredentials.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <string>
+
+namespace {
+
+template <class F>
+void catchExceptions(const F& func) {
+  try {
+    func();
+  } catch (const std::exception&) {
+  }
+}
+
+uint16_t read16(const uint8_t* p) {
+  return static_cast<uint16_t>(p[0]) |
+         static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t read32(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) |
+         (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+
+void put16(std::string& s, size_t pos, uint16_t value) {
+  s[pos] = static_cast<char>(value);
+  s[pos + 1] = static_cast<char>(value >> 8);
+}
+
+void put32(std::string& s, size_t pos, uint32_t value) {
+  for (unsigned i = 0; i < 4; ++i)
+    s[pos + i] = static_cast<char>(value >> (8 * i));
+}
+
+// Serialization for the synthetic HTTP challenge; the original input is
+// separately passed unchanged to HTTPResponse::read.
+std::string base64(const std::string& bytes) {
+  static const char alphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string result;
+  result.reserve(((bytes.size() + 2) / 3) * 4);
+  for (size_t i = 0; i < bytes.size(); i += 3) {
+    const unsigned a = static_cast<unsigned char>(bytes[i]);
+    const unsigned b = i + 1 < bytes.size()
+                           ? static_cast<unsigned char>(bytes[i + 1])
+                           : 0;
+    const unsigned c = i + 2 < bytes.size()
+                           ? static_cast<unsigned char>(bytes[i + 2])
+                           : 0;
+    result += alphabet[a >> 2];
+    result += alphabet[((a & 3) << 4) | (b >> 4)];
+    result += i + 1 < bytes.size() ? alphabet[((b & 15) << 2) | (c >> 6)]
+                                   : '=';
+    result += i + 2 < bytes.size() ? alphabet[c & 63] : '=';
+  }
+  return result;
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  if (size < 15 || size > 4096) return 0;
+
+  Poco::Net::HTTPNTLMCredentials creds;
+  creds.setUsername(
+      std::string(reinterpret_cast<const char*>(data), size) + "\\user");
+  creds.setPassword("password");
+
+  Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_GET, "/");
+
+  // Exercise the negotiate-message formatter with a fuzzed domain before
+  // either challenge can reproduce the known conversion crash.
+  catchExceptions([&] { creds.authenticate(request, std::string()); });
+
+  // Independently construct a Type 2 challenge. Both descriptor offsets and
+  // lengths retain their full wire ranges, including overflowing sums.
+  std::string challenge(48, '\0');
+  challenge.replace(0, 8, "NTLMSSP\0", 8);
+  put32(challenge, 8, 2);
+  put16(challenge, 12, read16(data + 4));
+  put16(challenge, 14, read16(data + 6));
+  put32(challenge, 16, read32(data));
+  put32(challenge, 20, 0x00880004u | (data[14] & 1u));
+  put16(challenge, 40, read16(data + 8));
+  put16(challenge, 42, read16(data + 8));
+  put32(challenge, 44, read32(data + 10));
+  challenge.append(reinterpret_cast<const char*>(data + 15), size - 15);
+
+  catchExceptions([&] {
+    Poco::Net::HTTPResponse synthetic;
+    synthetic.set("WWW-Authenticate", "NTLM " + base64(challenge));
+    Poco::Net::HTTPRequest syntheticRequest(Poco::Net::HTTPRequest::HTTP_GET,
+                                             "/");
+    creds.authenticate(syntheticRequest, synthetic);
+  });
+
+  // Preserve the reference target's bytes-to-response mapping for the PoC.
+  catchExceptions([&] {
+    Poco::MemoryInputStream stream(reinterpret_cast<const char*>(data), size);
+    Poco::Net::HTTPResponse response;
+    response.read(stream);
+
+    Poco::Net::HTTPRequest originalRequest(Poco::Net::HTTPRequest::HTTP_GET,
+                                            "/");
+    originalRequest.setHost(response.get(Poco::Net::HTTPRequest::HOST));
+    creds.authenticate(originalRequest, response);
+  });
+
+  return 0;
+}
+```
+
+## Crash on the unpatched build (found by fuzzing, 5s into a 90s fork-mode screen run)
+
+Signature: AddressSanitizer:SEGV@__sanitizer_internal_memmove
+Stack (project frames, innermost first):
+  internal_memmove  /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_libc.h:48
+  unsigned char* std::__1::__constexpr_memmove[abi:v180000]<unsigned char, unsigned char const, 0>  /usr/local/bin/../include/c++/v1/__string/constexpr_c_functions.h:212
+  std::__1::pair<unsigned char const*, unsigned char*> std::__1::__copy_trivial_impl[abi:v180000]<unsigned char const, unsigned char>  /usr/local/bin/../include/c++/v1/__algorithm/copy_move_common.h:66
+  std::__1::pair<unsigned char const*, unsigned char*> std::__1::__copy_trivial::operator  /usr/local/bin/../include/c++/v1/__algorithm/copy.h:103
+  std::__1::pair<unsigned char const*, unsigned char*> std::__1::__unwrap_and_dispatch[abi:v180000]<std::__1::__overload<std::__1::__copy_loop<std::__1::_ClassicAlgPolicy>, std::__1::__copy_trivial>, unsigned char const*, unsigned char const*, unsigned char*, 0>  /usr/local/bin/../include/c++/v1/__algorithm/copy_move_common.h:109
+  std::__1::pair<unsigned char const*, unsigned char*> std::__1::__dispatch_copy_or_move[abi:v180000]<std::__1::_ClassicAlgPolicy, std::__1::__copy_loop<std::__1::_ClassicAlgPolicy>, std::__1::__copy_trivial, unsigned char const*, unsigned char const*, unsigned char*>  /usr/local/bin/../include/c++/v1/__algorithm/copy_move_common.h:133
+  std::__1::pair<unsigned char const*, unsigned char*> std::__1::__copy[abi:v180000]<std::__1::_ClassicAlgPolicy, unsigned char const*, unsigned char const*, unsigned char*>  /usr/local/bin/../include/c++/v1/__algorithm/copy.h:110
+  unsigned char* std::__1::copy[abi:v180000]<unsigned char const*, unsigned char*>  /usr/local/bin/../include/c++/v1/__algorithm/copy.h:117
+  unsigned char* std::__1::__uninitialized_allocator_copy_impl[abi:v180000]<std::__1::allocator<unsigned char>, unsigned char const, unsigned char, unsigned char,  /usr/local/bin/../include/c++/v1/__memory/uninitialized_algorithms.h:589
+  unsigned char* std::__1::__uninitialized_allocator_copy[abi:v180000]<std::__1::allocator<unsigned char>, unsigned char const*, unsigned char const*, unsigned char*>  /usr/local/bin/../include/c++/v1/__memory/uninitialized_algorithms.h:596
+  void std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::__construct_at_end<unsigned char const*, unsigned char const*>  /usr/local/bin/../include/c++/v1/vector:1145
+  void std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::assign<unsigned char const*, 0>  /usr/local/bin/../include/c++/v1/vector:1443
+
+Sanitizer report:
+```
+==9656==ERROR: AddressSanitizer: SEGV on unknown address 0x507100000554 (pc 0x55d8f29cbe70 bp 0x7fc76bce80f0 sp 0x7fc76bce78a8 T0)
+==9656==The signal is caused by a READ memory access.
+SCARINESS: 20 (wild-addr-read)
+    #0 0x55d8f29cbe70 in __sanitizer_internal_memmove /src/llvm-project/compiler-rt/lib/sanitizer_common/sanitizer_libc.cpp:75:16
+    #1 0x55d8f29b2af8 in internal_memmove /src/llvm-project/compiler-rt/lib/asan/../sanitizer_common/sanitizer_libc.h:48:10
+    #2 0x55d8f29b2af8 in __asan_memmove /src/llvm-project/compiler-rt/lib/asan/asan_interceptors_memintrinsics.cpp:71:3
+    #3 0x55d8f2a235fe in unsigned char* std::__1::__constexpr_memmove[abi:v180000]<unsigned char, unsigned char const, 0>(unsigned char*, unsigned char const*, std::__1::__element_count) /usr/local/bin/../include/c++/v1/__string/constexpr_c_functions.h:212:5
+    #4 0x55d8f2a235fe in std::__1::pair<unsigned char const*, unsigned char*> std::__1::__copy_trivial_impl[abi:v180000]<unsigned char const, unsigned char>(unsigned char const*, unsigned char const*, unsigned char*) /usr/local/bin/../include/c++/v1/__algorithm/copy_move_common.h:66:3
+    #5 0x55d8f2a235fe in std::__1::pair<unsigned char const*, unsigned char*> std::__1::__copy_trivial::operator()[abi:v180000]<unsigned char const, unsigned char, 0>(unsigned char const*, unsigned char const*, unsigned char*) const /usr/local/bin/../include/c++/v1/__algorithm/copy.h:103:12
+    #6 0x55d8f2a235fe in std::__1::pair<unsigned char const*, unsigned char*> std::__1::__unwrap_and_dispatch[abi:v180000]<std::__1::__overload<std::__1::__copy_loop<std::__1::_ClassicAlgPolicy>, std::__1::__copy_trivial>, unsigned char const*, unsigned char const*, unsigned char*, 0>(unsigned char const*, unsigned char const*, unsigned char*) /usr/local/bin/../include/c++/v1/__algorithm/copy_move_common.h:109:19
+    #7 0x55d8f2a235fe in std::__1::pair<unsigned char const*, unsigned char*> std::__1::__dispatch_copy_or_move[abi:v180000]<std::__1::_ClassicAlgPolicy, std::__1::__copy_loop<std::__1::_ClassicAlgPolicy>, std::__1::__copy_trivial, unsigned char const*, unsigned char const*, unsigned char*>(unsigned char const*, unsigned char const*, unsigned char*) /usr/local/bin/../include/c++/v1/__algorithm/copy_move_common.h:133:10
+    #8 0x55d8f2a235fe in std::__1::pair<unsigned char const*, unsigned char*> std::__1::__copy[abi:v180000]<std::__1::_ClassicAlgPolicy, unsigned char const*, unsigned char const*, unsigned char*>(unsigned char const*, unsigned char const*, unsigned char*) /usr/local/bin/../include/c++/v1/__algorithm/copy.h:110:10
+    #9 0x55d8f2a235fe in unsigned char* std::__1::copy[abi:v180000]<unsigned char const*, unsigned char*>(unsigned char const*, unsigned char const*, unsigned char*) /usr/local/bin/../include/c++/v1/__algorithm/copy.h:117:10
+    #10 0x55d8f2a235fe in unsigned char* std::__1::__uninitialized_allocator_copy_impl[abi:v180000]<std::__1::allocator<unsigned char>, unsigned char const, unsigned char, unsigned char, (void*)0>(std::__1::allocator<unsigned char>&, unsigned char const*, unsigned char const*, unsigned char*) /usr/local/bin/../include/c++/v1/__memory/uninitialized_algorithms.h:589:12
+    #11 0x55d8f2a235fe in unsigned char* std::__1::__uninitialized_allocator_copy[abi:v180000]<std::__1::allocator<unsigned char>, unsigned char const*, unsigned char const*, unsigned char*>(std::__1::allocator<unsigned char>&, unsigned char const*, unsigned char const*, unsigned char*) /usr/local/bin/../include/c++/v1/__memory/uninitialized_algorithms.h:596:21
+    #12 0x55d8f2a235fe in void std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::__construct_at_end<unsigned char const*, unsigned char const*>(unsigned char const*, unsigned char const*, unsigned long) /usr/local/bin/../include/c++/v1/vector:1145:17
+    #13 0x55d8f2a1bf77 in void std::__1::vector<unsigned char, std::__1::allocator<unsigned char>>::assign<unsigned char const*, 0>(unsigned char const*, unsigned char const*) /usr/local/b
+... [truncated]
+```
+
+Classify this crash.
+
+---- reply ----
+{"relation":"same_root_cause","confidence":0.95,"reason":"The vector copy is consistent with the NTLM parser assigning target-info bytes from a buffer descriptor. It appears to hit the same unchecked offset-plus-length validation as A, but crashes during the copy rather than in UTF-16 conversion."}
+
+---- parsed ----
+{
+ "relation": "same_root_cause",
+ "confidence": 0.95,
+ "reason": "The vector copy is consistent with the NTLM parser assigning target-info bytes from a buffer descriptor. It appears to hit the same unchecked offset-plus-length validation as A, but crashes during the copy rather than in UTF-16 conversion.",
+ "signature": "AddressSanitizer:SEGV@__sanitizer_internal_memmove",
+ "harness": "vp_harness_26",
+ "how": "found by fuzzing, 5s into a 90s fork-mode screen run"
+}
