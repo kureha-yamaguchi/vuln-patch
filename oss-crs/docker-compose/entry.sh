@@ -63,14 +63,22 @@ fi
 NPOV=$(find "$WORK/povs" -maxdepth 1 -type f | wc -l)
 log "pov: $POC ($(stat -c %s "$POC") bytes; $NPOV available, using the first)"
 
+# PoC-only is the default even when a reference diff is available (delta
+# mode); VP_MODE=poc+diff opts in to showing the diff to the generator.
 MODE=poc
 DIFF_ARGS=()
 libCRS fetch diff "$WORK/diffs" >/dev/null 2>&1 || true
 DIFF=$(find "$WORK/diffs" -maxdepth 1 -type f | sort | head -n 1)
-if [ -n "$DIFF" ] && [ -s "$DIFF" ]; then
-    MODE=poc+diff
-    DIFF_ARGS=(--diff-file "$DIFF")
-    log "diff: $DIFF ($(stat -c %s "$DIFF") bytes) -> mode poc+diff"
+if [ "${VP_MODE:-poc}" = "poc+diff" ]; then
+    if [ -n "$DIFF" ] && [ -s "$DIFF" ]; then
+        MODE=poc+diff
+        DIFF_ARGS=(--diff-file "$DIFF")
+        log "diff: $DIFF ($(stat -c %s "$DIFF") bytes) -> mode poc+diff"
+    else
+        log "VP_MODE=poc+diff but no diff was provided -> mode poc"
+    fi
+elif [ -n "$DIFF" ] && [ -s "$DIFF" ]; then
+    log "diff available but not used -> mode poc (set VP_MODE=poc+diff to use it)"
 else
     log "no diff -> mode poc"
 fi

@@ -3,7 +3,7 @@
 A demo [OSS-CRS](https://github.com/ossf/oss-crs) bug-finding CRS around
 `src/oss_fuzz/run_poc.py`. Given a crashing PoV for the target harness, the
 run module replays it on the vulnerable build, derives the root-cause region
-(crash frames, plus the reference diff in delta mode), and asks an LLM for new
+(crash frames; plus the reference diff when `VP_MODE=poc+diff` and one is supplied), and asks an LLM for new
 libFuzzer harnesses that are accepted only if they crash that tree
 (`-n 3 -m 10`). Accepted harnesses go out through libCRS.
 
@@ -59,6 +59,7 @@ Environment knobs (CRS-entry or module `additional_env`):
 | `VP_VERIFY_TIMEOUT` | `VP_RUN_TIMEOUT/(2m)` clamped to [60,300] | seconds each candidate fuzzes on the vulnerable build |
 | `VP_COMPILE_TIMEOUT` | half the budget | per-rebuild timeout |
 | `VP_MODEL` | unset | `--model` override |
+| `VP_MODE` | `poc` | `poc`: the PoV only, even when a reference diff is supplied. `poc+diff`: also give the generator the diff (delta mode) |
 | `VP_SUBMIT_BUG_CANDIDATES` | `1` | emit SARIF bug-candidates |
 
 Logs: `$OSS_CRS_LOG_DIR/vp/` holds `entry.log`, `results.json`,
