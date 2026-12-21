@@ -114,8 +114,22 @@ def parse_args():
                    default=config.OSS_FUZZ_FUZZ_TIMEOUT,
                    help="seconds to run each accepted harness on HEAD")
     p.add_argument("--reproducer", default=None,
-                   help="path to the original PoC testcase; if given, we "
-                        "confirm it crashes the vuln build and not HEAD")
+                   help="path to the original PoC testcase. Required unless "
+                        "--mode diff: it is replayed on the vulnerable build "
+                        "and its sanitizer report is the generator's primary "
+                        "input")
+    p.add_argument("--mode", choices=MODES,
+                   default=(config.GENERATION_MODE
+                            if config.GENERATION_MODE in MODES else "poc"),
+                   help="what seeds the root-cause region and what the prompt "
+                        "may see (same contract as oss_fuzz.run_poc). 'poc' "
+                        "(default): the replayed PoC only — the fix commit "
+                        "still locates the vulnerable revision, but its diff "
+                        "is withheld. 'poc+diff': the replayed PoC plus the "
+                        "fix diff. 'diff': the fix diff plus the OSV record's "
+                        "reported crash stack, no PoC needed (the behaviour "
+                        "of a run without --reproducer before this flag "
+                        "existed). Default can be moved with VULNPATCH_MODE.")
     p.add_argument("--harness-build", choices=("auto", "crib", "overwrite"),
                    default="auto",
                    help="how to get the generated harness compiled. 'crib' "
@@ -174,9 +188,16 @@ def _ranked_targets(args) -> List[CveTarget]:
     return ranked
 
 
+MODES = ("poc", "poc+diff", "diff")
+EXIT_POC_NO_REPRO = 6   # 5 is taken here (accepted harnesses never ran on HEAD)
+_RUN_MODE = None        # stamped into every result record once args are parsed
+
+
 def _emit(path, **rec):
     if not path:
         return
+    if _RUN_MODE:
+        rec.setdefault("mode", _RUN_MODE)
     with open(path, "a") as fh:
         fh.write(json.dumps(rec) + "\n")
 
@@ -257,6 +278,16 @@ def _print_candidates(cands) -> None:
 
 def main():
     args = parse_args()
+    global _RUN_MODE
+    _RUN_MODE = args.mode
+    needs_poc = args.mode in ("poc", "poc+diff")
+    # The PoC is the primary input. Say so before anything is cloned or built.
+    if (needs_poc and not args.reproducer and not args.list_candidates):
+        _fail(f"--mode {args.mode} needs the PoC: pass --reproducer <testcase>."
+              "\n  OSV records do not carry the testcase; if you only have the "
+              "fix commit, run --mode diff (fix diff + the reported crash "
+              "stack).", args.dry_run)
+    print(f"mode         : {args.mode}")
 
     of = OssFuzz(oss_fuzz_dir=args.oss_fuzz_dir, work_dir=args.work_dir,
                  dry_run=args.dry_run)
@@ -415,13 +446,25 @@ def main():
         # frame outside the commit entirely), and it is the most specific
         # statement the report makes about where the fault lives.
         analyzer.language = cand.language
+        # --mode poc: the fix commit has done its job once it has located the
+        # vulnerable revision. Its diff is not analysed and never reaches the
+        # prompt; the region is seeded from the reported stack here and
+        # re-seeded from the observed one after the PoC replay below.
+        gen_diff = "" if args.mode == "poc" else diff
         ctx = analyzer.analyze(
-            diff, wt.path,
+            gen_diff, wt.path,
             crash_frames=CrashEvidence.from_osv(
                 cand.crash_type, cand.crash_state).names)
         print("-- root-cause context --")
         print(json.dumps(ctx.as_dict(), indent=2))
 
+        if args.mode == "poc":
+            # No diff, so no touched functions by construction. The replay
+            # is what decides whether this record is usable, and it has not
+            # happened yet — do not reject on the reported stack alone.
+            target, context = cand, ctx
+            vuln, vuln_commit, head_commit = wt, vc, hc
+            break
         if ctx.functions or args.allow_empty_context or args.dry_run:
             if not ctx.functions:
                 print("WARNING: no touched functions extracted; prompt will "
@@ -523,7 +566,20 @@ def main():
     #    running the trigger test on the buggy checkout, and it goes into the
     #    prompt labelled as observed rather than inferred.
     evidence = CrashEvidence.from_osv(target.crash_type, target.crash_state)
-    if args.reproducer and target.fuzz_target:
+    if needs_poc and not target.fuzz_target and not args.dry_run:
+        _emit(args.results_json, project=args.project, osv_id=target.osv_id,
+              cve=target.cve_id, sanitizer=sanitizer, attempts=0,
+              bug_kind=bug_class.kind, oracle=bug_class.oracle,
+              harnesses_accepted=0, siblings=[], oracle_claims=[],
+              status="poc_not_replayable")
+        sys.exit(f"--mode {args.mode}: {target.osv_id} names no fuzz target, "
+                 "so the PoC cannot be replayed. Use --mode diff for this "
+                 "record.")
+    if args.mode == "diff" and args.reproducer:
+        print("\nnote: --mode diff — the PoC is not replayed and the prompt "
+              "sees the reported crash only (it still seeds the trigger "
+              "gate's corpus).")
+    if needs_poc and args.reproducer and target.fuzz_target:
         print("\n-- PoC replay on the vulnerable build --")
         vc_out = of.reproduce(args.project, target.fuzz_target,
                               args.reproducer, sanitizer)
@@ -554,10 +610,27 @@ def main():
                       f"stack ({len(reseeded.root_cause_reachable)} functions"
                       + (f", {len(added)} new" if added else "") + ")")
                 context = reseeded
-    elif args.reproducer:
-        print("\nnote: --reproducer was given but this record names no fuzz "
-              "target, so the PoC cannot be replayed; falling back to the OSV "
-              "record's own crash description.")
+        if not vc_out.triggered and not args.dry_run:
+            # Same rule as oss_fuzz.run_poc: a PoC that does not crash the
+            # vulnerable build leaves the run with no primary input.
+            _emit(args.results_json, project=args.project,
+                  osv_id=target.osv_id, cve=target.cve_id,
+                  sanitizer=sanitizer, attempts=0, bug_kind=bug_class.kind,
+                  oracle=bug_class.oracle, harnesses_accepted=0, siblings=[],
+                  oracle_claims=[], status="poc_did_not_reproduce")
+            sys.stderr.write(
+                f"\nPoC did not reproduce on the vulnerable build of "
+                f"{target.osv_id}; nothing to generate from (--mode "
+                f"{args.mode}).\n")
+            sys.exit(EXIT_POC_NO_REPRO)
+        if (args.mode == "poc" and not context.functions
+                and not context.reachable and not args.allow_empty_context
+                and not args.dry_run):
+            sys.exit(f"--mode poc: no frame of the observed crash resolved to "
+                     f"a function in the {target.osv_id} checkout, so the "
+                     "prompt would carry no steering. Pass "
+                     "--allow-empty-context to run unsteered, or --mode "
+                     "poc+diff to add the fix diff.")
 
     # The PoC also seeds the trigger gate's fuzz runs. A seed, not an anchor —
     # see seed_corpus_from_poc for why the distinction matters here and does not

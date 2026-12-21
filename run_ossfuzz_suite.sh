@@ -236,6 +236,8 @@ status_for() {
     # Harnesses that triggered on the vulnerable build but never ran on HEAD.
     # 'clean' would claim the fix covers a variant nothing tested.
     5) echo "inconclusive" ;;
+    # --mode poc / poc+diff only: the PoC did not crash the vulnerable build.
+    6) echo "poc-no-repro" ;;
     124|137) echo "timeout" ;;
     1) if grep -qE 'No usable public|None of the .* OSV record|is not a target' "$log" 2>/dev/null
        then echo "no-target"; else echo "error(1)"; fi ;;
@@ -243,7 +245,11 @@ status_for() {
   esac
 }
 
-CMD=(uv run -m oss_fuzz.run --skip-semantic
+# This suite picks bugs from OSV, which publishes no testcase, so it has no PoC
+# to hand over and runs the diff arm. The pipeline's own default is --mode poc
+# (PoC required); set MODE=poc or poc+diff only with a per-project --reproducer.
+MODE="${MODE:-diff}"
+CMD=(uv run -m oss_fuzz.run --skip-semantic --mode "$MODE"
      -n "$TARGET_SUCCESSES" -m "$MAX_ATTEMPTS"
      --verify-timeout "$VERIFY_TIMEOUT" --fuzz-timeout "$FUZZ_TIMEOUT"
      --max-target-tries "$MAX_TARGET_TRIES" --results-json "$RESULTS"

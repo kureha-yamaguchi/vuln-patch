@@ -54,7 +54,10 @@ def parse_args(argv=None):
     p.add_argument("--case-json", required=True,
                    help="ArvoCase JSON (from arvo.db) for this image")
     p.add_argument("--stage", choices=("vul", "fix"), default="vul")
-    p.add_argument("--mode", choices=("poc", "poc+diff", "diff"), default="poc")
+    p.add_argument("--mode", choices=("poc", "poc+diff", "diff"),
+                   default=(config.GENERATION_MODE
+                            if config.GENERATION_MODE in ("poc", "poc+diff", "diff")
+                            else "poc"))
     p.add_argument("--diff-file", default=None,
                    help="the fix diff (required for poc+diff and diff modes)")
     p.add_argument("--region-only", action="store_true",

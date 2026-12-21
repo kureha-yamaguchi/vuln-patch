@@ -25,7 +25,27 @@ This is the C/C++ version of `src/java` (Defects4J + Jazzer). It shares that pip
 | 10. Run the survivors on HEAD | `run.py` | Rebuild each accepted harness against the latest code and fuzz it. A crash here is a sibling bug. |
 | 11. Report | `run.py` | Print a summary; optionally append a JSON line with `--results-json` and the run's evidence with `--artifacts-dir`. |
 
-**Step 6 can reject the bug.** Some fix commits touch no source code at all,
+### What the generator sees: `--mode`
+
+Every front-end takes the same flag, and the PoC is the primary input:
+
+| Mode | Seeds the region | Prompt sees | Needs |
+|---|---|---|---|
+| `poc` (default) | the replayed crash's frames | the observed sanitizer report | `--reproducer` |
+| `poc+diff` | those frames plus the functions the fix touches | the report and the fix diff | `--reproducer` |
+| `diff` | the fix diff plus the OSV record's reported stack | the diff and the reported crash | nothing extra |
+
+In `poc` mode the fix commit is still used to find the vulnerable revision
+(its parent), but its diff is not analysed and never reaches a prompt. A PoC
+that does not crash the vulnerable build ends the run with exit code **6**.
+OSV publishes no testcase, so a run with only a fix commit must say
+`--mode diff`; `run_ossfuzz_suite.sh` does (override with `MODE=`).
+`VULNPATCH_MODE` moves the default for all front-ends. `oss_fuzz.run_poc`
+(ARVO, OSS-CRS) has the same three modes; `java/run.py` has `poc` and
+`poc+diff`.
+
+**Step 6 can reject the bug.** (`poc+diff` and `diff` only; in `poc` mode the
+replay decides.) Some fix commits touch no source code at all,
 which would leave the prompt with nothing to steer toward. When that happens the
 run moves on to the next-newest bug instead (`--max-target-tries`).
 
