@@ -236,6 +236,17 @@ MAX_XREFS_PER_FUNCTION = int(os.getenv('MAX_XREFS_PER_FUNCTION', '5'))
 # capped walk is both faster and more focused than going deep.
 REACHABLE_NODE_CAP = int(os.getenv('REACHABLE_NODE_CAP', '200'))
 REACHABLE_MAX_DEPTH = int(os.getenv('REACHABLE_MAX_DEPTH', '3'))
+
+# What the harness generator may see (every front-end reads this default):
+#   'poc'       the proof of concept only — the replayed crash / the
+#               bug-triggering test. The patch diff is withheld from every
+#               model-facing prompt and does not seed the root-cause region.
+#   'poc+diff'  the PoC plus the patch diff.
+# CLI --mode wins; this env var only moves the default.
+GENERATION_MODE = os.getenv('VULNPATCH_MODE', 'poc').strip().lower() or 'poc'
+# poc mode: how many PoC-implicated functions seed the region (the stack
+# frames nearest the throw, or the methods the trigger test calls).
+POC_SEED_MAX_FUNCTIONS = int(os.getenv('POC_SEED_MAX_FUNCTIONS', '3'))
 # Hard timeout (s) for the legacy get_reachable_functions fallback only, so an
 # older introspector without base_callsites degrades to [] instead of hanging.
 REACHABLE_TIMEOUT_SECONDS = int(os.getenv('REACHABLE_TIMEOUT_SECONDS', '30'))

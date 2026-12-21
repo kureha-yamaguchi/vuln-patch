@@ -313,6 +313,31 @@ class TargetAnalyzer:
         modified_files, hunks_by_file, patch_text = self._parse_patch(
             patch_path,
         )
+        return self._build_context(modified_files, hunks_by_file,
+                                   patch_text, buggy_dir)
+
+    def analyze_poc(self, buggy_dir: str,
+                    seed_lines: Dict[str, List[int]]) -> PatchContext:
+        """The PoC-only twin of `analyze`: no patch is read.
+
+        ``seed_lines`` maps a project-relative source file to buggy-side
+        line numbers the PoC implicates (the application frames of the
+        trigger test's stack trace, or the library methods the trigger
+        test calls — see `java.bug_context.poc_seed`). They play the role
+        a patch's changed lines play in `analyze`: each resolves to its
+        enclosing method, which becomes a target function, and the
+        neighbourhood is expanded from there by the same passes.
+
+        The returned context has an EMPTY ``patch_text``, so no consumer
+        of the context can show the diff to a model."""
+        seed_lines = {f: list(dict.fromkeys(lns))
+                      for f, lns in (seed_lines or {}).items() if lns}
+        return self._build_context(list(seed_lines), seed_lines, '',
+                                   buggy_dir)
+
+    def _build_context(self, modified_files: List[str],
+                       hunks_by_file: Dict[str, List[int]],
+                       patch_text: str, buggy_dir: str) -> PatchContext:
         package = self._resolve_package(modified_files, buggy_dir)
 
         # AST-based enclosing-method resolution. Far more reliable

@@ -805,6 +805,24 @@ def parse_args():
                              "randomly sampling one (project/apr_tool/"
                              "bug_id are all derived from its path); "
                              "--project_name is not needed when this is set")
+    parser.add_argument("--mode", choices=("poc", "poc+diff"),
+                        default=(config.GENERATION_MODE
+                                 if config.GENERATION_MODE in ("poc", "poc+diff")
+                                 else "poc"),
+                        help="what the harness generator may see. 'poc' "
+                             "(default): the bug-triggering test and its "
+                             "failure on the buggy build ONLY — the "
+                             "root-cause region is seeded from the test's "
+                             "stack frames (or, for an assertion failure, "
+                             "the methods it calls) and the patch diff is "
+                             "withheld from every model-facing prompt. "
+                             "'poc+diff': additionally show the patch diff "
+                             "and seed the region from the lines it "
+                             "changes (the pipeline's behaviour before "
+                             "this flag existed). Either way the patch is "
+                             "still what the accepted harnesses are run "
+                             "against. Default can be moved with "
+                             "VULNPATCH_MODE.")
     parser.add_argument("--skip_semantic", action="store_true",
                         help="bail out right after bug-kind classification "
                              "if the bug is semantic (no crash signature), "
@@ -2014,14 +2032,39 @@ def main():
 
     # 4b) Extract the patch + every project function it touches +
     #     cross-references for each of those functions.
-    context = TargetAnalyzer(
+    #     --mode poc: the patch is NOT read here. The functions come from
+    #     the PoC instead — the application frames of the trigger tests'
+    #     stack traces, or the methods the tests call when the failure is an
+    #     assertion — and `context.patch_text` is empty, so nothing built
+    #     from the context can show a model the diff.
+    _analyzer = TargetAnalyzer(
         reachable_node_cap=args.reachable_node_cap,
         reachable_max_depth=args.reachable_max_depth,
         introspector_depth_cap=args.introspector_depth_cap,
-    ).analyze(
-        patch_path=selection.patch_path,
-        buggy_dir=selection.buggy_dir,
     )
+    _poc_only = args.mode == 'poc'
+    _poc_seed = None
+    print(f"\nmode: {args.mode}")
+    if _poc_only:
+        from java.bug_context.poc_seed import capture_traces, seed_from_poc
+        _poc_seed = seed_from_poc(
+            selection.buggy_dir, failure_tests,
+            capture_traces(selection.buggy_dir, failure_tests))
+        print(f"  [poc-seed] {_poc_seed.source}: "
+              + (", ".join(f"{d.get('frame') or d.get('method')}"
+                           f"@{d['file']}:{d['line']}"
+                           for d in _poc_seed.detail) or "nothing resolved"))
+        record_event('deterministic', method='poc-seed',
+                     output=_poc_seed.as_dict())
+        context = _analyzer.analyze_poc(
+            buggy_dir=selection.buggy_dir,
+            seed_lines=_poc_seed.seed_lines,
+        )
+    else:
+        context = _analyzer.analyze(
+            patch_path=selection.patch_path,
+            buggy_dir=selection.buggy_dir,
+        )
     print(json.dumps(context.as_dict(), indent=2))
     try:
         record_event('deterministic', method='analysis (TargetAnalyzer)',
@@ -2048,11 +2091,19 @@ def main():
     if context_degraded:
         print("\n" + "!" * 60)
         print("!! DEGRADED CONTEXT: no touched function could be extracted")
-        print("!! from the patch (AST pass AND regex fallback both empty).")
+        print("!! from the PoC (no stack frame or test call resolved to a "
+              "project method)." if _poc_only else
+              "!! from the patch (AST pass AND regex fallback both empty).")
         print("!! Prompt will lack function bodies; mining and relation")
         print("!! synthesis are disabled for this run.")
         print("!" * 60)
-    record_extras = {"context_degraded": context_degraded}
+    record_extras = {"context_degraded": context_degraded,
+                     # What the generator was allowed to see. A 'poc' leg
+                     # and a 'poc+diff' leg are different arms and must
+                     # never be pooled.
+                     "mode": args.mode}
+    if _poc_seed is not None:
+        record_extras["poc_seed"] = _poc_seed.as_dict()
     _naive_level = naive_level_of(getattr(args, 'naive', False))
     if _naive_level:
         # ABLATION MARKER (measurement only): this leg's harnesses were
@@ -2232,8 +2283,14 @@ def main():
     #       leaves `_divergences` empty and the prompt byte-identical.
     _divergences: list = []
     _divergence_values: list = []
+    if getattr(args, 'divcap', False) and _poc_only:
+        # divcap steers synthesis by what the PATCH moves; that is diff
+        # information, which this mode withholds from generation.
+        print("  [divcap] skipped: --mode poc withholds the patch from "
+              "generation (use --mode poc+diff)")
+        record_extras['divcap_skipped'] = 'mode=poc'
     if (getattr(args, 'divcap', False) and bug_kind == "semantic"
-            and not context_degraded):
+            and not context_degraded and not _poc_only):
         print("\n" + "#" * 18 + " divergence capture " + "#" * 18)
         from java.execution import divcap as _divcap_mod
         _divcap_result = _divcap_mod.collect_divergences(
@@ -2274,6 +2331,12 @@ def main():
             _syn_cls = sorted(set(re.findall(
                 r'^\+\+\+\s+.*?/([A-Za-z_]\w*)\.java',
                 context.patch_text or '', re.MULTILINE)))
+            if _poc_only:
+                # No diff headers to read: the probe tier is the class(es)
+                # of the PoC-implicated target functions.
+                _syn_cls = list(dict.fromkeys(
+                    (fn.func_class or '').split('.')[0]
+                    for fn in context.functions if fn.func_class))
             class_name = _syn_cls[0] if _syn_cls else ''
             _patched_classes = list(_syn_cls)
             # A patch to a base class is probed through its public subclass
@@ -2318,6 +2381,7 @@ def main():
                 HarnessGenerator(model=synth_model,
                                  temperature=0.3, top_p=1.0),
                 focused=getattr(args, 'focused_synthesis', False),
+                poc_only=_poc_only,
                 naive=getattr(args, 'naive', False))
             # P2.1: hand synthesis the bug's own failing test — the one
             # trusted source of the correct DIRECTION. Was '' for the whole
@@ -2428,7 +2492,7 @@ def main():
     #    harness set spreads across all of the bug's failing behaviours rather
     #    than piling onto the first. The campaign passes no attempt index, so
     #    the closure keeps its own counter (one tick per fresh prompt build).
-    prompt_builder = PromptBuilder(language=args.language,
+    prompt_builder = PromptBuilder(language=args.language, mode=args.mode,
                                   naive=getattr(args, 'naive', False))
     # Relations actually shown to the harness generator. Filled after
     # screening (6a-pre): at most 2 of this leg's OWN relations, best-first.
@@ -2441,7 +2505,9 @@ def main():
     # at least one harness — otherwise the model picks one stochastically and
     # may never write, e.g., the consistency cross-check that catches a
     # masked-symptom bug. One tick per fresh prompt build.
-    _STRATEGIES = ['a', 'b', 'c']
+    # (c) is "flip the condition the patch changed" — it needs the diff, so
+    # it leaves the rotation when the diff is withheld.
+    _STRATEGIES = ['a', 'b'] if _poc_only else ['a', 'b', 'c']
 
     def prompt_factory(covered_functions, found_signatures,
                        accepted_families=None):

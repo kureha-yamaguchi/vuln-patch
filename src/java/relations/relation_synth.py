@@ -565,8 +565,14 @@ class RelationSynthesizer:
     """Proposes candidate relations (unscreened) for a semantic bug."""
 
     def __init__(self, generator: Optional[HarnessGenerator] = None,
-                 focused: bool = False, naive=False):
+                 focused: bool = False, naive=False,
+                 poc_only: bool = False):
         self._gen = generator or HarnessGenerator(temperature=0.3, top_p=1.0)
+        # --mode poc: the patch diff is withheld from this prompt too (the
+        # caller passes patch_text=''), and the class named as the probe
+        # tier is the one the failing test implicates, not one read off a
+        # diff header — so it is introduced as such.
+        self.poc_only = poc_only
         # focused=True runs per-source passes (formula/throws/family/state)
         # and unions the survivors, instead of one broad synthesis call.
         self.focused = focused
@@ -689,7 +695,13 @@ class RelationSynthesizer:
             # generator has to decide, and left to itself it fenced every
             # call, including the changed one, behind a catch-and-return.
             ctx.append(
-                f"THE PATCH-CHANGED CLASS: {class_name}. Calls on THIS class"
+                (f"THE TARGET CLASS (the class the failing test implicates;"
+                 f" a patch for this bug is under analysis but its diff is"
+                 f" withheld, so read \"patched\" below as \"target\"):"
+                 f" {class_name}. Calls on THIS class"
+                 if self.poc_only else
+                 f"THE PATCH-CHANGED CLASS: {class_name}. Calls on THIS class")
+                +
                 " are the PROBE tier of the two-tier catch in the output spec:"
                 " once you have declared the input valid by construction, an"
                 " exception from one of them is a reportable result, never a"

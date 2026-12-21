@@ -57,8 +57,16 @@ def naive_level_of(naive) -> Optional[str]:
 class PromptBuilder:
     """Builds chat-completion messages from a PatchContext."""
 
-    def __init__(self, language: str = 'Java', naive=False):
+    def __init__(self, language: str = 'Java', naive=False,
+                 mode: str = 'poc+diff'):
         self.language = language
+        # 'poc': the patch diff is withheld. The intro says so, the patch
+        # block is a one-line placeholder, and the one variant strategy that
+        # needs the diff (c) is left off the menu. The functions shown are
+        # then the ones the PoC implicates (see bug_context/poc_seed.py).
+        # 'poc+diff' (this constructor's default, so every existing caller
+        # is unchanged) renders the prompt byte-for-byte as before.
+        self.poc_only = (mode == 'poc')
         # --naive: which rung of the ablation ladder (NAIVE_LEVELS) this
         # prompt is built at. `naive` accepts the level name, or the legacy
         # bool (True == 'neighbourhood').
@@ -633,6 +641,18 @@ class PromptBuilder:
         ])
 
     def _intro(self, codebase: str) -> str:
+        if self.poc_only:
+            return (
+                f"Codebase: `{codebase}`. A patch for the bug shown below is"
+                " under analysis, but its diff is deliberately NOT shown to"
+                " you. The functions listed are the ones the bug's failing"
+                " test implicates (where it throws, or what it calls)."
+                " Wherever these instructions say \"the patched method(s)\","
+                " \"the patched code\" or \"the patched line\", read: these"
+                " target functions and the fault the failing test exposes in"
+                " them. Your harness must call those functions so that"
+                " behaviour is reachable from the fuzz entrypoint."
+            )
         return (
             f"Codebase: `{codebase}`. The patch below touches the functions"
             " listed. Your harness must call those functions so the patched"
@@ -640,6 +660,9 @@ class PromptBuilder:
         )
 
     def _patch_block(self, patch_text: str) -> str:
+        if self.poc_only:
+            return ("Patch under analysis: (diff withheld — work from the"
+                    " failing test and the target functions below)")
         return '\n'.join([
             "Patch under analysis:",
             "<patch>",
@@ -1390,7 +1413,7 @@ class PromptBuilder:
             "VARIANT STRATEGY — the patch may be a band-aid that fixed the"
             " reported instance while the SAME root cause still bites"
             " elsewhere in this region. Pick the ONE probe that best fits:")
-        if assigned in ('a', 'b', 'c'):
+        if assigned in (('a', 'b') if self.poc_only else ('a', 'b', 'c')):
             # The campaign rotates strategies across the harness SET so each
             # is tried by at least one harness (rather than the model always
             # picking the same one). This harness is ASSIGNED one.
@@ -1445,13 +1468,15 @@ class PromptBuilder:
             " floating-point/statistical estimates and require enough items,"
             " so a CORRECT implementation never fires.",
             "",
-            "  (c) FLIP THE PATCHED CONDITION (overfit on the seed). The patch"
-            " changed a specific line/condition. An overfitting fix often"
-            " special-cases the seed input and breaks just past it. Construct"
-            " inputs that make the OLD and NEW behaviour DIFFER — values at and"
-            " around the boundary the changed condition tests — and check the"
-            " result is still correct there.",
-            "",
+            *([] if self.poc_only else [
+                "  (c) FLIP THE PATCHED CONDITION (overfit on the seed). The patch"
+                " changed a specific line/condition. An overfitting fix often"
+                " special-cases the seed input and breaks just past it. Construct"
+                " inputs that make the OLD and NEW behaviour DIFFER — values at and"
+                " around the boundary the changed condition tests — and check the"
+                " result is still correct there.",
+                "",
+            ]),
             guardrail,
         ])
 
