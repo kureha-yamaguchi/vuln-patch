@@ -204,18 +204,27 @@ class HarnessGenerator:
             self._client = anthropic.Anthropic(
                 api_key=api_key, timeout=timeout, max_retries=max_retries)
         elif use_azure:
-            # Azure OpenAI: the SDK needs azure_endpoint + api_version, and
-            # the request's `model` field is the *deployment* name.
-            self._client = AzureOpenAI(
-                api_key=api_key,
-                azure_endpoint=azure_endpoint,
-                api_version=azure_api_version,
-                timeout=timeout,
-                max_retries=max_retries,
-                http_client=httpx.Client(
+            endpoint = azure_endpoint.rstrip("/")
+            kwargs = {
+                "api_key": api_key,
+                "timeout": timeout,
+                "max_retries": max_retries,
+                "http_client": httpx.Client(
                     limits=httpx.Limits(keepalive_expiry=30),
                 ),
-            )
+            }
+
+            if endpoint.endswith("/openai/v1"):
+                self._client = openai.OpenAI(
+                    base_url=endpoint + "/",
+                    **kwargs,
+                )
+            else:
+                self._client = AzureOpenAI(
+                    azure_endpoint=endpoint,
+                    api_version=azure_api_version,
+                    **kwargs,
+                )
         else:
             kwargs: dict = {
                 'api_key': api_key,

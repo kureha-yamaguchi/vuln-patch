@@ -179,10 +179,12 @@ LLM_STREAM = os.getenv('LLM_STREAM', 'auto').strip().lower()
 # like FuzzedDataProvider resolve. The jar is fetched once from Maven
 # Central and cached. Override JAZZER_VERSION / JAZZER_API_JAR if you
 # want a different release or a pre-existing copy on disk.
+# Keep downloads writable in workspace-only environments.
+_JAZZER_CACHE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.cache', 'jazzer')
 JAZZER_VERSION = os.getenv('JAZZER_VERSION', '0.22.1')
 JAZZER_API_JAR = os.getenv(
     'JAZZER_API_JAR',
-    os.path.expanduser(f'~/.cache/jazzer/jazzer-api-{JAZZER_VERSION}.jar'),
+    os.path.join(_JAZZER_CACHE, f'jazzer-api-{JAZZER_VERSION}.jar'),
 )
 JAZZER_API_URL = (
     f'https://repo.maven.apache.org/maven2/com/code-intelligence/'
@@ -192,7 +194,7 @@ JAZZER_API_URL = (
 # Jazzer standalone jar — used to *run* harnesses (not just compile them).
 JAZZER_STANDALONE_JAR = os.getenv(
     'JAZZER_STANDALONE_JAR',
-    os.path.expanduser(f'~/.cache/jazzer/jazzer-{JAZZER_VERSION}.jar'),
+    os.path.join(_JAZZER_CACHE, f'jazzer-{JAZZER_VERSION}.jar'),
 )
 JAZZER_STANDALONE_URL = (
     f'https://repo.maven.apache.org/maven2/com/code-intelligence/'

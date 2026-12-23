@@ -404,12 +404,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--naive_run', default=None,
                    help='a naive-harness run to compare against; prints the '
                         'H_R - H_N table instead of the single-run table')
+    p.add_argument('--functional_metrics', metavar='PLAN', help='collect a local regression plan into a fresh run_dir')
+    p.add_argument('--extended_metrics', action='store_true',
+                   help='score existing edge/dependency/mutation measurement evidence')
+    p.add_argument('--require_extended', action='store_true',
+                   help='fail the measurement command unless all legs have complete new metrics')
     return p
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     run_dir = os.path.abspath(args.run_dir)
+    if args.functional_metrics:
+        from .oracle.run_functional_metrics import collect_plan
+        return collect_plan(args.functional_metrics, run_dir)
     legs = M.leg_dirs(run_dir)
     print(f'{len(legs)} leg(s) in {run_dir}')
 
@@ -444,6 +452,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         print()
         print(A.render_markdown(agg))
     print(A.render_rcc_vs_caught(agg))
+    if args.extended_metrics or args.require_extended:
+        from . import extended_metrics as X
+        extension = X.score_run(run_dir)
+        print(f'extended_metrics.json: {len(extension)} row(s)')
+        missing = [r for r in extension if r.get('errors') or
+                   r.get('scope') != 'generated_harness' or
+                   any(r['metrics'].get(k, {}).get('value') is None
+                       for k in X.METRICS)]
+        if args.naive_run:
+            other = X.score_run(os.path.abspath(args.naive_run))
+            pair_report = X.paired(other, extension)
+            X.write(os.path.join(run_dir, 'extended_paired.json'), pair_report)
+            missing += [r for r in other if r.get('errors') or
+                        r.get('scope') != 'generated_harness' or
+                        any(r['metrics'].get(k, {}).get('value') is None
+                            for k in X.METRICS)]
+            missing += pair_report['rejected']
+            missing += [p for p in pair_report['pairs'] if p['unavailable']]
+        if args.require_extended and (missing or not extension):
+            print('Extended measurements incomplete; full-benchmark gate FAILED.',
+                  file=sys.stderr)
+            return 2
     return 0
 
 
