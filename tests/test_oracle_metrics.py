@@ -72,6 +72,7 @@ def test_collector(tmp_path, expr):
 }"""
     )
     classes = tmp_path / "classes"
+    classes.mkdir(parents=True, exist_ok=True)
     subprocess.run(["javac", "-g", "-d", classes, source], check=True)
     driver = tmp_path / "Driver.java"
     driver.write_text(

@@ -17,7 +17,7 @@ mkdir -p "$ROOT/.cache/jazzer" "$OUT"
 export JAZZER_API_JAR="$ROOT/.cache/jazzer/jazzer-api-0.22.1.jar"
 export JAZZER_STANDALONE_JAR="$ROOT/.cache/jazzer/jazzer-0.22.1.jar"
 
-PY="$ROOT/.venv/bin/python"
+PY="${PYTHON_BIN:-$(command -v python)}"
 
 # Frozen development queues only.
 "$PY" src/java/dataset/build_split_queue.py \
