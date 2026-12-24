@@ -143,6 +143,8 @@ def run(args):
             raise ValueError("invalid policy")
         d = out / policy
         d.mkdir()
+        measured = d / "measurements"
+        measured.mkdir()
         row = dict(
             leg=policy,
             scope="functional_selected_methods",
@@ -160,9 +162,9 @@ def run(args):
                 []
                 if not trace
                 else [
-                    "-Dcfg.coverage.out=" + str(d / "edges.tsv"),
+                    "-Dcfg.coverage.out=" + str(measured / "edges.tsv"),
                     "-Dcfg.manifest.sha256=" + hashfile(manifest),
-                    "-Dcfg.trace.out=" + str(d / "trace.tsv"),
+                    "-Dcfg.trace.out=" + str(measured / "trace.tsv"),
                     "-Dmetrics.trace=true",
                 ]
             )
@@ -208,19 +210,19 @@ def run(args):
         if not all(o and sem for _, o, sem in base.values()):
             raise ValueError("unmodified reference failed")
         try:
-            dep = collect(manifest, d / "trace.tsv", root & lines, True)
+            dep = collect(manifest, measured / "trace.tsv", root & lines, True)
             if len(dep["assertions"]) != len(base) or any(
                 a["passed"] != b[1] for a, b in zip(dep["assertions"], base.values())
             ):
                 raise ValueError("trace marker count/outcome inconsistent with driver")
-            write(d / "dependencies.json", dep)
+            write(measured / "dependencies.json", dep)
             row["details"]["checked"] = X.score_checked(dep)
         except (ValueError, KeyError, IndexError, OSError) as exc:
             row["errors"]["checked"] = str(exc)
         try:
             report = X.edges.aggregate(
                 manifest,
-                [d / "edges.tsv"],
+                [measured / "edges.tsv"],
                 Path(args.measurements) if getattr(args, "measurements", None) else None,
             )
             row["details"]["edge"] = report
@@ -255,7 +257,7 @@ def run(args):
                     status = "runtime_error"
             results.append({**item, "status": status, "assertion_validated": confirmed})
         mutation = {"complete": True, "reference_status": "pass", "mutants": results}
-        write(d / "mutation.json", mutation)
+        write(measured / "mutation.json", mutation)
         row["details"]["mutation"] = X.score_mutation(mutation)
         row.update(case_count=len(base), parity_passed=True, reference_status="pass")
         for group in row["details"].values():
@@ -264,6 +266,30 @@ def run(args):
             row["errors"]["mutation"] = "incomplete execution pool"
         if not pool:
             row["errors"]["mutation"] = "empty mutant pool"
+        # The extended scorer consumes a small manifest of local artifacts.
+        # Keep the raw trace and mutation outcomes as provenance and let the
+        # scorer independently validate/recompute all ratios from them.
+        local_manifest = measured / "edge_manifest.jsonl"
+        local_manifest.write_bytes(manifest.read_bytes())
+        evidence = {
+            "schema": X.SCHEMA,
+            "scope": "fixture",
+            "protocol_sha256": hashfile(out / "plan.json"),
+            "patch_sha256": hashfile(original),
+            "input_budget": len(base),
+            "arm": "HN",
+            "repetition": 1,
+            "edge": {
+                "complete": True,
+                "parity_passed": True,
+                "manifest": "measurements/edge_manifest.jsonl",
+                "dumps": ["measurements/edges.tsv"],
+                "expected_dumps": 1,
+            },
+            "checked": {"file": "measurements/dependencies.json"},
+            "mutation": {"file": "measurements/mutation.json"},
+        }
+        write(measured / "metric_evidence.json", evidence)
         write(d / "summary.json", row)
         X.write_rows(out, reports)
     return int(any(r["errors"] for r in reports)) * 2

@@ -263,19 +263,29 @@ def score_leg(leg):
         require(dumps, "no edge dumps")
         require(len(set(dumps)) == len(dumps), "repeated edge dump")
         require(len(dumps) == info["expected_dumps"], "missing harness dump")
-        report = edges.aggregate(manifest, dumps, dest)
+        # Fixture artifacts can validate exact edge coverage without defining
+        # a patch/root region. Region ratios require both saved line sets.
+        has_regions = (dest / "patch_derived_lines.json").is_file() and (
+            dest / "root_cause.json"
+        ).is_file()
+        if row["scope"] == "generated_harness":
+            require(has_regions, "missing patch/root region evidence")
+        report = edges.aggregate(manifest, dumps, dest if has_regions else None)
         out = {
             "edge_coverage": report["normal_edge_coverage"],
             "manifest_sha256": report["manifest_sha256"],
             "observed_handler_edges": report["observed_handler_edges"],
             "scope": "normal_instruction_edges_with_entry_exit",
         }
-        region = report["region_metrics"]["R0"]
-        for name in ("RCR", "RCC", "RCP", "PSC"):
-            out["edge_" + name] = region[name]
-        out["root_mapping"] = region["R_mapping"]
-        out["patch_mapping"] = region["P_mapping"]
-        out["region_report"] = report["region_metrics"]
+        if has_regions:
+            region = report["region_metrics"]["R0"]
+            for name in ("RCR", "RCC", "RCP", "PSC"):
+                out["edge_" + name] = region[name]
+            out["root_mapping"] = region["R_mapping"]
+            out["patch_mapping"] = region["P_mapping"]
+            out["region_report"] = report["region_metrics"]
+        else:
+            out["region_unavailable"] = "fixture has no patch/root region definition"
         return out
 
     collect("edge", edge)

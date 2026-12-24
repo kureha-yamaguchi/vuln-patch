@@ -103,6 +103,17 @@ def test_collector(tmp_path, expr):
     assert row["metrics"]["mutation_confirmed_yield"]["value"] == 1
     if expr.startswith("helper"):
         assert status == 0 and "Sample:4" in row["details"]["checked"]["checked_locations"]
+        evidence = X.read(out / "exact/measurements/metric_evidence.json")
+        assert evidence["checked"]["file"] == "measurements/dependencies.json"
+        assert evidence["mutation"]["file"] == "measurements/mutation.json"
+        rescored = X.score_leg(out / "exact")
+        assert not rescored["errors"], rescored["errors"]
+        assert rescored["metrics"]["checked_coverage"]["value"] == 1
+        assert rescored["metrics"]["mutation_detection"]["value"] == 1
+        assert rescored["metrics"]["edge_coverage"]["value"] is not None
+        assert "edge_RCC" not in rescored["metrics"]
+        assert "edge_RCR" not in rescored["metrics"]
+        assert rescored["details"]["edge"]["region_unavailable"]
     else:
         assert (
             status == 2 and "checked" in row["errors"] and "checked_coverage" not in row["metrics"]
