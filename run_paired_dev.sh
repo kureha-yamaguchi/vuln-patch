@@ -9,7 +9,8 @@ OUT="${OUT:-$ROOT/results/paired_${MODE}_$(date +%Y%m%d_%H%M%S)}"
 export LLM_BACKEND=azure
 export LOCAL_LLM_MODEL=gpt-5.4
 
-export JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64
+# CSD3 Java 8 Path
+export JAVA_HOME=/usr/lib/jvm/java-1.8.0-openjdk
 export PATH="$ROOT/defects4j/framework/bin:$JAVA_HOME/bin:$PATH"
 
 mkdir -p "$ROOT/.cache/jazzer" "$OUT"

@@ -190,7 +190,6 @@ def score_mutation(doc):
 def score_leg(leg):
     leg = Path(leg)
     dest = leg / "measurements"
-    dest.mkdir(exist_ok=True)
     evidence_path = dest / "metric_evidence.json"
     row = {"leg": leg.name, "metrics": {}, "errors": {}, "details": {}}
     if not evidence_path.is_file():
@@ -321,30 +320,36 @@ def write_rows(run_dir, rows):
                 )
 
 
+def score_record(path, result):
+    row = score_leg(path)
+    row.update(
+        {
+            k: result.get(k)
+            for k in ("project", "bug_id", "apr_tool", "label", "bug_kind", "status")
+        }
+    )
+    if "certified" in row:
+        cert = row["certified"]
+        if (
+            cert["bug"] != f"{row['project']}-{row['bug_id']}"
+            or cert["kind"] != row["bug_kind"]
+            or cert["label"] != row["label"]
+            or not result.get("accepted_harnesses")
+        ):
+            row["errors"]["identity"] = "missing accepted harness or inconsistent certification"
+            row["metrics"] = {}
+    return row
+
+
 def score_run(run_dir):
     from metrics.core import definitions as M
 
     rows = []
     for path in M.leg_dirs(str(run_dir)):
         result = M.read_result(path)
-        row = score_leg(path)
-        row.update(
-            {
-                k: result.get(k)
-                for k in ("project", "bug_id", "apr_tool", "label", "bug_kind", "status")
-            }
-        )
-        if "certified" in row:
-            cert = row["certified"]
-            if (
-                cert["bug"] != f"{row['project']}-{row['bug_id']}"
-                or cert["kind"] != row["bug_kind"]
-                or cert["label"] != row["label"]
-                or not result.get("accepted_harnesses")
-            ):
-                row["errors"]["identity"] = "missing accepted harness or inconsistent certification"
-                row["metrics"] = {}
+        row = score_record(path, result)
         rows.append(row)
+        (Path(path) / "measurements").mkdir(exist_ok=True)
         write(Path(path) / "measurements" / "extended_metrics.json", row)
     write_rows(run_dir, rows)
     return rows
