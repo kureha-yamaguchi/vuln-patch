@@ -34,6 +34,12 @@ MAX_REFERENCE_HARNESS_CHARS = 4000
 class LibFuzzerPromptBuilder:
     def __init__(self, language: str = "c++"):
         self.language = language
+        # Whether the prompt being built shows a fix diff. Set by build() and
+        # root_cause_statement_messages() from the context; every sentence
+        # that states something ABOUT the fix ("the fix did not change it")
+        # branches on it, because in PoC-only mode the model has not seen a
+        # fix and the pipeline has not read one either.
+        self._has_patch = True
 
     def build(self, context: PatchContext,
               covered_functions: List[str],
@@ -84,9 +90,9 @@ class LibFuzzerPromptBuilder:
         is_c = ((harness_ext == ".c") if harness_ext
                 else context.language.lower() == "c")
         lang_label = "C" if is_c else "C++"
+        self._has_patch = bool((context.patch_text or "").strip())
         sections: List[str] = [self._intro(
-            lang_label, bug_class,
-            has_patch=bool((context.patch_text or "").strip()))]
+            lang_label, bug_class, has_patch=self._has_patch)]
 
         sections.append(self._patch_block(context.patch_text))
         # Evidence about the original firing, strongest form available: a
@@ -170,7 +176,8 @@ class LibFuzzerPromptBuilder:
             # that can save the run if the record we could not read was in fact
             # a wrong-value bug, and it costs nothing if it was not.
             sections.append(self._metamorphic_block(
-                uncertain=bool(bug_class and bug_class.uncertain)))
+                uncertain=bool(bug_class and bug_class.uncertain),
+                is_c=is_c))
 
         sections.append(self._byte_carving_reference())
         if reproducer_hint:
@@ -188,10 +195,16 @@ class LibFuzzerPromptBuilder:
         system = (
             f"You are an expert {lang_label} security engineer writing "
             "libFuzzer harnesses for OSS-Fuzz. Context: this is defensive "
-            "variant-analysis research on publicly disclosed, already-fixed "
-            "OSS-Fuzz bugs (the ARVO corpus); the harness runs only inside "
+            "variant-analysis research on publicly disclosed"
+            + (", already-fixed OSS-Fuzz bugs (the ARVO corpus)"
+               if self._has_patch else " OSS-Fuzz crashes")
+            + "; the harness runs only inside "
             "the project's own OSS-Fuzz sandbox build, against the project's "
-            "own code, to test whether the public fix is complete. You output "
+            "own code, to test whether "
+            + ("the public fix is complete." if self._has_patch else
+               "a fix for the crash is complete — the fix itself is not "
+               "shown to you.")
+            + " You output "
             "exactly one self-contained fuzz target and nothing else."
             + ("" if is_c else
                " The library may throw: wrap every call that can throw in "
@@ -220,8 +233,11 @@ class LibFuzzerPromptBuilder:
                 f"Write a single {lang_label} libFuzzer harness that interrogates "
                 "the ROOT CAUSE of a known crash, to discover SIBLING bugs: other "
                 "inputs or call paths that fail for the same underlying reason. "
-                "No fix is available for this crash yet — the observed crash "
-                "report below and the code it names are the only ground truth. "
+                "The fix for this crash is NOT shown to you (and may not have "
+                "been written yet): the observed crash report below and the "
+                "code it names are your only ground truth. The harness will "
+                "later be run against a fixed build, where a sibling that "
+                "still fails shows the fix was incomplete. "
                 "The harness must define "
                 "`int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` "
                 "and call the project's real public API — never re-implement it.")
@@ -248,7 +264,9 @@ class LibFuzzerPromptBuilder:
                 "library checks itself and that a bad input can falsify. The "
                 "library aborts when that happens, so you do not need to write "
                 "a check — you need to construct a state the invariant does "
-                "not hold in, reached along a path the fix did not harden.")
+                "not hold in, reached along a path "
+                + ("the fix did not harden." if has_patch
+                   else "a narrow fix would leave open."))
         return base
 
     def _original_crash_block(self, ev: CrashEvidence,
@@ -309,7 +327,9 @@ class LibFuzzerPromptBuilder:
         if target:
             reach = (f"Drive execution into `{target}` via the public API. "
                      "Reaching that frame is necessary but NOT sufficient — the "
-                     "point is to reach it along a path the fix did not harden.")
+                     "point is to reach it along a path "
+                     + ("the fix did not harden." if self._has_patch else
+                        "a narrow fix would leave open."))
             if bug_class and bug_class.oracle == ORACLE_HARNESS:
                 reach += (" Your oracle must observe a value that this frame "
                           "computes; a check on something it cannot influence "
@@ -332,18 +352,24 @@ class LibFuzzerPromptBuilder:
         if ev.poc_preview:
             out.append(f"  its first bytes: {ev.poc_preview}")
             out.append(
-                "  ANCHOR, THEN EXPLORE. The fuzzer that judges your harness is "
-                "seeded with this exact PoC file as its first input, and the "
-                "PoC was shaped for the reference harness below — so keep that "
-                "harness's bytes-to-API mapping for the main input: pass "
-                "(data, size) to the API the same way it does (same string / "
-                "buffer construction, no length prefix, no re-encoding, no "
-                "byte-by-byte translation into something else). A harness that "
-                "re-encodes the bytes turns the PoC into noise and will be "
-                "rejected as 'did not trigger'. Then EXPLORE around that anchor: "
+                "  ANCHOR, THEN EXPLORE. A harness is accepted only if it "
+                "crashes the vulnerable build, and the fuzzer that judges it is "
+                "seeded with this exact PoC file as its first input. The "
+                "PoC was shaped for the reference harness below — so every "
+                "harness has ONE call path that keeps that "
+                "harness's bytes-to-API mapping: it passes "
+                "(data, size) to the API the same way the reference does (same "
+                "string / buffer construction, no length prefix, no re-encoding, "
+                "no byte-by-byte translation into something else). Call this "
+                "the ANCHORED PATH. A harness whose only use of the bytes "
+                "re-encodes them turns the PoC into noise and is usually "
+                "rejected as 'did not trigger'. Anything else the harness does "
+                "with the bytes (see the assignment below, when there is one) "
+                "is IN ADDITION to the anchored path, never instead of it. "
+                "EXPLORE around the anchor: "
                 "drive the same parsed state through additional or different "
-                "API calls (the other evaluation modes, the sibling entry "
-                "points, repeated / re-entrant use), and let the fuzzer's "
+                "API calls (other modes or options the API offers, sibling "
+                "entry points, repeated / re-entrant use), and let the fuzzer's "
                 "mutations of the PoC vary the input. Do NOT hard-code the PoC "
                 "bytes as a constant: a harness that replays a constant crashes "
                 "the vulnerable build and says nothing about whether the fix "
@@ -424,7 +450,9 @@ class LibFuzzerPromptBuilder:
                     parents.append(c)
         lines = [
             "REGION INDEX — every function the static index places within "
-            "reach of the fix and the crash (names only; the excerpts above "
+            + ("reach of the fix and the crash" if self._has_patch
+               else "reach of the crash")
+            + " (names only; the excerpts above "
             "cover only the nearest ones). A missed sibling most often sits "
             "among the OTHER callees of the function that calls the faulting "
             "one — the other fields, records or sections the same parser "
@@ -560,7 +588,7 @@ class LibFuzzerPromptBuilder:
             "need something not listed, reach it through one of these instead. "
             "Keep this block VERBATIM and FIRST, in this order: some projects' "
             "compat headers shadow system ones and break when a system header "
-            "is included ahead of them (`#error platform not supported`).",
+            "is included ahead of them.",
         ])
 
     # ------------------------------------------------------------------
@@ -581,6 +609,7 @@ class LibFuzzerPromptBuilder:
         path that makes the same unchecked assumption; naming those sites
         up front, from the code excerpts, is the brief each harness gets.
         """
+        self._has_patch = bool((context.patch_text or "").strip())
         sections: List[str] = [(
             "You are given a sanitizer report for a known crash and the "
             "source of the functions it names. Write a ROOT-CAUSE STATEMENT "
@@ -602,9 +631,10 @@ class LibFuzzerPromptBuilder:
             "point. A different fix site is what makes a sibling worth a "
             "harness; the PoC's own site is NOT a hypothesis.\n"
             "  * variant — the input format / dialect / version / mode a "
-            "hypothesis needs (a DWARF v5 line table where the PoC is v2, a "
-            "PLY with an `element range_grid`, a Mach-O where the PoC is PE, "
-            "a chunked HTTP body, the threaded decode path). A fuzzer seeded "
+            "hypothesis needs, when it differs from the PoC's: another "
+            "version of the same format, another container or encoding the "
+            "library also accepts, an optional section or record type the "
+            "PoC does not contain, another execution mode. A fuzzer seeded "
             "only with the PoC stays in the PoC's dialect, so a sibling in "
             "another dialect is only reachable if the harness builds that "
             "dialect's container itself.\n"
@@ -656,8 +686,10 @@ class LibFuzzerPromptBuilder:
             "  ]\n"
             "}")
         system = ("You are an expert C/C++ security engineer doing root-cause "
-                  "analysis of a publicly disclosed, already-fixed OSS-Fuzz "
-                  "crash (the ARVO corpus) for defensive variant analysis. "
+                  "analysis of a publicly disclosed"
+                  + (", already-fixed OSS-Fuzz crash (the ARVO corpus)"
+                     if self._has_patch else " OSS-Fuzz crash")
+                  + " for defensive variant analysis. "
                   "You answer with one JSON object and nothing else.")
         return [{"role": "system", "content": system},
                 {"role": "user", "content": "\n\n".join(sections)}]
@@ -687,18 +719,46 @@ class LibFuzzerPromptBuilder:
                 lines.append(f"  variant: {h.get('variant')}")
             if h.get("scaffold"):
                 lines.append(f"  scaffold: {h.get('scaffold')}")
+            variant = str(h.get("variant") or "").strip().lower()
+            other_variant = bool(variant) and "same as poc" not in variant
             lines += [
                 "Drive the input so that THIS site sees a value that violates "
                 "the stated assumption — carve the controlling field(s) from "
                 "the fuzz bytes explicitly and give libFuzzer the whole range "
                 "(do not clamp them to safe values). Reaching the PoC's own "
-                "site again is not the goal; a harness that only re-finds the "
-                "recorded crash is rejected.",
-                "Build the variant's container IN THE HARNESS: emit the fixed "
-                "magic/version/header bytes that make the library take that "
-                "branch and splice the fuzz bytes into the fields that matter, "
-                "so the fuzzer starts inside the right dialect instead of "
-                "having to discover it from the PoC. Keep the harness itself "
+                "site again is not the goal in itself: a harness whose crash "
+                "is one the set already has is kept only when it gets there "
+                "by a route no accepted harness took (new region functions "
+                "on its crash stack, or a project function no accepted "
+                "harness calls)."]
+            if other_variant:
+                lines.append(
+                    "This hypothesis needs a variant the PoC is not, so the "
+                    "harness has TWO uses of the same fuzz bytes, in this "
+                    "order. FIRST the variant path: build the variant's "
+                    "container IN THE HARNESS — emit the fixed "
+                    "magic/version/header bytes that make the library take "
+                    "that branch and splice the fuzz bytes into the fields "
+                    "that matter — and drive it to the assigned site, so the "
+                    "fuzzer works inside the right dialect instead of having "
+                    "to discover it from the PoC. THEN the anchored path "
+                    "described with the PoC above: (data, size) passed "
+                    "through the reference harness's own mapping, unchanged. "
+                    "The order is deliberate: the PoC crashes the vulnerable "
+                    "build at the anchored call, so the variant path only "
+                    "runs there if it comes first, and on the fixed build "
+                    "both run. The variant path must tolerate arbitrary "
+                    "bytes (the PoC included) without faulting in the "
+                    "harness's own code.")
+            else:
+                lines.append(
+                    "This hypothesis is in the PoC's own format, so there is "
+                    "nothing to re-encode: use the anchored path described "
+                    "with the PoC above, and add the calls that lead to the "
+                    "assigned site BEFORE the call that reproduces the "
+                    "recorded crash.")
+            lines += [
+                "Keep the harness itself "
                 "clean and fast: initialise the library once (static, first "
                 "call), prefer in-memory input APIs over temp files, never "
                 "free or close what the library still owns, never call "
@@ -712,8 +772,8 @@ class LibFuzzerPromptBuilder:
         # Cap to keep the prompt bounded; the touched-function bodies below
         # carry the detail.
         if not (patch_text or "").strip():
-            return ("There is NO fix diff for this crash. Do not guess what a "
-                    "fix would change; work from the crash report: the faulting "
+            return ("The fix diff is not shown. Do not guess what the "
+                    "fix changes; work from the crash report: the faulting "
                     "frame, the frames above it, and the allocation that sized "
                     "the memory involved. The root cause is the assumption those "
                     "frames make that the PoC violates; a sibling is any other "
@@ -771,10 +831,16 @@ class LibFuzzerPromptBuilder:
         # Two provenances, and conflating them would be a false statement about
         # the fix: a crash-stack function is where the fault SURFACED, which is
         # often a caller or a helper the commit never edited.
-        why = ("the ORIGINAL CRASH REPORT named this frame; the fix did not "
-               "change it, so whatever it does wrong it still does"
-               if fn.origin == "crash-frame"
-               else self._PARALLEL_WHY.get(fn.origin, "the fix sits inside it"))
+        if fn.origin == "crash-frame":
+            why = ("the ORIGINAL CRASH REPORT named this frame; the fix did not "
+                   "change it, so whatever it does wrong it still does"
+                   if self._has_patch else
+                   "the ORIGINAL CRASH REPORT named this frame")
+        else:
+            why = self._PARALLEL_WHY.get(fn.origin, "the fix sits inside it")
+            if not self._has_patch:
+                # Nothing is known about what the fix touches in this mode.
+                why = why.replace("; the fix did not touch it", "")
         return (f"Function `{fn.name}` in {fn.file} (vulnerable version, "
                 f"{why}):\n```{self._fence()}\n{body}\n```")
 
@@ -828,20 +894,36 @@ class LibFuzzerPromptBuilder:
             "a fix that merely suppressed the reported symptom.",
         ])
 
-    def _metamorphic_block(self, uncertain: bool = False) -> str:
+    def _metamorphic_block(self, uncertain: bool = False,
+                           is_c: bool = True) -> str:
         # Language-neutral version of the Java metamorphic hint. Stays OPTIONAL
         # for crashing bugs: the sanitizer is already a complete oracle there,
         # and a mandatory relation would only add false-alarm surface.
+        #
+        # Optional to WRITE, but not optional to TAG: an untagged abort()
+        # reaches the runner as the same deadly signal as a library abort or
+        # a sanitizer report, so a firing from the harness's own relation
+        # was being read as a finding in the project's code. ossfuzz.py
+        # recognises `[oracle:<id>]` on stderr and reports the alarm as the
+        # harness's; `__builtin_trap()` is no longer offered because it
+        # prints nothing at all.
+        trap = "abort()" if is_c else "std::abort()"
         lines = [
             "METAMORPHIC CHECK (optional, catches wrong-output bugs that never "
-            "crash): if the patched function has a natural relation — "
-            "round-trip f(g(x))==x (decode/encode), idempotence f(f(x))==f(x) "
-            "(normalise/canonicalise), or equivalent-inputs mapping to equal "
+            "crash): if the target function has a natural relation — "
+            "round-trip f(g(x))==x, idempotence f(f(x))==f(x), or "
+            "equivalent inputs mapping to equal "
             "results — compute BOTH sides from real library calls on the fuzzed "
-            "input and `abort()` (or `__builtin_trap()`) on a genuine "
-            "violation. Only assert relations true for ANY correct "
-            "implementation; guard inputs the library rejected so you don't "
-            "report false positives.",
+            "input and report a genuine violation EXACTLY like this, so the "
+            "runner can tell your check from a sanitizer report or a library "
+            "abort:",
+            '  fprintf(stderr, "[oracle:<short-id>] <what disagreed>\\n");',
+            f"  {trap};",
+            "Every distinct check gets its own short id; an alarm without "
+            "the [oracle:<id>] tag is attributed to the project's code, "
+            "which is a false finding. Only assert relations true for ANY "
+            "correct implementation; guard inputs the library rejected so "
+            "you don't report false positives.",
         ]
         if uncertain:
             # The record did not say how this bug manifests. Assuming a
@@ -853,10 +935,7 @@ class LibFuzzerPromptBuilder:
                 "STRONGLY RECOMMENDED HERE: the bug report does not say how "
                 "this bug manifests, so a sanitizer may well report nothing "
                 "however precisely you reach the code. If you can see any such "
-                "relation, add it — and tag its alarm "
-                '`fprintf(stderr, "[oracle:<short-id>] <what disagreed>\\n"); '
-                "abort();` so a firing is attributable to your check rather "
-                "than mistaken for a sanitizer report.")
+                "relation, add it, tagged as above.")
         return "\n".join(lines)
 
     def _required_oracle_block(self, is_c: bool) -> str:
