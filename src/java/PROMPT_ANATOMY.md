@@ -191,9 +191,9 @@ Attached hygiene rules, each learned from a false positive:
   cannot cite one, do not assert.
 - **fence degenerate inputs** — contracts are routinely silent about
   empty/blank cases.
-- **fence extreme magnitudes** — at billion-scale parameters correct double
-  arithmetic legitimately degrades (NaN, log-gamma saturation), and assertions
-  that only fire there accuse correct code.
+- **fence extreme magnitudes** — near the limits of the numeric type correct
+  arithmetic legitimately overflows or loses precision, and assertions that
+  only fire there accuse correct code.
 - **conditional side effects are not unconditional** — assert a guarded side
   effect only after establishing every guard on the path to it.
 - real library calls on both sides, no hand-rolled reference implementation.

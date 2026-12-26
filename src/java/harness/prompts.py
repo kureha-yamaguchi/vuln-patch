@@ -469,9 +469,7 @@ class PromptBuilder:
             " TimeZone, a formatting mode, a fixture object), replicate"
             " that setup faithfully — and if you cannot replicate it,"
             " DROP that pair rather than assert it, because a"
-            " half-reconstructed scenario fires on correct code too (that"
-            " exact mistake caused two false accusations of correct"
-            " patches).",
+            " half-reconstructed scenario fires on correct code too.",
             "",
             "3. ASSERT ALL OF THEM: if ANY actual value does not equal its"
             " expected value, `throw new com.code_intelligence.jazzer.api."
@@ -982,17 +980,15 @@ class PromptBuilder:
                 "the input really is invalid. This is the #1 false-positive "
                 "source: the SAME exception class leaks from the SAME method "
                 "on OTHER malformed inputs that even the correct fix does not "
-                "handle (a parser given a truncated or degenerate input "
-                "shape often throws the identical index/format exception on "
-                "buggy AND fixed alike) — so matching the ground-truth class "
+                "handle — so matching the ground-truth class "
                 "and location is NOT enough. In that case, let it propagate "
                 "ONLY for inputs that are VALID BY CONSTRUCTION: inputs a "
                 "correct implementation is obligated to accept because you "
-                "built them to satisfy the documented preconditions yourself "
-                "(e.g. if the API requires start <= end, generate two values "
-                "and order them BEFORE the call; if a parameter must be "
-                "positive, force it positive; if elements must be non-null, "
-                "supply non-null elements). For any input whose validity you "
+                "built them to satisfy the documented preconditions yourself: "
+                "for each constraint the documentation or the shown code "
+                "places on an argument or on the receiver, establish it in "
+                "the harness BEFORE the call rather than hoping the fuzzer "
+                "satisfies it. For any input whose validity you "
                 "cannot guarantee, catch the rejection and return normally — "
                 "a rejection of a possibly-invalid input proves nothing.\n"
                 "Rule of thumb: if a careful, correct version of this method "
@@ -1404,9 +1400,14 @@ class PromptBuilder:
         cause, matching this block's definition of a valid sibling bug.
         (Deliberately omitted: parallel sister methods not in the call
         graph — they violate the in-region definition — and stateful call
-        sequences, for which we have no evidence in this setting.) Examples
-        are generic (not from any evaluated project) so the model learns
-        the pattern, not a specific answer. Every option keeps the same
+        sequences, for which we have no evidence in this setting.) The
+        options are stated as schemas with NO worked instance: every
+        concrete example this menu and the metamorphic block used to carry
+        turned out to match a bug in the evaluation set (an auto-sorted
+        insert, a case-variant numeric prefix, an ordered range argument,
+        a translator over a concatenation), which hands the model the
+        answer on exactly those bugs. Do not add examples drawn from a
+        bug the pipeline has been run on. Every option keeps the same
         guardrail: only assert what holds for ANY correct implementation,
         else a correct patch false-positives."""
         header = (
@@ -1454,19 +1455,15 @@ class PromptBuilder:
             "",
             "  (b) CONSISTENCY CROSS-CHECK on a masked helper. A defect can"
             " leave the patched function's top-level output CORRECT because a"
-            " downstream step (an iterative solve, a convergence loop, a clamp,"
-            " a re-normalisation) absorbs the error — while a reachable HELPER"
+            " later step absorbs the error — while a reachable HELPER"
             " that produces a RELATED quantity stays wrong (the unfixed root"
             " cause). Rather than guess that helper's exact value, compute the"
             " SAME quantity TWO independent ways and assert they AGREE — a"
-            " check that is sound without knowing the answer. Generic"
-            " patterns: a stated summary/aggregate must match the EMPIRICAL"
-            " value recomputed over many items the same object produces; a"
-            " reported size/count must match a manual count of the elements;"
-            " a cached/precomputed value must equal a fresh recomputation;"
-            " equal objects must have equal hashCodes. Use a tolerance for"
-            " floating-point/statistical estimates and require enough items,"
-            " so a CORRECT implementation never fires.",
+            " check that is sound without knowing the answer. The shape of"
+            " such a check is given under CONSISTENCY CHECKS below; pick the"
+            " quantity from the API in front of you. Use a tolerance for"
+            " floating-point estimates, so a CORRECT implementation never"
+            " fires.",
             "",
             *([] if self.poc_only else [
                 "  (c) FLIP THE PATCHED CONDITION (overfit on the seed). The patch"
@@ -1507,19 +1504,18 @@ class PromptBuilder:
             " (b) adding a guard that makes the crashing branch unreachable"
             " (and with it the branch's intended behaviour), or (c)"
             " replacing the failing operation with one that silently does"
-            " the wrong thing (e.g. appending instead of sorted-inserting,"
-            " skipping a modification-counter update). In all three worlds"
+            " the wrong thing. In all three worlds"
             " NO exception ever fires and a crash-only harness passes the"
             " patch. Therefore, in addition to reproducing the ground-truth"
             " failure, your harness MUST assert at least ONE observable"
             " post-condition"
             " from the documented contract of the patched method that such"
-            " a patch would violate — e.g. after inserting into an"
-            " auto-sorted collection, the collection is still sorted; after"
-            " a removal, an iterator over the container either throws or"
-            " reflects the removal (never silently yields stale state); a"
-            " branch that is supposed to set a size/flag/result observably"
-            " set it. State in a comment WHICH contract guarantee you"
+            " a patch would violate: read the method's documentation and"
+            " the body shown above, find what the call is documented to"
+            " leave true about its result or about the receiver's state"
+            " (an ordering, a size or count, a flag, the returned value),"
+            " and check that it is true after the call."
+            " State in a comment WHICH contract guarantee you"
             " assert and WHY a throw-deleting patch would break it. A"
             " harness that only reproduces the crash is incomplete.",
             "",
@@ -1529,21 +1525,22 @@ class PromptBuilder:
             " that must hold for ANY correct implementation: compute both"
             " sides from REAL library calls on the fuzzed input, and throw"
             " if they disagree.",
-            "- Round-trip / inverse: f(g(x)) == x  (e.g. decode(encode(x)),"
-            " parse(format(v)), unescape(escape(s))).",
-            "- Idempotence: f(f(x)) == f(x)  (e.g. normalise, trim, strip,"
-            " canonicalise).",
-            "- Equivalent inputs: two inputs that must map to the same"
-            " result do  (e.g. case-insensitive parse: f(s) == f("
-            "s.toUpperCase()); leading-zero / whitespace variants of the"
-            " same number).",
-            "- Composition / split: f(a + b) relates to f(a) and f(b)"
-            " consistently  (e.g. a translator/encoder applied to a"
-            " concatenation equals the concatenation of the parts).",
+            "- Round-trip / inverse: f(g(x)) == x, where the API documents"
+            " g as the inverse of f.",
+            "- Idempotence: f(f(x)) == f(x), where the API documents f as"
+            " producing a canonical or normalised form.",
+            "- Equivalent inputs: two inputs the documentation says are"
+            " treated alike must map to the same result.",
+            "- Composition / split: where the documentation defines f on a"
+            " combined input in terms of f on its parts, the two must"
+            " agree.",
             "- Oracle from the input itself: when the fuzzed input is"
-            " CONSTRUCTED from a known value, the result must recover it"
-            " (e.g. build the canonical string for a random int n, parse"
-            " it, and assert it equals n).",
+            " CONSTRUCTED from a known value, the result must recover that"
+            " value.",
+            "Which of these applies, and to which calls, is for you to work"
+            " out from the API in front of you: the shapes above are"
+            " schemas, not suggestions that this particular code has such"
+            " a pair.",
             "",
             "HYGIENE RULES — violating these fires on CORRECT patches (a"
             " false positive, the worst outcome):",
@@ -1559,30 +1556,23 @@ class PromptBuilder:
             " edge cases: null elements, empty inputs, duplicates,"
             " no-solution inputs. If you cannot cite one, do not assert it.",
             "- FENCE DEGENERATE INPUTS: construct the inputs you assert on"
-            " to be non-degenerate BY CONSTRUCTION — non-empty strings and"
-            " collections, visible (non-blank) labels/names, at least one"
-            " element where elements are iterated. Contracts are routinely"
-            " silent about the empty/blank case (a correct implementation"
-            " may legitimately do nothing for an empty label, return"
-            " nothing for an empty collection), so a relation whose ONLY"
+            " to be non-degenerate BY CONSTRUCTION — non-empty, non-blank,"
+            " at least one element where elements are iterated. Contracts"
+            " are routinely silent about the empty/blank case (a correct"
+            " implementation may legitimately do nothing there), so a"
+            " relation whose ONLY"
             " violations occur on degenerate inputs is testing unspecified"
             " behaviour and will be rejected in review. Assert on the"
             " degenerate case ONLY when the documented contract explicitly"
             " covers it — and cite that sentence.",
-            "- FENCE EXTREME MAGNITUDES the same way: cap fuzzed numeric"
-            " parameters to moderate ranges by construction (as a rule of"
-            " thumb, |value| <= 1_000_000 for integers that get multiplied"
-            " together or fed to combinatorial/statistical formulas) unless"
-            " the documented contract explicitly covers larger values. At"
-            " billion-scale parameters a CORRECT implementation's double"
-            " arithmetic legitimately degrades — internal overflow to NaN,"
-            " rounding beyond any tolerance, log-gamma saturation — so an"
-            " assertion whose only violations occur at such magnitudes"
-            " accuses correct code (this exact pattern produced repeated"
-            " false accusations: a probability check that sees NaN only at"
-            " N near 2^31, a validation exception from a parameter range"
-            " that overflowed). The bug you hunt fires at REASONABLE"
-            " magnitudes too whenever the contract really is broken.",
+            "- FENCE EXTREME MAGNITUDES the same way: keep the numeric"
+            " values you assert on inside the range the documented"
+            " contract covers, by construction. Near the limits of the"
+            " numeric type a CORRECT implementation's arithmetic"
+            " legitimately overflows or loses precision, so an assertion"
+            " whose only violations occur at such magnitudes accuses"
+            " correct code. A contract that really is broken is broken at"
+            " ordinary magnitudes too.",
             "- CONDITIONAL SIDE EFFECTS ARE NOT UNCONDITIONAL. If the"
             " method performs an observable side effect (adds to a"
             " collection, increments a counter, populates a cache, sets a"
@@ -1590,8 +1580,7 @@ class PromptBuilder:
             " field state, not just on the input — you may assert that side"
             " effect happened ONLY after your harness has established EVERY"
             " one of those guard conditions. A correct implementation"
-            " legitimately does nothing when any guard is unmet (a null"
-            " owner/collector/context, a disabled flag), so 'the effect"
+            " legitimately does nothing when any guard is unmet, so 'the effect"
             " always happens after the call' is unsound and fires on correct"
             " patches. Read the shown method body: satisfy each guard on the"
             " path to the effect, or do not assert the effect.",

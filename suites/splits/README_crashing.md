@@ -55,6 +55,15 @@ Math 5/2/3/0.
 (\* = seen in `logs/`, forced to dev.) The holdout is **entirely unseen**
 (0 used bugs — asserted by the generator, which fails if a tuned bug lands there).
 
+> **Correction, 2026-12-23.** "Unseen" here means unseen in `logs/` only. The
+> harness prompt was also tuned on the random-sample runs of June–July 2026
+> (`results/eval_2026061*`, `results/eval_all_202607*`), which predate this
+> split and contain records for all ten holdout bugs. Until 2026-12-23 the
+> prompt even carried worked examples shaped like two of them (Chart-5,
+> Lang-16); those were removed, see the note in
+> `src/java/harness/prompts.py::_variant_strategy_menu`. Read holdout numbers
+> as "not used by the `logs/` iterations", not as untouched by prompt design.
+
 ## Known limits — read before quoting a number off this split
 - **Recall denominator is 8 bugs / 14 legs.** Lang-20 and Math-70 carry no
   certified overfit patch, so they contribute to precision only. Treat holdout
