@@ -330,7 +330,6 @@ def run_jazzer(jazzer_standalone_jar: str,
         try:
             import hashlib
             import json
-            from pathlib import Path
             archive = Path(coverage_dump).with_suffix(".replay")
             archive.mkdir(parents=True, exist_ok=True)
             harness = Path(harness_dir)
