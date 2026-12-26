@@ -54,6 +54,9 @@ NUM_HARNESSES="${NUM_HARNESSES:-5}"       # target set size (-n)
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-30}"        # -m
 FUZZ_TIMEOUT="${FUZZ_TIMEOUT:-60}"
 VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-60}"
+# Extra flags passed to run.py unchanged, e.g. EXTRA_RUN_ARGS="--verify_relations".
+# Empty by default so the documented protocol is unchanged.
+EXTRA_RUN_ARGS="${EXTRA_RUN_ARGS:-}"
 DRY_RUN="${DRY_RUN:-0}"                   # 1 = build the queue and stop
 SAMPLE_SIZE="${SAMPLE_SIZE:-60}"          # 0 = run every queued patch; else split 50/50 correct/overfitting
 SEED="${SEED:-42}"                        # for reproducible sampling
@@ -225,6 +228,7 @@ while IFS=' ' read -r flag patch; do
       -m "$MAX_ATTEMPTS" \
       --fuzz_timeout "$FUZZ_TIMEOUT" \
       --verify_timeout "$VERIFY_TIMEOUT" \
+      $EXTRA_RUN_ARGS \
       --results_json "$RESULTS_ABS" ) >>"$LOG" 2>&1
   rc=$?
   case $rc in
