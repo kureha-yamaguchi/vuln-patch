@@ -217,6 +217,10 @@ def run_jazzer(jazzer_standalone_jar: str,
 
     artifact_dir = os.path.join(harness_dir, 'crashes')
     os.makedirs(artifact_dir, exist_ok=True)
+    finding_mtimes = {
+        p.name: p.stat().st_mtime_ns
+        for p in Path(artifact_dir).glob("crash-*") if p.is_file()
+    } if coverage_dump else {}
 
     classpath = os.pathsep.join([
         jazzer_standalone_jar,
@@ -320,6 +324,54 @@ def run_jazzer(jazzer_standalone_jar: str,
             stderr = stderr.decode('utf-8', 'replace')
 
     combined = f"{stdout}\n{stderr}"
+    if coverage_dump:
+        # Preserve the exact finding inputs and compiled harness used by this
+        # invocation before later attempts or checkout cleanup can remove them.
+        try:
+            import hashlib
+            import json
+            from pathlib import Path
+            archive = Path(coverage_dump).with_suffix(".replay")
+            archive.mkdir(parents=True, exist_ok=True)
+            harness = Path(harness_dir)
+            saved = {"target_class": target_class, "inputs": [], "classes": []}
+            for source in sorted(harness.rglob("*.class")):
+                relative = source.relative_to(harness)
+                dest = archive / "classes" / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, dest)
+                saved["classes"].append({
+                    "file": relative.as_posix(),
+                    "sha256": hashlib.sha256(dest.read_bytes()).hexdigest(),
+                })
+            for source in sorted(Path(artifact_dir).glob("crash-*")):
+                if not source.is_file() or finding_mtimes.get(source.name) == source.stat().st_mtime_ns:
+                    continue
+                dest = archive / "inputs" / source.name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, dest)
+                saved["inputs"].append({
+                    "file": source.name,
+                    "kind": "finding",
+                    "sha256": hashlib.sha256(dest.read_bytes()).hexdigest(),
+                })
+            if corpus_dir:
+                for source in sorted(Path(corpus_dir).iterdir()):
+                    if not source.is_file():
+                        continue
+                    dest = archive / "corpus" / source.name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, dest)
+                    saved["inputs"].append({
+                        "file": source.name,
+                        "kind": "corpus",
+                        "sha256": hashlib.sha256(dest.read_bytes()).hexdigest(),
+                    })
+            (archive / "manifest.json").write_text(
+                json.dumps(saved, indent=2, sort_keys=True), encoding="utf8"
+            )
+        except OSError as exc:
+            print(f"  [coverage] exact input archive failed: {exc}")
     if output_dump:
         # --coverage (measurement only). Written AFTER the run and after the
         # timeout branch, so a run killed on the wall-clock cap leaves its

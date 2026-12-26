@@ -2792,6 +2792,16 @@ def main():
             corpus_dir = str(corpus_path)
             print(f"  [corpus] seeded {len(seed_literals)} test literals "
                   f"into {corpus_dir}")
+            if os.environ.get("PAIRED_SAVE_SEEDS") and args.results_json:
+                try:
+                    archive = Path(args.results_json).parent / "measurements"
+                    archive.mkdir(exist_ok=True)
+                    (archive / "trigger_inputs.json").write_text(json.dumps([
+                        (corpus_path / f"seed_{i:03d}").read_bytes().hex()
+                        for i in range(len(seed_literals))
+                    ]), encoding="utf8")
+                except OSError as exc:
+                    print(f"  [measurements] seed archive failed ({exc})")
         except OSError as exc:
             print(f"  [corpus] seeding failed ({exc}); continuing without")
 

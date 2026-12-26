@@ -71,6 +71,15 @@ def edge_line(m, f, t):
 
 
 def projected_lines(lines, methods, static):
+    """Project source-line regions onto static bytecode edges.
+
+    An edge is assigned to its destination line for method entry and to its
+    source instruction line otherwise. Edges with no source line cannot enter
+    a line-defined region. Multiple edges may map to one line, so line
+    membership is intentionally many-to-one and ambiguous at line granularity.
+    The denominator remains the full static edge universe from the manifest,
+    independent of which edges the test executed.
+    """
     wanted = {(x["class_top_fq"], int(x["line"])) for x in lines["items"]}
     covered_lines = {edge_line(methods[i], f, t) for i, f, t in static}
     projected = {e for e in static if edge_line(methods[e[0]], e[1], e[2]) in wanted}
@@ -79,6 +88,25 @@ def projected_lines(lines, methods, static):
         "mapped_lines": len(wanted & covered_lines),
         "unmapped_lines": len(wanted - covered_lines),
     }
+
+
+def region_metrics(manifest, coverage, patch_lines, root_lines):
+    """Score line-defined patch/root regions against a fixed manifest universe."""
+    methods, digest = read_manifest(manifest)
+    static = {(i, f, t) for i, m in methods.items() for f, t in m["edges"]}
+    hits = set()
+    for path in coverage:
+        normal, _ = read_coverage(path, methods, digest)
+        hits |= normal
+    hits &= static
+    patch, pmap = projected_lines(patch_lines, methods, static)
+    root, rmap = projected_lines(root_lines, methods, static)
+    return {"R0": {**set_metrics(root, patch, hits), "R_mapping": rmap, "P_mapping": pmap,
+                    "static_edges": len(static), "executed_edges": len(hits),
+                    "patch_edges": len(patch), "root_edges": len(root),
+                    "root_patch_intersection": len(root & patch),
+                    "root_coverage_intersection": len(root & hits),
+                    "patch_coverage_intersection": len(patch & hits)}}
 
 
 def set_metrics(R, P, F):

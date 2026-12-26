@@ -170,7 +170,7 @@ def measure_leg(leg_dir: str, *, checkout_root: Optional[str] = None,
                 d4j_home: Optional[str] = None, introspector: bool = False,
                 coverage: bool = False, trigger_gate: bool = False,
                 remeasure: bool = False, runs: int = 20000,
-                keep_going: int = 1000) -> dict:
+                keep_going: int = 1000, archive_only: bool = False) -> dict:
     """Produce every measurement JSON for one leg.
 
     Returns a status row: which stages produced a file, and the error text
@@ -196,14 +196,33 @@ def measure_leg(leg_dir: str, *, checkout_root: Optional[str] = None,
     # -- the buggy checkout (needed by root_cause and by the line mapping) --
     buggy: Dict[str, Optional[str]] = {'dir': None}
 
+    def archived(filename):
+        return archive_only and os.path.isfile(os.path.join(mdir, filename))
+
     def _checkout():
+        if archive_only:
+            if not project or not bug_id or not checkout_root:
+                raise RuntimeError('archived checkout identity missing')
+            path = os.path.join(checkout_root, f'{project}_{bug_id}_buggy')
+            if not os.path.isdir(path):
+                raise RuntimeError('archived buggy checkout missing')
+            with open(os.path.join(path, '.defects4j.config'), encoding='utf8') as f:
+                config = dict(line.strip().split('=', 1) for line in f if '=' in line)
+            if (config.get('pid'), config.get('vid')) != (project, f'{bug_id}b'):
+                raise RuntimeError('archived checkout differs from result project/version')
+            buggy['dir'] = path
+            return
         buggy['dir'] = ensure_buggy_checkout(project, bug_id, checkout_root)
-    stage('checkout', _checkout)
+    if not (archived(M.F_PATCH_DERIVED_LINES) and archived(M.F_ROOT_CAUSE)):
+        stage('checkout', _checkout)
 
     # -- P ------------------------------------------------------------------
     pset: Dict[str, object] = {'methods': None}
 
     def _patch_derived():
+        if archived(M.F_PATCH_DERIVED):
+            pset['methods'] = loc.load_method_set(os.path.join(mdir, M.F_PATCH_DERIVED))
+            return
         pd = _mod_patch_derived()
         ctx = os.path.join(leg_dir, CONTEXT_FILE)
         if os.path.isfile(ctx):
@@ -223,7 +242,8 @@ def measure_leg(leg_dir: str, *, checkout_root: Optional[str] = None,
             raise RuntimeError('no source root (checkout unavailable)')
         ls = _mod_patch_derived().lines_for(pset['methods'], buggy['dir'])
         loc.dump(ls, os.path.join(mdir, M.F_PATCH_DERIVED_LINES))
-    stage('patch_derived_lines', _patch_derived_lines)
+    if not archived(M.F_PATCH_DERIVED_LINES):
+        stage('patch_derived_lines', _patch_derived_lines)
 
     # -- R ------------------------------------------------------------------
     # The call graph is a stage of its own: when it fails, root_cause still
@@ -242,6 +262,10 @@ def measure_leg(leg_dir: str, *, checkout_root: Optional[str] = None,
     def _root_cause():
         if not buggy['dir']:
             raise RuntimeError('no buggy checkout')
+        if archive_only:
+            patch = _mod_root_cause().src_patch_path(d4j_home, project, bug_id)
+            if not os.path.isfile(patch) or not os.path.getsize(patch):
+                raise RuntimeError('archived developer patch missing')
         rc = _mod_root_cause().compute(
             project, bug_id, buggy['dir'], d4j_home=d4j_home or
             default_d4j_home(),
@@ -252,7 +276,8 @@ def measure_leg(leg_dir: str, *, checkout_root: Optional[str] = None,
             source_root=buggy['dir'])
         rcause['rc'] = rc
         loc.dump(rc, os.path.join(mdir, M.F_ROOT_CAUSE))
-    stage('root_cause', _root_cause)
+    if not archived(M.F_ROOT_CAUSE):
+        stage('root_cause', _root_cause)
 
     # -- the triggering-test gate ------------------------------------------
     # SLOW: `defects4j test -t` once per triggering test, under the JaCoCo
@@ -353,7 +378,8 @@ def measure_leg(leg_dir: str, *, checkout_root: Optional[str] = None,
             sites = cs.from_trace(trace)
         with open(os.path.join(mdir, M.F_CRASH_SITES), 'w') as fh:
             json.dump([s.to_dict() for s in sites], fh, indent=1)
-    stage('crash_sites', _crash_sites)
+    if not archived(M.F_CRASH_SITES):
+        stage('crash_sites', _crash_sites)
 
     if status['errors']:
         with open(os.path.join(mdir, ERRORS_FILE), 'w') as fh:

@@ -1,5 +1,21 @@
 # Root-cause measurements
 
+## Paired development runs
+
+`run_paired_dev.sh` writes `combined_metrics.jsonl` after all campaigns, including
+resumed legs. To refresh just this report after collecting evidence, run
+`PYTHONPATH=src python -m java.measurements.paired_report "$OUT"` from the repo root.
+Keep `selected.txt` and each completed leg's `result.jsonl` and `exit_code.txt`.
+
+Each row points to `rep_N/{HN,HR}/LEG/measurements/metric_evidence.json`.
+`baseline` contains the standard classification and region metrics, with absent
+RCC/RCR keys filled from matching arm-level `metrics.jsonl` rows when available.
+`extended` contains the validated scores and errors. Only generated harness
+evidence for the selected certified patch, arm and repetition qualifies.
+`measurement_status` is missing, incompatible, partial or complete.
+`missing_metrics` lists unavailable extended values and any RCC/RCR family
+without a defined ratio. The report does not collect evidence or change verdicts.
+
 This package measures *where* the pipeline's fuzzing harnesses go, relative
 to *where the bug actually is*. It answers questions like "did the harnesses
 ever execute the code the developer had to change?" and "of everything the

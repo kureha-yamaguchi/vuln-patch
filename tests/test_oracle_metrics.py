@@ -23,10 +23,11 @@ def test_fixture(tmp_path):
     for policy, checked, kills in [("weak", 1, 1), ("range", 7, 1), ("strong", 7, 5)]:
         doc = X.read(tmp_path / f"reference-{policy}.json")
         assert X.score_checked(doc)["checked_sites"] == checked
-        assert (
-            sum(bool(X.read(p)["failing_inputs"]) for p in tmp_path.glob(f"*-{policy}.json"))
-            == kills
-        )
+        assert doc["failing_inputs"] == 0
+        variants = [X.read(p) for p in tmp_path.glob(f"*-{policy}.json")]
+        mutants = [variant for variant in variants if variant["variant"] != "reference"]
+        assert len(mutants) == 5
+        assert sum(bool(m["failing_inputs"]) for m in mutants) == kills
     assert (
         X.score_checked(X.read(tmp_path / "reference-strong-partial.json"))["checked_coverage"][
             "num"

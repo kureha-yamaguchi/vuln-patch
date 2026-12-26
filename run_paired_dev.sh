@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$PWD"
+TOOL_PATH="$PATH"
 MODE="${MODE:-smoke}"
 REPS="${REPS:-1}"
 OUT="${OUT:-$ROOT/results/paired_${MODE}_$(date +%Y%m%d_%H%M%S)}"
@@ -9,40 +10,30 @@ OUT="${OUT:-$ROOT/results/paired_${MODE}_$(date +%Y%m%d_%H%M%S)}"
 export LLM_BACKEND=azure
 export LOCAL_LLM_MODEL=gpt-5.4
 
-# CSD3 Java 8 Path
-export JAVA_HOME=/usr/lib/jvm/java-1.8.0-openjdk
+export JAVA_HOME="${D4J_JAVA_HOME:-/usr/lib/jvm/java-8-openjdk-amd64}"
 export PATH="$ROOT/defects4j/framework/bin:$JAVA_HOME/bin:$PATH"
 
 mkdir -p "$ROOT/.cache/jazzer" "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
 export JAZZER_API_JAR="$ROOT/.cache/jazzer/jazzer-api-0.22.1.jar"
 export JAZZER_STANDALONE_JAR="$ROOT/.cache/jazzer/jazzer-0.22.1.jar"
 
 PY="${PYTHON_BIN:-$(command -v python)}"
 
-# Frozen development queues only.
-"$PY" src/java/dataset/build_split_queue.py \
-    --side dev --kind semantic \
-    --out "$OUT/semantic.txt"
+# Keep the development order and refuse changes to a saved assignment.
+PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+    "$PY" -m java.measurements.paired_collect "$OUT" --prepare-dev "$MODE"
 
-"$PY" src/java/dataset/build_split_queue.py \
-    --side dev --kind crashing \
-    --out "$OUT/crashing.txt"
-
-cat "$OUT/semantic.txt" "$OUT/crashing.txt" > "$OUT/queue.txt"
-
-if [ "$MODE" = "single" ]; then
-    grep -E '/patch1-Lang-50-SimFix[.]patch$' "$OUT/semantic.txt" > "$OUT/selected.txt"
-    test "$(wc -l < "$OUT/selected.txt")" -eq 1
-elif [ "$MODE" = "smoke" ]; then
-    grep -E 'patch[0-9]+-(Lang-50|Math-32)-' \
-        "$OUT/queue.txt" > "$OUT/selected.txt"
-elif [ "$MODE" = "full" ]; then
-    cp "$OUT/queue.txt" "$OUT/selected.txt"
-else
-    echo "MODE must be single, smoke or full"
-    exit 1
-fi
+collect_leg() {
+    local rc=0
+    PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+    PATH="${EDGE_JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}/bin:$PATH" \
+        "$PY" -m java.measurements.paired_collect "$OUT" --archive --leg "$1" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "Measurement exit $rc for $1. Retry this completed leg with --archive --leg." >&2
+    fi
+}
 
 TOTAL=$(wc -l < "$OUT/selected.txt")
 
@@ -50,7 +41,20 @@ echo "Selected patches: $TOTAL"
 echo "Campaigns: $((TOTAL * REPS * 2))"
 echo "Output: $OUT"
 
-git rev-parse HEAD > "$OUT/git_revision.txt"
+if [ ! -e "$OUT/git_revision.txt" ]; then
+    git rev-parse HEAD > "$OUT/git_revision.txt.tmp"
+    mv "$OUT/git_revision.txt.tmp" "$OUT/git_revision.txt"
+fi
+
+# Optional independent JUnit control. Archive its classpath before a campaign timeout.
+if [ -n "${REGRESSION_CHECKOUT:-}" ]; then
+    PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
+    PATH="${EDGE_JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}/bin:$PATH" \
+        "$PY" -m java.measurements.paired_collect "$OUT" \
+        --regression-checkout "$REGRESSION_CHECKOUT" \
+        --junit-jar "${JUNIT_JAR:-$ROOT/defects4j/framework/projects/lib/junit-4.11.jar}" || \
+        echo "Inspect the regression control checkpoint and measurement log." >&2
+fi
 
 # Download and validate required Jazzer dependencies before model calls.
 (
@@ -86,7 +90,13 @@ for rep in $(seq 1 "$REPS"); do
             if [ -s "$LEG/result.jsonl" ] && \
                [ -f "$LEG/exit_code.txt" ]; then
                 echo "Already recorded: $LEG"
+                collect_leg "rep_${rep}/$arm/$id"
                 continue
+            fi
+
+            if [ -s "$LEG/result.jsonl" ]; then
+                echo "Result exists without a completion marker. Preserve and inspect $LEG." >&2
+                exit 1
             fi
 
             export D4J_CHECKOUT_ROOT="$OUT/checkouts/rep_${rep}/$arm"
@@ -103,7 +113,7 @@ for rep in $(seq 1 "$REPS"); do
             (
                 cd "$ROOT/src"
 
-                "$PY" -u java/run.py \
+                PAIRED_SAVE_SEEDS=1 "$PY" -u java/run.py \
                     "$label" \
                     --patch_file "$patch" \
                     --model gpt-5.4 \
@@ -121,15 +131,21 @@ for rep in $(seq 1 "$REPS"); do
             RC=$?
             set -e
 
-            echo "$RC" > "$LEG/exit_code.txt"
+            echo "$RC" > "$LEG/exit_code.txt.tmp"
+            mv "$LEG/exit_code.txt.tmp" "$LEG/exit_code.txt"
 
             if [ ! -s "$LEG/result.jsonl" ]; then
                 echo "Pipeline failed before recording a result."
                 echo "Inspect: $LEG/run.log"
                 exit 1
             fi
+            collect_leg "rep_${rep}/$arm/$id"
         done
     done < "$OUT/selected.txt"
 done
 
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+PATH="${EDGE_JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}/bin:$TOOL_PATH" \
+    "$PY" -m java.measurements.paired_collect "$OUT"
+"$PY" -m java.measurements.paired_report "$OUT"
 echo "All campaigns attempted. Results: $OUT"

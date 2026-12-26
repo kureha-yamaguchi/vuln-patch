@@ -15,6 +15,12 @@ import jdk.internal.org.objectweb.asm.tree.*;
 
 /** Offline ASM rewriter: instrument original executable instruction transitions. */
 public final class EdgeInstrumenter {
+    /** Resolve frame merge types from the application classpath supplied to this tool. */
+    private static final class ApplicationClassWriter extends ClassWriter {
+        ApplicationClassWriter(ClassReader reader, int flags) { super(reader, flags); }
+        @Override
+        protected ClassLoader getClassLoader() { return EdgeInstrumenter.class.getClassLoader(); }
+    }
     static final int ENTRY = -1, NORMAL_EXIT = -2, HANDLER_ENTRY = -4;
     static final String REC = "cfgcov/Recorder";
     private int nextMethod = 1;
@@ -166,7 +172,7 @@ public final class EdgeInstrumenter {
                 }
             }
         }
-        ClassWriter writer=new ClassWriter(reader,ClassWriter.COMPUTE_FRAMES|ClassWriter.COMPUTE_MAXS);
+        ClassWriter writer=new ApplicationClassWriter(reader,ClassWriter.COMPUTE_FRAMES|ClassWriter.COMPUTE_MAXS);
         cls.accept(writer); return writer.toByteArray();
     }
     public static void main(String[] args) throws Exception {

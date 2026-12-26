@@ -806,7 +806,7 @@ def report(exec_paths: List[str],
            class_dirs: List[str],
            source_dirs: List[str],
            out_xml: str,
-           jar: Optional[str] = None) -> str:
+           jar: Optional[str] = None, *, reject_mismatch: bool = False) -> str:
     """Turn `.exec` execution data into an XML report; return `out_xml`.
 
     Runs
@@ -837,6 +837,8 @@ def report(exec_paths: List[str],
     cmd += ['--xml', out_xml]
 
     proc = _run(cmd)
+    if reject_mismatch and 'does not match' in ((proc.stdout or '') + (proc.stderr or '')):
+        raise RuntimeError('JaCoCo execution data does not match the archived classes')
     if getattr(proc, 'returncode', 0) != 0:
         raise RuntimeError(
             f"jacoco report failed ({proc.returncode}): "

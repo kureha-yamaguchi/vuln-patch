@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 from .. import extended_metrics as X
 from ..exact_edge_metrics import topsource
-import json, hashlib, os, subprocess as sp, sys
+import json, hashlib, os, re, subprocess as sp, sys
 from pathlib import Path
 from . import build_edge_tool as edge
 from .checked_trace import collect
@@ -38,6 +38,21 @@ def checked(cmd):
 
 def hashfile(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def generate_mutants(tool, classes, class_file, method, descriptor, mutants):
+    tsv = checked([
+        "java", *edge.EXPORTS, "-cp", tool, "cfgcov.FunctionalMutants",
+        classes / class_file, method, descriptor, mutants,
+    ])
+    pool = []
+    for line in tsv.splitlines()[1:]:
+        mid, instruction, before, after = line.split("\t")
+        pool.append({
+            "id": mid, "instruction": int(instruction), "from": int(before), "to": int(after),
+            "content_sha256": hashfile(mutants / mid / class_file),
+        })
+    return pool
 
 
 def write(p, x):
@@ -108,31 +123,10 @@ def run(args):
     # Create one shared mutation manifest, freeze it before execution.
     original = cls / (args.class_name.replace(".", "/") + ".class")
     mutants = out / "mutants"
-    tsv = checked(
-        [
-            "java",
-            *edge.EXPORTS,
-            "-cp",
-            tool,
-            "cfgcov.FunctionalMutants",
-            original,
-            args.method,
-            args.descriptor,
-            mutants,
-        ]
-    )
-    rows = [l.split("\t") for l in tsv.splitlines()[1:]]
-    pool = [
-        {
-            "id": r[0],
-            "instruction": int(r[1]),
-            "from": int(r[2]),
-            "to": int(r[3]),
-            "content_sha256": hashfile(mutants / r[0] / original.relative_to(cls)),
-            "in_root": f"{topsource(methods[0])}:{methods[0]['lines'][int(r[1])]}" in root,
-        }
-        for r in rows
-    ]
+    pool = generate_mutants(tool, cls, original.relative_to(cls), args.method, args.descriptor, mutants)
+    for item in pool:
+        line = methods[0]["lines"][item["instruction"]]
+        item["in_root"] = f"{topsource(methods[0])}:{line}" in root
     write(
         out / "mutant_manifest.json",
         {"original_sha256": hashfile(original), "method": selected, "mutants": pool},
@@ -182,15 +176,21 @@ def run(args):
                 args.timeout,
             )
             if r["status"] == "pass":
-                from urllib.parse import unquote
+                from urllib.parse import unquote, urlparse
 
                 target = args.class_name + " source: file:"
                 sources = [
-                    unquote(line.split(target, 1)[1])
+                    unquote(urlparse(line.split(target, 1)[1]).path)
                     for line in log.read_text().splitlines()
                     if " " + target in line
                 ]
-                if len(sources) != 1 or Path(sources[0]).resolve() != first.resolve():
+                source = sources[0] if len(sources) == 1 else None
+                # HotSpot emits file:/C:/... on Windows and file:/... on
+                # POSIX. pathlib on Windows treats the leading slash before
+                # the drive as a different path, so normalize that URI form.
+                if source and os.name == "nt" and re.match(r"^/[A-Za-z]:/", source):
+                    source = source[1:]
+                if source is None or Path(source).resolve() != first.resolve():
                     r["status"] = "not_run"
                 else:
                     r["loaded_sha256"] = hashfile(first / original.relative_to(cls))
