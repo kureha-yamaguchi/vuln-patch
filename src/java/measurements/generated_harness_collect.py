@@ -29,7 +29,7 @@ def replay(tool, runtime, project, harness, classpath, target, inputs, output, m
     if manifest:
         flags = ["-Dcfg.coverage.out=" + str(output),
                  "-Dcfg.manifest.sha256=" + digest(manifest)]
-    command = ["java", *flags, "-cp", cp, "SeedReplay", target, *inputs]
+    command = ["java", *flags, "-cp", cp, "SeedReplay", target, *map(str, inputs)]
     result = execute(command, timeout=90)
     result["command"] = command
     result["input_sha256"] = [digest(p) for p in inputs]
