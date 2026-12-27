@@ -9,6 +9,8 @@ import json
 import os
 import re
 import tempfile
+import zipfile
+from itertools import count
 from pathlib import Path
 
 from metrics.core.locations import LineSet
@@ -21,6 +23,27 @@ from .oracle.checked_trace import prepare
 from .oracle.run_functional_metrics import checked, execute, generate_mutants
 
 HERE = Path(__file__).resolve().parent
+
+
+def jazzer_classpath(tool):
+    api = Path(os.environ["JAZZER_API_JAR"]).resolve()
+    standalone = Path(os.environ["JAZZER_STANDALONE_JAR"]).resolve()
+    jars = [api, standalone]
+    driver = "com/code_intelligence/jazzer/driver/FuzzedDataProviderImpl.class"
+    bootstrap = "com/code_intelligence/jazzer/runtime/jazzer_bootstrap.jar"
+    with zipfile.ZipFile(standalone) as jar:
+        if driver not in jar.namelist():
+            raise ValueError(f"{standalone} is missing {driver}")
+        # Java's class loader cannot see classes inside a nested jar.
+        if bootstrap in jar.namelist():
+            data = jar.read(bootstrap)
+            path = tool / f"jazzer-bootstrap-{hashlib.sha256(data).hexdigest()}.jar"
+            if not path.exists():
+                with tempfile.NamedTemporaryFile(dir=tool, delete=False) as staged:
+                    staged.write(data)
+                os.replace(staged.name, path)
+            jars.append(path)
+    return os.pathsep.join(map(str, jars))
 
 
 def replay(tool, runtime, project, harness, classpath, target, inputs, output, manifest=None):
@@ -56,6 +79,37 @@ def valid_observations(result, count):
     return lines
 
 
+def reference_replay(tool, runtime, project, harness, classpath, target, inputs, path):
+    output = path / "reference.json"
+    # Hold an OS lock through publication. Closing the handle also releases it
+    # if the collector is interrupted, so the next invocation can resume.
+    with (path / "reference.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if output.is_file():
+            saved = json.loads(output.read_text(encoding="utf8"))
+            if saved["input_sha256"] != [digest(p) for p in inputs]:
+                raise ValueError(f"saved reference inputs changed for {path.name}")
+            if valid_observations(saved, len(inputs)) is not None:
+                return saved
+
+        outcome = replay(tool, runtime, project, harness, classpath, target, inputs, path / "unused")
+        if output.is_file():
+            for attempt in count(1):
+                try:
+                    os.link(output, path / f"reference.failed.{attempt}.json")
+                    break
+                except FileExistsError:
+                    continue
+        atomic_json(output, outcome)
+        return outcome
+
+
 def collect(leg, identity):
     leg = Path(leg)
     dest = leg / "measurements"
@@ -82,9 +136,8 @@ def collect(leg, identity):
     archive = dest / "generated_replay"
     archive.mkdir(exist_ok=True)
     runtime, tool = edge.build(archive / "tool")
-    api = Path(os.environ["JAZZER_API_JAR"])
-    standalone = Path(os.environ["JAZZER_STANDALONE_JAR"])
-    checked(["javac", "-cp", os.pathsep.join(map(str, [api, standalone])), "-d", tool,
+    jazzer = jazzer_classpath(tool)
+    checked(["javac", "-cp", jazzer, "-d", tool,
              HERE / "oracle/src/SeedReplay.java"])
     selected = []
     for name, path in sorted(manifests.items()):
@@ -100,7 +153,8 @@ def collect(leg, identity):
             raise ValueError(f"finding input changed for {name}")
         if any(digest(harness / item["file"]) != item["sha256"] for item in info["classes"]):
             raise ValueError(f"harness class changed for {name}")
-        selected.append((name, info["target_class"], harness, inputs, accepted[name]["classpath"]))
+        classpath = os.pathsep.join([jazzer, accepted[name]["classpath"]])
+        selected.append((name, info["target_class"], harness, inputs, classpath))
     if not selected:
         return {"edge": "accepted buggy harness has no archived finding inputs",
                 "mutation": "accepted buggy harness has no archived finding inputs",
@@ -110,14 +164,7 @@ def collect(leg, identity):
     for name, target, harness, inputs, classpath in selected:
         path = archive / name
         path.mkdir(exist_ok=True)
-        output = path / "reference.json"
-        if output.is_file():
-            outcome = json.loads(output.read_text(encoding="utf8"))
-            if outcome["input_sha256"] != [digest(p) for p in inputs]:
-                raise ValueError(f"saved reference inputs changed for {name}")
-        else:
-            outcome = replay(tool, runtime, snapshot, harness, classpath, target, inputs, path / "unused")
-            atomic_json(output, outcome)
+        outcome = reference_replay(tool, runtime, snapshot, harness, classpath, target, inputs, path)
         observations = valid_observations(outcome, len(inputs))
         if observations is None:
             return {"edge": f"reference replay failed for {name}",
