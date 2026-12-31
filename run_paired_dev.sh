@@ -29,9 +29,9 @@ collect_leg() {
     local rc=0
     PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
     PATH="${EDGE_JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}/bin:$PATH" \
-        "$PY" -m java.measurements.paired_collect "$OUT" --archive --leg "$1" || rc=$?
+        "$PY" -m java.measurements.paired_collect "$OUT" --archive --prune-checkouts --leg "$1" || rc=$?
     if [ "$rc" -ne 0 ]; then
-        echo "Measurement exit $rc for $1. Retry this completed leg with --archive --leg." >&2
+        echo "Collection or checkout cleanup exit $rc for $1. Retry with --archive --prune-checkouts --leg." >&2
     fi
 }
 

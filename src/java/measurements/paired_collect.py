@@ -76,12 +76,16 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--archive", action="store_true", help="measure completed development legs")
     parser.add_argument("--leg", type=Path, help="measure only this leg relative to the run")
+    parser.add_argument("--prune-checkouts", action="store_true",
+                        help="archive and retire checkouts whose dependent legs are complete")
     parser.add_argument("--prepare-dev", choices=["single", "smoke", "full"])
     parser.add_argument("--regression-checkout", type=Path,
                         help="separately measure the compiled Lang-50 JUnit control")
     parser.add_argument("--junit-jar", type=Path)
     parser.add_argument("--saved-regression", action="store_true", help="resume from frozen JUnit inputs")
     args = parser.parse_args()
+    if args.prune_checkouts and not args.archive:
+        parser.error("--prune-checkouts requires --archive")
     if sum(map(bool, (args.regression_checkout, args.saved_regression, args.archive, args.prepare_dev))) > 1:
         parser.error("choose one collection mode")
     if args.regression_checkout or args.saved_regression:
@@ -97,6 +101,8 @@ if __name__ == "__main__":
         freeze_selection(args.root, args.prepare_dev)
     elif args.archive:
         from .archive_leg import collect_leg
+        if args.prune_checkouts:
+            from .checkout_storage import prune
         legs = ([args.root / args.leg] if args.leg else
                 sorted(p.parent for p in args.root.glob("rep_*/*/*/exit_code.txt")
                        if (p.parent / "result.jsonl").is_file()))
@@ -107,6 +113,8 @@ if __name__ == "__main__":
                 state = collect_leg(args.root, leg)
                 partial |= bool(state["errors"]) or not state.get("generated_done", True)
                 print(leg, "outputs", sorted(state["outputs"]), "errors", state["errors"], flush=True)
+                if args.prune_checkouts:
+                    prune(args.root, leg, state)
             except Exception as exc:
                 failures.append(f"{leg}: {type(exc).__name__}: {exc}")
                 print(failures[-1], flush=True)
